@@ -18,6 +18,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <mutex>
+#include <thread>
 #include <bit>
 #include <cmath>
 #include <cstdio>
@@ -1070,8 +1073,58 @@ void Driver::noteRewindWaitFields(std::uint32_t queue) {
     slot.shape.store(0, std::memory_order_release);
 }
 
+namespace {
+// APS5_WAIT_WATCH=1: a watcher thread reports every queue that has been blocked in a WAIT_REG_MEM
+// (or a REWIND) for more than 5 s: the awaited address, the compare (function, reference, mask), the
+// value in guest memory now and how long it has waited, at most once per 10 s per queue. It names
+// the wait a frozen title is stuck behind even when other queues keep making progress (which keeps
+// the stall watchdog and the wait timeout quiet). Debug aid only.
+bool WaitWatched() {
+    static const bool watched = std::getenv("APS5_WAIT_WATCH") != nullptr;
+    return watched;
+}
+std::array<std::atomic<std::uint64_t>, 64> blockedSinceNs{};
+
+std::uint64_t WatchNowNs() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+template <class Slots>
+void StartWaitWatch(const Slots& slots) {
+    static std::once_flag once;
+    std::call_once(once, [&slots] {
+        std::thread([&slots] {
+            std::array<std::uint64_t, 64> reported{};
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+                const auto now = WatchNowNs();
+                for (std::size_t index = 0; index < slots.size() && index < blockedSinceNs.size(); ++index) {
+                    const auto address = slots[index].address.load(std::memory_order_acquire);
+                    const auto since = blockedSinceNs[index].load(std::memory_order_acquire);
+                    if (address == 0 || since == 0 || now - since < 5'000'000'000ull || now - reported[index] < 10'000'000'000ull) continue;
+                    reported[index] = now;
+                    const auto shape = slots[index].shape.load(std::memory_order_acquire);
+                    const auto bytes = static_cast<std::size_t>(shape >> 32u);
+                    std::uint64_t value = 0;
+                    if (GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes == 8 ? 8u : 4u)) value = Pm4::LoadLabel(address, bytes == 8 ? 8u : 4u);
+                    const auto queue = index == 0 ? 0u : static_cast<unsigned>(index + 0x20 - 1);
+                    std::fprintf(stderr, "[wait-watch] queue 0x%x blocked %.1f s on 0x%llx: function %u reference 0x%llx mask 0x%llx, memory 0x%llx%s\n", queue, static_cast<double>(now - since) / 1e9,
+                                 static_cast<unsigned long long>(address), static_cast<unsigned>(shape & 0xffffffffu), static_cast<unsigned long long>(slots[index].reference.load(std::memory_order_acquire)),
+                                 static_cast<unsigned long long>(slots[index].mask.load(std::memory_order_acquire)), static_cast<unsigned long long>(value), shape == 0 ? " (REWIND or no fields)" : "");
+                }
+            }
+        }).detach();
+    });
+}
+}
+
 void Driver::noteWaitBlocked(std::uint32_t queue, std::uint64_t awaited, bool blocked) {
     auto& slot = awaitedSlots[queue == 0 ? 0 : queue - 0x20 + 1];
+    if (WaitWatched()) {
+        const auto index = static_cast<std::size_t>(queue == 0 ? 0 : queue - 0x20 + 1);
+        if (index < blockedSinceNs.size()) blockedSinceNs[index].store(blocked ? WatchNowNs() : 0, std::memory_order_release);
+        StartWaitWatch(awaitedSlots);
+    }
     if (!blocked) {
         runningWorkers.fetch_add(1, std::memory_order_seq_cst);
         while (captureHold.load(std::memory_order_seq_cst)) PollSleep();
