@@ -492,7 +492,24 @@ int APS5_VABI sceAmprAprCommandBufferReadFile(Apr::CommandBufferObject* buffer, 
     load(current, offsetof(Apr::CommandBufferObject, offset));
     load(capacity, offsetof(Apr::CommandBufferObject, size));
     const auto bytes = ReadFileBytes(offset);
-    if (capacity < bytes || current > capacity - bytes) return SCE_KERNEL_ERROR_EBUSY;
+    if (capacity < bytes || current > capacity - bytes) {
+        // The other appends grow a full buffer (EnsureCommandCapacity) because several commands are
+        // recorded in this library's own formats, larger than the console's, so a buffer the title
+        // sized for its commands fills before it would on the console. A read refused here with
+        // EBUSY is a guest assert in PPSA38500 (it never expects a full buffer), so it grows the same
+        // way. APS5_AMPR_READ_NO_GROW=1 refuses as before.
+        static const bool noGrow = std::getenv("APS5_AMPR_READ_NO_GROW") != nullptr;
+        std::uint32_t recorded = 0;
+        load(recorded, offsetof(Apr::CommandBufferObject, numCommands));
+        static std::atomic<unsigned> reported{0};
+        if (reported.fetch_add(1, std::memory_order_relaxed) < 8) std::fprintf(stderr, "[ampr] ReadFile found its command buffer full: %u of %u bytes used by %u commands (%.1f bytes each), read needs %u%s\n", current, capacity, recorded, recorded != 0 ? static_cast<double>(current) / recorded : 0.0, bytes, noGrow ? "; refused (APS5_AMPR_READ_NO_GROW)" : "; growing it");
+        if (noGrow) return SCE_KERNEL_ERROR_EBUSY;
+        if (const int grown = EnsureCommandCapacity(buffer, bytes); grown != 0) return grown;
+        load(base, offsetof(Apr::CommandBufferObject, base));
+        load(current, offsetof(Apr::CommandBufferObject, offset));
+        load(capacity, offsetof(Apr::CommandBufferObject, size));
+        if (base == 0 || capacity < bytes || current > capacity - bytes) return SCE_KERNEL_ERROR_EBUSY;
+    }
     std::uint32_t count;
     load(count, offsetof(Apr::CommandBufferObject, numCommands));
     if (count > 0x7ffffffeu) return SCE_KERNEL_ERROR_EINVAL;
