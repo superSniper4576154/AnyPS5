@@ -3,10 +3,22 @@
 
 #include "Recompiler.hpp"
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <set>
 
 namespace AgcDriver::DriverDetail::ComputeLookahead {
+
+struct SubmissionState {
+    std::uint64_t serial = 0;
+    std::uint32_t queue = 0;
+    bool started = false;
+    unsigned scans = 0;
+    std::set<std::size_t> attempted;
+};
+
+enum class ScanOutcome { Done, More, Pending };
 
 struct Totals {
     std::atomic<std::uint64_t> scans{0};
@@ -23,6 +35,7 @@ struct Totals {
 [[nodiscard]] bool Enabled();
 [[nodiscard]] std::uint64_t MinimumWords();
 [[nodiscard]] std::size_t MaximumResolved();
+[[nodiscard]] std::chrono::milliseconds MaximumWait();
 [[nodiscard]] bool WorthResolving(std::uint64_t address);
 void NoteProgram(std::uint64_t address, std::size_t words);
 void NoteStarted(const ShaderRecompiler::SpirvContentHash& hash, std::uint64_t address, std::size_t words);
