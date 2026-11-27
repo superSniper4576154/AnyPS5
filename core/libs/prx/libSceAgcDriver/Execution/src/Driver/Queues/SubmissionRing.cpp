@@ -33,7 +33,9 @@ namespace AgcDriver::DriverDetail {
 
 namespace {
 
-constexpr std::size_t KeptWords = 512;
+// 2048 so a large graphics or compute submission is dumped through its closing RELEASE_MEM (a
+// cross-queue hand-off label is usually written last); the ring holds 16 per queue.
+constexpr std::size_t KeptWords = 2048;
 constexpr std::size_t MaximumCapacity = 4096;
 constexpr std::size_t MaximumStallSeconds = 86400;
 constexpr std::size_t PayloadWordsShown = 8;

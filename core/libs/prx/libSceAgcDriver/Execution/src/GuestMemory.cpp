@@ -3730,6 +3730,78 @@ bool FairGpuLock() {
 }
 }
 
+namespace {
+// APS5_GPU_LOCK_WATCH=1: a watcher thread names the OS thread that has held the GPU mutex for more
+// than 5 s while others wait for it, every 2 s while that lasts. The id is the one a debugger
+// prints for the thread (gdb "Thread <pid>.0x<tid>"), so a hold that never ends can be matched to
+// the stack that keeps it.
+bool GpuLockWatched() {
+    static const bool watched = std::getenv("APS5_GPU_LOCK_WATCH") != nullptr;
+    return watched;
+}
+std::atomic<std::uint32_t> gpuHolderTid{0};
+std::atomic<std::uint64_t> gpuHolderSince{0};
+std::uint32_t OsThreadId() {
+#ifdef _WIN32
+    return static_cast<std::uint32_t>(GetCurrentThreadId());
+#else
+    return static_cast<std::uint32_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+#endif
+}
+void StartGpuLockWatch(const GpuMutexType& mutex) {
+    static std::once_flag once;
+    std::call_once(once, [&mutex] {
+        std::thread([&mutex] {
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+                const auto tid = gpuHolderTid.load(std::memory_order_relaxed);
+                const auto waiting = mutex.Waiters();
+                if (tid == 0 || waiting == 0) continue;
+                const auto held = static_cast<double>(SteadyNanoseconds() - gpuHolderSince.load(std::memory_order_relaxed)) / 1e9;
+                if (held > 5.0) std::fprintf(stderr, "[gpu-lock] held by thread 0x%x for %.1f s, %u waiting\n", tid, held, waiting);
+            }
+        }).detach();
+    });
+}
+}
+
+namespace {
+// APS5_LABEL_WATCH_ADDR=0x<address> [APS5_LABEL_WATCH_BYTES=<n>, default 8]: a thread samples that guest range
+// every millisecond and prints, with the steady time in ms, every change of its first 8 bytes and
+// any 8-byte word of the range that moves to a smaller value. Labels only count up, so a decrease
+// is a store of stale content over them (a write-back of an old copy, say). Debug aid only.
+void StartGuestWatch() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const char* text = std::getenv("APS5_LABEL_WATCH_ADDR");
+        if (text == nullptr) return;
+        const auto address = std::strtoull(text, nullptr, 0) & ~std::uint64_t{7};
+        const char* sized = std::getenv("APS5_LABEL_WATCH_BYTES");
+        const auto bytes = std::max<std::uint64_t>(8, sized != nullptr ? std::strtoull(sized, nullptr, 0) & ~std::uint64_t{7} : 8);
+        if (address == 0) return;
+        std::thread([address, bytes] {
+            const auto words = static_cast<std::size_t>(bytes / 8);
+            std::vector<std::uint64_t> last(words, 0);
+            bool primed = false;
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                if (!Accessible(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes))) {
+                    primed = false;
+                    continue;
+                }
+                const auto ms = static_cast<double>(SteadyNanoseconds()) / 1e6;
+                for (std::size_t i = 0; i < words; ++i) {
+                    const auto value = std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(address + i * 8)).load(std::memory_order_relaxed);
+                    if (primed && value != last[i] && (i == 0 || value < last[i])) std::fprintf(stderr, "[watch] %.1f ms 0x%llx: 0x%llx -> 0x%llx%s\n", ms, static_cast<unsigned long long>(address + i * 8), static_cast<unsigned long long>(last[i]), static_cast<unsigned long long>(value), value < last[i] ? " (DECREASE)" : "");
+                    last[i] = value;
+                }
+                primed = true;
+            }
+        }).detach();
+    });
+}
+}
+
 // Takes the lock only when nobody holds or waits for it (no ticket is outstanding).
 bool GpuMutexType::fairTryLock() {
     auto serving = nowServing.load(std::memory_order_acquire);
@@ -3772,6 +3844,12 @@ void GpuMutexType::acquired() {
     if (++depth == 1) {
         gpuHoldSerial.fetch_add(1, std::memory_order_relaxed);
         if (!proofThread) BreakProofs();
+        StartGuestWatch();
+        if (GpuLockWatched()) {
+            gpuHolderSince.store(SteadyNanoseconds(), std::memory_order_relaxed);
+            gpuHolderTid.store(OsThreadId(), std::memory_order_relaxed);
+            StartGpuLockWatch(*this);
+        }
     }
 }
 
@@ -3811,6 +3889,7 @@ void GpuMutexType::unlock() {
     const bool outermost = --depth == 0;
     if (outermost) {
         owner.store(nullptr, std::memory_order_relaxed);
+        if (GpuLockWatched()) gpuHolderTid.store(0, std::memory_order_relaxed);
         // Still the holder here: the hold ends when the mutex is given up, not before.
         if (GpuHoldProfiled()) EndHold();
         if (FairGpuLock()) {
