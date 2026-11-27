@@ -10,7 +10,7 @@ param(
 )
 $gdb = "C:\Users\mstbc\AppData\Local\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\mingw64\bin\gdb.exe"
 $before = @(Get-Process app -ErrorAction SilentlyContinue | ForEach-Object Id)
-$runnerArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "D:\a5\run-ppsa38500.ps1", "-Presses", "40")
+$runnerArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "D:\a5\run-ppsa38500.ps1", "-MaxS", "0")
 if ($Env) { $runnerArgs += @("-Env", $Env) }
 $runner = Start-Process -FilePath powershell -ArgumentList $runnerArgs -PassThru -WindowStyle Hidden
 $start = Get-Date

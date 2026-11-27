@@ -1,23 +1,27 @@
 <#
   run-ppsa38500.ps1 - start the converted game with logging, press X (cross) automatically
-  through the title prompt, and wait for it to exit.
+  through every prompt, and wait for it to exit.
 
-    -Presses   how many X presses to send (default 24)
+    -Presses   how many X presses to send; 0 (default) keeps pressing every -EveryS seconds for as
+               long as the game runs, so a prompt that appears late (a slow load) is still answered
     -FirstS    seconds after launch before the first press (default 15)
     -EveryS    seconds between presses (default 5)
+    -MaxS      stop the game after this many seconds (default 420; 0 = never), so a run that idles
+               or hangs ends on its own
     -Env       extra environment variables as NAME=VALUE, e.g. -Env APS5_TRACE_GPU=1,APS5_PIN_SPAN_ONLY=1
 #>
 param(
     [string]$OutDir  = "E:\raw_dump-pc",
     [string]$AnyPS5  = "D:\a5",
-    [int]$Presses    = 24,
+    [int]$Presses    = 0,
     [int]$FirstS     = 15,
     [int]$EveryS     = 5,
+    [int]$MaxS       = 420,
     [string[]]$Env   = @()
 )
 
 $pad = Join-Path $OutDir "pad-cmd"
-foreach ($f in (Join-Path $OutDir "run.log"), (Join-Path $OutDir "aps5-summary.jsonl"), $pad) {
+foreach ($f in (Join-Path $OutDir "run.log"), (Join-Path $OutDir "aps5-summary.jsonl"), (Join-Path $OutDir "pad-sent.txt"), $pad) {
     if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force }
 }
 $env:ANYPS5_LOG_FILE = Join-Path $OutDir "run.log"
@@ -37,13 +41,24 @@ $start = Get-Date
 $p = Start-Process -FilePath (Join-Path $OutDir "app.exe") -WorkingDirectory $OutDir -PassThru
 $tool = Join-Path $AnyPS5 "tools\pad_input.py"
 $sent = 0
-Start-Sleep -Seconds $FirstS
-while (-not $p.HasExited -and $sent -lt $Presses) {
-    python $tool $pad cross | Out-Null
-    $sent++
-    $t = [int]((Get-Date) - $start).TotalSeconds
-    Add-Content -LiteralPath (Join-Path $OutDir "pad-sent.txt") -Value "$t s: cross #$sent"
-    Start-Sleep -Seconds $EveryS
+$next = $start.AddSeconds($FirstS)
+$stopped = $false
+while (-not $p.HasExited) {
+    $now = Get-Date
+    $elapsed = ($now - $start).TotalSeconds
+    if ($MaxS -gt 0 -and $elapsed -ge $MaxS) {
+        Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+        $stopped = $true
+        break
+    }
+    if ($now -ge $next -and ($Presses -eq 0 -or $sent -lt $Presses)) {
+        python $tool $pad cross | Out-Null
+        $sent++
+        Add-Content -LiteralPath (Join-Path $OutDir "pad-sent.txt") -Value "$([int]$elapsed) s: cross #$sent"
+        $next = $now.AddSeconds($EveryS)
+    }
+    Start-Sleep -Milliseconds 500
 }
 $p.WaitForExit()
-"exit code $($p.ExitCode) after $([int]((Get-Date) - $start).TotalSeconds) s; X presses sent: $sent"
+$how = if ($stopped) { "stopped at -MaxS" } else { "exit code $($p.ExitCode)" }
+"$how after $([int]((Get-Date) - $start).TotalSeconds) s; X presses sent: $sent"
