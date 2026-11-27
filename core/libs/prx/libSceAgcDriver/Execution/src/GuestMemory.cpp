@@ -3758,7 +3758,19 @@ void StartGpuLockWatch(const GpuMutexType& mutex) {
                 const auto waiting = mutex.Waiters();
                 if (tid == 0 || waiting == 0) continue;
                 const auto held = static_cast<double>(SteadyNanoseconds() - gpuHolderSince.load(std::memory_order_relaxed)) / 1e9;
-                if (held > 5.0) std::fprintf(stderr, "[gpu-lock] held by thread 0x%x for %.1f s, %u waiting\n", tid, held, waiting);
+                if (held <= 5.0) continue;
+                char name[96] = "?";
+#ifdef _WIN32
+                if (const auto thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid); thread != nullptr) {
+                    PWSTR description = nullptr;
+                    if (SUCCEEDED(GetThreadDescription(thread, &description)) && description != nullptr) {
+                        WideCharToMultiByte(CP_UTF8, 0, description, -1, name, sizeof(name), nullptr, nullptr);
+                        LocalFree(description);
+                    }
+                    CloseHandle(thread);
+                }
+#endif
+                std::fprintf(stderr, "[gpu-lock] held by thread 0x%x '%s' for %.1f s, %u waiting\n", tid, name, held, waiting);
             }
         }).detach();
     });
@@ -3779,6 +3791,7 @@ void StartGuestWatch() {
         const char* sized = std::getenv("APS5_LABEL_WATCH_BYTES");
         const auto bytes = std::max<std::uint64_t>(8, sized != nullptr ? std::strtoull(sized, nullptr, 0) & ~std::uint64_t{7} : 8);
         if (address == 0) return;
+        std::fprintf(stderr, "[label-watch] sampling 0x%llx+0x%llx every 1 ms\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes));
         std::thread([address, bytes] {
             const auto words = static_cast<std::size_t>(bytes / 8);
             std::vector<std::uint64_t> last(words, 0);
@@ -3786,13 +3799,15 @@ void StartGuestWatch() {
             for (;;) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 if (!Accessible(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes))) {
+                    if (primed) std::fprintf(stderr, "[label-watch] 0x%llx became inaccessible\n", static_cast<unsigned long long>(address));
                     primed = false;
                     continue;
                 }
+                if (!primed) std::fprintf(stderr, "[label-watch] 0x%llx accessible, first word 0x%llx\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(address)).load(std::memory_order_relaxed)));
                 const auto ms = static_cast<double>(SteadyNanoseconds()) / 1e6;
                 for (std::size_t i = 0; i < words; ++i) {
                     const auto value = std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(address + i * 8)).load(std::memory_order_relaxed);
-                    if (primed && value != last[i] && (i == 0 || value < last[i])) std::fprintf(stderr, "[watch] %.1f ms 0x%llx: 0x%llx -> 0x%llx%s\n", ms, static_cast<unsigned long long>(address + i * 8), static_cast<unsigned long long>(last[i]), static_cast<unsigned long long>(value), value < last[i] ? " (DECREASE)" : "");
+                    if (primed && value != last[i] && (i == 0 || value < last[i])) std::fprintf(stderr, "[label-watch] %.1f ms 0x%llx: 0x%llx -> 0x%llx%s\n", ms, static_cast<unsigned long long>(address + i * 8), static_cast<unsigned long long>(last[i]), static_cast<unsigned long long>(value), value < last[i] ? " (DECREASE)" : "");
                     last[i] = value;
                 }
                 primed = true;
