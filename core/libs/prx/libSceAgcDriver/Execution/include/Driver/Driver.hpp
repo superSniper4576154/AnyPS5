@@ -399,7 +399,7 @@ private:
     void resolveGroupAhead(const Submission& submission, const QueueState& live, std::size_t from);
     using SpeculationState = ComputeLookahead::SubmissionState;
     using ScanOutcome = ComputeLookahead::ScanOutcome;
-    void speculateComputeAhead(const Submission& submission, const QueueState& live, std::size_t from);
+    void speculateComputeAhead(const Submission& submission, const QueueState& live, std::size_t from, bool again);
     ScanOutcome speculateScan(const Submission& submission, const QueueState& live, std::size_t from, SpeculationState& state);
     static void clearResolvedAhead();
     static void reportGroupCapture(std::uint32_t queue);
