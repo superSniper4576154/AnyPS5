@@ -256,6 +256,7 @@ struct ShaderPixelStageInfo {
     SingleSampleDither singleSampleDither = SingleSampleDither::None;
     std::uint8_t quadPixelMask = 0xf;
     std::array<std::uint16_t, 4> quadSampleMask{0xffffu, 0xffffu, 0xffffu, 0xffffu};
+    bool quadMaskEarlyTests = false;
     std::uint32_t reversedBlend = 0;
     bool iteratesSamples = false;
     PixelPositionLocation positionLocation = PixelPositionLocation::Center;
