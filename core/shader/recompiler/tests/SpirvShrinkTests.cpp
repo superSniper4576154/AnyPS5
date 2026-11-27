@@ -1,3 +1,4 @@
+#include "SpirvBackend/SpirvOutliner.hpp"
 #include "SpirvBackend/SpirvRedundancy.hpp"
 #include <spirv/unified1/spirv.hpp>
 #if ANYPS5_ENABLE_SPIRV_TOOLS
@@ -250,11 +251,77 @@ void siblings() {
     require(count(reduced, spv::OpIMul) == 2u, "a computation in one branch replaced its twin in the other, which it does not dominate");
 }
 
+Module repeated(std::uint32_t copies, bool liveOut) {
+    Module module;
+    module.begin();
+    const auto lane = module.lane();
+    const auto condition = module.binary(spv::OpULessThan, Bool, lane, Seven);
+    std::uint32_t total = Zero;
+    for (std::uint32_t copy = 0; copy < copies; ++copy) {
+        const auto value = module.binary(spv::OpIAdd, Uint, lane, copy == 0u ? One : Seven);
+        if (liveOut) {
+            const auto left = module.id();
+            const auto right = module.id();
+            const auto inner = module.id();
+            const auto merge = module.id();
+            module.emit(spv::OpSelectionMerge, {merge, spv::SelectionControlMaskNone});
+            module.emit(spv::OpBranchConditional, {condition, left, right});
+            module.emit(spv::OpLabel, {left});
+            module.emit(spv::OpBranch, {inner});
+            module.emit(spv::OpLabel, {right});
+            module.emit(spv::OpBranch, {inner});
+            module.emit(spv::OpLabel, {inner});
+            const auto escaped = module.chain(value, 40u);
+            module.emit(spv::OpBranch, {merge});
+            module.emit(spv::OpLabel, {merge});
+            module.current = merge;
+            total = module.binary(spv::OpIAdd, Uint, total, escaped);
+            continue;
+        }
+        total = module.binary(spv::OpIAdd, Uint, total, module.guarded(condition, value, 40u));
+    }
+    module.store(Zero, total);
+    module.end();
+    return module;
+}
+
+void outline() {
+    const auto module = repeated(3u, false);
+    validate("outline input", module.words);
+    ShaderRecompiler::SpirvOutlineStats stats;
+    const auto outlined = ShaderRecompiler::OutlineRepeatedSpirvRegions(module.words, &stats);
+    validate("outline output", outlined);
+    require(stats.functions == 1u && stats.calls == 3u, "expected one function called three times, got " + std::to_string(stats.functions) + " functions and " + std::to_string(stats.calls) + " calls");
+    require(count(outlined, spv::OpFunctionCall) == 3u && count(outlined, spv::OpFunction) == 2u, "the three guarded chains were not replaced by calls to one function");
+    require(outlined.size() < module.words.size() * 2u / 3u, "outlining did not shrink the module");
+    bool dontInline = false;
+    for (std::size_t cursor = 5; cursor < outlined.size(); cursor += outlined[cursor] >> 16u) {
+        if ((outlined[cursor] & 0xffffu) == spv::OpFunction && outlined[cursor + 2u] != Main) dontInline = (outlined[cursor + 3u] & spv::FunctionControlDontInlineMask) != 0u;
+    }
+    require(dontInline, "the outlined function is not marked DontInline");
+    const auto single = repeated(1u, false);
+    require(ShaderRecompiler::OutlineRepeatedSpirvRegions(single.words) == single.words, "a region that appears once was outlined");
+    const auto escaping = repeated(2u, true);
+    validate("escaping input", escaping.words);
+    const auto kept = ShaderRecompiler::OutlineRepeatedSpirvRegions(escaping.words);
+    validate("escaping output", kept);
+    require(count(kept, spv::OpFunctionCall) == 0u, "a region whose value is read after its merge was outlined");
+}
+
+void combined() {
+    const auto module = repeated(4u, false);
+    const auto reduced = ShaderRecompiler::OutlineRepeatedSpirvRegions(ShaderRecompiler::EliminateRedundantSpirv(module.words));
+    validate("combined output", reduced);
+    require(count(reduced, spv::OpFunctionCall) == 4u, "redundancy elimination stopped the repeated regions from being outlined");
+}
+
 }
 
 int main() {
     redundancy();
     siblings();
+    outline();
+    combined();
     if (failed) return EXIT_FAILURE;
     std::puts("spirv shrink tests passed");
     return EXIT_SUCCESS;
