@@ -37,6 +37,7 @@ struct Totals {
 [[nodiscard]] std::size_t MaximumResolved();
 [[nodiscard]] std::chrono::milliseconds MaximumWait();
 [[nodiscard]] bool WorthResolving(std::uint64_t address);
+void LogReason(unsigned reason, std::uint32_t queue, std::uint64_t serial, std::size_t from);
 void NoteProgram(std::uint64_t address, std::size_t words);
 void NoteStarted(const ShaderRecompiler::SpirvContentHash& hash, std::uint64_t address, std::size_t words);
 void NoteDispatched(const ShaderRecompiler::SpirvContentHash& hash, std::uint64_t address, std::size_t words, bool pipelinePresent);

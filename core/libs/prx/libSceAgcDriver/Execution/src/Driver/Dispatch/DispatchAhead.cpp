@@ -132,7 +132,7 @@ bool OverlapsLabel(std::span<const ShaderRecompiler::MemoryRegion> regions, cons
 void Driver::resolveGroupAhead(const Submission& submission, const QueueState& live, std::size_t from) {
     static const bool allQueues = std::getenv("APS5_GROUP_CAPTURE_ALL_QUEUES") != nullptr;
     if (!allQueues && submission.queue == 0) {
-        speculateComputeAhead(submission, live, from);
+        speculateComputeAhead(submission, live, from, false);
         return;
     }
     if (submission.queue == 0 && DrawPipeline::Depth() != 0 && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, (submission.commands[from] >> 8u) & 0xffu);
@@ -353,7 +353,7 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
         }
         cursor = next;
     }
-    speculateComputeAhead(submission, live, from);
+    speculateComputeAhead(submission, live, from, false);
     const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
     stats.resolveMs += ms;
     stats.resolveMaxMs = std::max(stats.resolveMaxMs, ms);
@@ -412,9 +412,12 @@ bool AnyWorthResolving(const Submission& submission, const QueueState& live, std
 
 }
 
-void Driver::speculateComputeAhead(const Submission& submission, const QueueState& live, std::size_t from) {
-    if (!ComputeLookahead::Enabled() || submission.shaders == nullptr || from >= submission.commands.size()) return;
-    if (device.Load() == nullptr) return;
+void Driver::speculateComputeAhead(const Submission& submission, const QueueState& live, std::size_t from, bool again) {
+    ComputeLookahead::LogReason(0, submission.queue, submission.serial, from);
+    if (!ComputeLookahead::Enabled()) return ComputeLookahead::LogReason(1, submission.queue, submission.serial, from);
+    if (submission.shaders == nullptr) return ComputeLookahead::LogReason(2, submission.queue, submission.serial, from);
+    if (from >= submission.commands.size()) return ComputeLookahead::LogReason(3, submission.queue, submission.serial, from);
+    if (device.Load() == nullptr) return ComputeLookahead::LogReason(4, submission.queue, submission.serial, from);
     auto& state = Speculation();
     if (!state.started || state.serial != submission.serial || state.queue != submission.queue) {
         state = ComputeLookahead::SubmissionState{};
@@ -422,7 +425,9 @@ void Driver::speculateComputeAhead(const Submission& submission, const QueueStat
         state.serial = submission.serial;
         state.queue = submission.queue;
     }
-    if (state.scans >= SpeculationScansPerSubmission || !AnyWorthResolving(submission, live, from, state)) return;
+    if (again) state.scans = 0;
+    if (state.scans >= SpeculationScansPerSubmission) return ComputeLookahead::LogReason(5, submission.queue, submission.serial, from);
+    if (!AnyWorthResolving(submission, live, from, state)) return ComputeLookahead::LogReason(6, submission.queue, submission.serial, from);
     ++state.scans;
     const auto deadline = std::chrono::steady_clock::now() + ComputeLookahead::MaximumWait();
     for (;;) {
