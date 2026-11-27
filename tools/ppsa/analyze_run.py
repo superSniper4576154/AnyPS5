@@ -77,7 +77,7 @@ def main() -> int:
     if images:
         print(f"[resources] images >1 s: {sum(1 for t in images if t > 1000)} of {len(images)} slow builds, max {max(images)} ms")
 
-    for prefix in ("[gpu-lock]", "[label-watch]", "[label-write]"):
+    for prefix in ("[wait-watch]", "[gpu-lock]", "[label-watch]", "[label-write]"):
         hits = [l for l in text if l.startswith(prefix)]
         if hits:
             print(f"{prefix} {len(hits)} lines; first: {hits[0][:160]}")
