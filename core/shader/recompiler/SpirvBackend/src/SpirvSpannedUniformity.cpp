@@ -167,10 +167,11 @@ bool ImageRead(spv::Op op) {
 
 class Analysis {
 public:
-    Analysis(const Module& module, std::span<const std::uint32_t> snapshotVariables) : module(module) {
+    Analysis(const Module& module, std::span<const std::uint32_t> snapshotVariables, std::span<const std::uint32_t> scalarLoadResults, bool barrierStores) : module(module), barrierStores(barrierStores) {
         for (const auto variable : snapshotVariables) {
             if (module.nonWritable.contains(variable)) snapshots.insert(variable);
         }
+        scalarLoads.insert(scalarLoadResults.begin(), scalarLoadResults.end());
         for (const auto& function : module.functions) {
             for (const auto& block : function.blocks) {
                 for (const auto& instruction : block.body) {
@@ -252,6 +253,12 @@ private:
         const auto semantics = module.constants.find(instruction[3]);
         return scope != module.constants.end() && semantics != module.constants.end() && scope->second <= spv::ScopeWorkgroup &&
             (semantics->second & spv::MemorySemanticsWorkgroupMemoryMask) != 0u;
+    }
+
+    bool WorkgroupBarrier(const Instruction& instruction) const {
+        if (Opcode(instruction) != spv::OpControlBarrier || instruction.size() < 4u) return false;
+        const auto scope = module.constants.find(instruction[1]);
+        return scope != module.constants.end() && scope->second <= spv::ScopeWorkgroup;
     }
 
     bool Fenced(bool fenced, const Instruction& instruction) const {
@@ -507,14 +514,18 @@ private:
         for (const auto label : flow.order) {
             const bool inDivergentFlow = divergent.contains(label);
             bool fenced = fencedEntries.at(label);
+            bool synchronized = false;
             for (const auto& instruction : blocks.at(label)->body) {
                 const auto op = Opcode(instruction);
                 const bool fencedBefore = fenced;
+                const bool synchronizedBefore = synchronized;
                 fenced = Fenced(fenced, instruction);
+                synchronized = synchronized || WorkgroupBarrier(instruction);
                 if (op == spv::OpStore && instruction.size() >= 3u) {
                     const auto variable = BaseVariable(instruction[1], chains);
                     const auto storage = module.storageClasses.find(variable);
-                    if (storage != module.storageClasses.end() && PrivateStorage(storage->second) && (inDivergentFlow || NonUniform(instruction[1]) || NonUniform(instruction[2]))) {
+                    const bool joint = barrierStores && synchronizedBefore;
+                    if (storage != module.storageClasses.end() && PrivateStorage(storage->second) && ((inDivergentFlow && !joint) || NonUniform(instruction[1]) || NonUniform(instruction[2]))) {
                         storedNonUniform.insert(variable);
                         if (NonUniform(instruction[2])) storedWhy.try_emplace(variable, "is stored %" + std::to_string(instruction[2]) + ", which comes from " + RootOf(instruction[2]));
                         else if (NonUniform(instruction[1])) storedWhy.try_emplace(variable, "is stored through a per-invocation pointer");
@@ -552,7 +563,7 @@ private:
                         root = "a load of %" + std::to_string(variable) + ", which " + (why != storedWhy.end() ? why->second : std::string("is stored a per-invocation value or in divergent flow"));
                     }
                     else if (storage != module.storageClasses.end() && storage->second == spv::StorageClassInput && builtin == module.builtins.end()) root = "a load of the Input variable %" + std::to_string(variable);
-                    else if (!snapshots.contains(variable) && Racy(instruction[3], fencedBefore)) root = "a load of %" + std::to_string(variable) + ", memory the shader writes, with no barrier before the load";
+                    else if (!snapshots.contains(variable) && !scalarLoads.contains(result) && Racy(instruction[3], fencedBefore)) root = "a load of %" + std::to_string(variable) + ", memory the shader writes, with no barrier before the load";
                     varying = !root.empty();
                     break;
                 }
@@ -571,7 +582,7 @@ private:
                     for (std::size_t operand = 3u; operand < instruction.size(); operand += 2u) inherit(instruction[operand]);
                     break;
                 case spv::OpFunctionCall:
-                    if (instruction.size() > 3u && varyingFunctions.contains(instruction[3])) {
+                    if (instruction.size() > 3u && varyingFunctions.contains(instruction[3]) && !scalarLoads.contains(result)) {
                         varying = true;
                         root = "a call to function %" + std::to_string(instruction[3]) + ", which computes a per-invocation value";
                     }
@@ -599,12 +610,14 @@ private:
     static constexpr std::uint32_t UnknownClass = 0xffffffffu;
 
     const Module& module;
+    bool barrierStores;
     std::unordered_map<std::uint32_t, std::uint32_t> types;
     std::unordered_set<std::uint32_t> written;
     std::unordered_set<std::uint32_t> barriers;
     std::unordered_set<std::uint32_t> nonUniform;
     std::unordered_set<std::uint32_t> storedNonUniform;
     std::unordered_set<std::uint32_t> snapshots;
+    std::unordered_set<std::uint32_t> scalarLoads;
     std::unordered_set<std::uint32_t> varyingFunctions;
     std::unordered_map<std::uint32_t, std::string> roots;
     std::unordered_map<std::uint32_t, std::string> storedWhy;
@@ -618,12 +631,20 @@ bool SpannedSnapshotLoadsEnabled(const char* optOut) {
     return optOut == nullptr;
 }
 
-std::optional<std::string> SpannedBarrierInDivergentFlow(std::span<const std::uint32_t> words, std::span<const std::uint32_t> snapshotVariables) {
+bool SpannedStoreProofEnabled(const char* optOut) {
+    return optOut == nullptr;
+}
+
+bool SpannedScalarLoadsEnabled(const char* optOut) {
+    return optOut == nullptr;
+}
+
+std::optional<std::string> SpannedBarrierInDivergentFlow(std::span<const std::uint32_t> words, std::span<const std::uint32_t> snapshotVariables, std::span<const std::uint32_t> scalarLoadResults, bool barrierStores) {
     bool barrier = false;
     for (std::size_t cursor = 5u; !barrier && cursor < words.size(); cursor += std::max(words[cursor] >> 16u, 1u)) barrier = (words[cursor] & 0xffffu) == spv::OpControlBarrier;
     if (!barrier) return std::nullopt;
     const auto module = Parse(words);
-    return Analysis(module, snapshotVariables).Run();
+    return Analysis(module, snapshotVariables, scalarLoadResults, barrierStores).Run();
 }
 
 }
