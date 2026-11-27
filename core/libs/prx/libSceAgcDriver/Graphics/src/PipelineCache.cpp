@@ -32,6 +32,15 @@ bool profiling() {
     return profile;
 }
 
+std::filesystem::path hostPath(const std::filesystem::path& path, std::error_code& error) {
+#ifdef _WIN32
+    return ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
+#else
+    (void)error;
+    return path;
+#endif
+}
+
 std::mutex& pathMutex(const std::filesystem::path& path) {
     struct Registry {
         std::mutex mutex;
@@ -81,7 +90,7 @@ PipelineCache::PipelineCache(const Context& context, const VkPhysicalDevicePrope
     }
     Check(result, "vkCreatePipelineCache");
     try {
-        seedFromSibling();
+        if (loadFromFile) seedFromSibling();
         if (!path.empty()) saver = Libc::StartHostThread([this] { run(); });
     } catch (...) {
         context.Function<PFN_vkDestroyPipelineCache>("vkDestroyPipelineCache")(context.device, cache, nullptr);
@@ -189,31 +198,26 @@ std::optional<PipelineCache::FileHeader> PipelineCache::readHeader() const {
     return header;
 }
 
-// The folder is keyed by the recompiler's source hash, so any recompiler change starts an empty
-// folder, but the driver keys what it holds by the SPIR-V and pipeline state themselves: a shader
-// the new recompiler emits unchanged hits an entry built under the old hash, and an entry nothing
-// asks for again only takes space. Merging the newest sibling folder's file of the same name (same
-// vendor, device, driver and cache UUID) into the live cache, once per folder, therefore keeps
-// every pipeline a recompiler change did not touch instead of compiling them all again (a 1M-word
-// compute pipeline is 40-100 s on NVIDIA). It merges rather than seeds the initial data so a folder
-// a first boot already started (its own small file) still gets it; `<file>.seeded` names the
-// sibling and stops it repeating. The sibling is only read; the saver writes the merged cache to
-// this folder's own path. APS5_NO_PIPELINE_CACHE_SEED=1 skips it.
 void PipelineCache::seedFromSibling() try {
     if (path.empty() || std::getenv("APS5_NO_PIPELINE_CACHE_SEED") != nullptr) return;
     std::error_code error;
     auto marker = path;
     marker += ".seeded";
-    if (std::filesystem::exists(marker, error) || error) return;
+    const auto nativeMarker = hostPath(marker, error);
+    if (error || std::filesystem::exists(nativeMarker, error) || error) return;
     const auto own = path.parent_path();
     const auto root = own.parent_path();
+    const auto nativeRoot = hostPath(root, error);
+    if (error) return;
     std::filesystem::path newest;
     std::filesystem::file_time_type newestTime{};
-    for (std::filesystem::directory_iterator it(root, error), end; !error && it != end; it.increment(error)) {
+    for (std::filesystem::directory_iterator it(nativeRoot, error), end; !error && it != end; it.increment(error)) {
         std::error_code entryError;
-        if (!it->is_directory(entryError) || it->path() == own) continue;
-        const auto candidate = it->path() / path.filename();
-        const auto time = std::filesystem::last_write_time(candidate, entryError);
+        if (!it->is_directory(entryError) || it->path().filename() == own.filename()) continue;
+        const auto candidate = root / it->path().filename() / path.filename();
+        const auto nativeCandidate = hostPath(candidate, entryError);
+        if (entryError) continue;
+        const auto time = std::filesystem::last_write_time(nativeCandidate, entryError);
         if (entryError) continue;
         if (newest.empty() || time > newestTime) {
             newest = candidate;
@@ -233,7 +237,7 @@ void PipelineCache::seedFromSibling() try {
     auto file = readFile(newest);
     if (file.state != FileState::Valid) {
         std::fprintf(stderr, "[pipeline-cache] not seeding from %s: %s\n", newest.string().c_str(), file.state == FileState::Invalid ? file.invalidReason : "unreadable");
-        mark("refused " + newest.parent_path().filename().string());
+        if (file.state == FileState::Invalid) mark("refused " + newest.parent_path().filename().string());
         return;
     }
     const auto data = file.Payload();
