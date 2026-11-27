@@ -52,6 +52,13 @@ static constexpr int TransactionNotStarted = static_cast<int>(0x80553508);
 // unimplemented because a failed request never produces a response.
 extern "C" {
 
+// Local placeholder (tools/stubgen.py): a title imports this NID and no name is known for it.
+// It lets the title load; a call stops with a not-implemented report naming the NID.
+int APS5_VABI libSceNpCppWebApiUnknown_d_minus_chdeX3Qmc_nid_no_patch() {
+    NotImplemented_nid_no_patch("d-chdeX3Qmc");
+}
+APS5_EXPORT("d-chdeX3Qmc", libSceNpCppWebApiUnknown_d_minus_chdeX3Qmc_nid_no_patch);
+
 static void ConstructParameter(void* self);
 static int InitializeParameter(void* self, const std::uint64_t* context, bool argumentsPresent);
 static int InitializeParameterWithBody(void* self, const std::uint64_t* context, bool textsPresent, const IntrusivePtr* body);

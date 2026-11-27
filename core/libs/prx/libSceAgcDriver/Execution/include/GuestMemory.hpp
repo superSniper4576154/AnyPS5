@@ -249,9 +249,14 @@ private:
     void enter();
     void block();
     bool tryEnter();
+    bool fairTryLock();
     void acquired();
     Mutex mutex;
     std::atomic<std::uint32_t> waiters{0};
+    // APS5_FAIR_GPU_LOCK: a ticket lock instead of `mutex`, served in arrival order, so the compute
+    // workers that release and retake the lock in a loop cannot keep the graphics committer out.
+    std::atomic<std::uint32_t> nextTicket{0};
+    std::atomic<std::uint32_t> nowServing{0};
     // The holder's thread token and recursion depth, written by the holder only; another thread
     // reads the owner just to see that it is not itself.
     std::atomic<const void*> owner{nullptr};

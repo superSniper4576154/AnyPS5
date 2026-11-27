@@ -12,6 +12,8 @@
 #include <limits>
 #include <iterator>
 #include <map>
+#include <mutex>
+#include <set>
 #include <stdexcept>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -143,6 +145,60 @@ std::uint64_t logChanges(std::span<const std::pair<std::uint64_t, std::uint64_t>
 
 std::atomic<void (*)(std::uintptr_t, std::size_t)> invalidator{nullptr};
 std::atomic<bool (*)(std::uintptr_t, std::size_t)> pinWaiter{nullptr};
+std::atomic<bool (*)(std::uintptr_t, std::size_t)> spanQuery{nullptr};
+
+// Live lease snapshots by the serial they were taken at. A snapshot taken after a mutation marked a
+// range retiring leaves that range out (isRetiring), so only one taken at or before the mark can still
+// hold it. Serial 0 is a snapshot that keeps a retiring range listed (AcquireRegistered) and so always
+// counts. Heap-held like the registry so a lease released during exit does not touch a destroyed set.
+struct SnapshotBook {
+    std::mutex mutex;
+    std::multiset<std::uint64_t> live;
+    std::atomic<std::uint64_t> serials{0};
+};
+
+SnapshotBook& snapshots() {
+    static auto* value = new SnapshotBook;
+    return *value;
+}
+
+std::shared_ptr<Lease::Ranges> newSnapshot(std::uint64_t serial) {
+    auto& book = snapshots();
+    {
+        std::lock_guard lock(book.mutex);
+        book.live.insert(serial);
+    }
+    return std::shared_ptr<Lease::Ranges>(new Lease::Ranges, [serial](Lease::Ranges* ranges) {
+        delete ranges;
+        auto& book = snapshots();
+        std::lock_guard lock(book.mutex);
+        book.live.erase(book.live.find(serial));
+    });
+}
+
+std::shared_ptr<Lease::Ranges> newSnapshot() {
+    return newSnapshot(snapshots().serials.fetch_add(1, std::memory_order_acq_rel) + 1);
+}
+
+// A pinned range whose remaining holders are imports of other bytes of it (the driver imports at most
+// 64 MiB windows of far larger allocations, and each import holds the whole Range) never reaches a use
+// count of one, since the pin waiter retires only imports over the mutated span. The span is clear
+// when no snapshot from before the mark is alive and no live or parked import maps those bytes.
+bool spanIsClear(std::uintptr_t address, std::size_t bytes, std::uint64_t markedAt) {
+    const auto query = spanQuery.load(std::memory_order_acquire);
+    if (query == nullptr) return false;
+    // APS5_PIN_SPAN_ONLY (experiment): let the mutation through once no import maps the span, even
+    // while a lease snapshot from before the mark is alive. Work holding such a snapshot reads the
+    // span through copies, so it can see the new mapping's bytes.
+    static const bool spanOnly = std::getenv("APS5_PIN_SPAN_ONLY") != nullptr;
+    if (!spanOnly) {
+        auto& book = snapshots();
+        std::lock_guard lock(book.mutex);
+        if (!book.live.empty() && *book.live.begin() <= markedAt) return false;
+    }
+    return !query(address, bytes);
+}
+
 std::atomic<void (*)(const Mapped&, std::uint64_t)> gpuMapObserver{nullptr};
 std::atomic<void (*)(std::uintptr_t, std::size_t)> unmapObserver{nullptr};
 std::atomic<std::uint32_t> gpuMapObserverCalls{0};
@@ -311,6 +367,10 @@ void GuestAllocationsNoteGpuMapping_nid_postfix(void* mutation, const void* poin
 
 void GuestAllocationsSetPinWaiter_nid_postfix(bool (*callback)(std::uintptr_t, std::size_t)) {
     pinWaiter.store(callback, std::memory_order_release);
+}
+
+void GuestAllocationsSetSpanQuery_nid_postfix(bool (*callback)(std::uintptr_t, std::size_t)) {
+    spanQuery.store(callback, std::memory_order_release);
 }
 
 #ifdef _WIN32
@@ -541,6 +601,8 @@ void GuestAllocationsRequireUnpinned_nid_postfix(void* mutation, const void* poi
     const auto deadline = std::chrono::steady_clock::now() + pinWait();
     int syncedRounds = 0;
     bool marked = false;
+    std::uint64_t markedAt = 0;
+    long holders = 0;
     const auto unmark = [&] {
         if (!marked) return;
         if (!state->lock.owns_lock()) state->lock.lock();
@@ -564,10 +626,11 @@ void GuestAllocationsRequireUnpinned_nid_postfix(void* mutation, const void* poi
         for (; it != ranges.end(); ++it) {
             const auto& [base, range] = *it;
             if (base >= end && base != address) break;
-            if (((address < base + range->bytes && base < end) || base == address) && range.use_count() != 1) {
-                pinned = true;
-                break;
-            }
+            if (!((address < base + range->bytes && base < end) || base == address) || range.use_count() == 1) continue;
+            holders = range.use_count();
+            if (marked && spanIsClear(address, bytes, markedAt)) continue;
+            pinned = true;
+            break;
         }
         if (!pinned) {
             unmark();
@@ -578,8 +641,11 @@ void GuestAllocationsRequireUnpinned_nid_postfix(void* mutation, const void* poi
             registry().retiring.emplace_back(address, end);
             retiringRanges.fetch_add(1, std::memory_order_release);
             marked = true;
+            markedAt = snapshots().serials.load(std::memory_order_acquire);
+            registry().readableLease.reset();
+            registry().allLease.reset();
         }
-        if (std::chrono::steady_clock::now() >= deadline) PinnedFailure(address, bytes, ("waited " + std::to_string(pinWait().count()) + " ms for the lease (APS5_PIN_WAIT_MS)").c_str());
+        if (std::chrono::steady_clock::now() >= deadline) PinnedFailure(address, bytes, ("waited " + std::to_string(pinWait().count()) + " ms for the lease (APS5_PIN_WAIT_MS), use_count " + std::to_string(holders)).c_str());
         const auto waiter = pinWaiter.load(std::memory_order_acquire);
         bool progressed = false;
         if (state != nullptr && state->lock.owns_lock()) {
@@ -599,7 +665,22 @@ void GuestAllocationsRequireUnpinned_nid_postfix(void* mutation, const void* poi
             // The lease's work finished, yet the range is pinned again: between the waiter's return
             // and the re-lock a driver worker took a new lease (every address-based build pins every
             // registered range). Rare per round, but each round is a GPU wait, so a repeat is reported.
-            if (++syncedRounds == 8) std::fprintf(stderr, "[gpu] leased allocation 0x%llx+0x%llx still pinned after %d recorder syncs\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), syncedRounds);
+            ++syncedRounds;
+            if (syncedRounds == 8 || syncedRounds == 64 || syncedRounds % 1024 == 0) {
+                std::uint64_t oldest = 0;
+                std::size_t live = 0;
+                {
+                    auto& book = snapshots();
+                    std::lock_guard lock(book.mutex);
+                    live = book.live.size();
+                    if (!book.live.empty()) oldest = *book.live.begin();
+                }
+                const auto query = spanQuery.load(std::memory_order_acquire);
+                const int imported = query == nullptr ? -1 : query(address, bytes) ? 1 : 0;
+                std::fprintf(stderr, "[gpu] leased allocation 0x%llx+0x%llx still pinned after %d recorder syncs (use_count %ld, snapshots live %zu oldest %llu marked at %llu, import covers %d)\n",
+                    static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), syncedRounds, holders, live,
+                    static_cast<unsigned long long>(oldest), static_cast<unsigned long long>(markedAt), imported);
+            }
             continue;
         }
     }
@@ -893,12 +974,14 @@ bool GuestAllocationsUnmapObservedForTest_nid_postfix() {
 Lease GuestAllocationsAcquire_nid_postfix() {
     std::lock_guard lock(registry().mutex);
     if (auto shared = registry().readableLease) return Lease(std::move(shared));
-    auto ranges = std::make_shared<Lease::Ranges>();
+    auto ranges = newSnapshot();
     ranges->reserve(registry().ranges.size());
     for (const auto& [address, range] : registry().ranges) {
         if (range->HostReadable() && range->bytes != 0 && !isRetiring(*range)) ranges->push_back(range);
     }
-    if (registry().retiring.empty()) registry().readableLease = ranges;
+    // Cached also while a mutation waits (see AcquireAll). AcquireRegistered reads this slot only
+    // while nothing is retiring, when both leases list the same ranges.
+    registry().readableLease = ranges;
     return Lease(std::move(ranges));
 }
 
@@ -909,12 +992,12 @@ Lease GuestAllocationsAcquireMapped_nid_no_patch(const Mapped& mapped) {
     targets.reserve(mapped.size());
     for (const auto& weak : mapped) {
         const auto range = weak.lock();
-        if (range == nullptr || !range->HostReadable() || range->bytes == 0) continue;
+        if (range == nullptr || !range->HostReadable() || range->bytes == 0 || isRetiring(*range)) continue;
         const auto found = registered.find(range->address);
         if (found != registered.end() && found->second == range) targets.push_back(found);
     }
     std::sort(targets.begin(), targets.end(), [](const auto& a, const auto& b) { return a->first < b->first; });
-    auto ranges = std::make_shared<Lease::Ranges>();
+    auto ranges = newSnapshot();
     const auto continues = [](const Range& before, const Range& after) {
         return before.address + before.bytes == after.address && before.readable == after.readable && before.writable == after.writable && before.gpu == after.gpu && before.HostWritable() == after.HostWritable();
     };
@@ -924,14 +1007,14 @@ Lease GuestAllocationsAcquireMapped_nid_no_patch(const Mapped& mapped) {
         while (first != registered.begin()) {
             auto previous = std::prev(first);
             while (previous != registered.begin() && previous->second->bytes == 0) --previous;
-            if (previous->second->bytes == 0 || !continues(*previous->second, *first->second)) break;
+            if (previous->second->bytes == 0 || isRetiring(*previous->second) || !continues(*previous->second, *first->second)) break;
             first = previous;
         }
         for (auto current = first;;) {
             ranges->push_back(current->second);
             auto next = std::next(current);
             while (next != registered.end() && next->second->bytes == 0) ++next;
-            if (next == registered.end() || !continues(*current->second, *next->second)) break;
+            if (next == registered.end() || isRetiring(*next->second) || !continues(*current->second, *next->second)) break;
             current = next;
         }
     }
@@ -943,7 +1026,7 @@ Lease GuestAllocationsAcquireRegistered_nid_postfix() {
     if (registry().retiring.empty()) {
         if (auto shared = registry().readableLease) return Lease(std::move(shared));
     }
-    auto ranges = std::make_shared<Lease::Ranges>();
+    auto ranges = newSnapshot(0);
     for (const auto& [address, range] : registry().ranges) {
         if (range->HostReadable() && range->bytes != 0) ranges->push_back(range);
     }
@@ -961,15 +1044,32 @@ std::shared_ptr<const Range> GuestAllocationsLookup_nid_postfix(std::uintptr_t a
     return lookupLocked(address, next);
 }
 
+// What a containing-range search of an AcquireRegistered lease answers, without copying the
+// registry into a lease: the nearest host-readable, non-empty range at or below `begin`, if it holds
+// [begin, end). Retiring ranges are included, as in that lease.
+std::shared_ptr<const Range> GuestAllocationsReadableContaining_nid_postfix(std::uintptr_t begin, std::uintptr_t end) {
+    std::lock_guard lock(registry().mutex);
+    const auto& ranges = registry().ranges;
+    for (auto it = ranges.upper_bound(begin); it != ranges.begin();) {
+        --it;
+        const auto& range = it->second;
+        if (!range->HostReadable() || range->bytes == 0) continue;
+        return begin >= range->address && end <= range->address + range->bytes ? range : nullptr;
+    }
+    return nullptr;
+}
+
 Lease GuestAllocationsAcquireAll_nid_postfix() {
     std::lock_guard lock(registry().mutex);
     if (auto shared = registry().allLease) return Lease(std::move(shared));
-    auto ranges = std::make_shared<Lease::Ranges>();
+    auto ranges = newSnapshot();
     ranges->reserve(registry().ranges.size());
     for (const auto& [address, range] : registry().ranges) {
         if (range->bytes != 0 && !isRetiring(*range)) ranges->push_back(range);
     }
-    if (registry().retiring.empty()) registry().allLease = ranges;
+    // Cached also while a mutation waits: the lease already leaves the retiring ranges out, and a
+    // change of the retiring set resets the cache (mark and unmark in GuestAllocationsRequireUnpinned).
+    registry().allLease = ranges;
     return Lease(std::move(ranges));
 }
 

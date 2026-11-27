@@ -4509,6 +4509,30 @@ bool retireImportsOver(HostImports& imports, std::uint64_t address, std::uint64_
     return retired;
 }
 
+// Whether a live or parked import maps any byte of [address, address + bytes), by the span it actually
+// pins. The registry asks this while it holds its own lock, so a busy imports mutex answers "covered"
+// rather than waiting for it.
+bool ImportedSpansCover(std::uintptr_t address, std::size_t bytes) {
+    const auto end = static_cast<std::uint64_t>(address) + bytes;
+    const auto covers = [&](const HostImport& entry) {
+        const auto base = entry.memoryBase != 0 ? entry.memoryBase : entry.base;
+        const auto pinned = entry.pinnedBytes != 0 ? entry.pinnedBytes : entry.bytes;
+        return base < end && address < base + pinned;
+    };
+    auto& state = Imports();
+    if (!state.mutex.try_lock()) return true;
+    const std::lock_guard lock(state.mutex, std::adopt_lock);
+    for (const auto& [base, entry] : state.imports) {
+        if (covers(entry)) return true;
+    }
+    for (const auto& [device, list] : state.parked) {
+        for (const auto& retired : list) {
+            if (covers(retired->node.mapped())) return true;
+        }
+    }
+    return false;
+}
+
 bool WaitForLeasesAndImports(std::uintptr_t address, std::size_t bytes) {
     const auto start = std::chrono::steady_clock::now();
     bool synced = false;
@@ -4634,6 +4658,7 @@ bool WaitForLeasesAndImports(std::uintptr_t address, std::size_t bytes) {
 void ensurePinWaiter() {
     static const bool registered = [] {
         GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&WaitForLeasesAndImports);
+        GuestAllocations::GuestAllocationsSetSpanQuery_nid_postfix(&ImportedSpansCover);
         return true;
     }();
     static_cast<void>(registered);
@@ -5602,10 +5627,12 @@ bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& 
 bool RegisteredReadableCovers(std::uint64_t address, std::size_t bytes, std::vector<RegisteredPiece>* pieces) {
     if (pieces != nullptr) pieces->clear();
     if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
-    const auto lease = GuestAllocations::GuestAllocationsAcquireRegistered_nid_postfix();
+    // One registry lookup per range instead of a copy of the whole registry (AcquireRegistered): these
+    // checks run per draw, copy and texture, and a title that keeps remapping small pieces of the AMM
+    // window keeps a mutation retiring (so that lease is never cached) and the registry large.
     const auto end = address + bytes;
     for (auto at = address; at < end;) {
-        const auto* range = containingRange(lease, at, at + 1);
+        const auto range = GuestAllocations::GuestAllocationsReadableContaining_nid_postfix(at, at + 1);
         if (range == nullptr) return false;
         if (pieces != nullptr) pieces->push_back({range->address, range->bytes, range->HostWritable(), range->gpu});
         at = range->address + range->bytes;
@@ -5615,8 +5642,7 @@ bool RegisteredReadableCovers(std::uint64_t address, std::size_t bytes, std::vec
 
 std::uint64_t RegisteredReadableEnd(std::uint64_t address) {
     if (address == std::numeric_limits<std::uint64_t>::max()) return 0;
-    const auto lease = GuestAllocations::GuestAllocationsAcquireRegistered_nid_postfix();
-    const auto* range = containingRange(lease, address, address + 1);
+    const auto range = GuestAllocations::GuestAllocationsReadableContaining_nid_postfix(address, address + 1);
     return range != nullptr ? range->address + range->bytes : 0;
 }
 
