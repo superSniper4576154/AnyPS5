@@ -356,7 +356,10 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         static const bool snapshotLoads = SpannedSnapshotLoadsEnabled(std::getenv("APS5_NO_SPANNED_SNAPSHOT_LOADS"));
         const std::uint32_t snapshotVariables[] = {state.flattenedSrtVariable};
         const auto snapshots = snapshotLoads && state.flattenedSrtVariable != 0u ? std::span<const std::uint32_t>(snapshotVariables) : std::span<const std::uint32_t>();
-        if (auto reason = SpannedBarrierInDivergentFlow(words, snapshots)) throw SpannedWaveUnsupported(*reason);
+        static const bool scalarLoads = SpannedScalarLoadsEnabled(std::getenv("APS5_NO_SPANNED_SCALAR_LOADS"));
+        static const bool barrierStores = SpannedStoreProofEnabled(std::getenv("APS5_NO_SPANNED_STORE_PROOF"));
+        const auto scalar = scalarLoads ? std::span<const std::uint32_t>(state.spannedScalarLoads) : std::span<const std::uint32_t>();
+        if (auto reason = SpannedBarrierInDivergentFlow(words, snapshots, scalar, barrierStores)) throw SpannedWaveUnsupported(*reason);
     }
     if (info != nullptr) {
         info->fullSubgroups = state.spannedWave;
