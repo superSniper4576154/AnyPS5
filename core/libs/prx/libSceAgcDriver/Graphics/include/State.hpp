@@ -276,6 +276,8 @@ GuestTextureResource TargetMergeSurface(const ColorTarget& color);
 ColorTarget StagedMergeTarget(const ColorTarget& staged);
 bool DepthStencilWrites(const State& state);
 bool DepthStencilTests(const State& state);
+bool RejectingDepthStencilTests(const State& state);
+bool QuadMaskEarlyTests(const State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel);
 std::vector<ShaderRecompiler::TargetMerge> ExportTargetMerges(const State& state);
 ShaderRecompiler::RasterPrimitive RasterPrimitiveOf(const State& state);
 bool PartialSampleMask(const State& state);

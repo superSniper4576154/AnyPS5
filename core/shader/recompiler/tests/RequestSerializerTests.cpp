@@ -202,7 +202,7 @@ void VerifyTessellationInstancePatches() {
 
 std::string SerializeVersion56(const ShaderRecompiler::RecompileRequest& request) {
     auto bytes = DecodeBase64(ShaderRecompiler::RequestSerializer{}.Serialize(request));
-    Require(bytes.size() > 14u && bytes[4] == 63u);
+    Require(bytes.size() > 14u && bytes[4] == 64u);
     bytes.resize(bytes.size() - 6u);
     bytes[4] = 56u;
     return EncodeBase64(bytes);
@@ -226,7 +226,7 @@ void VerifyTargetOptions() {
                     Require(replay.request.target.float16WidenNans == widen && replay.request.target.float16NarrowNans == narrow);
                     Require(serializer.Serialize(replay.request) == encoded);
                     auto bytes = DecodeBase64(encoded);
-                    Require(bytes[4] == 63u && bytes.back() == 0u);
+                    Require(bytes[4] == 64u && bytes.back() == 0u);
                     for (std::size_t missing = 1u; missing <= 6u; ++missing) {
                         auto truncated = bytes;
                         truncated.resize(truncated.size() - missing);
@@ -784,7 +784,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 64u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 65u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -900,7 +900,7 @@ int VerifyVersion56Compatibility() {
         Require(replay35.request.target.spannedWaves == spanned && !replay35.request.target.float32FlushToZero);
         request.target.spannedAnySubgroup = spanned;
         auto version62 = DecodeBase64(serializer.Serialize(request));
-        Require(version62[4] == 63u && version62.back() == (spanned ? 1u : 0u));
+        Require(version62[4] == 64u && version62.back() == (spanned ? 1u : 0u));
         version62[4] = 62u;
         Require(serializer.Deserialize(EncodeBase64(version62)).request.target.spannedAnySubgroup == spanned);
         auto version57 = version62;
@@ -1194,7 +1194,7 @@ void VerifySingleSampleVersion63() {
         request.context.pixel->ditheredAlphaSamples = 1u;
         request.context.pixel->singleSampleDither = mode;
         const auto bytes = DecodeBase64(serializer.Serialize(request));
-        Require(bytes[4] == 63u);
+        Require(bytes[4] == 64u);
         const auto replay = serializer.Deserialize(EncodeBase64(bytes));
         Require(replay.request.context.pixel->singleSampleDither == mode && replay.request.context.pixel->ditheredAlphaSamples == 1u);
         Require(replay.request.target.maxImageArrayLayers == 4097u && replay.request.target.fixedPushSlots && replay.request.target.spannedAnySubgroup);
@@ -1235,7 +1235,7 @@ void VerifySingleSampleVersion63() {
             Require(replay.request.target.maxImageArrayLayers == (version >= 57u ? 4097u : 0u) && replay.request.target.fixedPushSlots == (version >= 57u) && replay.request.target.spannedAnySubgroup == (version >= 62u));
         }
     }
-    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{64u, 3u}}) {
+    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{65u, 3u}}) {
         auto invalid = first;
         invalid[4] = version;
         invalid[ditherByte] = dither;
@@ -1249,8 +1249,46 @@ void VerifySingleSampleVersion63() {
     }
 }
 
+void VerifyQuadMaskEarlyTestsVersion64() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    ShaderRecompiler::RecompileRequest request{};
+    request.shader.stage = ShaderRecompiler::ShaderStage::Fragment;
+    request.context.pixel.emplace();
+    request.context.pixel->quadPixelMask = 0x9u;
+    const auto plain = DecodeBase64(serializer.Serialize(request));
+    request.context.pixel->quadMaskEarlyTests = true;
+    const auto encoded = serializer.Serialize(request);
+    auto flagged = DecodeBase64(encoded);
+    Require(plain[4] == 64u && flagged.size() == plain.size() + 1u && flagged.back() == 2u && std::equal(plain.begin(), plain.end(), flagged.begin()));
+    const auto replay = serializer.Deserialize(encoded);
+    Require(replay.request.context.pixel.has_value() && replay.request.context.pixel->quadMaskEarlyTests && replay.request.context.pixel->quadPixelMask == 0x9u && serializer.Serialize(replay.request) == encoded);
+    const auto plainReplay = serializer.Deserialize(EncodeBase64(plain));
+    Require(plainReplay.request.context.pixel.has_value() && !plainReplay.request.context.pixel->quadMaskEarlyTests);
+    const auto rejects = [&](std::vector<std::uint8_t> bytes, std::string_view message) {
+        try {
+            static_cast<void>(serializer.Deserialize(EncodeBase64(bytes)));
+        } catch (const std::runtime_error& error) {
+            return std::string_view(error.what()).find(message) != std::string_view::npos;
+        }
+        return false;
+    };
+    auto legacy = flagged;
+    legacy[4] = 63u;
+    Require(rejects(legacy, "unknown request tail flags"));
+    legacy[4] = 62u;
+    Require(rejects(legacy, "unexpected trailing data"));
+    auto unknown = flagged;
+    unknown.back() = 4u;
+    Require(rejects(unknown, "unknown request tail flags"));
+    ShaderRecompiler::RecompileRequest compute{};
+    auto orphan = DecodeBase64(serializer.Serialize(compute));
+    orphan.push_back(2u);
+    Require(rejects(orphan, "quad mask early tests without a pixel context"));
+}
+
 int main() {
     VerifySingleSampleVersion63();
+    VerifyQuadMaskEarlyTestsVersion64();
     VerifyTargetOptions();
     return VerifyVersion56Compatibility();
 }
