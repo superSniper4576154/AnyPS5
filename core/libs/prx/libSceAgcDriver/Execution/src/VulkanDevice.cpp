@@ -6716,9 +6716,17 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
         return built;
     };
     std::shared_ptr<ComputePipelineObjects> objects;
+    // APS5_JOURNAL_AT_BUILD_END=1 records the pipeline only once it is built, as before. By default it is
+    // recorded when its build starts: a title whose programs take minutes in the driver's compiler
+    // (PPSA38500: 1.1M-1.7M SPIR-V words, 75-140 s each) would otherwise lose every pipeline still
+    // compiling when the run ends, and the next run's journal replay could not build it ahead, in
+    // parallel, before the title asks for it.
+    static const bool journalAtEnd = std::getenv("APS5_JOURNAL_AT_BUILD_END") != nullptr;
+    const bool journal = Graphics::PipelineJournalEnabled() && !state->probingFloatControls;
+    if (journal && !journalAtEnd) Graphics::RecordComputePipeline(shader, pushStages != 0);
     try {
         objects = createComputePipeline(context, shader, setLayout, layoutKey, pushStages, programAddress);
-        if (Graphics::PipelineJournalEnabled() && !state->probingFloatControls) Graphics::RecordComputePipeline(shader, pushStages != 0);
+        if (journal && journalAtEnd) Graphics::RecordComputePipeline(shader, pushStages != 0);
     } catch (...) {
         finish(nullptr, std::current_exception());
         throw;
