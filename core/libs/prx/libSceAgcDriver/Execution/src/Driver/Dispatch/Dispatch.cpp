@@ -795,7 +795,24 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 throw;
             }
         }
-        if (ahead == VulkanDevice::PipelineAhead::Start || ahead == VulkanDevice::PipelineAhead::Building) {
+        // APS5_ASYNC_COMPUTE_WAIT=1: wait for the background build instead of skipping the dispatch. The
+        // build still runs on the prebuild pool, so the pipelines of dispatches resolved ahead compile in
+        // parallel, but no dispatch is dropped: a skipped producer can leave the indirect arguments or
+        // buffers a later dispatch reads unwritten (PPSA38500 lost the device that way).
+        static const bool waitInstead = std::getenv("APS5_ASYNC_COMPUTE_WAIT") != nullptr;
+        auto state = ahead;
+        if (waitInstead) {
+            while (state == VulkanDevice::PipelineAhead::Start || state == VulkanDevice::PipelineAhead::Building) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                CheckFailure();
+                state = localDevice->ComputePipelineAhead(*compiledResult);
+                if (state == VulkanDevice::PipelineAhead::Start) {
+                    localDevice->AbandonComputePipelineAhead(*compiledResult);
+                    state = VulkanDevice::PipelineAhead::Unavailable;
+                }
+            }
+        }
+        if (state == VulkanDevice::PipelineAhead::Start || state == VulkanDevice::PipelineAhead::Building) {
             if (profile) NotePipelineSkip(address, compiledResult->spirv.size());
             return;
         }
