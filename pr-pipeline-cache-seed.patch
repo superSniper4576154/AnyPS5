@@ -1,0 +1,529 @@
+diff --git a/core/libs/prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp b/core/libs/prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp
+index f1074b7e2d..d0767bc401 100644
+--- a/core/libs/prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp
++++ b/core/libs/prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp
+@@ -48,6 +48,8 @@ private:
+     };
+ 
+     File readFile() const;
++    File readFile(const std::filesystem::path& from) const;
++    void seedFromSibling();
+     std::optional<FileHeader> readHeader() const;
+     void load(std::vector<std::byte>& initialData);
+     void save(bool final, bool waitForPipelines);
+diff --git a/core/libs/prx/libSceAgcDriver/Graphics/src/PipelineCache.cpp b/core/libs/prx/libSceAgcDriver/Graphics/src/PipelineCache.cpp
+index b9a3b3e1a7..2f2b1fe55c 100644
+--- a/core/libs/prx/libSceAgcDriver/Graphics/src/PipelineCache.cpp
++++ b/core/libs/prx/libSceAgcDriver/Graphics/src/PipelineCache.cpp
+@@ -32,6 +32,15 @@ bool profiling() {
+     return profile;
+ }
+ 
++std::filesystem::path hostPath(const std::filesystem::path& path, std::error_code& error) {
++#ifdef _WIN32
++    return ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
++#else
++    (void)error;
++    return path;
++#endif
++}
++
+ std::mutex& pathMutex(const std::filesystem::path& path) {
+     struct Registry {
+         std::mutex mutex;
+@@ -81,6 +90,7 @@ PipelineCache::PipelineCache(const Context& context, const VkPhysicalDevicePrope
+     }
+     Check(result, "vkCreatePipelineCache");
+     try {
++        if (loadFromFile) seedFromSibling();
+         if (!path.empty()) saver = Libc::StartHostThread([this] { run(); });
+     } catch (...) {
+         context.Function<PFN_vkDestroyPipelineCache>("vkDestroyPipelineCache")(context.device, cache, nullptr);
+@@ -106,18 +116,22 @@ std::span<const std::byte> PipelineCache::File::Payload() const {
+ }
+ 
+ PipelineCache::File PipelineCache::readFile() const {
++    return readFile(path);
++}
++
++PipelineCache::File PipelineCache::readFile(const std::filesystem::path& from) const {
+     File file;
+-    if (path.empty()) {
++    if (from.empty()) {
+         file.state = FileState::Missing;
+         return file;
+     }
+-    if (!ShaderRecompiler::ReadWholeFile(path, file.contents)) {
++    if (!ShaderRecompiler::ReadWholeFile(from, file.contents)) {
+         std::error_code error;
+ #ifdef _WIN32
+-        const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
++        const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(from, error);
+         const bool exists = !error && std::filesystem::exists(native, error);
+ #else
+-        const bool exists = std::filesystem::exists(path, error);
++        const bool exists = std::filesystem::exists(from, error);
+ #endif
+         file.state = exists || error ? FileState::Unreadable : FileState::Missing;
+         return file;
+@@ -184,6 +198,72 @@ std::optional<PipelineCache::FileHeader> PipelineCache::readHeader() const {
+     return header;
+ }
+ 
++void PipelineCache::seedFromSibling() try {
++    if (path.empty() || std::getenv("APS5_NO_PIPELINE_CACHE_SEED") != nullptr) return;
++    std::error_code error;
++    auto marker = path;
++    marker += ".seeded";
++    const auto nativeMarker = hostPath(marker, error);
++    if (error || std::filesystem::exists(nativeMarker, error) || error) return;
++    const auto own = path.parent_path();
++    const auto root = own.parent_path();
++    const auto nativeRoot = hostPath(root, error);
++    if (error) return;
++    std::filesystem::path newest;
++    std::filesystem::file_time_type newestTime{};
++    for (std::filesystem::directory_iterator it(nativeRoot, error), end; !error && it != end; it.increment(error)) {
++        std::error_code entryError;
++        if (!it->is_directory(entryError) || it->path().filename() == own.filename()) continue;
++        const auto candidate = root / it->path().filename() / path.filename();
++        const auto nativeCandidate = hostPath(candidate, entryError);
++        if (entryError) continue;
++        const auto time = std::filesystem::last_write_time(nativeCandidate, entryError);
++        if (entryError) continue;
++        if (newest.empty() || time > newestTime) {
++            newest = candidate;
++            newestTime = time;
++        }
++    }
++    const auto mark = [&](const std::string& note) {
++        const auto text = note + "\n";
++        std::vector<std::byte> bytes(text.size());
++        std::memcpy(bytes.data(), text.data(), text.size());
++        ShaderRecompiler::WriteFileAtomically(marker, bytes);
++    };
++    if (newest.empty()) {
++        mark("none");
++        return;
++    }
++    auto file = readFile(newest);
++    if (file.state != FileState::Valid) {
++        std::fprintf(stderr, "[pipeline-cache] not seeding from %s: %s\n", newest.string().c_str(), file.state == FileState::Invalid ? file.invalidReason : "unreadable");
++        if (file.state == FileState::Invalid) mark("refused " + newest.parent_path().filename().string());
++        return;
++    }
++    const auto data = file.Payload();
++    VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
++    info.initialDataSize = data.size();
++    info.pInitialData = data.data();
++    VkPipelineCache sibling = VK_NULL_HANDLE;
++    if (context.Function<PFN_vkCreatePipelineCache>("vkCreatePipelineCache")(context.device, &info, nullptr, &sibling) != VK_SUCCESS) {
++        std::fprintf(stderr, "[pipeline-cache] not seeding from %s: the driver refused it\n", newest.string().c_str());
++        mark("refused " + newest.parent_path().filename().string());
++        return;
++    }
++    const auto result = context.Function<PFN_vkMergePipelineCaches>("vkMergePipelineCaches")(context.device, cache, 1, &sibling);
++    context.Function<PFN_vkDestroyPipelineCache>("vkDestroyPipelineCache")(context.device, sibling, nullptr);
++    if (result != VK_SUCCESS) {
++        std::fprintf(stderr, "[pipeline-cache] not seeding from %s: merge failed (Vulkan result %d)\n", newest.string().c_str(), static_cast<int>(result));
++        return;
++    }
++    mark(newest.parent_path().filename().string());
++    std::fprintf(stderr, "[pipeline-cache] seeded %.1f KiB from %s into this recompiler's cache\n", static_cast<double>(data.size()) / 1024.0, newest.string().c_str());
++} catch (const std::bad_alloc&) {
++    throw;
++} catch (const std::exception& failure) {
++    std::fprintf(stderr, "[pipeline-cache] seeding skipped: %s\n", failure.what());
++}
++
+ void PipelineCache::load(std::vector<std::byte>& initialData) {
+     auto file = readFile();
+     if (file.state == FileState::Missing) return;
+diff --git a/core/libs/prx/libSceAgcDriver/tests/PipelineCacheFailures.cpp b/core/libs/prx/libSceAgcDriver/tests/PipelineCacheFailures.cpp
+index e4868372a2..be5159d67c 100644
+--- a/core/libs/prx/libSceAgcDriver/tests/PipelineCacheFailures.cpp
++++ b/core/libs/prx/libSceAgcDriver/tests/PipelineCacheFailures.cpp
+@@ -1,13 +1,20 @@
+ #include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
+ #include "AllocationFailure.hpp"
+ #include "ShaderCacheDirectory.hpp"
++#include "ShaderDiskCache.hpp"
++#include "ShaderDiskCache.hpp"
++#include <algorithm>
+ #include <array>
+ #include <atomic>
+ #include <chrono>
+ #include <condition_variable>
++#include <cstdint>
++#include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <filesystem>
++#include <filesystem>
+ #include <fstream>
+ #include <iterator>
+ #include <map>
+@@ -15,6 +22,8 @@
+ #include <mutex>
+ #include <new>
+ #include <random>
++#include <string>
++#include <string>
+ #include <string_view>
+ 
+ using namespace AgcDriver::Graphics;
+@@ -46,11 +55,14 @@ std::atomic<bool> armed{false};
+ std::atomic<bool> failStartup{false};
+ std::atomic<unsigned> queries{0};
+ std::atomic<unsigned> faults{0};
++std::atomic<bool> failMerge{false};
++std::atomic<unsigned> merges{0};
++std::uint32_t payloadDevice = 42;
+ std::size_t initialBytes = 64;
+ 
+ std::vector<std::byte> Payload() {
+     std::vector<std::byte> bytes(initialBytes);
+-    const std::array<std::uint32_t, 4> header{32, VK_PIPELINE_CACHE_HEADER_VERSION_ONE, 13, 42};
++    const std::array<std::uint32_t, 4> header{32, VK_PIPELINE_CACHE_HEADER_VERSION_ONE, 13, payloadDevice};
+     std::memcpy(bytes.data(), header.data(), sizeof(header));
+     return bytes;
+ }
+@@ -79,6 +91,11 @@ VKAPI_ATTR VkResult VKAPI_CALL Merge(VkDevice, VkPipelineCache destination, std:
+     std::lock_guard lock(mutex);
+     Check(count == 1, "expected one merge source");
+     caches.at(destination) = caches.at(sources[0]);
++    ++merges;
++    if (failMerge.exchange(false)) {
++        ++faults;
++        AgcDriver::Tests::SetAllocationFailureCountdown(0);
++    }
+     return VK_SUCCESS;
+ }
+ 
+@@ -118,12 +135,198 @@ void Grow(VkPipelineCache cache, std::size_t bytes = 128) {
+     caches.at(cache).resize(bytes, std::byte{9});
+ }
+ 
++std::string VersionFolder() {
++    char version[17];
++    std::snprintf(version, sizeof(version), "%016llx", static_cast<unsigned long long>(ShaderRecompiler::ShaderDiskCache::SourceVersion()));
++    return version;
++}
++
++std::string FileName() {
++    return "vk-pipelines-000d-002a-00000000-" + std::string(2 * VK_UUID_SIZE, '0') + ".bin";
++}
++
++std::string Text(const std::filesystem::path& path) {
++    const auto bytes = Read(path);
++    return std::string(bytes.begin(), bytes.end());
++}
++
++std::size_t CacheSize(VkPipelineCache cache) {
++    std::lock_guard lock(mutex);
++    return caches.at(cache).size();
++}
++
++void SetEnvironment(const char* name, const char* value) {
++#ifdef _WIN32
++    _putenv_s(name, value == nullptr ? "" : value);
++#else
++    if (value != nullptr) setenv(name, value, 1);
++    else unsetenv(name);
++#endif
++}
++
++void SetAge(const std::filesystem::path& file, std::chrono::hours age) {
++    std::filesystem::last_write_time(file, std::filesystem::file_time_type::clock::now() - age);
++}
++
++std::filesystem::path MakeSibling(const std::filesystem::path& root, const Context& context, VkPhysicalDeviceProperties properties, const std::string& folder, std::size_t bytes, std::uint32_t device = 42) {
++    SetEnvironment("APS5_NO_PIPELINE_CACHE_SEED", "1");
++    properties.deviceID = device;
++    payloadDevice = device;
++    {
++        PipelineCache writer(context, properties);
++        Grow(writer.Handle(), bytes);
++        writer.SaveNow();
++    }
++    payloadDevice = 42;
++    SetEnvironment("APS5_NO_PIPELINE_CACHE_SEED", nullptr);
++    const auto sibling = root / folder;
++    std::filesystem::rename(root / VersionFolder(), sibling);
++    for (const auto& entry : std::filesystem::directory_iterator(sibling)) {
++        if (entry.path().extension() == ".bin" && entry.path().filename() != FileName()) std::filesystem::rename(entry.path(), sibling / FileName());
++    }
++    Check(std::filesystem::exists(sibling / FileName()), "the sibling folder has no cache file");
++    return sibling / FileName();
++}
++
++constexpr std::array<std::string_view, 10> SeedingModes{"own-file", "seed-merge", "seed-once", "seed-newest", "seed-invalid", "seed-foreign", "seed-truncated", "seed-optout", "seed-alloc", "seed-unloaded"};
++
++int RunSeeding(std::string_view mode, const std::filesystem::path& root, const Context& context, const VkPhysicalDeviceProperties& properties) {
++    const auto own = root / VersionFolder() / FileName();
++    auto marker = own;
++    marker += ".seeded";
++    const std::string older = "0000000000000001";
++    const std::string newer = "0000000000000002";
++    if (mode == "own-file") {
++        {
++            PipelineCache cache(context, properties);
++            Check(merges == 0 && CacheSize(cache.Handle()) == 64, "a folder with no sibling was seeded");
++            Check(Text(marker) == "none\n", "a folder with no sibling left no marker");
++            Grow(cache.Handle());
++            cache.SaveNow();
++            Check(Read(own).size() == 24 + 128, "the folder's own cache was not saved");
++        }
++        merges = 0;
++        PipelineCache again(context, properties);
++        Check(merges == 0 && CacheSize(again.Handle()) == 128, "the folder's own cache did not load again as saved");
++        Check(Text(marker) == "none\n", "the marker changed on a second start");
++        std::puts("own-file: a folder with no sibling still loads and saves its own cache");
++        return 0;
++    }
++    if (mode == "seed-merge") {
++        const auto sibling = MakeSibling(root, context, properties, older, 4096);
++        const auto before = Read(sibling);
++        merges = 0;
++        {
++            PipelineCache cache(context, properties);
++            Check(merges == 1, "the sibling was not merged exactly once");
++            Check(CacheSize(cache.Handle()) == 4096, "the sibling's entries are not in the live cache");
++            Check(Text(marker) == older + "\n", "the marker does not name the sibling");
++            Check(!std::filesystem::exists(own), "seeding wrote the folder's own cache file itself");
++            cache.SaveNow();
++            Check(Read(own).size() == 24 + 4096, "the merged cache was not saved to the folder's own file");
++        }
++        Check(Read(sibling) == before, "seeding changed the sibling's file");
++        Check(caches.empty(), "seeding leaked Vulkan objects");
++        std::puts("seed-merge: merged the sibling's cache, saved it to the folder's own file and left the sibling alone");
++        return 0;
++    }
++    if (mode == "seed-newest" || mode == "seed-once") {
++        const auto olderFile = MakeSibling(root, context, properties, older, 2048);
++        const auto newerFile = MakeSibling(root, context, properties, newer, 8192);
++        const bool once = mode == "seed-once";
++        SetAge(once ? newerFile : olderFile, 2h);
++        SetAge(once ? olderFile : newerFile, 0h);
++        const std::size_t expected = once ? 2048 : 8192;
++        merges = 0;
++        {
++            PipelineCache cache(context, properties);
++            Check(merges == 1 && CacheSize(cache.Handle()) == expected, "the newest sibling was not the one merged");
++            Check(Text(marker) == (once ? older : newer) + "\n", "the marker names another sibling");
++        }
++        if (once) {
++            SetAge(newerFile, -1h);
++            merges = 0;
++            PipelineCache again(context, properties);
++            Check(merges == 0, "a folder already seeded merged a sibling again");
++            Check(CacheSize(again.Handle()) == expected, "the folder's own cache did not load after seeding");
++            Check(Text(marker) == older + "\n", "a second start rewrote the marker");
++            std::puts("seed-once: the marker stopped a second merge and the folder's own file loaded");
++        } else std::puts("seed-newest: merged the sibling with the newest cache file");
++        return 0;
++    }
++    if (mode == "seed-invalid" || mode == "seed-foreign" || mode == "seed-truncated") {
++        const auto good = MakeSibling(root, context, properties, newer, 4096);
++        const auto bad = MakeSibling(root, context, properties, older, 4096, mode == "seed-foreign" ? 99 : 42);
++        if (mode == "seed-invalid") {
++            std::fstream file(bad, std::ios::binary | std::ios::in | std::ios::out);
++            const std::array<char, 4> zero{};
++            Check(static_cast<bool>(file.write(zero.data(), zero.size())), "could not corrupt the sibling");
++        }
++        if (mode == "seed-truncated") std::filesystem::resize_file(bad, 100);
++        SetAge(good, 2h);
++        merges = 0;
++        for (int start = 0; start < 2; ++start) {
++            PipelineCache cache(context, properties);
++            Check(merges == 0, "a sibling that is not valid for this device was merged");
++            Check(CacheSize(cache.Handle()) == 64, "the live cache changed although the sibling was not valid");
++            Check(Text(marker) == "refused " + older + "\n", "an ignored sibling left no marker");
++        }
++        std::printf("%.*s: ignored the sibling, left a marker and did not look again\n", static_cast<int>(mode.size()), mode.data());
++        return 0;
++    }
++    if (mode == "seed-optout") {
++        MakeSibling(root, context, properties, older, 4096);
++        SetEnvironment("APS5_NO_PIPELINE_CACHE_SEED", "1");
++        merges = 0;
++        {
++            PipelineCache cache(context, properties);
++            Check(merges == 0 && CacheSize(cache.Handle()) == 64, "the opt-out switch did not stop seeding");
++            Check(!std::filesystem::exists(marker), "the opt-out switch left a marker");
++        }
++        SetEnvironment("APS5_NO_PIPELINE_CACHE_SEED", nullptr);
++        merges = 0;
++        PipelineCache again(context, properties);
++        Check(merges == 1 && CacheSize(again.Handle()) == 4096, "seeding did not run once the switch was removed");
++        std::puts("seed-optout: the switch disabled seeding and left the folder open to it");
++        return 0;
++    }
++    if (mode == "seed-unloaded") {
++        MakeSibling(root, context, properties, older, 4096);
++        merges = 0;
++        PipelineCache cache(context, properties, false);
++        Check(merges == 0 && CacheSize(cache.Handle()) == 64, "a cache that does not load its file was seeded");
++        Check(!std::filesystem::exists(marker), "a cache that does not load its file left a marker");
++        std::puts("seed-unloaded: a cache that does not load its file is not seeded");
++        return 0;
++    }
++    MakeSibling(root, context, properties, older, 4096);
++    merges = 0;
++    failMerge = true;
++    bool failed = false;
++    try {
++        PipelineCache attempt(context, properties);
++    } catch (const std::bad_alloc&) {
++        failed = true;
++    }
++    Check(failed && faults == 1, "the allocation failure during seeding was not propagated");
++    Check(caches.empty(), "the failed seeding leaked a Vulkan pipeline cache");
++    Check(!std::filesystem::exists(marker), "the failed seeding left a marker");
++    {
++        PipelineCache retry(context, properties);
++        Check(CacheSize(retry.Handle()) == 4096, "seeding could not retry after the allocation failure");
++        Check(Text(marker) == older + "\n", "the retry left no marker");
++    }
++    Check(caches.empty(), "the retry leaked a Vulkan pipeline cache");
++    std::puts("seed-alloc: propagated the allocation failure, released the cache and seeded on the retry");
++    return 0;
++}
++
+ }
+ 
+ int main(int argc, char** argv) {
+-    Check(argc == 2, "expected startup, now, busy, destructor, worker or read-retry");
++    Check(argc == 2, "expected startup, now, busy, destructor, worker, read-retry or a seeding mode");
+     const std::string_view mode(argv[1]);
+-    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "read-retry", "unknown mode");
++    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "read-retry" || std::find(SeedingModes.begin(), SeedingModes.end(), mode) != SeedingModes.end(), "unknown mode");
+ #ifndef _WIN32
+     if (mode == "read-retry") return 77;
+ #endif
+@@ -146,6 +349,8 @@ int main(int argc, char** argv) {
+     VkPhysicalDeviceProperties properties{};
+     properties.vendorID = 13;
+     properties.deviceID = 42;
++    if (std::find(SeedingModes.begin(), SeedingModes.end(), mode) != SeedingModes.end()) return RunSeeding(mode, root, context, properties);
++    SetEnvironment("APS5_NO_PIPELINE_CACHE_SEED", "1");
+     if (mode == "startup") {
+         failStartup = true;
+         bool failed = false;
+diff --git a/core/libs/prx/libSceAgcDriver/tests/Recorder.cpp b/core/libs/prx/libSceAgcDriver/tests/Recorder.cpp
+index 8f620d7303..b6ecf4ad0c 100644
+--- a/core/libs/prx/libSceAgcDriver/tests/Recorder.cpp
++++ b/core/libs/prx/libSceAgcDriver/tests/Recorder.cpp
+@@ -17934,7 +17934,7 @@ void pipelineCacheHeaderTests(const Device& device) {
+     PipelineCache cache(context, device.Properties());
+     cache.SaveNow();
+     std::vector<std::filesystem::path> files;
+-    for (const auto& entry : std::filesystem::directory_iterator(versionDirectory)) files.push_back(entry.path());
++    for (const auto& entry : std::filesystem::directory_iterator(versionDirectory)) if (entry.path().extension() == ".bin") files.push_back(entry.path());
+     Require(files.size() == 1 && files.front().filename().string().starts_with("vk-pipelines-"), "the long pipeline cache directory does not hold exactly one cache file");
+     Require(files.front().native().size() > 260, "the pipeline cache header test did not exceed MAX_PATH");
+     std::vector<std::byte> stored;
+@@ -18060,7 +18060,7 @@ int pipelineCacheFileTests(const Device& device) {
+         const auto versionDirectory = directory / version;
+         Require(std::filesystem::is_directory(versionDirectory), "the current shader cache version has no directory");
+         std::vector<std::filesystem::path> found;
+-        for (const auto& entry : std::filesystem::directory_iterator(versionDirectory)) found.push_back(entry.path());
++        for (const auto& entry : std::filesystem::directory_iterator(versionDirectory)) if (entry.path().extension() == ".bin") found.push_back(entry.path());
+         Require(found.size() == 1 && found.front().filename().string().starts_with("vk-pipelines-"), "the current shader cache version's directory does not hold exactly one pipeline cache file");
+         return found.front();
+     };
+@@ -18103,6 +18103,37 @@ int pipelineCacheFileTests(const Device& device) {
+         PipelineCache reloaded(context, properties);
+         Require(holds(reloaded.Handle(), 0) && holds(reloaded.Handle(), 1), "an unseeded cache dropped pipelines from the cache file when it saved");
+     }
++    {
++        char version[17];
++        std::snprintf(version, sizeof(version), "%016llx", static_cast<unsigned long long>(ShaderRecompiler::ShaderDiskCache::Generated::SourceVersion));
++        const auto setSeeding = [](const char* value) {
++#ifdef _WIN32
++            _putenv_s("APS5_NO_PIPELINE_CACHE_SEED", value);
++#else
++            if (*value != '\0') setenv("APS5_NO_PIPELINE_CACHE_SEED", value, 1);
++            else unsetenv("APS5_NO_PIPELINE_CACHE_SEED");
++#endif
++        };
++        std::filesystem::remove_all(directory);
++        {
++            PipelineCache writer(context, properties);
++            build(writer.Handle(), 0);
++            build(writer.Handle(), 1);
++        }
++        std::filesystem::rename(directory / version, directory / "0000000000000001");
++        {
++            PipelineCache seeded(context, properties);
++            Require(holds(seeded.Handle(), 0) && holds(seeded.Handle(), 1), "a new shader cache version did not inherit the pipelines of the newest older one");
++        }
++        std::filesystem::remove_all(directory / version);
++        setSeeding("1");
++        {
++            PipelineCache optedOut(context, properties);
++            Require(!holds(optedOut.Handle(), 0), "the opt-out switch did not stop a new shader cache version from inheriting pipelines");
++        }
++        setSeeding("");
++        std::filesystem::remove_all(directory);
++    }
+     std::filesystem::remove_all(directory);
+     {
+         PipelineCache writer(context, properties);
+diff --git a/core/libs/prx/libSceAgcDriver/tests/cmake/agc_pipeline_cache_allocation_tests.cmake b/core/libs/prx/libSceAgcDriver/tests/cmake/agc_pipeline_cache_allocation_tests.cmake
+index ef7a969e69..82a1ec7b55 100644
+--- a/core/libs/prx/libSceAgcDriver/tests/cmake/agc_pipeline_cache_allocation_tests.cmake
++++ b/core/libs/prx/libSceAgcDriver/tests/cmake/agc_pipeline_cache_allocation_tests.cmake
+@@ -15,6 +15,15 @@ if(BUILD_TESTING)
+                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+         endif()
+     endforeach()
++    foreach(mode own-file seed-merge seed-once seed-newest seed-invalid seed-foreign seed-truncated seed-optout seed-alloc seed-unloaded)
++        string(REPLACE "-" "_" name ${mode})
++        add_test(NAME agc_pipeline_cache_${name} COMMAND agc_pipeline_cache_allocation_tests ${mode})
++        set_tests_properties(agc_pipeline_cache_${name} PROPERTIES TIMEOUT 25)
++        if(WIN32)
++            set_tests_properties(agc_pipeline_cache_${name} PROPERTIES ENVIRONMENT_MODIFICATION
++                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
++        endif()
++    endforeach()
+     if(WIN32)
+         add_test(NAME agc_pipeline_cache_read_retry COMMAND agc_pipeline_cache_allocation_tests read-retry)
+         set_tests_properties(agc_pipeline_cache_read_retry PROPERTIES TIMEOUT 25 ENVIRONMENT_MODIFICATION
+diff --git a/docs/dev/ENVIRONMENT.md b/docs/dev/ENVIRONMENT.md
+index b24c1e6eda..ea65123f07 100644
+--- a/docs/dev/ENVIRONMENT.md
++++ b/docs/dev/ENVIRONMENT.md
+@@ -438,6 +438,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
+ | `APS5_NO_PER_USE_TEXTURE_TEMPLATES` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/ShaderResources.cpp` |  | builds the resources of every draw and dispatch that samples a texture remade per use (a depth plane copy, a stencil copy, a native multisampled depth view) instead of reusing a cached build |
+ | `APS5_NO_PIPELINED_INDIRECT` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/Driver/Draw/Draw.cpp` |  | drains the draw pipeline at every CPU-path indirect draw instead of queuing it behind the pipeline |
+ | `APS5_NO_PIPELINE_CACHE` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/Pipeline.cpp` |  | builds a pipeline per draw instead of reusing cached ones |
++| `APS5_NO_PIPELINE_CACHE_SEED` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/PipelineCache.cpp` |  | starts the pipeline cache of a shader cache folder with only its own file; without it, the first start of a folder merges the pipeline cache file of the newest other folder (another recompiler version, same GPU and driver) into it, so pipelines whose SPIR-V did not change are not compiled by the driver again; `<file>.seeded` beside the cache file records that this folder was seeded, and the other folder is only read |
+ | `APS5_NO_PIPELINE_JOURNAL` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/PipelineJournal.cpp` |  | keeps the pipeline journal off; 0 leaves it on, and it is also off while the shader disk cache is disabled |
+ | `APS5_NO_PIPELINE_LTO` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/PipelineLibrary.cpp` |  | disables background link-time optimization of graphics pipeline libraries |
+ | `APS5_NO_PIXEL_WAVE32` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp` |  | keeps wave32 pixel programs split across the default host subgroup instead of running them on required 32-lane subgroups where the driver allows it for the fragment stage |
+diff --git a/docs/dev/debt/changes/perf-agc-pipeline-cache-seed.md b/docs/dev/debt/changes/perf-agc-pipeline-cache-seed.md
+new file mode 100644
+index 0000000000..1a211be180
+--- /dev/null
++++ b/docs/dev/debt/changes/perf-agc-pipeline-cache-seed.md
+@@ -0,0 +1,5 @@
++# libSceAgcDriver
++
++## add Functional
++
++- [Pipeline cache seeding](../../../core/libs/prx/libSceAgcDriver/Graphics/src/PipelineCache.cpp) (libSceAgcDriver) - the first start of a shader cache folder merges the same-named pipeline cache file of the one other folder whose file was written last into the driver's cache, whatever recompiler version made it, and records that in `<file>.seeded`; no other folder is merged and a folder that already has the marker is not seeded again. Verified only on NVIDIA (RTX 3090, driver 621.40): another vendor's driver may refuse the file or not hit its entries. The merged file keeps every entry of the other folder, used or not, and the next folder inherits them in turn, so the file only grows until the folder holding an older copy is removed after 14 days unused; no entry is evicted. A file that fails validation, or one the driver refuses, leaves the marker and is not tried again. Closes when: another vendor's driver has run it, and a bound on the inherited size is decided.
+diff --git a/docs/user/USAGE.md b/docs/user/USAGE.md
+index 6ac583cb14..f32226d6a8 100644
+--- a/docs/user/USAGE.md
++++ b/docs/user/USAGE.md
+@@ -623,7 +623,7 @@ HDR output is available on Windows only. Titles see it when the monitor showing
+ 
+ ### Shader cache
+ 
+-Recompiled shaders and the Vulkan pipeline cache are kept in a `shader_cache/` directory beside the output executable, so later runs skip recompilation. Set `ANYPS5_SHADER_CACHE_DIR` to use another directory, or set `ANYPS5_NO_SHADER_CACHE` to any non-empty value other than `0` to disable both caches. Shaders are stored in a subdirectory named after the recompiler's source version; subdirectories of other versions unused for 14 days are removed the first time a run looks up a shader. The pipeline cache is one `vk-pipelines-*.bin` file per GPU and driver version in the same subdirectory, so it goes with the shaders it was built from. The same subdirectory also keeps each shader specialized for the resources and GPU it was first used with, so a later run does not specialize it again while it records the draw or dispatch; `APS5_NO_SPECIALIZED_CACHE=1` specializes every shader again instead. The `[shader-disk-cache]` line counts these entries as `specialized modules`. Entries of the current version are never removed and the directory has no size limit, so a title that compiles many shaders can add several GB within minutes. Deleting the directory is safe: it is rebuilt on the next run.
++Recompiled shaders and the Vulkan pipeline cache are kept in a `shader_cache/` directory beside the output executable, so later runs skip recompilation. Set `ANYPS5_SHADER_CACHE_DIR` to use another directory, or set `ANYPS5_NO_SHADER_CACHE` to any non-empty value other than `0` to disable both caches. Shaders are stored in a subdirectory named after the recompiler's source version; subdirectories of other versions unused for 14 days are removed the first time a run looks up a shader. The pipeline cache is one `vk-pipelines-*.bin` file per GPU and driver version in the same subdirectory, so it goes with the shaders it was built from. The first start of a new subdirectory merges into it the same-named pipeline cache file of the subdirectory whose file was written last, so a recompiler update keeps the pipelines whose SPIR-V did not change instead of compiling them in the driver again; `APS5_NO_PIPELINE_CACHE_SEED=1` skips this, and the other subdirectory is only read. The same subdirectory also keeps each shader specialized for the resources and GPU it was first used with, so a later run does not specialize it again while it records the draw or dispatch; `APS5_NO_SPECIALIZED_CACHE=1` specializes every shader again instead. The `[shader-disk-cache]` line counts these entries as `specialized modules`. Entries of the current version are never removed and the directory has no size limit, so a title that compiles many shaders can add several GB within minutes. Deleting the directory is safe: it is rebuilt on the next run.
+ 
+ A first run can stop at one very large compute shader while the GPU driver compiles its pipeline: no new frames are shown and the driver's compiler keeps several CPU threads busy, which can last from minutes to hours for shaders of several million SPIR-V words. With `APS5_PROFILE_DRAW=1` the log names such a compile before it starts (`[dispatch] creating a pipeline for N SPIR-V words`, printed above 100000 words) and its time when it ends (`[dispatch] created a pipeline for N SPIR-V words in N ms`). The title's committed memory can keep growing during the compile, so the system commit limit (see Runtime layout) needs room for it; on Windows, enlarge the page file before such a run. Later runs can reuse the driver's pipeline cache, and the pipeline journal rebuilds recorded pipelines on background threads, which can avoid the wait when they are first reached; neither guarantees the driver skips the compile, and a driver update or another GPU starts a separate cache.
+ 
