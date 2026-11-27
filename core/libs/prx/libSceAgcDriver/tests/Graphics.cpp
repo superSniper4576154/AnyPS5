@@ -1235,7 +1235,7 @@ void ShaderStageTests() {
         expectFailure([&] { AgcDriver::Graphics::DecodeState(fan); }, "invalid geometry subgroup");
         fan.userConfig[0x25b] = 0x4020;
         fan.userConfig[0x242] = 3;
-        expectFailure([&] { AgcDriver::Graphics::DecodeState(fan); }, "unsupported geometry input or output assembly");
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(fan); }, "unsupported geometry input or output assembly (input primitive type 3, 8 output vertices per input primitive, VGT_GS_OUT_PRIM_TYPE 2)");
     }
     {
         auto fast = makeState();
@@ -1325,7 +1325,7 @@ void ShaderStageTests() {
         Require(pointMesh.outputPrimitiveSize == 1u && pointMesh.primitivesPerGroup == 44u && pointMesh.verticesPerGroup == 46u && pointMesh.maxVertices == 138u && pointMesh.maxPrimitives == 138u && pointMesh.threadsPerGroup == 192u && AgcDriver::Graphics::RasterPrimitiveOf(pointState) == ShaderRecompiler::RasterPrimitive::Point, "triangle-strip input with point output did not decode the reported subgroup");
         lines.context[0x29b] = 1;
         lines.context[0x2ce] = 1;
-        expectFailure([&] { AgcDriver::Graphics::DecodeState(lines); }, "unsupported geometry input or output assembly");
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(lines); }, "unsupported geometry input or output assembly (input primitive type 1, 1 output vertices per input primitive, VGT_GS_OUT_PRIM_TYPE 1)");
         lines.context[0x2ce] = 5;
         for (const auto output : {3u, 0x80000001u, 0x101u}) {
             lines.context[0x29b] = output;
