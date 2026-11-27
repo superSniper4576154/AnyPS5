@@ -39,6 +39,7 @@ x/368gx 0x1004278700
 thread apply all -q info registers rip rax rbx rcx rdx rsi rdi r8 r9 r10 r11 r12 r13 r14 r15
 thread apply all -q x/4i `$pc
 thread apply all bt 40
+thread apply all -q x/64gx `$rsp
 x/64gx 0x1055c00000
 detach
 "@ | Set-Content -LiteralPath $script -Encoding ascii

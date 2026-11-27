@@ -17,6 +17,7 @@ param(
     [int]$FirstS     = 15,
     [int]$EveryS     = 5,
     [int]$MaxS       = 420,
+    [string]$App     = "app.exe",   # app-nowd.exe: the game's 30 s heartbeat crash disabled (diagnosis only)
     [string[]]$Env   = @()
 )
 
@@ -46,7 +47,7 @@ foreach ($pair in ($Env -split ',')) {
 }
 
 $start = Get-Date
-$p = Start-Process -FilePath (Join-Path $OutDir "app.exe") -WorkingDirectory $OutDir -PassThru
+$p = Start-Process -FilePath (Join-Path $OutDir $App) -WorkingDirectory $OutDir -PassThru
 $tool = Join-Path $AnyPS5 "tools\pad_input.py"
 $sent = 0
 $next = $start.AddSeconds($FirstS)

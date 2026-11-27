@@ -1,0 +1,284 @@
+<title>PPSA38500 Bring-up</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@600;700&display=swap">
+<style>
+/* Layout: a single reading column of status bands, newest blocker first, then the ledger of fixes,
+   the measured numbers, and what is still open. Mono for addresses, commits and timings. */
+:root {
+  --bg: #f4f5f3;
+  --panel: #ffffff;
+  --fg: #1d2421;
+  --muted: #5d6863;
+  --line: #d9ded9;
+  --accent: #1f6f5c;
+  --accent-soft: #e2efe9;
+  --ok: #2c7a3f;
+  --ok-soft: #e3f1e5;
+  --warn: #9a5b00;
+  --warn-soft: #f8ecd7;
+  --bad: #b3261e;
+  --bad-soft: #f8e1df;
+  --code-bg: #eef1ee;
+  --font-display: "IBM Plex Sans Condensed", "Arial Narrow", system-ui, sans-serif;
+  --font-body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #121614; --panel: #1a1f1d; --fg: #e3e8e5; --muted: #98a39e; --line: #2d3532;
+    --accent: #5cc3a6; --accent-soft: #17302a; --ok: #6cc986; --ok-soft: #173020;
+    --warn: #e0a64a; --warn-soft: #33270f; --bad: #f0857c; --bad-soft: #3a1b18; --code-bg: #222826;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #121614; --panel: #1a1f1d; --fg: #e3e8e5; --muted: #98a39e; --line: #2d3532;
+  --accent: #5cc3a6; --accent-soft: #17302a; --ok: #6cc986; --ok-soft: #173020;
+  --warn: #e0a64a; --warn-soft: #33270f; --bad: #f0857c; --bad-soft: #3a1b18; --code-bg: #222826;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--fg); font: 15px/1.55 var(--font-body);
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 32px 56px;
+}
+.wrap { max-width: 920px; margin: 0 auto; display: grid; gap: 28px; }
+h1, h2 { font-family: var(--font-display); text-wrap: balance; margin: 0; letter-spacing: 0.01em; }
+h1 { font-size: clamp(28px, 5vw, 40px); line-height: 1.1; }
+h2 { font-size: 21px; display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+h2 .count { font: 500 13px var(--font-mono); color: var(--muted); }
+p { margin: 0; max-width: 68ch; }
+code, .mono { font-family: var(--font-mono); font-size: 0.86em; }
+code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; overflow-wrap: anywhere; }
+.eyebrow { font: 500 12px var(--font-mono); text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+header { display: grid; gap: 10px; }
+.meta { display: flex; flex-wrap: wrap; gap: 8px 18px; color: var(--muted); font-size: 13px; }
+.meta span b { color: var(--fg); font-weight: 500; }
+section { display: grid; gap: 14px; }
+
+.status {
+  background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--warn);
+  border-radius: 8px; padding: 18px 20px; display: grid; gap: 12px;
+}
+.status .state { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.pill { font: 600 12px var(--font-mono); padding: 3px 9px; border-radius: 999px; letter-spacing: 0.02em; white-space: nowrap; }
+.pill.ok { background: var(--ok-soft); color: var(--ok); }
+.pill.warn { background: var(--warn-soft); color: var(--warn); }
+.pill.bad { background: var(--bad-soft); color: var(--bad); }
+.pill.info { background: var(--accent-soft); color: var(--accent); }
+
+.journey { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
+.stage { padding: 10px 10px 9px; border-radius: 6px; background: var(--panel); border: 1px solid var(--line); display: grid; gap: 3px; min-width: 0; }
+.stage .label { font-size: 13px; font-weight: 600; }
+.stage .note { font-size: 12px; color: var(--muted); }
+.stage.done { border-top: 3px solid var(--ok); }
+.stage.now { border-top: 3px solid var(--warn); background: var(--warn-soft); }
+.stage.next { border-top: 3px solid var(--line); opacity: 0.8; }
+@media (max-width: 640px) { .journey { grid-template-columns: 1fr 1fr; } }
+
+.ledger { display: grid; gap: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.item { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 4px 14px; padding: 12px 16px; border-top: 1px solid var(--line); }
+.item:first-child { border-top: 0; }
+.item .tag { align-self: start; justify-self: start; }
+.item .body { display: grid; gap: 3px; min-width: 0; }
+.item .title { font-weight: 600; }
+.item .detail { color: var(--muted); font-size: 14px; }
+.item .where { font: 12px var(--font-mono); color: var(--muted); overflow-wrap: anywhere; }
+@media (max-width: 520px) { .item { grid-template-columns: 1fr; } }
+
+.table-wrap { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th, td { text-align: left; padding: 9px 14px; border-top: 1px solid var(--line); vertical-align: top; }
+thead th { border-top: 0; font: 500 12px var(--font-mono); text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); background: var(--code-bg); }
+td.num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+td.better { color: var(--ok); font-weight: 600; }
+
+.bar { height: 8px; border-radius: 4px; background: var(--code-bg); position: relative; min-width: 120px; }
+.bar i { position: absolute; inset: 0 auto 0 0; border-radius: 4px; background: var(--accent); }
+.bar i.old { background: var(--bad); opacity: 0.45; }
+
+.grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; display: grid; gap: 6px; align-content: start; min-width: 0; }
+.card h3 { margin: 0; font-size: 15px; }
+.card ul { margin: 0; padding-left: 18px; display: grid; gap: 4px; font-size: 14px; }
+footer { color: var(--muted); font-size: 13px; }
+a { color: var(--accent); }
+a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+</style>
+
+<div class="wrap">
+  <header>
+    <div class="eyebrow">AnyPS5 · PPSA38500 · content 01.002.001</div>
+    <h1>GTA VI bring-up on AnyPS5</h1>
+    <div class="meta">
+      <span>Host <b>Ryzen 9 9950X3D · RTX 3090 (621.24) · 128 GB</b></span>
+      <span>Branch <b class="mono">local/ppsa38500</b> (local only)</span>
+      <span>Updated <b>2026-11-27 08:25</b></span>
+    </div>
+  </header>
+
+  <section>
+    <div class="status">
+      <div class="state">
+        <span class="pill warn">BLOCKED</span>
+        <span class="pill info">reaches story loading screen</span>
+        <span class="pill bad">game watchdog at ~210 s</span>
+      </div>
+      <p><strong>Where it stops:</strong> the game boots, passes the title and X prompts, and renders the GTA VI loading art at about 50 s. Around 100 s queue 0 (graphics) stops receiving commands. The game's own heartbeat check at <code>app.exe+0x8be3a40</code> then writes to address 0 after 30 missed checks.</p>
+      <p><strong>Where it stands (08:25):</strong> no deadlock remains. The game spins on label slot 0 (<code>0x1055c00000</code>) waiting for <code>0x15f6</code> while memory holds <code>0x159e</code>: AnyPS5 is 88 submissions behind. With label deferral off, every executed slot-0 write lands, so labels are not the cause. Queue 0 waits on the draw committer, whose cost per draw climbs from 0.8 ms to 10.6 ms during loading, and compute queues hold the GPU lock for seconds resolving 31,000-entry texture tables. The game's 30 s watchdog fires while AnyPS5 catches up.</p>
+      <p><strong>Next:</strong> stop re-resolving every texture-table entry on every draw and dispatch. Most entries do not change between uses, so a cheap per-entry recheck shared across threads should replace the full lookup.</p>
+    </div>
+    <div class="journey" aria-label="How far the game gets">
+      <div class="stage done"><span class="label">Boot &amp; link</span><span class="note">relink, SELF modules, AMM window</span></div>
+      <div class="stage done"><span class="label">Title &amp; prompts</span><span class="note">auto X presses</span></div>
+      <div class="stage done"><span class="label">Intro screens</span><span class="note">30 fps</span></div>
+      <div class="stage now"><span class="label">Story loading</span><span class="note">stops at ~100 s</span></div>
+      <div class="stage next"><span class="label">Gameplay</span><span class="note">not reached</span></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Fixed <span class="count">10 items</span></h2>
+    <div class="ledger">
+      <div class="item"><span class="pill ok tag">fixed</span><div class="body">
+        <span class="title">Boot crash: fixed mappings overlapped the AMM range on AMD hosts</span>
+        <span class="detail">Open PR #27590 moves the AMM window to 0x80000000000.</span>
+        <span class="where">upstream PR #27590 (applied)</span></div></div>
+      <div class="item"><span class="pill ok tag">fixed</span><div class="body">
+        <span class="title">Bundled libc and libSceNpCppWebApi were SELF and skipped</span>
+        <span class="detail">The convert script unwraps SELF modules; both modules now convert.</span>
+        <span class="where">convert-anyps5.ps1</span></div></div>
+      <div class="item"><span class="pill ok tag">fixed</span><div class="body">
+        <span class="title">"Still pinned" lease livelock in AMM ranges</span>
+        <span class="detail">Span-aware pin check plus retiring-range handling. Warnings went from many to 0.</span>
+        <span class="where">libc GuestAllocations.cpp</span></div></div>
+      <div class="item"><span class="pill ok tag">fixed</span><div class="body">
+        <span class="title">Freeze #1: 451k-word compute pipeline compiled on queue 0x20</span>
+        <span class="detail">NVIDIA's compiler takes 9 to 16 s on these shaders and they were built synchronously, so queue 0x20 never released its hand-off label and the frame chain stalled. They now build in the background with the dispatch skipped until ready, then land in the pipeline cache.</span>
+        <span class="where">APS5_ASYNC_DRAW_COMPILE=1 (runner default)</span></div></div>
+      <div class="item"><span class="pill ok tag">fixed</span><div class="body">
+        <span class="title">Freeze #2: large graphics pipelines compiled on the draw committer</span>
+        <span class="detail">Same problem on the draw path: the committer sat in nvgpucomp64 while queue 0 waited for room in the draw queue.</span>
+        <span class="where">APS5_ASYNC_PIPELINE_WORDS=32768 (runner default) + PR #26196</span></div></div>
+      <div class="item"><span class="pill ok tag">fixed</span><div class="body">
+        <span class="title">Guest assert: AMPR ReadFile returned EBUSY on a full command buffer</span>
+        <span class="detail">The game fills a 98,560-byte APR buffer with about 4,000 commands; the read path refused instead of growing the buffer like the other appends do.</span>
+        <span class="where">libSceAmpr Export.cpp · commit 807105a56c</span></div></div>
+      <div class="item"><span class="pill ok tag">fixed</span><div class="body">
+        <span class="title">REWIND submits waited for the whole shader-preparation backlog</span>
+        <span class="detail">Upstream issue #27705 is this game. Open PR #27821 waits only for referenced programs.</span>
+        <span class="where">upstream PR #27821 (applied)</span></div></div>
+      <div class="item"><span class="pill ok tag">fixed</span><div class="body">
+        <span class="title">336 pixel stages per run refused: GetSamplerResource not a valid runtime value</span>
+        <span class="detail">Sampler table reads with an ORed lane mask were not recognized.</span>
+        <span class="where">upstream PR #27779 (applied)</span></div></div>
+      <div class="item"><span class="pill ok tag">fixed</span><div class="body">
+        <span class="title">X prompt not answered when the game loaded slowly</span>
+        <span class="detail">The runner now presses X every 5 s for the whole run and stops a stuck run at -MaxS.</span>
+        <span class="where">run-ppsa38500.ps1</span></div></div>
+      <div class="item"><span class="pill ok tag">fixed</span><div class="body">
+        <span class="title">Long GPU batches aborted the process after 5 s</span>
+        <span class="detail">vkWaitForFences timeout now keeps waiting.</span>
+        <span class="where">upstream PR #22027 (applied)</span></div></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Measured improvements <span class="count">per dispatch that binds the ~31,000-entry texture table</span></h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Step</th><th>Before</th><th>Now</th><th style="min-width:160px">Scale (0 to 1,000 ms)</th><th>Change</th></tr></thead>
+        <tbody>
+          <tr><td>Whole table (typical)</td><td class="num">940 ms</td><td class="num better">171 ms</td><td><div class="bar"><i class="old" style="width:94%"></i><i style="width:17%"></i></div></td><td>compare memo + page cache + pending index</td></tr>
+          <tr><td>Untracked texture compares</td><td class="num">430 ms · 8 GB</td><td class="num better">38 ms · 0 GB</td><td><div class="bar"><i class="old" style="width:43%"></i><i style="width:4%"></i></div></td><td>APS5_UNTRACKED_COMPARE_MEMO</td></tr>
+          <tr><td>Access check (decode)</td><td class="num">210 ms</td><td class="num better">3.8 ms</td><td><div class="bar"><i class="old" style="width:21%"></i><i style="width:0.4%"></i></div></td><td>page cache for the AMM window</td></tr>
+          <tr><td>Pending-write flush check</td><td class="num">145 ms</td><td class="num better">4.7 ms</td><td><div class="bar"><i class="old" style="width:14.5%"></i><i style="width:0.5%"></i></div></td><td>sorted pending-texture index</td></tr>
+          <tr><td>Texture uploads per 10 s</td><td class="num">52,000 · 18 GB</td><td class="num better">10,500 · 4 GB</td><td></td><td>APS5_STORAGE_CACHE_ENTRIES=65536</td></tr>
+          <tr><td>Image pool reuse</td><td class="num">15%</td><td class="num better">84%</td><td></td><td>larger image pool and slots</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="detail" style="color:var(--muted);font-size:14px">The table still takes about 400 ms when a fresh compare is needed: the compare is skipped only if another queue compared after this queue's last ordering point. Half the table resolves currently need one.</p>
+  </section>
+
+  <section>
+    <h2>Still open</h2>
+    <div class="ledger">
+      <div class="item"><span class="pill bad tag">blocker</span><div class="body">
+        <span class="title">AnyPS5 falls 88 submissions behind during story loading (watchdog at ~210 s)</span>
+        <span class="detail">Texture tables of ~31,000 entries are resolved entry by entry on every draw and dispatch, under the GPU lock for compute. Draw commits slow to 10.6 ms each; queue 0 drains wait seconds per 10 s.</span></div></div>
+      <div class="item"><span class="pill warn tag">bug</span><div class="body">
+        <span class="title">Two deferred slot-0 label writes did not land in one run</span>
+        <span class="detail">Seen once, right before a shader was prepared at use. Not the cause of the freeze (it freezes the same way with deferral off), but worth an upstream report.</span></div></div>
+      <div class="item"><span class="pill warn tag">slow</span><div class="body">
+        <span class="title">Shader-input captures wait on pending GPU writes</span>
+        <span class="detail">About 90 captured words wait 15 s in total per 10 s window while the GPU is busy with the table dispatches. Correctness needs the wait, so the cure is making the GPU work shorter.</span></div></div>
+      <div class="item"><span class="pill warn tag">slow</span><div class="body">
+        <span class="title">Sampled storage-image views: ~11,000 per table at ~5 µs</span>
+        <span class="detail">Spread over several locked cache lookups and refresh checks; no clearly safe shortcut yet.</span></div></div>
+      <div class="item"><span class="pill warn tag">bug</span><div class="body">
+        <span class="title">4 pipelines fail: v_readlane_b32 of lane 63 on a 32-lane host subgroup</span>
+        <span class="detail">PR #25404 targets this but is written against an older SPIR-V emitter and does not build; needs a rebase.</span></div></div>
+      <div class="item"><span class="pill info tag">minor</span><div class="body">
+        <span class="title">21 geometry-shader draws skipped (VGT_SHADER_STAGES_EN=0x2030)</span>
+        <span class="detail">ES-GS-VS path; open PRs #22439 and #26630 do not apply cleanly.</span></div></div>
+      <div class="item"><span class="pill info tag">minor</span><div class="body">
+        <span class="title">Offline pipeline replay needs a SPIR-V-tools build</span>
+        <span class="detail">agc_compute_pipeline_replay requires ANYPS5_ENABLE_SPIRV_TOOLS=ON; captures are saved in E:\raw_dump-pc\pipelines.</span></div></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Upstream</h2>
+    <div class="grid2">
+      <div class="card">
+        <h3>Open PRs applied locally</h3>
+        <ul>
+          <li><code>#27532 #27543 #27560 #27648 #27649</code> (mention PPSA38500)</li>
+          <li><code>#27590</code> AMM window · <code>#27563 #27457</code> memory</li>
+          <li><code>#21238 #21763 #24077 #24070 #26174 #24826</code></li>
+          <li><code>#27821 #26196 #22027 #27779 #26210</code> (today)</li>
+          <li><code>#25404</code> tried and backed out (does not build)</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>Staying current</h3>
+        <ul>
+          <li>Hourly merge of <code>origin/main</code> into the local branch, built before committing; skipped while a game run is in progress.</li>
+          <li>Last merge: <code>2a3d3afab5</code> (168 upstream commits; SubgroupClock conflict resolved to upstream's version).</li>
+          <li>Status write-up posted to discussion #27523.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Test kit</h2>
+    <div class="grid2">
+      <div class="card">
+        <h3>Scripts in D:\a5</h3>
+        <ul>
+          <li><code>run-ppsa38500.ps1</code>: launch, press X, archive the run, print the analysis</li>
+          <li><code>dump-labels.ps1</code>: debugger snapshot of every thread and the label tables at the freeze</li>
+          <li><code>tools/ppsa/analyze_run.py</code>: how a run ended, fps, slow tables, compiles, stuck waits, top warnings</li>
+          <li><code>convert-anyps5.ps1</code>: relink the game against the current build</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>Debug switches added</h3>
+        <ul>
+          <li><code>APS5_WAIT_WATCH</code>: queues blocked in a wait for over 5 s</li>
+          <li><code>APS5_GPU_LOCK_WATCH</code>: who holds the GPU lock for over 5 s</li>
+          <li><code>APS5_LABEL_WATCH_ADDR</code>: 1 ms memory watch of a label range</li>
+          <li><code>APS5_TRACE_LABEL</code>: path taken by every write to a label</li>
+          <li><code>APS5_TRACE_TABLE_STEPS</code>: per-step cost of large texture tables</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <footer>Every run is archived under <code>E:\raw_dump-pc\runs\&lt;time&gt;\</code> with its log, frame counts and analysis.</footer>
+</div>
