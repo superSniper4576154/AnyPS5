@@ -2975,6 +2975,19 @@ VkPipelineCreateFlags VulkanDevice::computePipelineFlags() const {
     return (graphicsContext().pipelineExecutableInfo ? VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR : 0) | VK_PIPELINE_CREATE_DISPATCH_BASE_BIT;
 }
 
+// APS5_UNOPTIMIZED_COMPUTE_WORDS=<n>: compute pipelines of at least n SPIR-V words are created with
+// VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT. PPSA38500 has compute programs of 150k to 1.1M words
+// that take 4 to 96 s each in the NVIDIA compiler, built while the title waits on them; the flag
+// trades their run time for compile time. The same rule is applied when the pipeline journal replays
+// them, so the replay hits the driver cache entries the first build left. 0 (default) keeps all optimized.
+VkPipelineCreateFlags VulkanDevice::computePipelineFlags(std::size_t spirvWords) const {
+    static const std::size_t threshold = [] {
+        const char* text = std::getenv("APS5_UNOPTIMIZED_COMPUTE_WORDS");
+        return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::size_t{0};
+    }();
+    return computePipelineFlags() | (threshold != 0 && spirvWords >= threshold ? VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT : 0);
+}
+
 std::uint32_t VulkanDevice::computeSubgroupSize(const ShaderRecompiler::RecompileResult& shader) const {
     return state->computeWave32 && (shader.hostSubgroupSize == 32u || shader.hostSubgroupSize > state->maxComputeSubgroupSize) ? std::min(shader.hostSubgroupSize, state->maxComputeSubgroupSize) : 0u;
 }
@@ -6609,7 +6622,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
     layoutInfo.pushConstantRangeCount = pushStages != 0 ? 1 : 0;
     layoutInfo.pPushConstantRanges = pushStages != 0 ? &push : nullptr;
     check(state->DeviceFunction<PFN_vkCreatePipelineLayout>("vkCreatePipelineLayout")(state->device, &layoutInfo, nullptr, &objects->layout), "vkCreatePipelineLayout");
-    const VkPipelineCreateFlags pipelineFlags = computePipelineFlags();
+    const VkPipelineCreateFlags pipelineFlags = computePipelineFlags(shader.spirv.size());
     const Graphics::PipelineSpecialization specialization(shader, context.atomicLockTable);
     const auto subgroupSize = computeSubgroupSize(shader);
     const auto stageFlags = computeStageFlags(shader);
@@ -6666,7 +6679,7 @@ VkPipeline VulkanDevice::specializedComputePipeline(const Graphics::Context& con
     VkShaderModule module = Graphics::CreateShaderModule(state->DeviceFunction<PFN_vkCreateShaderModule>("vkCreateShaderModule"), state->device, state->graphicsPipelineLibrary, shader.spirv.data(), shader.spirv.size() * sizeof(std::uint32_t), "vkCreateShaderModule");
     VkPipeline pipeline = VK_NULL_HANDLE;
     try {
-        CreateComputePipeline(state->device, state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines"), context.pipelineCache, module, objects.layout, computePipelineFlags(), computeStageFlags(shader), specialization.Info(), computeSubgroupSize(shader), &pipeline, context.pipelineCacheSynchronization);
+        CreateComputePipeline(state->device, state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines"), context.pipelineCache, module, objects.layout, computePipelineFlags(shader.spirv.size()), computeStageFlags(shader), specialization.Info(), computeSubgroupSize(shader), &pipeline, context.pipelineCacheSynchronization);
     } catch (...) {
         objects.destroyModule(objects.device, module, nullptr);
         throw;
