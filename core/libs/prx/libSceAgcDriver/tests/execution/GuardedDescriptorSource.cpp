@@ -392,14 +392,17 @@ SpillOutcome RunSpill(AgcDriver::VulkanDevice& device, std::uint8_t* texels, con
     return outcome;
 }
 
-void RequireStored(const std::uint8_t* texels, bool written, const std::string& what) {
-    const auto offset = Mip().tiledOffset;
+void RequireStoredAt(const std::uint8_t* base, bool written, const std::string& what) {
     for (std::uint32_t x = 0; x < Width; ++x) {
         std::uint32_t actual = 0;
-        std::memcpy(&actual, texels + offset + x * 4u, 4u);
+        std::memcpy(&actual, base + x * 4u, 4u);
         const auto wanted = written ? 0x1000u + x : 0xeeeeeeeeu;
         Require(actual == wanted, what + ": texel " + std::to_string(x) + " is " + Hex(actual) + ", expected " + Hex(wanted));
     }
+}
+
+void RequireStored(const std::uint8_t* texels, bool written, const std::string& what) {
+    RequireStoredAt(texels + Mip().tiledOffset, written, what);
 }
 
 void RunSpillTests(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::uint32_t waveSize) {
@@ -425,10 +428,21 @@ void RunSpillTests(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::u
     Require(Clean(noLanes.log), "a lane-spill restore of a different T# faulted with no lane enabled" + wave + ":\n" + noLanes.log);
     RequireStored(texels, false, "image_store with no lane enabled" + wave);
 
-    const auto twoArms = RunSpill(device, texels, TwoSrtArmsCode, waveSize, 2u, SecondStorageDword);
-    Require(twoArms.refusal.find("GetImageResource dword 0 is not a valid runtime value") != std::string::npos, "a T# merged from two different SRT reads was not refused" + wave + ": " + twoArms.refusal);
+    for (const auto& [selector, first] : {std::pair{0u, true}, std::pair{1u, true}, std::pair{2u, false}}) {
+        const auto twoArms = RunSpill(device, texels, TwoSrtArmsCode, waveSize, selector, SecondStorageDword);
+        const auto what = "image_store through a T# merged from two different SRT reads, selector " + std::to_string(selector) + wave;
+        Require(twoArms.refusal.empty(), what + " was refused: " + twoArms.refusal);
+        Require(Clean(twoArms.log), what + " faulted: " + twoArms.log);
+        RequireStored(texels, first, what + ", first texture");
+        RequireStoredAt(texels + 2048u, !first, what + ", second texture");
+    }
+    constexpr std::uint32_t NoArmStorePc = 0x50u;
+    const auto nullArm = RunSpill(device, texels, NoSrtArmCode, waveSize, 0u, StorageDword);
+    Require(nullArm.refusal.empty() && Clean(nullArm.log), "an image_store through the immediate null arm of a T# merged with a register-offset read was refused or faulted" + wave + ": " + nullArm.refusal + nullArm.log);
+    RequireStored(texels, false, "image_store through a null T#" + wave);
     const auto noArm = RunSpill(device, texels, NoSrtArmCode, waveSize, 1u, StorageDword);
-    Require(noArm.refusal.find("GetImageResource dword 0 is not a valid runtime value") != std::string::npos, "a T# merged from immediates and a register-offset read was not refused" + wave + ": " + noArm.refusal);
+    Require(noArm.refusal.empty() && Faulted(noArm.log, NoArmStorePc), "an image_store whose T# is a register-offset read that is not rebuilt did not fault" + wave + ": " + noArm.refusal + noArm.log);
+    RequireStored(texels, false, "image_store through a folded register-offset T#" + wave);
 }
 
 }
