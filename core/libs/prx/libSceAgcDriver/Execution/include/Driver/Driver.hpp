@@ -393,8 +393,10 @@ private:
     static GroupCaptureStats& groupCaptureStats();
     static std::size_t& currentPacketOffset();
     static bool& resolvingAhead();
+    static bool& speculatingAhead();
     static bool& gateOpened();
     void resolveGroupAhead(const Submission& submission, const QueueState& live, std::size_t from);
+    void speculateComputeAhead(const Submission& submission, const QueueState& live, std::size_t from);
     static void clearResolvedAhead();
     static void reportGroupCapture(std::uint32_t queue);
     static PollStats& pollStats();
