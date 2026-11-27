@@ -22,6 +22,18 @@ inline std::uint64_t RegistrationPreparationCommitBudgetBytes(const char* text, 
     return static_cast<std::uint64_t>(value * GiB);
 }
 
+inline unsigned RegistrationPrepareThreadCount(const char* text, unsigned hardwareThreads) {
+    const auto defaultCount = hardwareThreads / 2u > 2u ? hardwareThreads / 2u : 2u;
+    if (text == nullptr) return defaultCount;
+    char* end = nullptr;
+    errno = 0;
+    const auto value = std::strtoul(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0' || value == 0 || value > 1024) {
+        throw std::runtime_error("APS5_REGISTRATION_PREPARE_THREADS must be a thread count from 1 to 1024");
+    }
+    return static_cast<unsigned>(value);
+}
+
 constexpr bool RegistrationPreparationAllowed(std::uint64_t processPrivateBytes, std::uint64_t commitBudgetBytes) noexcept {
     return processPrivateBytes < commitBudgetBytes;
 }
