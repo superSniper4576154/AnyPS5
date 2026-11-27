@@ -78,6 +78,20 @@ bool WorthResolving(std::uint64_t address) {
     return found == state.programs.end() || found->second >= MinimumWords();
 }
 
+void LogReason(unsigned reason, std::uint32_t queue, std::uint64_t serial, std::size_t from) {
+    constexpr const char* names[] = {"called", "off", "no shader registry", "no packets left", "no device", "scans used up", "nothing worth resolving ahead"};
+    static std::mutex mutex;
+    static std::chrono::steady_clock::time_point last[7]{};
+    static std::uint64_t counts[7]{};
+    std::lock_guard lock(mutex);
+    ++counts[reason];
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last[reason] < std::chrono::seconds(10)) return;
+    last[reason] = now;
+    std::fprintf(stderr, "[lookahead] queue 0x%x submission %llu offset %zu: %s (%llu times)
+", queue, static_cast<unsigned long long>(serial), from, names[reason], static_cast<unsigned long long>(counts[reason]));
+}
+
 void NoteProgram(std::uint64_t address, std::size_t words) {
     auto& state = registry();
     std::lock_guard lock(state.mutex);
