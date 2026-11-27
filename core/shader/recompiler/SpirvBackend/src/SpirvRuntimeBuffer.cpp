@@ -285,7 +285,10 @@ std::uint32_t readBuffer(SpirvValueEmitContext& context, const IrValue& instruct
         static const bool atomicLoads = std::getenv("APS5_COHERENT_ATOMIC_LOADS") != nullptr;
         if (access.memoryAccess != 0u && atomicLoads) state.module.AddFunction(spv::OpAtomicLoad, TypeU32(state), value, pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0u));
         else if (access.memoryAccess != 0u) state.module.AddFunction(spv::OpLoad, TypeU32(state), value, pointer, access.memoryAccess);
-        else state.module.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
+        else {
+            state.module.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
+            if (access.kind == ResourceKind::ScalarBuffer && !state.program.Metadata().invalidatesCaches) state.spannedScalarLoads.push_back(value);
+        }
         return value;
     };
     const auto shift = Binary(state, spv::OpShiftLeftLogical, TypeU32(state), misalignment, ConstantU32(state, 3u));
