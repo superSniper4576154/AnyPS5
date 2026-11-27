@@ -23,6 +23,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -817,7 +818,17 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         static const bool waitInstead = std::getenv("APS5_ASYNC_COMPUTE_WAIT") != nullptr;
         auto state = ahead;
         if (waitInstead) {
+            const auto waitStart = std::chrono::steady_clock::now();
+            bool waited = false;
+            bool builtHere = false;
+            const bool startedQueued = state == VulkanDevice::PipelineAhead::Building && !localDevice->HasComputePipeline(*compiledResult);
             while (state == VulkanDevice::PipelineAhead::Start || state == VulkanDevice::PipelineAhead::Building) {
+                waited = true;
+                if (state == VulkanDevice::PipelineAhead::Building && !localDevice->HasComputePipeline(*compiledResult)) {
+                    static CompileBudget demandBudget(std::numeric_limits<std::uint64_t>::max());
+                    builtHere = true;
+                    try { localDevice->PrebuildComputePipeline(*compiledResult, address, &demandBudget); } catch (const std::exception&) {}
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 CheckFailure();
                 state = localDevice->ComputePipelineAhead(*compiledResult);
@@ -825,6 +836,10 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                     localDevice->AbandonComputePipelineAhead(*compiledResult);
                     state = VulkanDevice::PipelineAhead::Unavailable;
                 }
+            }
+            if (waited) {
+                const auto waitedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waitStart).count();
+                if (waitedMs >= 1000.0) std::fprintf(stderr, "[lookahead] queue 0x%x waited %.1f s for the pipeline of program 0x%llx (%zu SPIR-V words), which was %s when the dispatch reached it%s\n", submission.queue, waitedMs / 1000.0, static_cast<unsigned long long>(address), compiledResult->spirv.size(), startedQueued ? "still queued" : "already building", builtHere ? "; the queue built it itself" : "");
             }
         }
         if (state == VulkanDevice::PipelineAhead::Start || state == VulkanDevice::PipelineAhead::Building) {
