@@ -151,6 +151,7 @@ function(add_shader_recompiler target runtimeTarget)
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvSpecialization.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvSpannedUniformity.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvRedundancy.cpp
+            ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvOutliner.cpp
 
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvMemory/SpirvBufferAccess.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvMemory/SpirvScratchPool.cpp
@@ -431,7 +432,8 @@ function(add_shader_recompiler target runtimeTarget)
     if(BUILD_TESTING AND NOT TARGET spirv_shrink_tests)
         add_test_executable(spirv_shrink_tests
             "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/tests/SpirvShrinkTests.cpp"
-            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvRedundancy.cpp")
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvRedundancy.cpp"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvOutliner.cpp")
         target_include_directories(spirv_shrink_tests PRIVATE
             "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/include"
             ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR})
