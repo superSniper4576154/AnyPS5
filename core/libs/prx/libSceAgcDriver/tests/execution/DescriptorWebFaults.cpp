@@ -1,5 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
 #include "tests/TemporaryFile.hpp"
@@ -13,7 +15,9 @@
 #include <span>
 #include <string>
 #include <vector>
+#include <cstdlib>
 #ifdef _WIN32
+#include <windows.h>
 #include <io.h>
 #else
 #include <unistd.h>
@@ -40,6 +44,7 @@ alignas(256) std::array<std::uint8_t, 256> FirstTexture{};
 alignas(256) std::array<std::uint8_t, 256> SecondTexture{};
 alignas(256) std::array<std::uint32_t, 4> Output{};
 alignas(256) std::array<std::uint32_t, 64> Root{};
+std::uint32_t BufferWord = Untouched;
 
 constexpr std::uint32_t Format32UInt = 20;
 constexpr std::uint32_t TableStride = 48;
@@ -102,7 +107,7 @@ alignas(256) constexpr std::array<std::uint32_t, 49> NoLaneLaneIndexWebCode{
     0xbf810000u,
 };
 
-alignas(256) constexpr std::array<std::uint32_t, 26> BufferDataWebCode = [] {
+alignas(256) constexpr std::array<std::uint32_t, 26> RebuiltBufferDataWebCode = [] {
     std::array<std::uint32_t, 26> code{};
     std::copy_n(WebCode.begin(), 17, code.begin());
     code[10] = 0xbf850009u;
@@ -112,6 +117,12 @@ alignas(256) constexpr std::array<std::uint32_t, 26> BufferDataWebCode = [] {
     code[18] = 0x20000000u;
     code[19] = 0xbf8cc07fu;
     std::copy(WebCode.begin() + 18, WebCode.end(), code.begin() + 20);
+    return code;
+}();
+
+alignas(256) constexpr std::array<std::uint32_t, 26> BufferDataWebCode = [] {
+    auto code = RebuiltBufferDataWebCode;
+    code[18] = 0xfc000000u;
     return code;
 }();
 
@@ -132,6 +143,25 @@ alignas(256) constexpr std::array<std::uint32_t, 26> SamplerBufferDataWebCode = 
 alignas(256) constexpr std::array<std::uint32_t, 27> SamplerBufferDataNoLaneWebCode = [] {
     auto code = BufferDataNoLaneWebCode;
     code[17] = 0xf420050cu;
+    return code;
+}();
+
+constexpr std::uint32_t AtomicValue = 0x77u;
+constexpr std::uint32_t AtomicPc = 0x48u;
+constexpr std::size_t GuestTexelBytes = 65536;
+constexpr std::size_t SecondTexelOffset = 2048;
+
+alignas(256) constexpr std::array<std::uint32_t, 21> AtomicWebCode{
+    0xf4000400u, 0xfa000050u, 0xf40c0200u, 0xfa000000u, 0xbf8cc07fu, 0xbf068010u, 0xbf850007u, 0xbf068110u,
+    0xbf850004u, 0xf40c0200u, 0xfa000060u, 0xbf8cc07fu, 0xbf820001u, 0xbe8e1f00u, 0x7e100280u, 0x7e120280u,
+    0x7e1402ffu, AtomicValue, 0xf05c0108u, 0x00020a08u, 0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 22> NoLaneAtomicWebCode = [] {
+    std::array<std::uint32_t, 22> code{};
+    std::copy_n(AtomicWebCode.begin(), 14, code.begin());
+    code[14] = 0xbefe0380u;
+    std::copy(AtomicWebCode.begin() + 14, AtomicWebCode.end(), code.begin() + 15);
     return code;
 }();
 
@@ -196,6 +226,7 @@ void FillWeb(std::uint32_t base, std::uint32_t second, std::uint32_t selector) {
     FirstTexture.fill(static_cast<std::uint8_t>(FirstTexel));
     SecondTexture.fill(static_cast<std::uint8_t>(SecondTexel));
     Output.fill(Untouched);
+    Output[1] = BufferWord;
     std::copy(first.begin(), first.end(), Root.begin() + base);
     std::copy(output.begin(), output.end(), Root.begin() + base + 16);
     Root[base + 20] = selector;
@@ -255,6 +286,90 @@ Outcome Run(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, Cod
     return outcome;
 }
 
+class GuestTexels {
+public:
+    GuestTexels() {
+#ifdef _WIN32
+        block = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, GuestTexelBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+        block = static_cast<std::uint8_t*>(std::aligned_alloc(GuestTexelBytes, GuestTexelBytes));
+#endif
+        Require(block != nullptr, "descriptor web faults: cannot allocate the guest texels");
+        GuestAllocations::Mutation().Add(block, GuestTexelBytes, true, true, true);
+    }
+
+    ~GuestTexels() {
+        GuestAllocations::Mutation().Remove(block);
+#ifdef _WIN32
+        VirtualFree(block, 0, MEM_RELEASE);
+#else
+        std::free(block);
+#endif
+    }
+
+    GuestTexels(const GuestTexels&) = delete;
+    GuestTexels& operator=(const GuestTexels&) = delete;
+
+    std::uint32_t* First() { return reinterpret_cast<std::uint32_t*>(block); }
+    std::uint32_t* Second() { return reinterpret_cast<std::uint32_t*>(block + SecondTexelOffset); }
+    std::uint8_t* Data() { return block; }
+
+private:
+    std::uint8_t* block = nullptr;
+};
+
+std::array<std::uint32_t, 8> StorageDescriptor(const std::uint32_t* texels) {
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(texels));
+    return {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32UInt << 20u) | (3u << 30u), 3u << 14u, 0xfacu | (Type2D << 28u), 0u, 0u, 0u, 0u};
+}
+
+struct AtomicOutcome {
+    std::string log;
+    std::uint32_t first = 0;
+    std::uint32_t second = 0;
+};
+
+template <std::size_t CodeWords>
+AtomicOutcome RunAtomic(AgcDriver::VulkanDevice& device, GuestTexels& texels, const std::array<std::uint32_t, CodeWords>& code, std::uint32_t selector) {
+    Root = {};
+    std::fill_n(texels.Data(), 4096u, std::uint8_t {0});
+    const auto first = StorageDescriptor(texels.First());
+    const auto second = StorageDescriptor(texels.Second());
+    std::copy(first.begin(), first.end(), Root.begin());
+    Root[20] = selector;
+    std::copy(second.begin(), second.end(), Root.begin() + 24);
+    const auto root = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Root.data()));
+    const std::array<std::uint32_t, 2> userData{static_cast<std::uint32_t>(root), static_cast<std::uint32_t>(root >> 32u)};
+    const std::span<const std::uint32_t> span(code);
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{Lanes, 1, 1}, 0u, {false, false, false}, false, 1};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(span.data()), span, 0, {}},
+        {32, 0, userData, compute, std::nullopt, std::nullopt, {}},
+        device.Target(),
+        {0, 0, 0, 128}
+    };
+    AgcDriver::ShaderMemory memory({});
+    const auto capture = memory.Capture(request);
+    const auto regions = memory.Regions();
+    request.context.memory = regions;
+    const auto result = ShaderRecompiler::Recompile(request, *capture);
+    StderrCapture log;
+    try {
+        device.Dispatch(*result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(span.data()));
+        device.WaitIdle();
+    } catch (...) {
+        static_cast<void>(log.Finish());
+        throw;
+    }
+    AgcDriver::Graphics::StorageTexture::FlushPending(reinterpret_cast<std::uintptr_t>(texels.Data()), 4096u, nullptr, "descriptor web atomic");
+    device.WaitIdle();
+    AtomicOutcome outcome;
+    outcome.log = log.Finish();
+    outcome.first = texels.First()[0];
+    outcome.second = texels.Second()[0];
+    return outcome;
+}
+
 bool Reads(std::uint32_t word, std::uint32_t texel) {
     return std::fabs(std::bit_cast<float>(word) - static_cast<float>(texel) / 255.0f) < 0.001f;
 }
@@ -288,6 +403,13 @@ void RunTests(AgcDriver::VulkanDevice& device) {
     Require(Faulted(bufferFolded.log, 0x50u), "descriptor web faults: an enabled lane selecting a buffer-data descriptor did not fault at the read:\n" + bufferFolded.log);
     const auto bufferDisabled = Run(device, BufferDataNoLaneWebCode, Format8888UNorm, BufferDataSelector);
     Require(Clean(bufferDisabled.log) && bufferDisabled.word == Untouched, "descriptor web faults: a buffer-data descriptor faulted or wrote with no enabled lane:\n" + bufferDisabled.log);
+
+    BufferWord = 0u;
+    const auto rebuiltBuffer = Run(device, RebuiltBufferDataWebCode, Format8888UNorm, BufferDataSelector);
+    Require(Clean(rebuiltBuffer.log) && Reads(rebuiltBuffer.word, FirstTexel), "descriptor web faults: a lane selecting a T# dword read from a constant buffer at a rebuilt offset faulted or did not read through it:" + rebuiltBuffer.log);
+    const auto rebuiltOther = Run(device, RebuiltBufferDataWebCode, Format8888UNorm, SecondSelector);
+    Require(Clean(rebuiltOther.log) && Reads(rebuiltOther.word, SecondTexel), "descriptor web faults: an unselected constant-buffer T# arm changed the second texture read:" + rebuiltOther.log);
+    BufferWord = Untouched;
 
     const auto samplerBufferValid = Run(device, SamplerBufferDataWebCode, Format8888UNorm, ValidSelector);
     Require(Clean(samplerBufferValid.log) && Reads(samplerBufferValid.word, FirstTexel), "descriptor web faults: an unselected buffer-data sampler changed the first texture read:\n" + samplerBufferValid.log);
@@ -328,6 +450,16 @@ void RunTests(AgcDriver::VulkanDevice& device) {
     Require(Faulted(tableSelected.log, TableSamplePc), "descriptor web faults: with an image table and no poisoned record, a lane selecting an undefined arm did not fault at the read:\n" + tableSelected.log);
     const auto tableNoLanes = Run(device, TableNoLaneWebCode, UndefinedFormat, SecondSelector, true);
     Require(Clean(tableNoLanes.log) && tableNoLanes.word == Untouched, "descriptor web faults: with an image table, an undefined arm faulted with no lane enabled:\n" + tableNoLanes.log);
+
+    GuestTexels texels;
+    const auto atomicFirst = RunAtomic(device, texels, AtomicWebCode, ValidSelector);
+    Require(Clean(atomicFirst.log) && atomicFirst.first == AtomicValue && atomicFirst.second == 0u, "descriptor web faults: an image atomic selecting the first arm faulted, missed its texture or reached the other arm's texture (" + std::to_string(atomicFirst.first) + ", " + std::to_string(atomicFirst.second) + "):\n" + atomicFirst.log);
+    const auto atomicSecond = RunAtomic(device, texels, AtomicWebCode, SecondSelector);
+    Require(Clean(atomicSecond.log) && atomicSecond.second == AtomicValue && atomicSecond.first == 0u, "descriptor web faults: an image atomic selecting the second arm faulted, missed its texture or reached the other arm's texture:\n" + atomicSecond.log);
+    const auto atomicFolded = RunAtomic(device, texels, AtomicWebCode, FoldedSelector);
+    Require(Faulted(atomicFolded.log, AtomicPc) && atomicFolded.first == 0u && atomicFolded.second == 0u, "descriptor web faults: an image atomic on the folded path did not fault or reached an arm's texture:\n" + atomicFolded.log);
+    const auto atomicNoLanes = RunAtomic(device, texels, NoLaneAtomicWebCode, FoldedSelector);
+    Require(Clean(atomicNoLanes.log) && atomicNoLanes.first == 0u && atomicNoLanes.second == 0u, "descriptor web faults: an image atomic on the folded path faulted or wrote with no lane enabled:\n" + atomicNoLanes.log);
 
     constexpr std::uint32_t LaneIndexSamplePc = 0xa8u;
     const auto laneValid = Run(device, LaneIndexWebCode, Format8888UNorm, ValidSelector);
