@@ -20,6 +20,7 @@ param(
     [string]$App     = "app.exe",   # app-nowd.exe: the game's 30 s heartbeat crash disabled (diagnosis only)
     [int]$BootTimeoutS = 90,        # restart a run that has not loaded its save/trophy data by then (0 = off)
     [int]$BootRetries  = 4,         # launches allowed before letting a black-screen run continue
+    [int]$ColdBootTimeoutS = 480,   # boot timeout when the shader disk cache is cold (cold boots take ~270-300 s)
     [string[]]$Env   = @()
 )
 
@@ -64,6 +65,12 @@ do {
     $stopped = $false
     $booted = $BootTimeoutS -le 0
     $nextBootCheck = $start.AddSeconds(5)
+    # A cold shader disk cache (any recompiler change gives a new, empty cache folder) is not a hang:
+    # the title's boot thread waits ~270 s while the registration pool translates every shader, and
+    # only then loads its save/trophy data. Once the first 10 s disk-cache window shows more misses
+    # than hits, this attempt gets -ColdBootTimeoutS instead of -BootTimeoutS.
+    $bootLimit = $BootTimeoutS
+    $coldChecked = $false
     while (-not $p.HasExited) {
         $now = Get-Date
         $elapsed = ($now - $start).TotalSeconds
@@ -78,10 +85,26 @@ do {
         if (-not $booted -and $now -ge $nextBootCheck) {
             $nextBootCheck = $now.AddSeconds(5)
             if (Test-Path -LiteralPath $log) { $booted = [bool](Select-String -LiteralPath $log -Pattern '^\[trophy\]' -Quiet) }
-            if (-not $booted -and $elapsed -ge $BootTimeoutS -and $attempt -lt $BootRetries) {
+            if (-not $booted -and -not $coldChecked -and (Test-Path -LiteralPath $log)) {
+                $m = Select-String -LiteralPath $log -Pattern '^\[shader-disk-cache\] \(10 s\): (\d+) hits, (\d+) misses' | Select-Object -First 1
+                if ($m) {
+                    $coldChecked = $true
+                    $hits = [int]$m.Matches[0].Groups[1].Value
+                    $misses = [int]$m.Matches[0].Groups[2].Value
+                    if ($misses -gt $hits) {
+                        $bootLimit = [Math]::Max($BootTimeoutS, $ColdBootTimeoutS)
+                        "attempt ${attempt}: cold shader cache ($hits hits, $misses misses in the first 10 s); boot timeout $bootLimit s"
+                    }
+                }
+            }
+            if (-not $booted -and $elapsed -ge $bootLimit -and $attempt -lt $BootRetries) {
                 "attempt ${attempt}: no save/trophy load after $([int]$elapsed) s (black screen); restarting"
                 Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
                 $p.WaitForExit()
+                # Keep the black-screen attempt's log for diagnosis instead of deleting it with the restart.
+                $attempts = Join-Path $OutDir "boot-attempts"
+                New-Item -ItemType Directory -Force -Path $attempts | Out-Null
+                if (Test-Path -LiteralPath $log) { Copy-Item -LiteralPath $log -Destination (Join-Path $attempts ("{0}-attempt{1}.log" -f $start.ToString("yyyyMMdd-HHmmss"), $attempt)) }
                 $restart = $true
                 break
             }
