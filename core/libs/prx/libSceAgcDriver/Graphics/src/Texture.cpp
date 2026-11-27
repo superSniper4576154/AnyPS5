@@ -1980,6 +1980,18 @@ public:
         if (indexed != version) rebuild();
         return !textures.empty() && Overlaps(ranges, address, bytes);
     }
+    template <class Visit>
+    bool AnyOverlapping(std::uint64_t address, std::size_t bytes, Visit&& visit) {
+        if (indexed != version) rebuild();
+        if (bytes == 0 || entries.empty()) return false;
+        const auto end = bytes > std::numeric_limits<std::uint64_t>::max() - address ? std::numeric_limits<std::uint64_t>::max() : address + bytes;
+        const auto high = static_cast<std::size_t>(std::partition_point(entries.begin(), entries.end(), [&](const Entry& entry) { return entry.base < end; }) - entries.begin());
+        const auto low = static_cast<std::size_t>(std::partition_point(reach.begin(), reach.end(), [&](std::uint64_t farthest) { return farthest <= address; }) - reach.begin());
+        for (std::size_t index = low; index < high; ++index) {
+            if (entries[index].end > address && visit(entries[index].texture)) return true;
+        }
+        return false;
+    }
     std::uint64_t Version() const { return version; }
     bool SurelyClear(std::uint64_t address, std::size_t bytes) const {
         const auto current = published.load(std::memory_order_acquire);
@@ -2015,10 +2027,22 @@ private:
         changes.store(version, std::memory_order_release);
     }
 
+    struct Entry {
+        std::uint64_t base;
+        std::uint64_t end;
+        const StorageTexture* texture;
+    };
+
     void rebuild() {
+        entries.clear();
+        entries.reserve(textures.size());
+        for (const auto* texture : textures) entries.push_back({texture->Descriptor().baseAddress, texture->Descriptor().baseAddress + texture->GuestBytes(), texture});
+        std::sort(entries.begin(), entries.end(), [](const Entry& left, const Entry& right) { return left.base != right.base ? left.base < right.base : left.end < right.end; });
+        reach.resize(entries.size());
+        std::uint64_t farthest = 0;
+        for (std::size_t index = 0; index < entries.size(); ++index) reach[index] = farthest = std::max(farthest, entries[index].end);
         ranges.clear();
-        for (const auto* texture : textures) ranges.emplace_back(texture->Descriptor().baseAddress, texture->Descriptor().baseAddress + texture->GuestBytes());
-        std::sort(ranges.begin(), ranges.end());
+        for (const auto& entry : entries) ranges.emplace_back(entry.base, entry.end);
         std::size_t merged = 0;
         for (const auto& range : ranges) {
             if (merged != 0 && range.first <= ranges[merged - 1].second) ranges[merged - 1].second = std::max(ranges[merged - 1].second, range.second);
@@ -2029,6 +2053,8 @@ private:
         published.store(std::make_shared<const Snapshot>(Snapshot{version, ranges}), std::memory_order_release);
     }
     std::vector<StorageTexture*> textures;
+    std::vector<Entry> entries;
+    std::vector<std::uint64_t> reach;
     Ranges ranges;
     std::uint64_t version = 0;
     std::uint64_t indexed = ~std::uint64_t{0};
@@ -5492,7 +5518,9 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
         if (!pending.textures.SurelyClear(address, bytes)) {
             std::lock_guard lock(pending.mutex);
             const auto* exempt = Refreshing::Get();
-            if (pending.textures.MayOverlap(address, bytes) && std::any_of(pending.textures.begin(), pending.textures.end(), [&](const StorageTexture* texture) { return texture != except && texture != exempt && texture->overlaps(address, bytes) && texture->pendingUnitInside(address, bytes); })) return false;
+            const auto owed = [&](const StorageTexture* texture) { return texture != except && texture != exempt && texture->overlaps(address, bytes) && texture->pendingUnitInside(address, bytes); };
+            static const bool linearScan = std::getenv("APS5_NO_PENDING_INDEX") != nullptr;
+            if (linearScan ? pending.textures.MayOverlap(address, bytes) && std::any_of(pending.textures.begin(), pending.textures.end(), owed) : pending.textures.AnyOverlapping(address, bytes, owed)) return false;
             if (pending.flushingCount.load(std::memory_order_acquire) != 0) return false;
         }
         return scope == PublishScope::None || !AnyShadowedOverlaps(address, bytes);
