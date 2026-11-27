@@ -25,10 +25,10 @@ index 46340dd300..dde21bb387 100644
          case VK_FORMAT_R16_SINT: return VK_FORMAT_R16_UINT;
 diff --git a/core/libs/prx/libSceAgcDriver/tests/execution/ImageAtomicsNarrow.cpp b/core/libs/prx/libSceAgcDriver/tests/execution/ImageAtomicsNarrow.cpp
 new file mode 100644
-index 0000000000..4e90496d47
+index 0000000000..18599d8713
 --- /dev/null
 +++ b/core/libs/prx/libSceAgcDriver/tests/execution/ImageAtomicsNarrow.cpp
-@@ -0,0 +1,388 @@
+@@ -0,0 +1,392 @@
 +#include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 +#include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 +#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
@@ -398,6 +398,10 @@ index 0000000000..4e90496d47
 +    try {
 +        const auto device = OpenVulkanTestDevice();
 +        if (!device) return VulkanTestSkipped;
++        if (!TargetHasCapability(device->Target(), spv::CapabilityStorageImageReadWithoutFormat) || !TargetHasCapability(device->Target(), spv::CapabilityStorageImageWriteWithoutFormat)) {
++            std::puts("skipped, the device lacks shaderStorageImageReadWithoutFormat or shaderStorageImageWriteWithoutFormat");
++            return VulkanTestSkipped;
++        }
 +        GuestBlock block;
 +        FillInput();
 +        for (const auto& format : Formats) {
@@ -503,7 +507,7 @@ index ce0a2a0c50..0b2b82d5b4 100644
                  physical.imageUnnormalizedBaseLevel.push_back(unnormalized.imagesAtBaseLevel.at(resource));
                  physical.imageSamplers.push_back(0u);
 diff --git a/core/shader/recompiler/Optimization/src/ResourceMaterializer.cpp b/core/shader/recompiler/Optimization/src/ResourceMaterializer.cpp
-index 440e932bee..89af002cd2 100644
+index f74369d778..35cbaf55e8 100644
 --- a/core/shader/recompiler/Optimization/src/ResourceMaterializer.cpp
 +++ b/core/shader/recompiler/Optimization/src/ResourceMaterializer.cpp
 @@ -310,7 +310,8 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
@@ -524,7 +528,7 @@ index 440e932bee..89af002cd2 100644
      } else if (decoded.numericClass == IrTextureNumericClass::Unsupported || (base.depthCompare && decoded.numericClass != IrTextureNumericClass::Float)) {
          char words[96];
          std::snprintf(words, sizeof(words), " (T# %08x %08x %08x %08x %08x %08x %08x %08x)", descriptor.dwords[0], descriptor.dwords[1], descriptor.dwords[2], descriptor.dwords[3], descriptor.dwords[4], descriptor.dwords[5], descriptor.dwords[6], descriptor.dwords[7]);
-@@ -2564,6 +2566,11 @@ std::vector<ImageResource> ResourceMaterializer::RuntimeImageModes(const ImageRe
+@@ -2565,6 +2567,11 @@ std::vector<ImageResource> ResourceMaterializer::RuntimeImageModes(const ImageRe
              append(IrTextureNumericClass::Uint, format, IrBufferFormat::Invalid, false, false);
          }
      }
@@ -536,7 +540,7 @@ index 440e932bee..89af002cd2 100644
      if (storage && !image.packed && image.written && !image.read && !image.atomic) {
          constexpr std::array formats{IrBufferFormat::Format16Float, IrBufferFormat::Format16_16Float, IrBufferFormat::Format16_16_16_16Float};
          for (const auto format : formats) append(IrTextureNumericClass::Uint, format, IrBufferFormat::Invalid, false, false);
-@@ -2742,6 +2749,25 @@ std::uint32_t ResourceMaterializer::EmulatedCompareState(const ShaderInfo& info,
+@@ -2743,6 +2750,25 @@ std::uint32_t ResourceMaterializer::EmulatedCompareState(const ShaderInfo& info,
      return emulatedCompareState(info, snapshot, index);
  }
  
@@ -563,7 +567,7 @@ index 440e932bee..89af002cd2 100644
      auto& resources = program.Resources();
      if (!resources.resourceTrackingComplete || !resources.srtPlanComplete) throw std::runtime_error("static resource interface requires a completed resource plan");
 diff --git a/core/shader/recompiler/Recompiler.cpp b/core/shader/recompiler/Recompiler.cpp
-index d5a7486cb0..dc36ee7ef5 100644
+index 39994133b1..820d90381a 100644
 --- a/core/shader/recompiler/Recompiler.cpp
 +++ b/core/shader/recompiler/Recompiler.cpp
 @@ -437,6 +437,8 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
@@ -631,7 +635,7 @@ index e3269aabbd..d5d4bab1e7 100644
          state.requirements.subgroupBallot = false;
          state.requirements.subgroupShuffle = false;
 diff --git a/core/shader/recompiler/SpirvBackend/src/SpirvImageEmitter.cpp b/core/shader/recompiler/SpirvBackend/src/SpirvImageEmitter.cpp
-index 7f55308b41..7fb95b52d5 100644
+index 196e0fec04..23e7532d21 100644
 --- a/core/shader/recompiler/SpirvBackend/src/SpirvImageEmitter.cpp
 +++ b/core/shader/recompiler/SpirvBackend/src/SpirvImageEmitter.cpp
 @@ -1234,7 +1234,8 @@ SpirvBufferFormatInfo SintStorageFormat(const ImageResource& image) {
@@ -740,15 +744,15 @@ index 7f55308b41..7fb95b52d5 100644
      }
      if (opcode == IrOpcode::ImageQueryLod) {
 diff --git a/core/shader/recompiler/SpirvBackend/src/SpirvMemory/SpirvDescriptors.cpp b/core/shader/recompiler/SpirvBackend/src/SpirvMemory/SpirvDescriptors.cpp
-index 9d50a06a54..4a25faff7d 100644
+index b109ca85df..20971a7315 100644
 --- a/core/shader/recompiler/SpirvBackend/src/SpirvMemory/SpirvDescriptors.cpp
 +++ b/core/shader/recompiler/SpirvBackend/src/SpirvMemory/SpirvDescriptors.cpp
 @@ -125,7 +125,7 @@ std::uint32_t ImageType(SpirvEmitterState& state, const ImageResource& image) {
              if (image.numericClass != IrTextureNumericClass::Uint) {
                  FailEmit("atomic storage image must be uint");
              }
--            if (!lockedAtomic64) format = image.atomic64 ? spv::ImageFormatR64ui : spv::ImageFormatR32ui;
-+            if (!lockedAtomic64 && NarrowImageAtomicBits(image) == 0u) format = image.atomic64 ? spv::ImageFormatR64ui : spv::ImageFormatR32ui;
+-            format = lockedAtomic64 ? spv::ImageFormatRg32ui : image.atomic64 ? spv::ImageFormatR64ui : spv::ImageFormatR32ui;
++            if (NarrowImageAtomicBits(image) == 0u) format = lockedAtomic64 ? spv::ImageFormatRg32ui : image.atomic64 ? spv::ImageFormatR64ui : spv::ImageFormatR32ui;
          }
      } else {
          FailEmit("invalid image resource class");
@@ -770,7 +774,7 @@ index 91b561c39a..32250b649d 100644
                  state.module.EmitCapability(image.resourceClass == ImageResourceClass::Sampled ? spv::CapabilitySampled1D : spv::CapabilityImage1D);
              }
 diff --git a/core/shader/recompiler/SpirvBackend/src/SpirvMemory/SpirvModuleSetup.cpp b/core/shader/recompiler/SpirvBackend/src/SpirvMemory/SpirvModuleSetup.cpp
-index bbde0e970a..0a1d686838 100644
+index 9874c4ca11..892810b99a 100644
 --- a/core/shader/recompiler/SpirvBackend/src/SpirvMemory/SpirvModuleSetup.cpp
 +++ b/core/shader/recompiler/SpirvBackend/src/SpirvMemory/SpirvModuleSetup.cpp
 @@ -370,7 +370,7 @@ void DefineModule(SpirvEmitterState& state) {
@@ -795,10 +799,10 @@ index bbde0e970a..0a1d686838 100644
 +        }
 +    }
      if (state.requirements.imageAtomicLocks) {
-         for (const auto capability : {spv::CapabilityStorageImageReadWithoutFormat, spv::CapabilityStorageImageWriteWithoutFormat}) {
-             if (std::find(state.supportedCapabilities.begin(), state.supportedCapabilities.end(), static_cast<std::uint32_t>(capability)) == state.supportedCapabilities.end()) {
+         state.module.EmitCapability(spv::CapabilityStorageImageExtendedFormats);
+     } else if (state.requirements.imageInt64Atomics) {
 diff --git a/docs/dev/ENVIRONMENT.md b/docs/dev/ENVIRONMENT.md
-index cc3bb5d4e0..da5edb7284 100644
+index 14e082a14a..0f2c9a811a 100644
 --- a/docs/dev/ENVIRONMENT.md
 +++ b/docs/dev/ENVIRONMENT.md
 @@ -70,6 +70,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
