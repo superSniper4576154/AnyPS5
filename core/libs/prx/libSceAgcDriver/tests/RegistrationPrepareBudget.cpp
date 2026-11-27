@@ -39,6 +39,20 @@ int main() {
         const auto unlimited = std::numeric_limits<std::uint64_t>::max();
         Require(RegistrationPreparationAllowed(unlimited - 1, unlimited), "the maximum budget should allow values below it");
         Require(!RegistrationPreparationAllowed(unlimited, unlimited), "the maximum budget should defer at its limit");
+        using AgcDriver::DriverDetail::RegistrationPrepareThreadCount;
+        Require(RegistrationPrepareThreadCount(nullptr, 32) == 16, "an unset thread count should be half the hardware threads");
+        Require(RegistrationPrepareThreadCount(nullptr, 2) == 2, "an unset thread count should be at least two");
+        Require(RegistrationPrepareThreadCount("30", 32) == 30, "an explicit thread count should be used as given");
+        Require(RegistrationPrepareThreadCount("1", 32) == 1, "one thread should be allowed");
+        for (const char* invalid : {"", "0", "abc", "4x", "-3", "1025"}) {
+            bool threw = false;
+            try {
+                static_cast<void>(RegistrationPrepareThreadCount(invalid, 32));
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            Require(threw, "an invalid thread count should be rejected");
+        }
         std::cout << "registration prepare budget tests passed\n";
         return 0;
     } catch (const std::exception& error) {
