@@ -8840,6 +8840,9 @@ void verifyMeshConfiguration() {
     ShaderMeshInputInfo fan;
     fan.inputPrimitive = 5u;
     require(fan.InputPrimitiveSize() == 3u && fan.InputPrimitiveStep() == 1u && fan.InputVertexCount(30u) == 32u && fan.InputPrimitiveCount(32u) == 30u && fan.InputPrimitiveCount(2u) == 0u, "triangle fan subgroup sizes changed");
+    ShaderMeshInputInfo lineStrip;
+    lineStrip.inputPrimitive = 3u;
+    require(lineStrip.InputPrimitiveSize() == 2u && lineStrip.InputPrimitiveStep() == 1u && lineStrip.InputVertexCount(31u) == 32u && lineStrip.InputPrimitiveCount(32u) == 31u && lineStrip.InputPrimitiveCount(1u) == 0u, "line strip subgroup sizes changed");
     ShaderMeshInputInfo lines;
     lines.inputPrimitive = 2u;
     ShaderMeshInputInfo points;
