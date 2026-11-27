@@ -1,5 +1,7 @@
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "Recompiler.hpp"
@@ -9,6 +11,7 @@
 #include <cstdio>
 #include <functional>
 #include <iostream>
+#include <mutex>
 #include <span>
 #include <string>
 #include <vector>
@@ -42,9 +45,11 @@ alignas(256) constexpr std::array<std::uint32_t, 12> StoringPixelCode{
     0x7e0e02f2, 0xf800180f, 0x07070707, 0xbf810000,
 };
 
-using Triangle = std::array<std::array<float, 4>, 3>;
+using Vertex = std::array<float, 4>;
+using Triangle = std::array<Vertex, 3>;
 alignas(256) constexpr Triangle Middle{{{-1.0f, -1.0f, 0.5f, 1.0f}, {3.0f, -1.0f, 0.5f, 1.0f}, {-1.0f, 3.0f, 0.5f, 1.0f}}};
 alignas(256) constexpr Triangle Near{{{-1.0f, -1.0f, 0.25f, 1.0f}, {3.0f, -1.0f, 0.25f, 1.0f}, {-1.0f, 3.0f, 0.25f, 1.0f}}};
+alignas(256) constexpr std::array<Vertex, 6> FarLeftHalf{{{-1.0f, -1.0f, 0.75f, 1.0f}, {0.0f, -1.0f, 0.75f, 1.0f}, {-1.0f, 1.0f, 0.75f, 1.0f}, {0.0f, -1.0f, 0.75f, 1.0f}, {0.0f, 1.0f, 0.75f, 1.0f}, {-1.0f, 1.0f, 0.75f, 1.0f}}};
 
 std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t stride, std::uint32_t count) {
     const auto address = reinterpret_cast<std::uintptr_t>(data);
@@ -53,7 +58,7 @@ std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t st
 
 struct Pass {
     std::array<std::uint16_t, 4> quadSampleMask{1, 1, 1, 1};
-    const Triangle* triangle = &Middle;
+    std::span<const Vertex> triangle = Middle;
     std::span<const std::uint32_t> pixelCode = PlainPixelCode;
     std::uint32_t shaderControl = EarlyZThenLateZ;
     bool depthTest = false;
@@ -67,7 +72,7 @@ void Draw(AgcDriver::VulkanDevice& device, const Pass& pass) {
     Stores.fill(0);
     const auto target = device.Target();
     std::vector<std::uint32_t> vertexUserData(4, 0u);
-    const auto vertexBuffer = BufferDescriptor(pass.triangle->data(), 16u, static_cast<std::uint32_t>(pass.triangle->size()));
+    const auto vertexBuffer = BufferDescriptor(pass.triangle.data(), 16u, static_cast<std::uint32_t>(pass.triangle.size()));
     std::copy(vertexBuffer.begin(), vertexBuffer.end(), vertexUserData.begin());
     const std::array<ShaderRecompiler::MemoryRegion, 1> vertexMemory{{{reinterpret_cast<std::uintptr_t>(VertexCode.data()), std::as_bytes(std::span(VertexCode))}}};
     ShaderRecompiler::RecompileRequest vertex{
@@ -109,6 +114,8 @@ void Draw(AgcDriver::VulkanDevice& device, const Pass& pass) {
     auto pixel = AgcDriver::Graphics::DecodePixelStageInfo(context, AgcDriver::Graphics::ExportMappings(state));
     Require(pixel.earlyZ == state.pixelEarlyZ, "the pixel stage and the decoded state disagree on early Z");
     pixel.quadPixelMask = AgcDriver::Graphics::QuadPixelMask(state);
+    pixel.quadSampleMask = AgcDriver::Graphics::QuadSampleMasks(state, {}, device.graphicsContext().staticSampleMaskStopsShading);
+    pixel.quadMaskEarlyTests = AgcDriver::Graphics::QuadMaskEarlyTests(state, pixel);
     std::vector<std::uint32_t> pixelUserData(4, 0u);
     const auto stores = BufferDescriptor(Stores.data(), 0u, static_cast<std::uint32_t>(sizeof(Stores)));
     std::copy(stores.begin(), stores.end(), pixelUserData.begin());
@@ -125,7 +132,7 @@ void Draw(AgcDriver::VulkanDevice& device, const Pass& pass) {
         {ShaderStage::Vertex, &vertexResult, 0},
         {ShaderStage::Fragment, &pixelResult, PixelPushOffset(vertexPush, target)}
     }};
-    const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(pass.triangle->size()), 0, 1, 0, false};
+    const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(pass.triangle.size()), 0, 1, 0, false};
     device.Draw(state, draw, shaders);
     device.WaitIdle();
 }
@@ -157,7 +164,7 @@ int main() {
         for (const std::uint8_t quadPixelMask : {std::uint8_t{0x1}, std::uint8_t{0x2}, std::uint8_t{0x9}}) {
             const auto mask = "quad pixel mask " + std::to_string(quadPixelMask);
             Pass reset;
-            reset.triangle = &Near;
+            reset.triangle = Near;
             reset.depthTest = true;
             reset.depthWrite = true;
             reset.stencil = zero;
@@ -176,7 +183,7 @@ int main() {
             Draw(*device, stencilProbe);
             Check([&](std::uint32_t x, std::uint32_t y) { return Covered(quadPixelMask, x, y); }, mask + ", stencil equal to the replaced reference");
             Pass depthProbe;
-            depthProbe.triangle = &Near;
+            depthProbe.triangle = Near;
             depthProbe.depthTest = true;
             depthProbe.depthCompare = VK_COMPARE_OP_LESS;
             depthProbe.stencil = always;
@@ -186,28 +193,105 @@ int main() {
             Draw(*device, depthProbe);
             Check([&](std::uint32_t x, std::uint32_t y) { return !Covered(quadPixelMask, x, y); }, mask + ", depth 0.25 at least the stored depth");
         }
+        const auto refusal = [&](const Pass& pass) {
+            try {
+                Draw(*device, pass);
+            } catch (const std::exception& error) {
+                return std::string(error.what());
+            }
+            return std::string();
+        };
+        const auto expectStores = [](const std::function<bool(std::uint32_t, std::uint32_t)>& stored, const std::string& what) {
+            for (std::uint32_t pixel = 0; pixel < Width * Height; ++pixel) {
+                const auto expected = stored(pixel % Width, pixel / Width) ? 1u : 0u;
+                Require(Stores[pixel] == expected, what + " stored " + std::to_string(Stores[pixel]) + " at pixel (" + std::to_string(pixel % Width) + ", " + std::to_string(pixel / Width) + "), expected " + std::to_string(expected));
+            }
+        };
+        const auto left = [](std::uint32_t x, std::uint32_t) { return x < Width / 2u; };
+        for (const std::uint8_t quadPixelMask : {std::uint8_t{0x1}, std::uint8_t{0x6}}) {
+            const auto mask = "quad pixel mask " + std::to_string(quadPixelMask);
+            Pass reset;
+            reset.triangle = Near;
+            reset.depthTest = true;
+            reset.depthWrite = true;
+            reset.stencil = zero;
+            Draw(*device, reset);
+            Pass far;
+            far.triangle = FarLeftHalf;
+            far.depthTest = true;
+            far.depthWrite = true;
+            far.stencil = always;
+            Draw(*device, far);
+            Check(left, mask + ", the draw that pushes the left half's depth to 0.75");
+            Pass storing;
+            for (std::uint32_t pixel = 0; pixel < 4; ++pixel) storing.quadSampleMask[pixel] = static_cast<std::uint16_t>((quadPixelMask >> pixel) & 1u);
+            storing.pixelCode = StoringPixelCode;
+            storing.depthTest = true;
+            storing.depthCompare = VK_COMPARE_OP_LESS;
+            storing.stencil = always;
+            Draw(*device, storing);
+            const auto passed = [&](std::uint32_t x, std::uint32_t y) { return x < Width / 2u && Covered(quadPixelMask, x, y); };
+            Check(passed, mask + ", the storing early-Z pixel program at depth 0.5 tested LESS against 0.75 on the left and 0.25 on the right");
+            expectStores(passed, mask + ", the storing early-Z pixel program under a rejecting depth test");
+            Pass probe;
+            probe.depthTest = true;
+            probe.depthCompare = VK_COMPARE_OP_LESS;
+            probe.stencil = always;
+            Draw(*device, probe);
+            Check(left, mask + ", depth 0.5 less than the depth the storing draw left unchanged");
+        }
         Pass storing;
         storing.quadSampleMask = {1, 0, 0, 0};
         storing.pixelCode = StoringPixelCode;
         storing.depthTest = true;
-        storing.depthCompare = VK_COMPARE_OP_ALWAYS;
+        storing.depthCompare = VK_COMPARE_OP_LESS;
         storing.stencil = always;
-        try {
-            Draw(*device, storing);
-        } catch (const std::exception& error) {
-            Require(std::string(error.what()).find("differs between the pixels of a quad") != std::string::npos, std::string("a storing early-Z pixel program under a quad mask failed for another reason: ") + error.what());
-            storing.shaderControl = 0u;
-            Draw(*device, storing);
-            Check([](std::uint32_t x, std::uint32_t y) { return Covered(0x1, x, y); }, "the storing late-Z pixel program under quad pixel mask 1");
-            for (std::uint32_t pixel = 0; pixel < Width * Height; ++pixel) {
-                const auto expected = Covered(0x1, pixel % Width, pixel / Width) ? 1u : 0u;
-                Require(Stores[pixel] == expected, "the storing pixel program under quad pixel mask 1 stored " + std::to_string(Stores[pixel]) + " at pixel " + std::to_string(pixel) + ", expected " + std::to_string(expected));
-            }
-            std::puts("quad sample mask depth and stencil tests passed");
-            return 0;
+        auto writing = storing;
+        writing.depthWrite = true;
+        auto error = refusal(writing);
+        Require(error.find("while the draw writes depth or stencil") != std::string::npos, "a storing early-Z pixel program under a quad mask drew while it writes depth" + (error.empty() ? std::string() : ": " + error));
+        writing = storing;
+        writing.stencil = replace;
+        writing.stencil.compareOp = VK_COMPARE_OP_EQUAL;
+        error = refusal(writing);
+        Require(error.find("while the draw writes depth or stencil") != std::string::npos, "a storing early-Z pixel program under a quad mask drew while it writes stencil" + (error.empty() ? std::string() : ": " + error));
+        Pass reset;
+        reset.triangle = Near;
+        reset.depthTest = true;
+        reset.depthWrite = true;
+        reset.stencil = zero;
+        Draw(*device, reset);
+        auto unrejected = storing;
+        unrejected.depthCompare = VK_COMPARE_OP_ALWAYS;
+        unrejected.depthWrite = true;
+        Draw(*device, unrejected);
+        Check([](std::uint32_t x, std::uint32_t y) { return Covered(0x1, x, y); }, "the storing early-Z pixel program whose depth test cannot reject, under quad pixel mask 1");
+        expectStores([](std::uint32_t x, std::uint32_t y) { return Covered(0x1, x, y); }, "the storing early-Z pixel program whose depth test cannot reject");
+        Pass depthProbe;
+        depthProbe.triangle = Near;
+        depthProbe.depthTest = true;
+        depthProbe.depthCompare = VK_COMPARE_OP_LESS;
+        depthProbe.stencil = always;
+        Draw(*device, depthProbe);
+        Check([](std::uint32_t x, std::uint32_t y) { return Covered(0x1, x, y); }, "depth 0.25 less than the depth 0.5 only the unmasked pixels wrote");
+        auto late = storing;
+        late.shaderControl = 0u;
+        late.depthCompare = VK_COMPARE_OP_ALWAYS;
+        Draw(*device, late);
+        Check([](std::uint32_t x, std::uint32_t y) { return Covered(0x1, x, y); }, "the storing late-Z pixel program under quad pixel mask 1");
+        expectStores([](std::uint32_t x, std::uint32_t y) { return Covered(0x1, x, y); }, "the storing late-Z pixel program under quad pixel mask 1");
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            auto* recorder = AgcDriver::Graphics::Recorder::Active();
+            Require(recorder != nullptr, "the test device has no command recorder to count samples");
+            recorder->CountSamples();
         }
-        Require(false, "a quad-masked early-Z pixel program that stores to memory was drawn with depth tests");
-        return 1;
+        error = refusal(storing);
+        Require(error.find("while occlusion queries count samples") != std::string::npos, "a storing early-Z pixel program under a quad mask drew while occlusion queries count samples" + (error.empty() ? std::string() : ": " + error));
+        Draw(*device, late);
+        expectStores([](std::uint32_t x, std::uint32_t y) { return Covered(0x1, x, y); }, "the storing late-Z pixel program while occlusion queries count samples");
+        std::puts("quad sample mask depth and stencil tests passed");
+        return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
