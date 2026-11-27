@@ -7672,6 +7672,179 @@ void verifyDescriptorPhis() {
     expectFailure([&] { static_cast<void>(CaptureResources(rawRequest, rawView.MakeRuntime(rawUserData, rawRequest.shader.codeAddress))); }, "failed to evaluate runtime sources", "descriptor Phi: a taken unmapped scalar-address T# was accepted");
     expectFailure([&] { static_cast<void>(Recompile(rawRequest)); }, "failed to evaluate runtime sources", "descriptor Phi: a taken unmapped scalar-address T# recompiled");
     std::cout << "descriptor Phi: skipped mapped, unmapped and null reads stay null; taken unmapped reads fail\n";
+
+    const auto adjustedDword3 = [&](std::uint32_t mimg) {
+        std::vector<std::uint32_t> code(sequentialCode.begin(), sequentialCode.begin() + 20);
+        code.insert(code.end(), {0x7d8a0080u, 0x8711ff6au, 0x000000ffu, 0x8f118c11u, 0x88171117u, mimg, 0x00a20000u});
+        code.insert(code.end(), sequentialCode.begin() + 22, sequentialCode.end());
+        return code;
+    };
+    const auto adjustedCode = adjustedDword3(0xf0800f09u);
+    auto adjusted = makeRequest(adjustedCode);
+    const auto adjustedPlan = GetResourcePlan(adjusted);
+    require(adjustedPlan->info.images.size() == 2u && adjustedPlan->info.samplers.size() == 2u, "descriptor Phi: an image_sample_a whose S# dword 3 ORs a ballot into its reserved bits above an S# chosen in another block was not split into its SRT descriptors");
+    const auto plainCode = adjustedDword3(0xf0800f08u);
+    auto plainRequest = makeRequest(plainCode);
+    expectFailure([&] { static_cast<void>(GetResourcePlan(plainRequest)); }, "; descriptor web: no path's descriptor can be rebuilt from supported runtime values", "descriptor Phi: an image_sample whose S# dword 3 ORs in a ballot was split as if its reserved bits were ignored");
+
+    const std::vector<std::uint32_t> atomicCode{0xf4000400u, 0xfa000050u, 0xf40c0200u, 0xfa000000u, 0xbf8cc07fu, 0xbf068010u, 0xbf850007u, 0xbf068110u, 0xbf850004u, 0xf40c0200u, 0xfa000060u, 0xbf8cc07fu, 0xbf820001u, 0xbe8e1f00u, 0x7e100280u, 0x7e120280u, 0x7e1402ffu, 0x00000077u, 0xf05c0108u, 0x00020a08u, 0xbf810000u};
+    auto atomic = makeRequest(atomicCode);
+    const auto atomicPlan = GetResourcePlan(atomic);
+    require(atomicPlan->info.images.size() == 2u && atomicPlan->info.usesFaultBuffer, "descriptor Phi: an image atomic whose T# is one of two SRT T#s or holds the program counter was not split into two images and a faulting arm");
+    require(std::ranges::all_of(atomicPlan->info.images, [](const ImageResource& image) { return image.atomic && image.optionalDescriptor; }), "descriptor Phi: the arms of a split image atomic were not planned as optional atomic images");
+    std::cout << "descriptor Phi: an adjusted sample's reserved S# bits and an image atomic's T# web are split\n";
+}
+
+void verifyConstantBufferDescriptorWeb() {
+    using namespace ShaderRecompiler;
+    using Code = std::vector<std::uint32_t>;
+    constexpr std::uint32_t Wait = 0xbf8cc07fu;
+    constexpr std::uint32_t LoadOffset = 0xf4200402u;
+    constexpr std::uint32_t LoadDescriptor = 0xf42c0202u;
+    constexpr std::uint32_t BySixteen = 0x20000000u;
+    const Code srtV{0xf4080100u, 0xfa000000u, Wait};
+    const Code execV{0xf4080100u, 0xfa000000u, Wait, 0xbe84037eu};
+    const Code userV{0xbe840304u, 0xbe850305u, 0xbe860306u, 0xbe870307u};
+    const auto assemble = [&](const Code& prologue, const Code& first, const Code& second) {
+        Code code(prologue);
+        code.insert(code.end(), {0x7d840080u, 0xbe88036au, 0xbe890380u, 0xbe8a0380u, 0xbe8b0380u, 0xbe8c0380u, 0xbe8d0380u, 0xbe8e0380u, 0xbe8f0380u});
+        const auto join = static_cast<std::uint32_t>(2u + first.size() + 1u + second.size());
+        code.insert(code.end(), {0xbf068003u, 0xbf850000u | join, 0xbf068002u, 0xbf850000u | static_cast<std::uint32_t>(first.size() + 1u)});
+        code.insert(code.end(), first.begin(), first.end());
+        code.push_back(0xbf820000u | static_cast<std::uint32_t>(second.size()));
+        code.insert(code.end(), second.begin(), second.end());
+        code.insert(code.end(), {Wait, 0x7e000280u, 0x7e020280u, 0xf0000f08u, 0x00020400u, 0xbf8c3f70u, 0xf800180fu, 0x07060504u, 0xbf810000u});
+        return code;
+    };
+    constexpr std::uint32_t BySeventeen = 0x22000000u;
+    const auto nested = [&](std::uint32_t offsetWord) { return Code{LoadOffset, BySeventeen | (offsetWord * 4u), Wait, LoadDescriptor, BySixteen}; };
+    const auto doublyNested = [&](std::uint32_t offsetWord) { return Code{LoadOffset, BySeventeen | (offsetWord * 4u), Wait, LoadOffset, BySixteen, Wait, LoadDescriptor, BySixteen}; };
+    const Code laneOffset{0x7e200500u, LoadDescriptor, BySixteen};
+
+    constexpr std::uint64_t Base = 0x500000u;
+    constexpr std::uint64_t Buffer = Base + 0x100u;
+    constexpr std::array<std::uint32_t, 8> firstImage{0x00021080u, 0x03c00000u, 0x0000003fu, 0x9000003fu, 0u, 0u, 0u, 0u};
+    constexpr std::array<std::uint32_t, 8> secondImage{0x00021100u, 0x03c00000u, 0x0000003fu, 0x9000003fu, 0u, 0u, 0u, 0u};
+    constexpr std::array<std::uint32_t, 8> noImage{};
+    std::array<std::uint32_t, 128> memory{};
+    const std::array<std::uint32_t, 4> bufferV{static_cast<std::uint32_t>(Buffer), static_cast<std::uint32_t>(Buffer >> 32u), 0x100u, 0xfacu};
+    std::copy(bufferV.begin(), bufferV.end(), memory.begin());
+    memory[64] = 0x20u;
+    memory[65] = 0x40u;
+    memory[66] = 0x40u;
+    std::copy(firstImage.begin(), firstImage.end(), memory.begin() + 64 + 8);
+    std::copy(secondImage.begin(), secondImage.end(), memory.begin() + 64 + 16);
+    std::array<std::uint32_t, 18> userData{};
+    userData[0] = static_cast<std::uint32_t>(Base);
+    userData[2] = 1u;
+    userData[3] = 1u;
+    const std::array<MemoryRegion, 1> regions{{{Base, std::as_bytes(std::span{memory})}}};
+    ShaderPixelStageInfo pixel{};
+    pixel.targetOutputMode[0] = 9u;
+    pixel.targetExportMapping.fill(0xe4u);
+    const auto makeRequest = [&](std::span<const std::uint32_t> code) {
+        RecompileRequest request{};
+        request.shader = {ShaderStage::Fragment, 0x250000u, code, 0, {}};
+        request.context.waveSize = 32u;
+        request.context.userDataBaseRegister = 0u;
+        request.context.userData = userData;
+        request.context.pixel = pixel;
+        request.context.memory = regions;
+        request.target = BufferTarget();
+        request.target.vulkanVersion = 0x00401000u;
+        request.target.spirvVersion = 0x00010300u;
+        request.target.subgroupSize = 32u;
+        request.layout.pushConstantSizeBytes = 128u;
+        request.useCache = false;
+        return request;
+    };
+
+    const auto code = assemble(srtV, nested(0u), nested(1u));
+    auto request = makeRequest(code);
+    const auto plan = GetResourcePlan(request);
+    require(plan->info.images.size() == 2u, "constant-buffer descriptor web: the two T#s loaded at constant-buffer offsets were not split into one image each");
+    require(plan->info.usesFaultBuffer, "constant-buffer descriptor web: the path whose T# holds a ballot was not folded into a faulting arm");
+    std::size_t rebuiltReads = 0;
+    bool nestedRead = false;
+    for (const auto& source : plan->descriptorSources) {
+        std::vector<const IrValue*> pending(source.dwords.begin(), source.dwords.begin() + source.dwordCount);
+        while (!pending.empty()) {
+            const IrValue* value = pending.back()->Resolve();
+            pending.pop_back();
+            if (value->Opcode() == IrOpcode::ReadConstBuffer) {
+                ++rebuiltReads;
+                nestedRead = nestedRead || value->Argument(1)->Resolve()->Opcode() == IrOpcode::ReadConstBuffer;
+                require(plan->memoryInfo.at(value->Flags<MemoryFlags>().index).planningOnly, "constant-buffer descriptor web: a rebuilt constant-buffer read remains a GPU memory access");
+                require(!source.requiredBlocks.empty(), "constant-buffer descriptor web: a rebuilt constant-buffer read is not guarded by the blocks it came from");
+            }
+            for (const IrValue* argument : value->Arguments()) pending.push_back(argument);
+        }
+    }
+    require(rebuiltReads != 0u && nestedRead, "constant-buffer descriptor web: no descriptor source reads the constant buffer at an offset read from it");
+
+    RequestMemoryView view(request.context.memory);
+    const auto images = [](const ResourceCapture& capture) {
+        std::vector<std::array<std::uint32_t, 8>> words;
+        for (const auto& image : capture.snapshot.images) {
+            std::array<std::uint32_t, 8> value{};
+            std::copy_n(image.dwords.begin(), 8u, value.begin());
+            words.push_back(value);
+        }
+        std::ranges::sort(words);
+        return words;
+    };
+    const auto expectImages = [&](const std::array<std::uint32_t, 8>& taken, const char* message) {
+        const auto capture = CaptureResources(request, view.MakeRuntime(userData, request.shader.codeAddress));
+        std::vector<std::array<std::uint32_t, 8>> expected{taken, noImage};
+        std::ranges::sort(expected);
+        require(images(*capture) == expected, message);
+        return capture;
+    };
+    const auto read = [](const ResourceCapture& capture, std::uint64_t address) {
+        return std::ranges::any_of(capture.userDataUse.reads, [&](const auto& entry) { return entry.first == address; });
+    };
+    const auto firstCapture = expectImages(firstImage, "constant-buffer descriptor web: the first arm's T# at the offset its constant buffer holds was not captured alone");
+    require(read(*firstCapture, Buffer) && read(*firstCapture, Buffer + 0x20u) && read(*firstCapture, Buffer + 0x3cu), "constant-buffer descriptor web: the capture did not record the offset word and the T# words it read");
+    memory[64] = 0x40u;
+    static_cast<void>(expectImages(secondImage, "constant-buffer descriptor web: a changed offset word in the constant buffer did not change the captured T#"));
+    memory[64] = 0x20u;
+    memory[64 + 8] = 0x00021180u;
+    auto moved = firstImage;
+    moved[0] = 0x00021180u;
+    static_cast<void>(expectImages(moved, "constant-buffer descriptor web: a changed T# word in the constant buffer did not change the captured T#"));
+    memory[64 + 8] = firstImage[0];
+    userData[17] = 8u;
+    const auto offsetCapture = expectImages(secondImage, "constant-buffer descriptor web: a changed user-data offset of the offset word did not change the captured T#");
+    require(read(*offsetCapture, Buffer + 8u), "constant-buffer descriptor web: the capture did not record the offset word at the user-data offset");
+    userData[17] = 0u;
+    userData[2] = 0u;
+    const auto secondCapture = expectImages(secondImage, "constant-buffer descriptor web: the second arm's T# was not captured alone");
+    require(read(*secondCapture, Buffer + 4u) && read(*secondCapture, Buffer + 0x40u) && read(*secondCapture, Buffer + 0x5cu), "constant-buffer descriptor web: the second arm's capture did not record its offset word and T# words");
+    userData[2] = 1u;
+    require(!Recompile(request).spirv.empty(), "constant-buffer descriptor web: two constant-buffer T# arms and a folded ballot arm did not recompile");
+    std::vector<std::byte> planBytes;
+    require(ShaderDiskCache::EncodePlan(*plan, planBytes), "constant-buffer descriptor web: the plan did not encode");
+    IrResourcePlan cachedPlan;
+    require(ShaderDiskCache::DecodePlan(planBytes, cachedPlan), "constant-buffer descriptor web: the plan did not decode");
+    ResourceSnapshot cachedSnapshot;
+    ResourceMaterializer{}.Materialize(cachedPlan, view.MakeRuntime(userData, request.shader.codeAddress), cachedSnapshot);
+    require(std::ranges::any_of(cachedSnapshot.images, [&](const DescriptorValue& value) { return std::equal(firstImage.begin(), firstImage.end(), value.dwords.begin()); }), "constant-buffer descriptor web: the decoded plan lost the constant-buffer T#");
+
+    std::copy(bufferV.begin(), bufferV.end(), userData.begin() + 4);
+    const auto userCode = assemble(userV, nested(0u), nested(1u));
+    auto userRequest = makeRequest(userCode);
+    require(GetResourcePlan(userRequest)->info.images.size() == 2u, "constant-buffer descriptor web: T#s read through a V# in user data were not split into one image each");
+    std::fill(userData.begin() + 4, userData.begin() + 8, 0u);
+
+    const auto refused = [&](const Code& refusedCode, const char* message) {
+        auto refusedRequest = makeRequest(refusedCode);
+        expectFailure([&] { static_cast<void>(GetResourcePlan(refusedRequest)); }, "GetImageResource dword 0 is not a valid runtime value", message);
+        expectFailure([&] { static_cast<void>(GetResourcePlan(refusedRequest)); }, "; descriptor web: no path's descriptor can be rebuilt from supported runtime values", message);
+    };
+    refused(assemble(srtV, doublyNested(2u), doublyNested(3u)), "constant-buffer descriptor web: offsets loaded through two nested constant-buffer reads were accepted");
+    refused(assemble(srtV, laneOffset, laneOffset), "constant-buffer descriptor web: an offset read from a lane was accepted");
+    refused(assemble(execV, nested(0u), nested(1u)), "constant-buffer descriptor web: a V# holding EXEC was accepted");
+    std::cout << "constant-buffer descriptor web: T#s at constant-buffer offsets are rebuilt and captured per arm; deeper nesting, lane offsets and EXEC V#s are refused\n";
 }
 
 void verifyUniformTableImage() {
@@ -14015,6 +14188,10 @@ int main(int argc, char** argv) {
             verifyDescriptorPhis();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--constant-buffer-descriptor-web") {
+            verifyConstantBufferDescriptorWeb();
+            return 0;
+        }
         require(argc == 1, "unknown shader memory test arguments");
         verifyRegisterSources();
         verifyEvaluatedValues();
@@ -14062,6 +14239,7 @@ int main(int argc, char** argv) {
         verifyWaterfallImageTable();
         verifySplitWaterfallImageTable();
         verifyDescriptorPhis();
+        verifyConstantBufferDescriptorWeb();
         verifyUniformTableImage();
         verifyUndefinedImageFormats();
         verifyLaneSelectedDescriptors();
