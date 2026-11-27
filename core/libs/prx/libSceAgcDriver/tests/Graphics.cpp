@@ -5566,29 +5566,72 @@ void quadPixelMaskTests() {
     written.role = ShaderRecompiler::DescriptorRole::GuestBuffers;
     written.count = 1;
     written.bufferWritten = {true};
+    stores.spirv = late.spirv;
     stores.bindings.push_back(written);
+    ShaderRecompiler::RecompileResult earlyStores;
+    earlyStores.spirv = early.spirv;
+    earlyStores.bindings.push_back(written);
     const std::array<AgcDriver::Graphics::CompiledShader, 2> storing{{{Stage::Vertex, &late, 0}, {Stage::Fragment, &stores, 0}}};
+    const std::array<AgcDriver::Graphics::CompiledShader, 2> earlyStoring{{{Stage::Vertex, &late, 0}, {Stage::Fragment, &earlyStores, 0}}};
     const std::array<AgcDriver::Graphics::CompiledShader, 2> vertexStoring{{{Stage::Vertex, &stores, 0}, {Stage::Fragment, &late, 0}}};
     AgcDriver::Graphics::State varying{};
     varying.quadSampleMask = {1, 0, 0, 0};
     varying.pixelEarlyZ = true;
     varying.depth = AgcDriver::Graphics::DepthTarget{};
     varying.depthTest = true;
-    expectFailure([&] { AgcDriver::Graphics::ValidateSampleMask(context, varying, storing); }, "differs between the pixels of a quad");
+    varying.depthCompare = VK_COMPARE_OP_LESS;
+    expectFailure([&] { AgcDriver::Graphics::ValidateSampleMask(context, varying, storing); }, "the program keeps late tests");
+    AgcDriver::Graphics::ValidateSampleMask(context, varying, earlyStoring);
     AgcDriver::Graphics::ValidateSampleMask(context, varying, vertexStoring);
-    for (const auto change : {0, 1, 2}) {
+    for (const auto change : {0, 1, 2, 3}) {
         auto relaxed = varying;
         if (change == 0) relaxed.pixelEarlyZ = false;
         if (change == 1) relaxed.depthTest = false;
         if (change == 2) relaxed.quadSampleMask = {1, 1, 1, 1};
+        if (change == 3) {
+            relaxed.depthCompare = VK_COMPARE_OP_ALWAYS;
+            relaxed.depthWrite = true;
+        }
         AgcDriver::Graphics::ValidateSampleMask(context, relaxed, storing);
     }
+    varying.depthWrite = true;
+    expectFailure([&] { AgcDriver::Graphics::ValidateSampleMask(context, varying, earlyStoring); }, "while the draw writes depth or stencil");
+    varying.depthWrite = false;
+    ShaderRecompiler::ShaderPixelStageInfo maskedPixel{};
+    maskedPixel.quadPixelMask = 0x1u;
+    Require(AgcDriver::Graphics::QuadMaskEarlyTests(varying, maskedPixel), "an early-Z quad pixel mask under a rejecting depth test without writes did not ask for early fragment tests");
+    maskedPixel.quadPixelMask = 0xfu;
+    maskedPixel.quadSampleMask = {0x1u, 0xffffu, 0xffffu, 0xffffu};
+    Require(AgcDriver::Graphics::QuadMaskEarlyTests(varying, maskedPixel), "an early-Z partial quad sample mask under a rejecting depth test without writes did not ask for early fragment tests");
+    for (const auto change : {0, 1, 2, 3}) {
+        auto other = varying;
+        auto pixel = maskedPixel;
+        if (change == 0) pixel.quadSampleMask = {0xffffu, 0xffffu, 0xffffu, 0xffffu};
+        if (change == 1) other.depthWrite = true;
+        if (change == 2) other.depthCompare = VK_COMPARE_OP_ALWAYS;
+        if (change == 3) other.pixelEarlyZ = false;
+        Require(!AgcDriver::Graphics::QuadMaskEarlyTests(other, pixel), "early fragment tests were asked for a quad mask that late tests serve exactly, or that early tests cannot serve, case " + std::to_string(change));
+    }
+    AgcDriver::Graphics::ValidateSampleMaskCounting(context, varying, earlyStoring, false);
+    AgcDriver::Graphics::ValidateSampleMaskCounting(context, varying, storing, true);
+    expectFailure([&] { AgcDriver::Graphics::ValidateSampleMaskCounting(context, varying, earlyStoring, true); }, "while occlusion queries count samples");
+    AgcDriver::Graphics::ValidateSampleMaskCounting(context, uniform, earlyShaders, true);
     varying.depthTest = false;
     varying.stencilTest = true;
     expectFailure([&] { AgcDriver::Graphics::ValidateSampleMask(context, varying, storing); }, "differs between the pixels of a quad");
+    AgcDriver::Graphics::ValidateSampleMask(context, varying, earlyStoring);
+    const VkStencilOpState always{VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS, 0xffu, 0xffu, 0u};
+    auto unrejected = varying;
+    unrejected.stencilFront = always;
+    unrejected.stencilBack = always;
+    unrejected.stencilBack.passOp = VK_STENCIL_OP_REPLACE;
+    AgcDriver::Graphics::ValidateSampleMask(context, unrejected, storing);
+    unrejected.stencilFront.compareOp = VK_COMPARE_OP_EQUAL;
+    expectFailure([&] { AgcDriver::Graphics::ValidateSampleMask(context, unrejected, earlyStoring); }, "while the draw writes depth or stencil");
     varying.stencilTest = false;
     varying.depthBoundsTest = true;
     expectFailure([&] { AgcDriver::Graphics::ValidateSampleMask(context, varying, storing); }, "differs between the pixels of a quad");
+    AgcDriver::Graphics::ValidateSampleMask(context, varying, earlyStoring);
 }
 
 void DepthRemapTests() {
@@ -9953,6 +9996,7 @@ void sampleOrderTests() {
         earlyTested.quadSampleMask = {1, 1, 1, 1};
         earlyTested.pixelEarlyZ = true;
         earlyTested.depthTest = true;
+        earlyTested.depthCompare = VK_COMPARE_OP_LESS_OR_EQUAL;
         ShaderRecompiler::RecompileResult memoryWriter, memoryKeeper;
         memoryWriter.spirv = makeModule({.fragment = true});
         memoryKeeper.spirv = memoryWriter.spirv;
@@ -9968,6 +10012,9 @@ void sampleOrderTests() {
         Require(SampleMaskFollowsOrder(earlyTested, HostSampleLocationsFor(context, earlyTested).order), "a uniform mask of sample 0 with a depth target did not move to the pixel shader under the checkerboard's order");
         expectFailure([&] { ValidateSampleMask(context, earlyTested, writing); }, "from a pixel program with early depth or stencil tests that writes memory, is unsupported");
         ValidateSampleMask(context, earlyTested, notWriting);
+        auto unrejected = earlyTested;
+        unrejected.depthCompare = VK_COMPARE_OP_ALWAYS;
+        ValidateSampleMask(context, unrejected, writing);
         auto gridded = context;
         gridded.sampleLocationGridSampleCounts = VK_SAMPLE_COUNT_2_BIT;
         ValidateSampleMask(gridded, earlyTested, writing);

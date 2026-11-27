@@ -2318,6 +2318,17 @@ bool DepthStencilTests(const State& state) {
     return state.depth.has_value() && (state.depthTest || state.stencilTest || state.depthBoundsTest);
 }
 
+bool RejectingDepthStencilTests(const State& state) {
+    if (!state.depth) return false;
+    const auto rejects = [](const VkStencilOpState& face) { return face.compareOp != VK_COMPARE_OP_ALWAYS; };
+    return (state.depthTest && state.depthCompare != VK_COMPARE_OP_ALWAYS) || (state.stencilTest && (rejects(state.stencilFront) || rejects(state.stencilBack))) || state.depthBoundsTest;
+}
+
+bool QuadMaskEarlyTests(const State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel) {
+    const bool masked = pixel.quadPixelMask != 0xfu || std::ranges::any_of(pixel.quadSampleMask, [](std::uint16_t mask) { return mask != 0xffffu; });
+    return masked && state.pixelEarlyZ && RejectingDepthStencilTests(state) && !DepthStencilWrites(state);
+}
+
 std::vector<ShaderRecompiler::TargetMerge> ExportTargetMerges(const State& state) {
     static_assert(VK_BLEND_FACTOR_ZERO == 0 && VK_BLEND_FACTOR_SRC_ALPHA_SATURATE == 14 && VK_BLEND_OP_ADD == 0 && VK_BLEND_OP_MAX == 4);
     std::vector<ShaderRecompiler::TargetMerge> merges;

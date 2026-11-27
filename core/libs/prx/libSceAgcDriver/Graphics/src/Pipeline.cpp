@@ -361,8 +361,18 @@ void ValidateSampleMask(const Context& context, const State& state, std::span<co
             Require(context.earlyFragmentSampleMaskTestBeforeSampleCounting || !DeclaresEarlyFragmentTests(*shader.program), "a sample mask with early fragment tests needs VkPhysicalDeviceMaintenance5Properties::earlyFragmentSampleMaskTestBeforeSampleCounting, which the device lacks");
             continue;
         }
-        const bool tested = state.depth.has_value() && (state.depthTest || state.stencilTest || state.depthBoundsTest);
-        Require(!state.pixelEarlyZ || !tested || !ShadersWriteMemory(std::span(&shader, 1)), "a sample mask that differs between the pixels of a quad, from a pixel program with early depth or stencil tests that writes memory, is unsupported: the masked pixels are removed in the shader, after the tests");
+        if (!state.pixelEarlyZ || !RejectingDepthStencilTests(state) || !ShadersWriteMemory(std::span(&shader, 1))) continue;
+        Require(!DepthStencilWrites(state), "a sample mask that differs between the pixels of a quad, from a pixel program with early depth or stencil tests that writes memory, is unsupported while the draw writes depth or stencil: early tests would test and write the pixels the program removes, and late tests would let the pixels the tests reject write memory");
+        Require(DeclaresEarlyFragmentTests(*shader.program), "a sample mask that differs between the pixels of a quad, from a pixel program with early depth or stencil tests that writes memory, is unsupported with alpha-to-coverage or a depth, stencil or sample mask export: the program keeps late tests, which would let the pixels the tests reject write memory");
+    }
+}
+
+void ValidateSampleMaskCounting(const Context& context, const State& state, std::span<const CompiledShader> shaders, bool countingSamples) {
+    if (!countingSamples || !state.pixelEarlyZ || !PartialSampleMask(state)) return;
+    if (UniformSampleMask(state) && !SampleMaskInShader(state, HostSampleLocationsFor(context, state).order, context.staticSampleMaskStopsShading)) return;
+    for (const auto& shader : shaders) {
+        if (shader.stage != ShaderRecompiler::ShaderStage::Fragment || shader.program == nullptr) continue;
+        Require(!DeclaresEarlyFragmentTests(*shader.program), "a sample mask that differs between the pixels of a quad, from a pixel program with early depth or stencil tests that writes memory, is unsupported while occlusion queries count samples: the early tests count the pixels the program removes");
     }
 }
 

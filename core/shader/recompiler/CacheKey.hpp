@@ -245,6 +245,7 @@ private:
         append(key, static_cast<std::uint8_t>(value.singleSampleDither));
         append(key, value.quadPixelMask);
         append(key, value.quadSampleMask);
+        append(key, value.quadMaskEarlyTests);
         append(key, value.iteratesSamples);
         append(key, value.positionLocation);
         append(key, value.sampleLocations);
