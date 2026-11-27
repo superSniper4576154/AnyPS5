@@ -88,8 +88,7 @@ void LogReason(unsigned reason, std::uint32_t queue, std::uint64_t serial, std::
     const auto now = std::chrono::steady_clock::now();
     if (now - last[reason] < std::chrono::seconds(10)) return;
     last[reason] = now;
-    std::fprintf(stderr, "[lookahead] queue 0x%x submission %llu offset %zu: %s (%llu times)
-", queue, static_cast<unsigned long long>(serial), from, names[reason], static_cast<unsigned long long>(counts[reason]));
+    std::fprintf(stderr, "[lookahead] queue 0x%x submission %llu offset %zu: %s (%llu times)\n", queue, static_cast<unsigned long long>(serial), from, names[reason], static_cast<unsigned long long>(counts[reason]));
 }
 
 void NoteProgram(std::uint64_t address, std::size_t words) {
