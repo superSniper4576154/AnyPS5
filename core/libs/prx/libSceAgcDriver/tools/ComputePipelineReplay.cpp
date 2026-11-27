@@ -1,12 +1,28 @@
 #include "ComputePipelineFixture.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
+#include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <psapi.h>
+#endif
 
 namespace {
 
@@ -16,6 +32,11 @@ struct Options {
     std::filesystem::path cacheOut;
     std::filesystem::path output;
     std::filesystem::path fixtureDirectory;
+    std::vector<std::filesystem::path> extraSources;
+    unsigned threads = 0;
+    unsigned jobs = 0;
+    unsigned seed = 0;
+    bool shared = false;
     bool fixture = false;
     bool inspect = false;
 };
@@ -32,11 +53,21 @@ Options Parse(int argc, char** argv) {
         else if (argument == "--cache-out") value(result.cacheOut);
         else if (argument == "--output") value(result.output);
         else if (argument == "--write-fixture") value(result.fixtureDirectory);
+        else if (argument == "--threads" || argument == "--jobs" || argument == "--seed") {
+            if (++index == argc || *argv[index] == '\0') throw std::runtime_error("missing value: " + std::string(argument));
+            const auto count = std::strtoul(argv[index], nullptr, 10);
+            if ((count == 0 && argument != "--seed") || count > 100000000) throw std::runtime_error("invalid value for " + std::string(argument));
+            (argument == "--threads" ? result.threads : argument == "--jobs" ? result.jobs : result.seed) = static_cast<unsigned>(count);
+        }
+        else if (argument == "--shared-modules" && !result.shared) result.shared = true;
         else if (argument == "--fixture" && !result.fixture) result.fixture = true;
         else if (argument == "--inspect" && !result.inspect) result.inspect = true;
-        else if (argument.starts_with("--") || !result.source.empty()) throw std::runtime_error("unknown or repeated argument: " + std::string(argument));
-        else result.source = argument;
+        else if (argument.starts_with("--")) throw std::runtime_error("unknown or repeated argument: " + std::string(argument));
+        else if (result.source.empty()) result.source = argument;
+        else result.extraSources.push_back(argument);
     }
+    if (!result.extraSources.empty() && result.threads == 0) throw std::runtime_error("unknown or repeated argument: " + result.extraSources.front().string());
+    if ((result.threads != 0 || result.jobs != 0 || result.seed != 0 || result.shared) && (result.threads == 0 || result.fixture || result.inspect || !result.cacheIn.empty() || !result.cacheOut.empty() || !result.fixtureDirectory.empty())) throw std::runtime_error("--threads N [--jobs J] [--seed S] [--shared-modules] replays capture files concurrently and takes no other replay option");
     const auto sources = static_cast<int>(!result.source.empty()) + static_cast<int>(result.fixture) + static_cast<int>(!result.fixtureDirectory.empty());
     if (sources != 1) throw std::runtime_error("select a capture file, --fixture, or --write-fixture DIRECTORY");
     if (!result.fixtureDirectory.empty() && (!result.cacheIn.empty() || !result.cacheOut.empty() || !result.output.empty() || result.inspect)) throw std::runtime_error("--write-fixture cannot be combined with replay options");
@@ -128,6 +159,98 @@ std::string Report(const Options& options, const AgcDriver::ComputePipelineCaptu
     return output.str();
 }
 
+std::uint64_t PeakWorkingSetBytes() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS counters{};
+    counters.cb = sizeof(counters);
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters))) return counters.PeakWorkingSetSize;
+#endif
+    return 0;
+}
+
+std::uint64_t PrivateBytes() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    counters.cb = sizeof(counters);
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters))) return counters.PrivateUsage;
+#endif
+    return 0;
+}
+
+void MakeUnique(std::vector<std::uint32_t>& spirv, std::uint32_t tag) {
+    std::size_t cursor = 5;
+    while (cursor < spirv.size()) {
+        const auto op = spirv[cursor] & 0xffffu;
+        if (op != 17u && op != 10u && op != 11u && op != 14u && op != 15u && op != 16u && op != 331u) break;
+        cursor += spirv[cursor] >> 16u;
+    }
+    char text[16] = {};
+    std::snprintf(text, sizeof(text), "scale%08x", tag);
+    std::vector<std::uint32_t> instruction{(5u << 16u) | 4u, 0u, 0u, 0u, 0u};
+    std::memcpy(&instruction[1], text, 16);
+    spirv.insert(spirv.begin() + static_cast<std::ptrdiff_t>(cursor), instruction.begin(), instruction.end());
+}
+
+int RunScale(const Options& options) {
+    std::vector<std::filesystem::path> paths{options.source};
+    paths.insert(paths.end(), options.extraSources.begin(), options.extraSources.end());
+    std::vector<AgcDriver::ComputePipelineCapture> captures;
+    for (const auto& path : paths) captures.push_back(AgcDriver::ComputePipelineCapture::Read(path));
+    const unsigned jobs = options.jobs != 0 ? options.jobs : static_cast<unsigned>(captures.size());
+    AgcDriver::VulkanDevice device(AgcDriver::VulkanDevice::CompileOnly{});
+    struct Job {
+        double pipelineMs = 0;
+        double totalMs = 0;
+        std::size_t words = 0;
+        std::string error;
+    };
+    std::vector<Job> results(jobs);
+    std::atomic<unsigned> next{0};
+    std::atomic<std::uint64_t> privatePeak{0};
+    const auto started = std::chrono::steady_clock::now();
+    std::vector<std::thread> workers;
+    for (unsigned index = 0; index < options.threads; ++index) {
+        workers.emplace_back([&] {
+            for (;;) {
+                const auto job = next.fetch_add(1);
+                if (job >= jobs) return;
+                auto capture = captures[job % captures.size()];
+                if (!options.shared) MakeUnique(capture.spirv, options.seed + job + 1u);
+                results[job].words = capture.spirv.size();
+                try {
+                    const auto replay = device.ReplayComputePipeline(capture, {});
+                    results[job].pipelineMs = replay.pipelineMilliseconds;
+                    results[job].totalMs = replay.totalMilliseconds;
+                } catch (const std::exception& error) {
+                    results[job].error = error.what();
+                }
+                const auto bytes = PrivateBytes();
+                auto peak = privatePeak.load();
+                while (peak < bytes && !privatePeak.compare_exchange_weak(peak, bytes)) {}
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    const auto wall = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    double sum = 0;
+    double sumTotal = 0;
+    double longest = 0;
+    for (const auto& job : results) {
+        sum += job.pipelineMs;
+        sumTotal += job.totalMs;
+        longest = std::max(longest, job.pipelineMs);
+    }
+    std::cout << "{\"threads\":" << options.threads << ",\"jobs\":" << jobs << ",\"unique_modules\":" << (options.shared ? "false" : "true") << ",\"wall_ms\":" << wall << ",\"sum_pipeline_ms\":" << sum << ",\"sum_total_ms\":" << sumTotal << ",\"longest_pipeline_ms\":" << longest
+              << ",\"peak_working_set_mib\":" << static_cast<double>(PeakWorkingSetBytes()) / (1024.0 * 1024.0) << ",\"peak_private_mib\":" << static_cast<double>(privatePeak.load()) / (1024.0 * 1024.0) << ",\"results\":[";
+    for (std::size_t index = 0; index < results.size(); ++index) {
+        std::cout << (index != 0 ? "," : "") << "{\"words\":" << results[index].words << ",\"pipeline_ms\":" << results[index].pipelineMs << ",\"total_ms\":" << results[index].totalMs;
+        if (!results[index].error.empty()) std::cout << ",\"error\":" << Quote(results[index].error);
+        std::cout << "}";
+    }
+    std::cout << "]}\n";
+    return std::any_of(results.begin(), results.end(), [](const Job& job) { return !job.error.empty(); }) ? 1 : 0;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -140,6 +263,7 @@ int main(int argc, char** argv) {
     }
     try {
         const auto options = Parse(argc, argv);
+        if (options.threads != 0) return RunScale(options);
         if (!options.fixtureDirectory.empty()) {
             std::cout << AgcDriver::ComputePipelineFixture().Write(options.fixtureDirectory).string() << '\n';
             return 0;
