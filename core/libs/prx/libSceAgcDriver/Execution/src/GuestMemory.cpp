@@ -3565,21 +3565,53 @@ std::string WaitedBehindReport(const HolderMatrixValues& waited) {
 
 namespace {
 std::atomic<std::uint64_t> gpuHoldSerial{0};
+
+// APS5_FAIR_GPU_LOCK: serve the GPU mutex in arrival order. The plain mutex lets a releasing thread
+// take it straight back before the waiter it woke runs, so six async compute workers that release
+// and retake it in a loop can keep the graphics committer waiting for seconds at a time; a title
+// whose main loop waits for that work then stops presenting. Read once: every acquisition of one
+// run must use the same lock.
+bool FairGpuLock() {
+    static const bool fair = std::getenv("APS5_FAIR_GPU_LOCK") != nullptr;
+    return fair;
+}
+}
+
+// Takes the lock only when nobody holds or waits for it (no ticket is outstanding).
+bool GpuMutexType::fairTryLock() {
+    auto serving = nowServing.load(std::memory_order_acquire);
+    auto expected = serving;
+    return nextTicket.compare_exchange_strong(expected, serving + 1, std::memory_order_acquire, std::memory_order_relaxed);
 }
 
 void GpuMutexType::enter() {
-    if (HeldByThisThread() || mutex.try_lock()) return;
+    if (HeldByThisThread()) return;
+    if (FairGpuLock() ? fairTryLock() : mutex.try_lock()) return;
     block();
 }
 
 void GpuMutexType::block() {
     waiters.fetch_add(1, std::memory_order_relaxed);
-    LockSpinning(mutex, HandoffSpinWindow());
+    if (FairGpuLock()) {
+        const auto ticket = nextTicket.fetch_add(1, std::memory_order_relaxed);
+        for (int spin = 0; spin < 256 && nowServing.load(std::memory_order_acquire) != ticket; ++spin) {
+#if defined(__x86_64__) || defined(_M_X64)
+            if (spin < 64) _mm_pause();
+            else
+#endif
+                std::this_thread::yield();
+        }
+        for (auto serving = nowServing.load(std::memory_order_acquire); serving != ticket; serving = nowServing.load(std::memory_order_acquire)) {
+            nowServing.wait(serving, std::memory_order_relaxed);
+        }
+    } else {
+        LockSpinning(mutex, HandoffSpinWindow());
+    }
     waiters.fetch_sub(1, std::memory_order_relaxed);
 }
 
 bool GpuMutexType::tryEnter() {
-    return HeldByThisThread() || mutex.try_lock();
+    return HeldByThisThread() || (FairGpuLock() ? fairTryLock() : mutex.try_lock());
 }
 
 void GpuMutexType::acquired() {
@@ -3628,7 +3660,12 @@ void GpuMutexType::unlock() {
         owner.store(nullptr, std::memory_order_relaxed);
         // Still the holder here: the hold ends when the mutex is given up, not before.
         if (GpuHoldProfiled()) EndHold();
-        mutex.unlock();
+        if (FairGpuLock()) {
+            nowServing.fetch_add(1, std::memory_order_release);
+            nowServing.notify_all();
+        } else {
+            mutex.unlock();
+        }
     }
     // After the release, so what the hook does (destroying a batch's kept objects) is neither part
     // of the hold nor waited for by the next holder.

@@ -187,6 +187,7 @@ struct CachedTexture {
     std::shared_ptr<Texture> texture;
     // A fast-cleared surface is cached as its clear texels; it stays valid while the keys are unchanged.
     DccKeys keys = DccKeys::Uncompressed;
+    std::uint64_t mixedSignature = 0;
     // Write generation the snapshot is known current at (see GuestMemory::CollectWrites).
     std::uint64_t generation = 0;
     // A texture viewing a storage image on the GPU has no snapshot; it stays valid while that image
@@ -201,7 +202,26 @@ struct CachedTexture {
     std::array<std::uint64_t, 4> untracked{};
     std::uint64_t surfaceBytes = 0;
     std::optional<CommittedSlabs> slabs;
+    // APS5_UNTRACKED_COMPARE_MEMO: when an untracked snapshot (no write generation, no hint) last
+    // compared equal to guest memory (steady nanoseconds at the start of the compare) and the
+    // driver-side key of the range then (see untrackedCompareKey); zero when none.
+    std::uint64_t comparedAt = 0;
+    std::array<std::uint64_t, 3> comparedKey{};
 };
+
+// APS5_UNTRACKED_COMPARE_MEMO=1: a snapshot over memory outside the write watch and without a hint
+// (an AMM view, say) can only be proved current by comparing its bytes with guest memory, which a
+// bindless table repeats for every entry at every dispatch (PPSA38500: ~20000 entries, 8 GB compared
+// per dispatch). A compare that started after the calling thread's ordering point (CollectSince)
+// proves the content at least as new as that point, the rule shared collect walks already follow:
+// anything the guest wrote before the point that orders this work was in memory when the compare
+// read it. So such a compare answers every later lookup ordered before it, on whichever thread,
+// while nothing the driver stores or records (stamps, unstamped stores, recorded GPU writes, forgets)
+// touched the range since.
+bool UntrackedCompareMemo() {
+    static const bool enabled = std::getenv("APS5_UNTRACKED_COMPARE_MEMO") != nullptr;
+    return enabled;
+}
 
 // Entries in use order (front = most recent) with a hash index by key: a lookup is O(1) and the
 // eviction takes the back. APS5_NO_TEXTURE_HASH=1 finds entries by scanning the list (the index is
@@ -579,6 +599,7 @@ struct LookupRecord {
     std::uint64_t generation;
     const StorageTexture* source;
     bool depth = false;
+    std::uint64_t mixedSignature = 0;
     std::uint64_t committedGeneration = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> committed;
 };
@@ -593,6 +614,33 @@ std::atomic<std::uint64_t> lookupBuildsPastBound{0};
 std::vector<LookupRecord>& lookupLog() {
     return ShaderRecompiler::ThreadOwned(lookupLogSlot);
 }
+
+// APS5_TRACE_TABLE_STEPS: where a large image table's per-entry time goes, printed after each table
+// of at least 1024 entries (the steps of the table loop, then the steps inside the sampled lookup).
+bool TableStepsTraced() {
+    static const bool traced = std::getenv("APS5_TRACE_TABLE_STEPS") != nullptr;
+    return traced;
+}
+enum TableStep : std::size_t { StepDecode, StepPrepare, StepLookup, StepBind, StepLookupPending, StepLookupStorage, StepLookupCollect, StepLookupFlush, StepLookupLocked, StepDecodeParse, StepDecodeBytes, StepDecodeAccess, StepDecodeCommitted, StepCount };
+constexpr std::array<const char*, StepCount> TableStepNames{"decode", "prepare", "lookup", "bind", "lookup: pending source", "lookup: storage source", "lookup: collect", "lookup: flush", "lookup: cache locked", "decode: parse", "decode: bytes", "decode: access", "decode: committed"};
+thread_local std::array<double, StepCount> tableStepMs{};
+// Snapshot hits by the check that passed (keys, unchanged, kept, equal; equal KiB is what the compares
+// read), then how many had no tracked generation and how many were committed-range snapshots.
+enum SnapshotCount : std::size_t { SnapKeys, SnapUnchanged, SnapKept, SnapMemo, SnapEqual, SnapMiss, SnapEqualBytes, SnapGenerationZero, SnapCommitted, SnapCountTotal };
+constexpr std::array<const char*, SnapCountTotal> SnapshotCountNames{"keys", "unchanged", "kept", "memo", "equal", "miss", "equal KiB", "generation 0", "committed"};
+thread_local std::array<std::uint64_t, SnapCountTotal> snapshotCounts{};
+struct StepTimer {
+    TableStep step;
+    bool on = TableStepsTraced();
+    std::chrono::steady_clock::time_point start = on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    explicit StepTimer(TableStep which) : step(which) {}
+    void stop() {
+        if (!on) return;
+        tableStepMs[step] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        on = false;
+    }
+    ~StepTimer() { stop(); }
+};
 
 void logLookup(const LookupRecord& record) {
     auto& log = lookupLog();
@@ -972,6 +1020,19 @@ bool equalsCommittedSlabs(std::uint64_t address, const CommittedSlabs& slabs, st
     return true;
 }
 
+bool equalsCommittedMixed(const GuestTextureResource& resource, std::uint64_t guestBytes, std::uint64_t mixedSignature, std::span<const std::byte> bytes) {
+    const auto mixed = MixedKeyClearRuns(resource, guestBytes);
+    if (!mixed.has_value() || mixed->signature != mixedSignature) return false;
+    std::size_t pos = 0;
+    for (const auto& [first, last] : mixed->runs) {
+        const auto runBegin = std::min<std::size_t>(first * 256u, bytes.size());
+        const auto runEnd = std::min<std::size_t>(last * 256u, bytes.size());
+        if (pos < runBegin && !GuestMemory::EqualsCommitted(resource.baseAddress + pos, bytes.subspan(pos, runBegin - pos))) return false;
+        pos = std::max(pos, runEnd);
+    }
+    return pos >= bytes.size() || GuestMemory::EqualsCommitted(resource.baseAddress + pos, bytes.subspan(pos));
+}
+
 void reportCommittedSlabs(const GuestTextureResource& resource, const CommittedSlabs& slabs, std::uint64_t guestBytes) {
     static std::atomic<std::uint64_t> views{0};
     const auto count = views.fetch_add(1) + 1;
@@ -1003,6 +1064,8 @@ PendingLookup pendingLookupSource(const Context& context, const GuestTextureReso
     if (source != nullptr && MetadataMoved(*source, resource)) source.reset();
     return lookup;
 }
+
+bool SameKeySurface(const StorageTexture* source, const GuestTextureResource& resource, std::uint64_t guestBytes);
 
 // `guestBytes` is the surface size when the caller described the surface already (0: described here).
 std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, VkComponentMapping components, std::uint64_t guestBytes = 0, bool depthCompare = false, VkImageViewType multisampleViewType = VK_IMAGE_VIEW_TYPE_2D, bool layerRows = false) {
@@ -1052,7 +1115,8 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
         const auto window = ViewedArrayWindow(resource, false);
         if (window.baseAddress != resource.baseAddress || resource.dccAddress == 0) return window;
         if (ViewedArrayWindow(resource, true).baseAddress == resource.baseAddress) return window;
-        if (TextureClearKeys(resource, guestBytes != 0 ? guestBytes : SurfaceGuestBytes(resource)) != DccKeys::Uncompressed) return window;
+        const auto state = TextureClearKeyState(resource, guestBytes != 0 ? guestBytes : SurfaceGuestBytes(resource));
+        if (state.keys != DccKeys::Uncompressed || state.mixedSignature != 0) return window;
         return ViewedArrayWindow(resource, true);
     };
     if (const auto window = viewedWindow(); window.baseAddress != resource.baseAddress) {
@@ -1076,11 +1140,11 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
     static const bool disabled = std::getenv("APS5_NO_TEXTURE_CACHE") != nullptr;
     const bool profile = LookupOutcomes::Profiled();
     const auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    std::optional<DccKeys> scanned;
+    std::optional<DccKeyState> scanned;
     const auto scanKeys = [&] {
         if (scanned.has_value()) return *scanned;
         if (resource.dccAddress == 0) {
-            scanned = DccKeys::Uncompressed;
+            scanned = DccKeyState{};
             return *scanned;
         }
         const auto scanStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -1094,7 +1158,7 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
         }
         const auto scans = KeyProofCounts().scanned;
         const auto proofs = KeyProofCounts().proved;
-        scanned = ProvedClearKeys(resource, guestBytes, memo.proof);
+        scanned = ProvedClearKeyState(resource, guestBytes, memo.proof);
         if (KeyProofCounts().scanned != scans) ++sampledLookupKeyScans;
         if (KeyProofCounts().proved != proofs) ++sampledLookupKeyProofs;
         if (profile) LookupOutcomes::Add(LookupOutcomes::DccScan, scanStart);
@@ -1107,44 +1171,49 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
     // A storage image whose results for this surface (or for a mip chain containing it) are still on
     // the GPU supplies the texture by a view of it; anything else needs those results in guest
     // memory first.
+    StepTimer pendingStep(StepLookupPending);
     auto lookup = pendingLookupSource(context, resource, guestBytes, depthCompare, layerRows);
+    pendingStep.stop();
     const bool depthCopy = lookup.depthCopy;
     const bool srgbExpand = lookup.srgbExpand;
     auto source = std::move(lookup.source);
     const bool blockCopy = lookup.blockCopy;
-    std::optional<DccKeys> keys;
+    std::optional<DccKeyState> keys;
     bool clearThroughKeys = false;
     if (source != nullptr && resource.dccAddress != 0 && IsDccClear(source->FilledKeys())) {
         keys = scanKeys();
-        if (*keys == source->FilledKeys()) {
+        if (keys->keys == source->FilledKeys() && keys->mixedSignature == 0) {
             std::array<std::byte, 16> probe{};
-            if (!FillDccClear(DccClearTextureFormat(resource.format), *keys, resource.dccAlphaOnMsb, probe)) {
+            if (!FillDccClear(DccClearTextureFormat(resource.format), keys->keys, resource.dccAlphaOnMsb, probe)) {
                 char text[256];
-                std::snprintf(text, sizeof(text), "AGC graphics: sampled texture 0x%llx (%ux%u format %u, dcc 0x%llx) reads %s DCC keys filled over its pending image, a clear value the format has no encoding for", static_cast<unsigned long long>(resource.baseAddress), resource.width, resource.height, resource.format, static_cast<unsigned long long>(resource.dccAddress), DccKeysName(*keys));
+                std::snprintf(text, sizeof(text), "AGC graphics: sampled texture 0x%llx (%ux%u format %u, dcc 0x%llx) reads %s DCC keys filled over its pending image, a clear value the format has no encoding for", static_cast<unsigned long long>(resource.baseAddress), resource.width, resource.height, resource.format, static_cast<unsigned long long>(resource.dccAddress), DccKeysName(keys->keys));
                 throw std::runtime_error(text);
             }
             static const bool traceKeys = std::getenv("APS5_TRACE_DCC_KEYS") != nullptr;
-            if (traceKeys) std::fprintf(stderr, "[dcc-keys] sampled 0x%llx through keys 0x%llx reads the %s fill, not the pending image\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(resource.dccAddress), DccKeysName(*keys));
+            if (traceKeys) std::fprintf(stderr, "[dcc-keys] sampled 0x%llx through keys 0x%llx reads the %s fill, not the pending image\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(resource.dccAddress), DccKeysName(keys->keys));
             source.reset();
             clearThroughKeys = true;
         }
     }
-    if (source != nullptr && resource.dccAddress != 0 && (keys.has_value() ? *keys : scanKeys()) == DccKeys::ClearSingle) source.reset();
-    if (source != nullptr && resource.dccAddress != 0 && source->Descriptor().dccAddress != resource.dccAddress && (keys.has_value() ? IsDccClear(*keys) : IsDccClear(scanKeys()))) source.reset();
+    if (source != nullptr && resource.dccAddress != 0) {
+        const auto observedKeys = keys.has_value() ? *keys : scanKeys();
+        if (observedKeys.keys == DccKeys::ClearSingle || (source->Descriptor().dccAddress != resource.dccAddress && (IsDccClear(observedKeys.keys) || observedKeys.mixedSignature != 0))) source.reset();
+    }
 
     // Otherwise a surface in host-imported memory is viewed through its cached storage image (made
     // here when there is none): its refresh after a CPU or GPU write is a GPU-direct detile from the
     // import, recorded behind the producer, so no bytes are read or compared on the CPU and nothing
     // waits for the producer. A fast-cleared surface (keys) is viewed only through an image whose own
     // descriptor carries the DCC address (below); it stays a snapshot otherwise, its texels not read.
+    StepTimer storageStep(StepLookupStorage);
     if ((!depthCompare || depthCopy) && !layerRows && source == nullptr && !clearThroughKeys && !residentLevels && (SampledFromStorageEligible(context, resource, guestBytes) || ImportGpuWrittenSampledSurface(context, resource, guestBytes))) {
 
         keys = scanKeys();
-        if (*keys == DccKeys::Uncompressed) {
+        if (keys->keys == DccKeys::Uncompressed) {
             source = sampledStorageSource(context, resource, guestBytes);
             if (source != nullptr && depthCompare && !Texture::CanDepthCopyFrom(*source, resource)) source.reset();
             if (source != nullptr && srgbExpand && !Texture::CanSrgbExpandFrom(context, *source, resource)) source.reset();
-        } else if (!depthCompare && ClearedViewEnabled() && StorageClearAvailable(context, resource.format, *keys)) {
+        } else if (!depthCompare && ClearedViewEnabled() && StorageClearAvailable(context, resource.format, keys->keys)) {
             // A fast-cleared surface is viewed as well, through its image cleared on the GPU (the
             // lookup's Refresh, see StorageTexture::upload), when the image's own descriptor names
             // the same DCC metadata so the refresh sees the keys. A snapshot of the clear texels
@@ -1166,28 +1235,34 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
     // UnchangedSince (here and on a cache hit) looks at them: the checks only compare stamped blocks,
     // so a write the game made since the last walk is invisible until a collect stamps its page. The
     // walk is memoized per packet, so a texture viewed from a storage image repeats it for free.
+    storageStep.stop();
+    StepTimer collectStep(StepLookupCollect);
     auto generation = GuestMemory::CollectWrites(address, bytes);
     if (source != nullptr && !GuestMemory::UnchangedSince(address, bytes, source->GenerationFor(address, bytes))) {
         // The CPU wrote the memory while results were pending: Refresh merges them the usual way.
         refreshForView(*source, resource);
         scanned.reset();
     }
+    collectStep.stop();
+    StepTimer flushStep(StepLookupFlush);
     // Results stored to guest memory just now are stamped newer than `generation`; a snapshot read
     // after them is current at the generation of a second (memoized) collect. The store marks the
     // surface's DCC keys uncompressed, so the keys are read after it.
     const auto flushStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const bool stagedClear = source != nullptr && source->AnyLayerPending() && resource.dccAddress != 0 && source->Descriptor().dccAddress == resource.dccAddress && [&] {
         const auto observedKeys = keys.has_value() ? *keys : scanKeys();
-        return IsDccClear(observedKeys) || observedKeys == DccKeys::ClearSingle;
+        return IsDccClear(observedKeys.keys) || observedKeys.keys == DccKeys::ClearSingle;
     }();
     bool stagedFlushed = false;
+    bool flushedHere = false;
     const bool flushAsked = (source == nullptr || stagedClear) && !clearThroughKeys;
     if (flushAsked && StorageTexture::FlushPending(address, bytes, nullptr, "sampled texture")) {
+        flushedHere = true;
         if (profile) LookupOutcomes::Add(LookupOutcomes::PendingFlush, flushStart);
         generation = GuestMemory::CollectWrites(address, bytes);
         if (stagedClear) {
             stagedFlushed = true;
-            keys = DccKeys::Uncompressed;
+            keys = DccKeyState{DccKeys::Uncompressed, 0};
         } else {
             keys.reset();
         }
@@ -1195,7 +1270,7 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
     }
     if (flushAsked) scanned.reset();
     if (!keys.has_value()) keys = scanKeys();
-    const bool slabbed = source == nullptr && generation == 0 && *keys == DccKeys::Uncompressed && resource.dccAddress == 0 && !depthCompare && !srgbExpand && resource.dimension == TextureDimension::k3D;
+    const bool slabbed = source == nullptr && generation == 0 && keys->keys == DccKeys::Uncompressed && keys->mixedSignature == 0 && resource.dccAddress == 0 && !depthCompare && !srgbExpand && resource.dimension == TextureDimension::k3D;
     if (disabled) {
         if (source != nullptr && depthCompare) {
             auto texture = std::make_shared<Texture>(context, source, resource, components, Texture::DepthCopyTag{});
@@ -1218,11 +1293,11 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
             return texture;
         }
         if (source != nullptr) return std::make_shared<Texture>(context, source, resource, components);
-        if (const auto clear = SampledClearColor(context, resource, *keys, depthCompare)) return std::make_shared<Texture>(context, *context.detiler, resource, components, std::span<const std::byte>{}, false, layerRows, &*clear);
+        if (const auto clear = SampledClearColor(context, resource, keys->keys, depthCompare)) return std::make_shared<Texture>(context, *context.detiler, resource, components, std::span<const std::byte>{}, false, layerRows, &*clear);
         const auto slabs = slabbed ? committedSlabs(resource, guestBytes, std::nullopt) : std::nullopt;
         if (slabs.has_value()) reportCommittedSlabs(resource, *slabs, guestBytes);
         std::vector<std::byte> snapshot(snapshotBytes(slabs, bytes));
-        readSnapshot(resource, *keys, slabs, snapshot);
+        readSnapshot(resource, keys->keys, slabs, snapshot);
         return std::make_shared<Texture>(context, *context.detiler, resource, components, snapshot, depthCompare, layerRows, nullptr, packedSlabs(slabs));
     }
     auto snapshotGeneration = generation;
@@ -1234,9 +1309,11 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
             committed = std::move(ranges);
         }
     }
-    const auto untracked = source == nullptr && generation == 0 && !committed.has_value() && *keys == DccKeys::Uncompressed ? untrackedKey(address, bytes) : std::array<std::uint64_t, 4>{};
+    const auto untracked = source == nullptr && generation == 0 && !committed.has_value() && keys->keys == DccKeys::Uncompressed && keys->mixedSignature == 0 ? untrackedKey(address, bytes) : std::array<std::uint64_t, 4>{};
     auto slabs = slabbed ? committedSlabs(resource, guestBytes, committed) : std::nullopt;
     const auto snapshotSize = snapshotBytes(slabs, bytes);
+    flushStep.stop();
+    StepTimer lockedStep(StepLookupLocked);
     auto& cache = Textures();
     const auto key = MakeTextureKey(context.device, words, components, depthCompare);
     std::lock_guard lock(cache.mutex);
@@ -1248,19 +1325,20 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
             // The view follows the storage image, whatever the GPU wrote to it since; guest memory
             // written meanwhile is taken in by refreshing the image. A fast clear the image cannot
             // see (keys, and no pending results to prefer) ends the view: a snapshot holds the clear.
-            const bool aliasServed = !stagedFlushed && source != nullptr && source != it->source && *keys == DccKeys::Uncompressed && !RuntimeSwitches::Set(RuntimeSwitch::NoAliasViews) && it->source->IsPendingAlias(*source);
-            if (!stagedFlushed && (source == nullptr || source == it->source || aliasServed) && (source != nullptr || *keys == DccKeys::Uncompressed) && StorageImageServesKeys(*it->source, resource.dccAddress)) {
-                if (aliasServed || !GuestMemory::UnchangedSince(address, bytes, it->source->GenerationFor(address, bytes))) refreshForView(*it->source, resource);
+            const bool aliasServed = !stagedFlushed && source != nullptr && source != it->source && keys->keys == DccKeys::Uncompressed && keys->mixedSignature == 0 && !RuntimeSwitches::Set(RuntimeSwitch::NoAliasViews) && it->source->IsPendingAlias(*source);
+            if (!stagedFlushed && (source == nullptr || source == it->source || aliasServed) && (source != nullptr || keys->keys == DccKeys::Uncompressed) && StorageImageServesKeys(*it->source, resource.dccAddress)) {
+                if (aliasServed || !GuestMemory::UnchangedSince(address, bytes, it->source->GenerationFor(address, bytes)) || (SameKeySurface(it->source.get(), resource, guestBytes) && (it->source->UploadedKeys() != keys->keys || it->source->UploadedMixedSignature() != keys->mixedSignature))) refreshForView(*it->source, resource);
                 if (aliasServed) counters.aliasViews.fetch_add(1, std::memory_order_relaxed);
                 if (it->texture->IsDepthCopy()) it->texture->RefreshDepthCopy();
-                it->keys = *keys;
+                it->keys = keys->keys;
+                it->mixedSignature = keys->mixedSignature;
                 touchTexture(cache, it);
-                logLookup({it->texture.get(), resource, guestBytes, *keys, 0, it->source.get()});
+                logLookup({it->texture.get(), resource, guestBytes, keys->keys, 0, it->source.get(), false, keys->mixedSignature});
                 reportTextureCounters();
-                if (profile) LookupOutcomes::Add(*keys != DccKeys::Uncompressed ? LookupOutcomes::SampledHitClearedView : LookupOutcomes::SampledHitView, start);
+                if (profile) LookupOutcomes::Add(keys->keys != DccKeys::Uncompressed ? LookupOutcomes::SampledHitClearedView : LookupOutcomes::SampledHitView, start);
                 return it->texture;
             }
-        } else if (source == nullptr && it->surfaceBytes == guestBytes && it->keys == *keys && it->slabs == slabs && stillCommitted(slabs, it->slabs)) {
+        } else if (source == nullptr && it->surfaceBytes == guestBytes && it->keys == keys->keys && it->mixedSignature == keys->mixedSignature && it->slabs == slabs && stillCommitted(slabs, it->slabs)) {
             // Unwritten pages need no comparison; partially resident textures compare only committed
             // pages. The compare goes through the flush hook: it waits for recorded work over the
             // surface (counted, and named for the [hooksync] line).
@@ -1268,11 +1346,25 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
                 if (it->slabs.has_value() ? it->bytes.size() != snapshotBytes(it->slabs, bytes) : it->bytes.empty()) return false;
                 if (Recorder::SnapshotWriteOverlaps(address, bytes)) counters.pendingReads.fetch_add(1, std::memory_order_relaxed);
                 const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::TextureCompare);
-                return it->slabs.has_value() ? equalsCommittedSlabs(address, *it->slabs, it->bytes) : GuestMemory::EqualsCommitted(address, it->bytes);
+                if (it->slabs.has_value()) return equalsCommittedSlabs(address, *it->slabs, it->bytes);
+                if (keys->mixedSignature != 0) return equalsCommittedMixed(resource, guestBytes, keys->mixedSignature, it->bytes);
+                return GuestMemory::EqualsCommitted(address, it->bytes);
             };
             const auto unchanged = [&] {
                 if (it->committed != committed) return false;
                 return committed.has_value() ? !Recorder::SnapshotWriteOverlaps(address, static_cast<std::size_t>(it->surfaceBytes)) && GuestMemory::UnchangedCommittedSince(*committed, it->generation) : GuestMemory::UnchangedSince(address, static_cast<std::size_t>(it->surfaceBytes), it->generation);
+            };
+            const auto untrackedCompareKey = [&]() -> std::array<std::uint64_t, 3> {
+                const auto* recorder = Recorder::Active();
+                return {GuestMemory::NewestStamp(address, bytes), GuestMemory::ForgetSerial(), recorder != nullptr ? recorder->NewestWriteNote(address, bytes) : 0};
+            };
+            const bool memoEligible = UntrackedCompareMemo() && !flushedHere && generation == 0 && !committed.has_value() && !it->committed.has_value() && !it->slabs.has_value() && keys->mixedSignature == 0 && untracked[0] == 0 && GuestMemory::CollectEpoch() != 0;
+            const auto comparedSince = [&] {
+                if (!memoEligible || it->comparedAt == 0) return false;
+                const auto since = GuestMemory::CollectSince();
+                if (since == 0 || it->comparedAt <= since || Recorder::SnapshotWriteOverlaps(address, bytes)) return false;
+                const auto key = untrackedCompareKey();
+                return (key[1] & 1u) == 0 && key == it->comparedKey;
             };
             const auto kept = [&] {
                 if (untracked[0] == 0) return false;
@@ -1280,12 +1372,35 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
                 (same ? counters.untrackedKept : counters.untrackedCompared).fetch_add(1, std::memory_order_relaxed);
                 return same;
             };
-            if ((*keys != DccKeys::Uncompressed && *keys != DccKeys::ClearSingle) || unchanged() || kept() || equalsCommitted()) {
+            const auto passed = [&]() -> std::size_t {
+                if (keys->keys != DccKeys::Uncompressed && keys->keys != DccKeys::ClearSingle) return SnapKeys;
+                if (unchanged()) return SnapUnchanged;
+                if (kept()) return SnapKept;
+                if (comparedSince()) return SnapMemo;
+                const auto compareAt = memoEligible ? GuestMemory::SteadyNanoseconds() : 0;
+                const auto compareKey = memoEligible ? untrackedCompareKey() : std::array<std::uint64_t, 3>{};
+                if (equalsCommitted()) {
+                    if (memoEligible && (compareKey[1] & 1u) == 0) {
+                        it->comparedAt = compareAt;
+                        it->comparedKey = compareKey;
+                    }
+                    return SnapEqual;
+                }
+                it->comparedAt = 0;
+                return SnapMiss;
+            }();
+            if (TableStepsTraced()) {
+                ++snapshotCounts[passed];
+                if (passed == SnapEqual || passed == SnapMiss) snapshotCounts[SnapEqualBytes] += bytes >> 10u;
+                if (generation == 0) ++snapshotCounts[SnapGenerationZero];
+                if (it->committed.has_value() || committed.has_value()) ++snapshotCounts[SnapCommitted];
+            }
+            if (passed != SnapMiss) {
                 it->generation = snapshotGeneration;
                 it->committed = std::move(committed);
                 it->untracked = untracked;
                 touchTexture(cache, it);
-                LookupRecord record{it->texture.get(), resource, guestBytes, *keys, generation, nullptr};
+                LookupRecord record{it->texture.get(), resource, guestBytes, keys->keys, generation, nullptr, false, keys->mixedSignature};
                 if (generation == 0 && it->committed.has_value()) {
                     record.committedGeneration = snapshotGeneration;
                     record.committed = *it->committed;
@@ -1301,12 +1416,12 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
         eraseTexture(cache, it);
         ++cache.counts.stale;
     }
-    const auto clear = source == nullptr ? SampledClearColor(context, resource, *keys, depthCompare) : std::nullopt;
+    const auto clear = source == nullptr ? SampledClearColor(context, resource, keys->keys, depthCompare) : std::nullopt;
     static const bool sampledImport = std::getenv("APS5_NO_SAMPLED_IMPORT") == nullptr;
-    const bool gpuWritten = sampledImport && source == nullptr && !clear && !depthCompare && !layerRows && !residentLevels && !slabs.has_value() && *keys == DccKeys::Uncompressed && Recorder::SnapshotWriteOverlaps(address, bytes);
+    const bool gpuWritten = sampledImport && source == nullptr && !clear && !depthCompare && !layerRows && !residentLevels && !slabs.has_value() && keys->keys == DccKeys::Uncompressed && keys->mixedSignature == 0 && Recorder::SnapshotWriteOverlaps(address, bytes);
     const auto gpuSources = gpuWritten ? ExistingHostImportCopies(context, address, bytes) : std::vector<HostImportCopy>{};
     if (source != nullptr || clear.has_value() || !gpuSources.empty()) parkSnapshot(cache, recycled);
-    CachedTexture entry{key, address, std::vector<std::byte>{}, nullptr, *keys, snapshotGeneration};
+    CachedTexture entry{key, address, std::vector<std::byte>{}, nullptr, keys->keys, keys->mixedSignature, snapshotGeneration};
     entry.committed = std::move(committed);
     entry.surfaceBytes = bytes;
     entry.slabs = std::move(slabs);
@@ -1344,11 +1459,11 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
         counters.imported.fetch_add(1, std::memory_order_relaxed);
     } else {
         // Snapshot before the upload so a write racing with it is caught by the next comparison.
-        const bool pending = *keys == DccKeys::Uncompressed && Recorder::SnapshotWriteOverlaps(address, bytes);
+        const bool pending = keys->keys == DccKeys::Uncompressed && Recorder::SnapshotWriteOverlaps(address, bytes);
         if (pending) counters.pendingReads.fetch_add(1, std::memory_order_relaxed);
         if (entry.slabs.has_value()) reportCommittedSlabs(resource, *entry.slabs, guestBytes);
         constexpr std::size_t SnapshotCompareBytes = 256u << 10u;
-        const bool dropped = *keys == DccKeys::Uncompressed && snapshotSize > SnapshotCompareBytes && (entry.generation != 0 || (!pending && untracked[0] != 0));
+        const bool dropped = keys->keys == DccKeys::Uncompressed && snapshotSize > SnapshotCompareBytes && (entry.generation != 0 || (!pending && untracked[0] != 0));
         std::shared_ptr<Buffer> staging;
         if (dropped) {
             parkSnapshot(cache, recycled);
@@ -1359,7 +1474,7 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
             entry.bytes = recycled.empty() ? std::vector<std::byte>(snapshotSize) : std::move(recycled);
         }
         const auto read = staging != nullptr ? staging->Bytes() : std::span<std::byte>(entry.bytes);
-        readSnapshot(resource, *keys, entry.slabs, read);
+        readSnapshot(resource, keys->keys, entry.slabs, read);
         if (!pending) entry.untracked = untracked;
         static const bool traceTextures = std::getenv("APS5_TRACE_TEXTURES") != nullptr;
         if (traceTextures) {
@@ -1376,7 +1491,7 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
     const auto budget = sampledBudget(context, cache);
     auto texture = entry.texture;
     const auto madeRecord = [&] {
-        LookupRecord record{texture.get(), resource, guestBytes, *keys, generation, source.get()};
+        LookupRecord record{texture.get(), resource, guestBytes, keys->keys, generation, source.get(), false, keys->mixedSignature};
         if (source == nullptr && generation == 0 && entry.committed.has_value()) {
             record.committedGeneration = entry.generation;
             record.committed = *entry.committed;
@@ -2376,6 +2491,41 @@ TableState CurrentTableState() {
     return {GuestMemory::ThreadCollectEpoch(), GuestMemory::UnwatchSerial(), GuestAllocations::GuestAllocationsGeneration_nid_postfix(), DepthSurfacesSerial()};
 }
 
+// APS5_TABLE_REUSE_SPANS: the allocation generation moves at the end of every mutation anywhere, so
+// a title that keeps remapping small pieces of its AMM window never reuses an image table and
+// resolves every entry of a bindless table again at each dispatch (PPSA38500: ~32000 entries, one to
+// two and a half seconds per dispatch under the GPU lock). With the switch a table outlives a
+// generation change when none of the spans changed since then overlaps one of its texture ranges.
+bool SpanTableReuse() {
+    static const bool enabled = std::getenv("APS5_TABLE_REUSE_SPANS") != nullptr;
+    return enabled;
+}
+
+// Whether a table recorded under `then` is still valid under `now`: the same state, or a newer
+// allocation generation whose changes leave every range of the table alone.
+bool TableStateHolds(const TableState& then, const TableState& now, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
+    if (then == now) return true;
+    if (!SpanTableReuse() || then.epoch == 0 || now.epoch == 0) return false;
+    if (then.epoch != now.epoch || then.unwatched != now.unwatched || then.depthSurfaces != now.depthSurfaces || now.allocations < then.allocations) return false;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+    std::uint64_t current = 0;
+    if (!GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(then.allocations, spans, current) || current < now.allocations) return false;
+    if (spans.empty() || ranges.empty()) return true;
+    std::uint64_t low = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t high = 0;
+    for (const auto& [begin, end] : ranges) {
+        low = std::min(low, begin);
+        high = std::max(high, end);
+    }
+    for (const auto& [begin, end] : spans) {
+        if (end <= low || begin >= high) continue;
+        for (const auto& [rangeBegin, rangeEnd] : ranges) {
+            if (begin < rangeEnd && rangeBegin < end) return false;
+        }
+    }
+    return true;
+}
+
 constexpr auto NoRepresentative = std::numeric_limits<std::uint32_t>::max();
 
 std::vector<std::uint32_t> variantRepresentatives(VkDevice device, const ShaderRecompiler::DescriptorBinding& binding, std::uint64_t elementBase, std::uint64_t capacity);
@@ -2427,7 +2577,11 @@ bool SameTable(const ReusedTable& table, VkDevice device, const ShaderRecompiler
 ReusedTable* FindReusedTable(VkDevice device, const ShaderRecompiler::DescriptorBinding& binding, const TableState& state) {
     if (state.epoch == 0) return nullptr;
     auto& tables = ReusedTables();
-    std::erase_if(tables, [&](const ReusedTable& table) { return table.state != state; });
+    std::erase_if(tables, [&](ReusedTable& table) {
+        if (!TableStateHolds(table.state, state, table.ranges)) return true;
+        table.state = state;
+        return false;
+    });
     for (auto& table : tables) {
         if (SameTable(table, device, binding)) return &table;
     }
@@ -3817,7 +3971,7 @@ void ShaderResources::captureValidation(bool spaceReusable) {
     for (std::size_t i = 0; i < textures.size(); ++i) {
         if (indices[i] == log.size()) continue;
         const auto& found = log[indices[i]];
-        validatedTextures[i] = {found.resource, found.bytes, found.keys, found.generation, 0, found.source, found.depth, true, found.committedGeneration, found.committed};
+        validatedTextures[i] = {found.resource, found.bytes, found.keys, found.mixedSignature, found.generation, 0, found.source, found.depth, true, found.committedGeneration, found.committed};
     }
     lookupLog().clear();
     const auto trim = [](auto& scratch) {
@@ -3946,9 +4100,10 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
         if (!keyProofs) {
             // Without proofs the keys are compared with the record's (a cleared view's identity
             // below is the record's too): the scan repeats on every call, as before.
-            if (surface.resource.dccAddress != 0 && TextureClearKeys(surface.resource, surface.bytes) != surface.keys) return fail(FastFail::Keys);
-            scannedKeys[i] = surface.keys;
-            if (!unchanged) query(address, address + bytes, source, source != nullptr && surface.keys != DccKeys::Uncompressed ? source : nullptr, {i, false, source != nullptr && surface.keys == DccKeys::Uncompressed});
+            const auto state = surface.resource.dccAddress != 0 ? TextureClearKeyState(surface.resource, surface.bytes) : DccKeyState{};
+            if (state.keys != surface.keys || state.mixedSignature != surface.mixedSignature) return fail(FastFail::Keys);
+            scannedKeys[i] = state.keys;
+            if (!unchanged) query(address, address + bytes, source, source != nullptr && state.keys != DccKeys::Uncompressed ? source : nullptr, {i, false, source != nullptr && state.keys == DccKeys::Uncompressed});
         } else if (source != nullptr) {
             // The view follows its image, so it stays valid while the image would Refresh as
             // unchanged: the image's own keys must be what its content was uploaded under (its
@@ -3956,24 +4111,25 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
             // since its generation (the query below). The surface's own keys come from the same
             // proof when they are the image's, else from the texture's.
             const auto& own = source->Descriptor();
-            const auto sourceKeys = source->ProvedKeys();
-            if (sourceKeys != source->UploadedKeys()) return fail(FastFail::Keys);
-            const auto keys = surface.resource.dccAddress == 0 ? DccKeys::Uncompressed : SameKeySurface(source, surface.resource, surface.bytes) ? sourceKeys : ProvedClearKeys(surface.resource, surface.bytes, textures[i]->KeyProof());
-            if (surface.resource.dccAddress != 0 && surface.resource.dccAddress != own.dccAddress && (keys != DccKeys::Uncompressed || !StorageImageServesKeys(*source, surface.resource.dccAddress))) return fail(FastFail::Keys);
-            scannedKeys[i] = keys;
+            const auto sourceState = source->ProvedKeyState();
+            if (sourceState.keys != source->UploadedKeys() || sourceState.mixedSignature != source->UploadedMixedSignature()) return fail(FastFail::Keys);
+            const auto state = surface.resource.dccAddress == 0 ? DccKeyState{} : SameKeySurface(source, surface.resource, surface.bytes) ? sourceState : ProvedClearKeyState(surface.resource, surface.bytes, textures[i]->KeyProof());
+            if (surface.resource.dccAddress != 0 && surface.resource.dccAddress != own.dccAddress && (state.keys != DccKeys::Uncompressed || state.mixedSignature != 0 || !StorageImageServesKeys(*source, surface.resource.dccAddress))) return fail(FastFail::Keys);
+            if (state.mixedSignature != surface.mixedSignature) return fail(FastFail::Keys);
+            scannedKeys[i] = state.keys;
             // A view of a fast-cleared surface stays one only while its image still has results
             // pending over it (cachedTexture's hit rule), unless the image's own descriptor names
             // the surface's metadata (the lookup views the cleared image then). The identity is
             // asked whatever the registry's serial did: the keys may have moved since the last
             // proof while the registry did not.
-            if (keys != DccKeys::Uncompressed && !(own.dccAddress == surface.resource.dccAddress && ClearedViewEnabled() && StorageClearAvailable(context, surface.resource.format, keys))) query(address, address + bytes, source, source, {i, false, false});
-            else if (!unchanged) query(address, address + bytes, source, nullptr, {i, false, keys == DccKeys::Uncompressed});
+            if (state.keys != DccKeys::Uncompressed && !(own.dccAddress == surface.resource.dccAddress && ClearedViewEnabled() && StorageClearAvailable(context, surface.resource.format, state.keys))) query(address, address + bytes, source, source, {i, false, false});
+            else if (!unchanged) query(address, address + bytes, source, nullptr, {i, false, state.keys == DccKeys::Uncompressed});
             if (surface.resource.dccAddress != 0 || own.dccAddress != 0) countKeysProven(false);
         } else {
             // A snapshot holds its clear texels or the guest bytes: the keys must be what it was made under.
-            const auto keys = surface.resource.dccAddress != 0 ? ProvedClearKeys(surface.resource, surface.bytes, textures[i]->KeyProof()) : DccKeys::Uncompressed;
-            if (keys != surface.keys) return fail(FastFail::Keys);
-            scannedKeys[i] = keys;
+            const auto state = surface.resource.dccAddress != 0 ? ProvedClearKeyState(surface.resource, surface.bytes, textures[i]->KeyProof()) : DccKeyState{};
+            if (state.keys != surface.keys || state.mixedSignature != surface.mixedSignature) return fail(FastFail::Keys);
+            scannedKeys[i] = state.keys;
             if (!unchanged) query(address, address + bytes, nullptr, nullptr, {i, false, false});
             if (surface.resource.dccAddress != 0) countKeysProven(false);
         }
@@ -4005,7 +4161,8 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
             // Refresh's unchanged branch (its key compare against the keys the content was
             // uploaded under, through the image's proof; the memory query below), minus its
             // byte-compare fallback; the image's generation is left where it is.
-            if (!keyProofs || image->ProvedKeys() != image->UploadedKeys()) return fail(FastFail::StorageKeys);
+            const auto imageState = keyProofs ? image->ProvedKeyState() : DccKeyState{};
+            if (!keyProofs || imageState.keys != image->UploadedKeys() || imageState.mixedSignature != image->UploadedMixedSignature()) return fail(FastFail::StorageKeys);
             countKeysProven(true);
         }
         if (!unchanged) query(address, address + bytes, image, nullptr, {i, true, false});
@@ -4092,7 +4249,11 @@ bool ShaderResources::fastRevalidateEach() {
         } else if (!GuestMemory::UnchangedSince(address, bytes, surface.generation)) {
             return false;
         }
-        if (surface.resource.dccAddress != 0 && TextureClearKeys(surface.resource, surface.bytes) != surface.keys) return false;
+        if (surface.resource.dccAddress != 0) {
+            const auto state = TextureClearKeyState(surface.resource, surface.bytes);
+            if (state.keys != surface.keys || state.mixedSignature != surface.mixedSignature) return false;
+            if (surface.source != nullptr && SameKeySurface(surface.source, surface.resource, surface.bytes) && (surface.source->UploadedKeys() != state.keys || surface.source->UploadedMixedSignature() != state.mixedSignature)) return false;
+        }
         // A view made under fast-clear keys stays one only while its image still has results pending
         // over the surface (the lookup prefers them to the clear); once they are flushed the clear
         // the image cannot see wins and the lookup makes a snapshot (cachedTexture's hit rule).
@@ -4491,7 +4652,7 @@ bool ShaderResources::reresolveElements(const std::vector<std::size_t>& elements
             lookupLog().clear();
             return false;
         }
-        validatedTextures[i] = {found->resource, found->bytes, found->keys, found->generation, 0, found->source, found->depth, true, found->committedGeneration, found->committed};
+        validatedTextures[i] = {found->resource, found->bytes, found->keys, found->mixedSignature, found->generation, 0, found->source, found->depth, true, found->committedGeneration, found->committed};
     }
     lookupLog().clear();
     return true;
@@ -6012,13 +6173,16 @@ bool ShaderResources::precollectImages() {
                 if (record.sampled && !noRecords && words.size() == 8 && (binding.imageDepthCompare.empty() || !binding.imageDepthCompare.at(element))) {
                     std::copy(words.begin(), words.end(), record.words.begin());
                     record.components = memo->components;
-                    record.keys = TextureClearKeys(record.resource, record.guestBytes);
+                    const auto keyState = TextureClearKeyState(record.resource, record.guestBytes);
+                    record.keys = keyState.keys;
+                    record.mixedSignature = keyState.mixedSignature;
                     auto& cache = Textures();
                     std::lock_guard lock(cache.mutex);
                     if (const auto it = findSampledEntry(cache, context.device, record.words, record.components); it != cache.entries.end()) {
                         record.texture = it->texture;
                         record.source = it->source;
                         record.entryKeys = it->keys;
+                        record.entryMixedSignature = it->mixedSignature;
                         record.entryGeneration = it->generation;
                         if (TextureCountersReported()) counters.records.fetch_add(1, std::memory_order_relaxed);
                     }
@@ -6054,24 +6218,25 @@ std::shared_ptr<Texture> ShaderResources::fastTexture(ImageRecord& record) {
     if (DepthSurfaceAt(address) || !FlushDepthPlanes(address, bytes).empty()) return nullptr;
     if (GuestMemory::CollectWrites(address, bytes) == 0) return nullptr;
     if (PendingStorageOverlaps(address, bytes, record.source.get())) return nullptr;
-    auto keys = record.keys;
+    DccKeyState keyState{record.keys, record.mixedSignature};
     if (record.resource.dccAddress != 0) {
         const auto scanStart = outcome.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         // Through the proof of the image whose keys they are (the view's source when the surface
         // is the image's, else the texture's): a scan only when the key range was stamped.
-        keys = ProvedClearKeys(record.resource, record.guestBytes, SameKeySurface(record.source.get(), record.resource, record.guestBytes) ? record.source->KeyProof() : record.texture->KeyProof());
+        keyState = ProvedClearKeyState(record.resource, record.guestBytes, SameKeySurface(record.source.get(), record.resource, record.guestBytes) ? record.source->KeyProof() : record.texture->KeyProof());
         if (outcome.profile) LookupOutcomes::Add(LookupOutcomes::DccScan, scanStart);
     }
     // The keys the entry was made under (a view of a pending render target was made under its clear
     // keys and stays valid while they are unchanged); a change is the full lookup's to judge.
-    if (keys != record.entryKeys) return nullptr;
+    if (keyState.keys != record.entryKeys || keyState.mixedSignature != record.entryMixedSignature) return nullptr;
     if (record.source != nullptr) {
+        if (SameKeySurface(record.source.get(), record.resource, record.guestBytes) && (record.source->UploadedKeys() != keyState.keys || record.source->UploadedMixedSignature() != keyState.mixedSignature)) return nullptr;
         if (!StorageImageCached(context, record.source.get()) || !GuestMemory::UnchangedSince(address, bytes, record.source->GenerationFor(address, bytes))) return nullptr;
         if (record.resource.dccAddress != 0 && IsDccClear(record.source->FilledKeys())) return nullptr;
         // Under fast-clear keys the view holds only while its image's results are still pending over
         // the surface; flushed, the clear the image cannot see makes the lookup take a snapshot.
-        if (keys != DccKeys::Uncompressed && StorageTexture::FindPending(address, record.guestBytes) != record.source) return nullptr;
-    } else if ((keys == DccKeys::Uncompressed || keys == DccKeys::ClearSingle) && !GuestMemory::UnchangedSince(address, bytes, record.entryGeneration)) {
+        if (keyState.keys != DccKeys::Uncompressed && StorageTexture::FindPending(address, record.guestBytes) != record.source) return nullptr;
+    } else if ((keyState.keys == DccKeys::Uncompressed || keyState.keys == DccKeys::ClearSingle) && !GuestMemory::UnchangedSince(address, bytes, record.entryGeneration)) {
         return nullptr;
     }
     // The entry must still be the cache's, holding this object (an evicted object is not reused: the
@@ -6082,7 +6247,7 @@ std::shared_ptr<Texture> ShaderResources::fastTexture(ImageRecord& record) {
     if (it == cache.entries.end() || it->texture != record.texture || it->committed.has_value()) return nullptr;
     if (it->source == nullptr) it->generation = record.generation;
     touchTexture(cache, it);
-    logLookup({record.texture.get(), record.resource, record.guestBytes, keys, record.source != nullptr ? 0 : record.generation, record.source.get()});
+    logLookup({record.texture.get(), record.resource, record.guestBytes, keyState.keys, record.source != nullptr ? 0 : record.generation, record.source.get(), false, keyState.mixedSignature});
     outcome.hit = true;
     return std::move(record.texture);
 }
@@ -6363,10 +6528,25 @@ void ShaderResources::addSamplerTable(const ShaderRecompiler::DescriptorBinding&
     const VkDescriptorBindingFlags samplerTableFlags = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | (context.samplerTableUpdateAfterBind ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT : 0);
     Binding item{{binding.binding, VK_DESCRIPTOR_TYPE_SAMPLER, context.samplerTableCapacity, flags, nullptr}, {}, {}, samplerTableFlags};
     static const bool noSamplerCache = std::getenv("APS5_NO_SAMPLER_CACHE") != nullptr;
+    const auto addSampler = [&](std::uint32_t element, bool integerBorder) {
+        const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 4u, 4u);
+        const bool compareEnable = binding.samplerDepthCompare.at(element);
+        if (context.samplerCache != nullptr && !noSamplerCache) {
+            samplers.push_back(context.samplerCache->Get(context, words, compareEnable, false, false, integerBorder));
+        } else {
+            auto resource = DecodeSamplerResource(words, false, false, integerBorder);
+            resource.compareEnable = compareEnable;
+            samplers.push_back(std::make_shared<Sampler>(context, resource));
+        }
+        samplerSources.push_back({{words[0], words[1], words[2], words[3]}, compareEnable, false, integerBorder});
+        return samplers.size() - 1u;
+    };
+    std::vector<std::size_t> integerBorderSamplers;
     for (std::uint32_t entry = 0; entry < binding.count / Abi::SamplerEntryElements; ++entry) {
         const auto first = entry * Abi::SamplerEntryElements;
         const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(first) * 4u, 4u);
         std::string rejected;
+        bool border = false;
         if (first + Abi::SamplerEntryElements > context.samplerTableCapacity) rejected = "the sampler table exceeds the device's capacity of " + std::to_string(context.samplerTableCapacity) + " samplers";
         for (std::uint32_t element = first; rejected.empty() && element < first + Abi::SamplerEntryElements; ++element) {
             try {
@@ -6376,7 +6556,15 @@ void ShaderResources::addSamplerTable(const ShaderRecompiler::DescriptorBinding&
                 Sampler::Validate(context, resource);
                 Require(!Sampler::ShaderAppliesLodBias(resource), "a sampler table entry with a LOD bias beyond the sampler limit needs a per-entry shader bias, which is not implemented");
                 Require(!Sampler::ReadsOpaqueBlackBorder(resource), "a sampler table entry with an opaque black border needs dynamic texture BC-swizzle pairing, which is not implemented");
-                Require(resource.addressModeU != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER && resource.addressModeV != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER && resource.addressModeW != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, "a sampler table entry with a border needs dynamic texture numeric-class pairing, which is not implemented");
+                border = resource.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || resource.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || resource.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+                if (border) {
+                    for (const auto shift : {0u, 3u, 6u}) {
+                        const auto clamp = (elementWords[0] >> shift) & 7u;
+                        Require(clamp <= 3u || clamp == 6u, "a sampler table entry using half-border or mirrored-border addressing needs guest border coordinate handling, which is not implemented");
+                    }
+                }
+                Require(!border || resource.borderColor == VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, "a sampler table entry with an opaque white border needs texture-format-aware border conversion, which is not implemented");
+                Require(!border || binding.count + integerBorderSamplers.size() < context.samplerTableCapacity, "the sampler table has no room for its integer border sampler");
                 Require(!resource.nonSeamlessCube || context.nonSeamlessCubeMap, "a sampler table entry that disables seamless cube filtering needs VK_EXT_non_seamless_cube_map because dynamic texture/sampler pairing is not implemented");
                 Require(!SingleLevelSamplerWords(elementWords, true, false).has_value(), "a sampler table entry with anisotropic ANISO_OVERRIDE needs dynamic texture mip-level pairing, which is not implemented");
             } catch (const std::runtime_error& error) {
@@ -6384,24 +6572,19 @@ void ShaderResources::addSamplerTable(const ShaderRecompiler::DescriptorBinding&
             }
         }
         if (!rejected.empty()) {
-            table.samplerRejections.emplace_back(entry, rejectTableElement(table, words, rejected));
+            table.samplerOverrides.emplace_back(entry, rejectTableElement(table, words, rejected));
             item.imageAllocations.insert(item.imageAllocations.end(), Abi::SamplerEntryElements, std::numeric_limits<std::size_t>::max());
             continue;
         }
         for (std::uint32_t element = first; element < first + Abi::SamplerEntryElements; ++element) {
-            const auto elementWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 4u, 4u);
-            const bool compareEnable = binding.samplerDepthCompare.at(element);
-            if (context.samplerCache != nullptr && !noSamplerCache) {
-                samplers.push_back(context.samplerCache->Get(context, elementWords, compareEnable, false));
-            } else {
-                auto resource = DecodeSamplerResource(elementWords, false);
-                resource.compareEnable = compareEnable;
-                samplers.push_back(std::make_shared<Sampler>(context, resource));
-            }
-            samplerSources.push_back({{elementWords[0], elementWords[1], elementWords[2], elementWords[3]}, compareEnable, false});
-            item.imageAllocations.push_back(samplers.size() - 1u);
+            item.imageAllocations.push_back(addSampler(element, false));
+        }
+        if (border) {
+            table.samplerOverrides.emplace_back(entry, binding.count + static_cast<std::uint32_t>(integerBorderSamplers.size()));
+            integerBorderSamplers.push_back(addSampler(first + 1u, true));
         }
     }
+    item.imageAllocations.insert(item.imageAllocations.end(), integerBorderSamplers.begin(), integerBorderSamplers.end());
     const auto setSamplers = context.samplerTableUpdateAfterBind ? context.descriptorIndexingLimits.maxDescriptorSetUpdateAfterBindSamplers : context.limits.maxDescriptorSetSamplers;
     Require(samplers.size() <= setSamplers, "pipeline sampler descriptors exceed device limits");
     bindings.push_back(std::move(item));
@@ -6523,6 +6706,12 @@ void ShaderResources::resolveImageTables() {
     }
     for (auto& table : tableStages) {
         if (table.images == nullptr) continue;
+        const auto outcomesBefore = TableStepsTraced() ? ThreadLookupOutcomes() : LookupOutcomes{};
+        const auto tableStart = TableStepsTraced() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (TableStepsTraced()) {
+            tableStepMs = {};
+            snapshotCounts = {};
+        }
         auto* item = tableBindings[table.set] != std::numeric_limits<std::size_t>::max() ? &bindings[tableBindings[table.set]] : nullptr;
         const auto& binding = *table.images;
         const auto faults = table.map[ShaderRecompiler::ImageTableAbi::HeaderElementFaults];
@@ -6581,7 +6770,9 @@ void ShaderResources::resolveImageTables() {
         };
         const auto decodeEntry = [&](std::uint32_t element, std::span<const std::uint32_t> words) {
             DecodedEntry decoded;
+            StepTimer parseStep(StepDecodeParse);
             const auto texture = TryDecodeTextureResource(words);
+            parseStep.stop();
             if (texture.rejection) {
                 decoded.rejected = *texture.rejection;
                 return decoded;
@@ -6596,8 +6787,16 @@ void ShaderResources::resolveImageTables() {
                 decoded.rejected = "AGC graphics: guest texture dimension disagrees with the table entry's image shape (shape " + std::to_string(static_cast<int>(shape)) + ", dimension " + std::to_string(static_cast<int>(resource.dimension)) + ")";
                 return decoded;
             }
+            StepTimer bytesStep(StepDecodeBytes);
             decoded.guestBytes = SurfaceGuestBytes(resource);
-            if (!GuestMemory::Accessible(reinterpret_cast<const void*>(resource.baseAddress), static_cast<std::size_t>(decoded.guestBytes)) && GuestMemory::CommittedRanges(resource.baseAddress, static_cast<std::size_t>(decoded.guestBytes), false).empty()) {
+            bytesStep.stop();
+            StepTimer accessStep(StepDecodeAccess);
+            const bool accessible = GuestMemory::Accessible(reinterpret_cast<const void*>(resource.baseAddress), static_cast<std::size_t>(decoded.guestBytes));
+            accessStep.stop();
+            StepTimer committedStep(StepDecodeCommitted);
+            const bool unmapped = !accessible && GuestMemory::CommittedRanges(resource.baseAddress, static_cast<std::size_t>(decoded.guestBytes), false).empty();
+            committedStep.stop();
+            if (unmapped) {
                 decoded.rejected = "AGC graphics: the table entry's surface at 0x" + HexText(resource.baseAddress) + " (0x" + HexText(decoded.guestBytes) + " bytes) is not mapped";
                 return decoded;
             }
@@ -6663,7 +6862,7 @@ void ShaderResources::resolveImageTables() {
             for (const auto& entry : reused->elements) {
                 if (!entry.rejected && CompletePendingCpuWrites(context, entry.resource.baseAddress, static_cast<std::size_t>(entry.guestBytes))) landed = true;
             }
-            if (landed && CurrentTableState() != state) reused = nullptr;
+            if (landed && !TableStateHolds(state, CurrentTableState(), reused->ranges)) reused = nullptr;
         }
         if (reused != nullptr && !reused->representatives.empty() && reused->representatives != variantRepresentatives(context.device, binding, table.elementBase, context.imageTableCapacity)) reused = nullptr;
         if (reused != nullptr && TableCurrent(*reused) && CachedTableTextures(*reused, cached)) {
@@ -6778,11 +6977,13 @@ void ShaderResources::resolveImageTables() {
                 }
             }
             DecodedEntry decoded;
+            StepTimer decodeStep(StepDecode);
             try {
                 decoded = decodeEntry(element, words);
             } catch (const std::runtime_error& error) {
                 decoded.rejected = error.what();
             }
+            decodeStep.stop();
             if (!decoded.rejected.empty()) {
                 table.map[faults + element] = rejectTableElement(table, words, decoded.rejected);
                 if (reusable) fresh.elements.push_back({{}, {}, {}, 0, false, true, decoded.rejected});
@@ -6834,8 +7035,11 @@ void ShaderResources::resolveImageTables() {
                 reusable = false;
                 continue;
             }
+            StepTimer prepareStep(StepPrepare);
             const auto sampled = prepareSampled(element, words, decoded);
+            prepareStep.stop();
             std::shared_ptr<Texture> texture;
+            StepTimer lookupStep(StepLookup);
             try {
                 texture = lookupSampled(element, sampled);
             } catch (const std::runtime_error& error) {
@@ -6843,6 +7047,7 @@ void ShaderResources::resolveImageTables() {
                 if (reusable) fresh.elements.push_back({{}, {}, {}, 0, false, true, error.what()});
                 continue;
             }
+            lookupStep.stop();
             if (reusable) {
                 const auto& log = lookupLog();
                 const auto* looked = log.empty() ? nullptr : &log.back();
@@ -6855,6 +7060,7 @@ void ShaderResources::resolveImageTables() {
                 }
             }
             if (!representativeNeeded.empty() && representativeNeeded[element]) representativeSources.emplace(element, sampled.resource);
+            StepTimer bindStep(StepBind);
             fresh.bound[element] = bind(element, sampled.words, std::move(texture), sampled.resource, sampled.guestBytes, firstLayer);
         }
         for (const auto element : substitutes) {
@@ -6878,7 +7084,38 @@ void ShaderResources::resolveImageTables() {
         }
         counters.tablesResolved.fetch_add(1, std::memory_order_relaxed);
         const bool anyKept = std::any_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) { return !element.live; });
-        if (reusable && anyKept && CurrentTableState() == state) {
+        static const bool traceReuse = std::getenv("APS5_TRACE_TABLE_REUSE") != nullptr;
+        if (traceReuse && binding.count >= 1024) {
+            const auto now = CurrentTableState();
+            const auto live = std::count_if(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) { return element.live; });
+            std::fprintf(stderr, "[table-reuse] resolved %u entries: reusable %d, kept %zu live %lld, state then/now epoch %llu/%llu unwatched %llu/%llu alloc %llu/%llu depth %llu/%llu, holds %d, pending overlap %d, found reused %d\n",
+                binding.count, reusable ? 1 : 0, fresh.elements.size() - static_cast<std::size_t>(live), static_cast<long long>(live),
+                static_cast<unsigned long long>(state.epoch), static_cast<unsigned long long>(now.epoch), static_cast<unsigned long long>(state.unwatched), static_cast<unsigned long long>(now.unwatched),
+                static_cast<unsigned long long>(state.allocations), static_cast<unsigned long long>(now.allocations), static_cast<unsigned long long>(state.depthSurfaces), static_cast<unsigned long long>(now.depthSurfaces),
+                TableStateHolds(state, now, fresh.ranges) ? 1 : 0, StorageTexture::AnyPendingOverlaps(fresh.ranges) ? 1 : 0, reused != nullptr ? 1 : 0);
+        }
+        if (TableStepsTraced() && binding.count >= 1024) {
+            std::string text;
+            char part[96];
+            for (std::size_t step = 0; step < StepCount; ++step) {
+                std::snprintf(part, sizeof(part), " %s=%.1f", TableStepNames[step], tableStepMs[step]);
+                text += part;
+            }
+            const auto& outcomes = ThreadLookupOutcomes();
+            for (std::size_t kind = 0; kind < LookupOutcomes::Count; ++kind) {
+                const auto count = outcomes.counts[kind] - outcomesBefore.counts[kind];
+                if (count == 0) continue;
+                std::snprintf(part, sizeof(part), " | %s %llu %.1f", LookupOutcomes::Name(static_cast<LookupOutcomes::Kind>(kind)), static_cast<unsigned long long>(count), outcomes.ms[kind] - outcomesBefore.ms[kind]);
+                text += part;
+            }
+            text += " | snapshot hits:";
+            for (std::size_t count = 0; count < SnapCountTotal; ++count) {
+                std::snprintf(part, sizeof(part), " %s %llu", SnapshotCountNames[count], static_cast<unsigned long long>(snapshotCounts[count]));
+                text += part;
+            }
+            std::fprintf(stderr, "[table-steps] %u entries in %.1f ms (ms):%s\n", binding.count, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tableStart).count(), text.c_str());
+        }
+        if (reusable && anyKept && TableStateHolds(state, CurrentTableState(), fresh.ranges)) {
             const auto serial = StorageTexture::PendingSerial();
             if (!StorageTexture::AnyPendingOverlaps(fresh.ranges) && StorageTexture::PendingSerial() == serial) {
                 fresh.device = context.device;
@@ -6924,7 +7161,7 @@ void ShaderResources::finishImageTables() {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     for (auto& table : tableStages) {
         auto& map = table.map;
-        for (const auto& [entry, code] : table.samplerRejections) map[map[Abi::HeaderSamplerFaults] + entry] = code;
+        for (const auto& [entry, value] : table.samplerOverrides) map[map[Abi::HeaderSamplerFaults] + entry] = value;
         for (std::uint32_t index = 0; index < map[Abi::HeaderTableCount]; ++index) {
             const auto header = Abi::TableHeader(index);
             if (map[header + Abi::TableFault] != 0u) continue;

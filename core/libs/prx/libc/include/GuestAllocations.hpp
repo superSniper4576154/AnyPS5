@@ -82,6 +82,9 @@ Lease GuestAllocationsAcquireMapped_nid_no_patch(const Mapped& mapped);
 Lease GuestAllocationsAcquireAll_nid_postfix();
 Lease GuestAllocationsAcquireRegistered_nid_postfix();
 std::shared_ptr<const Range> GuestAllocationsLookup_nid_postfix(std::uintptr_t address, bool next);
+// The host-readable registered range holding [begin, end), retiring ones included, as a search of an
+// AcquireRegistered lease finds it, without copying the registry; nullptr when there is none.
+std::shared_ptr<const Range> GuestAllocationsReadableContaining_nid_postfix(std::uintptr_t begin, std::uintptr_t end);
 void GuestAllocationsLookupEach_nid_postfix(const std::uintptr_t* addresses, std::size_t count, std::shared_ptr<const Range>* ranges);
 // Changes whenever a mutation ends, so callers can cache facts about guest mappings between changes.
 std::uint64_t GuestAllocationsGeneration_nid_postfix();
@@ -96,6 +99,9 @@ bool GuestAllocationsChangesSince_nid_no_patch(std::uint64_t since, std::vector<
 // nothing to wait for counts against the same bound as a plain spin). Without one the mutation spins
 // until the lease is dropped by another thread.
 void GuestAllocationsSetPinWaiter_nid_postfix(bool (*callback)(std::uintptr_t address, std::size_t bytes));
+// Asks the driver whether a live or parked import maps any of [address, address + bytes): a pin held
+// only by imports of other bytes of a large allocation then no longer blocks a mutation of that span.
+void GuestAllocationsSetSpanQuery_nid_postfix(bool (*callback)(std::uintptr_t address, std::size_t bytes));
 void GuestAllocationsSetGpuMapObserver_nid_postfix(void (*callback)(const Mapped& ranges, std::uint64_t generation));
 void GuestAllocationsSetUnmapObserver_nid_postfix(void (*callback)(std::uintptr_t address, std::size_t bytes));
 bool GuestAllocationsUnmapObservedForTest_nid_postfix();
