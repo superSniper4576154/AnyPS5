@@ -1968,6 +1968,10 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         const auto* recorder = Recorder::Active();
         Require(recorder == nullptr || !recorder->CountingSamples(), "a partial write of a packed color target merges inside the pixel shader after early depth and stencil tests, which a shader that kills pixels under late tests cannot use while occlusion queries count samples: the early tests would count the pixels it kills");
     }
+    if (state.pixelEarlyZ && PartialSampleMask(state)) {
+        const auto* recorder = Recorder::Active();
+        ValidateSampleMaskCounting(context, state, shaders, recorder != nullptr && recorder->CountingSamples());
+    }
     timer.phase(PhaseValidate);
     timing.Mark("validate");
     inputs.maxIndex = draw.indexed ? 0u : draw.firstVertex + draw.indexCount - 1u;

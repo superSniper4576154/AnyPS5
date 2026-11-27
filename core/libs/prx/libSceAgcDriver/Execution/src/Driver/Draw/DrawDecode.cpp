@@ -230,6 +230,7 @@ std::shared_ptr<DrawDecode> Driver::decodeDraw(const QueueState& queue, const Su
         if (localDevice != nullptr) product->pixel.sampleOrder = localDevice->HostSampleOrder(product->state);
     }
     product->pixel.quadSampleMask = Graphics::QuadSampleMasks(product->state, product->pixel.sampleOrder, context.staticSampleMaskStopsShading);
+    product->pixel.quadMaskEarlyTests = Graphics::QuadMaskEarlyTests(product->state, product->pixel);
     if (product->pixel.stencilRefExportEnable && Graphics::StencilReferenceUnused(product->state)) {
         const auto localDevice = device.Load();
         const auto capabilities = localDevice == nullptr ? std::vector<std::uint32_t>{} : localDevice->Target().supportedCapabilities;
