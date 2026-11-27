@@ -895,6 +895,9 @@ std::array<std::uint32_t, 4> EmitBdaDwordReads(SpirvValueEmitContext& ctx, const
     }
     if (used == 0u) return values;
     std::array<std::uint32_t, 4> addresses{};
+    const auto memoryIndex = inst.Flags<MemoryFlags>().index;
+    const auto& memoryInfo = state.program.Resources().memoryInfo;
+    const bool scalar = memoryIndex < memoryInfo.size() && (memoryInfo[memoryIndex].kind == ResourceKind::ScalarBuffer || memoryInfo[memoryIndex].kind == ResourceKind::ScalarAddress) && !state.program.Metadata().invalidatesCaches;
     const auto dwordAddress = [&](std::uint32_t dword) { return AddBdaImmediate(ctx, inst, address, static_cast<std::int32_t>(offset + dword * 4u)); };
     const auto readBytes = [&](std::array<std::uint32_t, 4>& into) {
         const auto function = state.bdaDwordReadFunctions[state.bdaStopsInvocations][BdaCoherent(state, inst)];
@@ -904,6 +907,7 @@ std::array<std::uint32_t, 4> EmitBdaDwordReads(SpirvValueEmitContext& ctx, const
             if (dword != first) addresses[dword] = dwordAddress(dword);
             const auto read = state.module.AllocateId();
             state.module.AddFunction(spv::OpFunctionCall, TypeU32Vector(state, 2), read, function, addresses[dword], instruction);
+            if (scalar) state.spannedScalarLoads.push_back(read);
             into[dword] = state.module.AllocateId();
             state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), into[dword], read, 0u);
             if (!state.bdaStopsInvocations) continue;
@@ -921,6 +925,7 @@ std::array<std::uint32_t, 4> EmitBdaDwordReads(SpirvValueEmitContext& ctx, const
     if (function == 0) ctx.Fail(inst, "BDA span read function is missing");
     const auto read = state.module.AllocateId();
     state.module.AddFunction(spv::OpFunctionCall, BdaSpanReadResultType(state), read, function, address, ConstantU32(state, offset), ConstantU32(state, used), instruction);
+    if (scalar) state.spannedScalarLoads.push_back(read);
     if (state.bdaStopsInvocations) {
         const auto stopped = state.module.AllocateId();
         state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), stopped, read, 1u);
