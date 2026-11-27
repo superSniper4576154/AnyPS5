@@ -66,6 +66,11 @@ std::size_t MaximumResolved() {
     return limit;
 }
 
+std::chrono::milliseconds MaximumWait() {
+    static const std::chrono::milliseconds wait{static_cast<std::int64_t>(Number("APS5_COMPUTE_LOOKAHEAD_WAIT_MS", 60000))};
+    return wait;
+}
+
 bool WorthResolving(std::uint64_t address) {
     auto& state = registry();
     std::lock_guard lock(state.mutex);
