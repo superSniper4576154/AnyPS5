@@ -425,13 +425,20 @@ void Driver::speculateComputeAhead(const Submission& submission, const QueueStat
         state.serial = submission.serial;
         state.queue = submission.queue;
     }
-    if (again) state.scans = 0;
+    if (again) {
+        state.scans = 0;
+        state.attempted.erase(state.attempted.lower_bound(from), state.attempted.end());
+    }
     if (state.scans >= SpeculationScansPerSubmission) return ComputeLookahead::LogReason(5, submission.queue, submission.serial, from);
     if (!AnyWorthResolving(submission, live, from, state)) return ComputeLookahead::LogReason(6, submission.queue, submission.serial, from);
     ++state.scans;
+    if (again) {
+        static_cast<void>(speculateScan(submission, live, from, state, true));
+        return;
+    }
     const auto deadline = std::chrono::steady_clock::now() + ComputeLookahead::MaximumWait();
     for (;;) {
-        const auto outcome = speculateScan(submission, live, from, state);
+        const auto outcome = speculateScan(submission, live, from, state, false);
         if (outcome == ScanOutcome::Done) {
             state.scans = SpeculationScansPerSubmission;
             return;
@@ -443,7 +450,7 @@ void Driver::speculateComputeAhead(const Submission& submission, const QueueStat
     }
 }
 
-Driver::ScanOutcome Driver::speculateScan(const Submission& submission, const QueueState& live, std::size_t from, SpeculationState& state) {
+Driver::ScanOutcome Driver::speculateScan(const Submission& submission, const QueueState& live, std::size_t from, SpeculationState& state, bool rescan) {
     auto& totals = ComputeLookahead::Counters();
     totals.scans.fetch_add(1, std::memory_order_relaxed);
     const auto begin = std::chrono::steady_clock::now();
@@ -480,7 +487,7 @@ Driver::ScanOutcome Driver::speculateScan(const Submission& submission, const Qu
         const auto next = cursor + count;
         if (opcode == 0x15 || opcode == 0x16) {
             if (count < (opcode == 0x15 ? 5u : 3u)) break;
-            if (resolvedHere >= ComputeLookahead::MaximumResolved()) {
+            if (resolvedHere >= (rescan ? ComputeLookahead::RescanLimit() : ComputeLookahead::MaximumResolved())) {
                 capped = true;
                 break;
             }
@@ -547,7 +554,7 @@ Driver::ScanOutcome Driver::speculateScan(const Submission& submission, const Qu
     {
         const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
         const auto started = totals.started.load(std::memory_order_relaxed) - startedBefore;
-        std::fprintf(stderr, "[lookahead] queue 0x%x submission %llu: scan%s%s resolved %llu dispatches ahead of the queue in %.0f ms and started %llu pipelines of at least %llu SPIR-V words\n", submission.queue, static_cast<unsigned long long>(submission.serial), pendingSeen ? " (shaders still preparing)" : "", capped ? " (capped)" : "", static_cast<unsigned long long>(resolvedHere), ms, static_cast<unsigned long long>(started), static_cast<unsigned long long>(ComputeLookahead::MinimumWords()));
+        std::fprintf(stderr, "[lookahead] queue 0x%x submission %llu: %s%s%s resolved %llu dispatches ahead of the queue in %.0f ms and started %llu pipelines of at least %llu SPIR-V words\n", submission.queue, static_cast<unsigned long long>(submission.serial), rescan ? "rescan" : "scan", pendingSeen ? " (shaders still preparing)" : "", capped ? " (capped)" : "", static_cast<unsigned long long>(resolvedHere), ms, static_cast<unsigned long long>(started), static_cast<unsigned long long>(ComputeLookahead::MinimumWords()));
     }
     return capped ? ScanOutcome::More : pendingSeen ? ScanOutcome::Pending : ScanOutcome::Done;
 }
