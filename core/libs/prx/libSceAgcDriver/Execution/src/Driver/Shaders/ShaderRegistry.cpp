@@ -197,9 +197,25 @@ bool RawGraphicsDrawnIn(std::uint64_t begin, std::uint64_t end) {
 
 namespace {
 
+struct RegistrationWaitTotals {
+    std::atomic<std::uint64_t> nanoseconds{0};
+    std::atomic<std::uint64_t> waits{0};
+};
+
+RegistrationWaitTotals& RegistrationWaits() {
+    static auto* totals = new RegistrationWaitTotals;
+    return *totals;
+}
+
 void AwaitRegisteredPreparation(PreparedShaders& prepared, std::unique_lock<std::mutex>& lock) {
-    if (prepared.pending) PrioritizeRegistrationPreparation(prepared);
-    prepared.settled.wait(lock, [&] { return !prepared.pending; });
+    if (prepared.pending) {
+        PrioritizeRegistrationPreparation(prepared);
+        const auto began = std::chrono::steady_clock::now();
+        prepared.settled.wait(lock, [&] { return !prepared.pending; });
+        auto& totals = RegistrationWaits();
+        totals.nanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count()), std::memory_order_relaxed);
+        totals.waits.fetch_add(1, std::memory_order_relaxed);
+    }
     if (prepared.failure != nullptr) std::rethrow_exception(prepared.failure);
 }
 
@@ -2212,7 +2228,7 @@ public:
     static RegistrationPreparePool& Instance() {
         static auto* pool = [] {
             std::lock_guard lifecycle(Lifecycle());
-            auto* created = new RegistrationPreparePool(Closing() ? 0u : std::max(2u, std::thread::hardware_concurrency() / 2u));
+            auto* created = new RegistrationPreparePool(Closing() ? 0u : RegistrationPrepareThreadCount(std::getenv("APS5_REGISTRATION_PREPARE_THREADS"), std::thread::hardware_concurrency()));
             PreparationSlot().store(created);
             return created;
         }();
@@ -2377,6 +2393,16 @@ private:
     static constexpr std::size_t StackBytes = 64u << 20u;
     static constexpr unsigned ForegroundBeforeBackground = 8;
 
+    void reportBacklog(bool drained) {
+        const auto now = std::chrono::steady_clock::now();
+        if (drained ? !backlogReported : now - lastReport < std::chrono::seconds(10)) return;
+        backlogReported = !drained;
+        lastReport = now;
+        const auto waitedNs = RegistrationWaits().nanoseconds.load(std::memory_order_relaxed);
+        std::fprintf(stderr, "[shader-prepare] %s %s: %zu queued, %zu background, %u running on %u threads, %llu finished in total; the title's thread has waited %.1f s in %llu registration waits (+%.1f s since the last line)\n", this == PrebuildSlot().load() ? "prebuild" : "registration", drained ? "drained" : "backlog", tasks.size(), background.size(), running, threads, static_cast<unsigned long long>(completed), static_cast<double>(waitedNs) / 1e9, static_cast<unsigned long long>(RegistrationWaits().waits.load(std::memory_order_relaxed)), static_cast<double>(waitedNs - reportedWaitNs) / 1e9);
+        reportedWaitNs = waitedNs;
+    }
+
     void moveToFront(const PreparedShaders& prepared) {
         const auto found = std::ranges::find_if(tasks, [&](const auto& task) { return task.prepared == &prepared; });
         if (found == tasks.end()) return;
@@ -2488,7 +2514,9 @@ private:
                 pool.unfinished.erase(sequence);
                 pool.disown(prepared, sequence);
                 drained = pool.tasks.empty() && pool.background.empty() && pool.running == 0;
+                ++pool.completed;
                 pool.idle.notify_all();
+                pool.reportBacklog(drained);
             }
             if (budgeted) pool.ready.notify_all();
 #ifdef __GLIBC__
@@ -2512,6 +2540,10 @@ private:
     std::deque<Task> tasks;
     std::atomic<std::size_t> waitingPrograms{0};
     std::deque<Task> background;
+    std::uint64_t completed = 0;
+    std::uint64_t reportedWaitNs = 0;
+    bool backlogReported = false;
+    std::chrono::steady_clock::time_point lastReport{};
     unsigned foregroundRun = 0;
     std::vector<Worker> workers;
     unsigned threads = 0;
