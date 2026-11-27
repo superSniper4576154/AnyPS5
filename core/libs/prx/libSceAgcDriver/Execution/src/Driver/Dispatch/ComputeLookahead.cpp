@@ -1,0 +1,112 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/ComputeLookahead.hpp"
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <unordered_map>
+
+namespace AgcDriver::DriverDetail::ComputeLookahead {
+
+namespace {
+
+std::uint64_t Number(const char* name, std::uint64_t fallback) {
+    const char* text = std::getenv(name);
+    if (text == nullptr || text[0] == '\0') return fallback;
+    char* end = nullptr;
+    const auto value = std::strtoull(text, &end, 10);
+    return end == text ? fallback : value;
+}
+
+struct Started {
+    std::uint64_t address;
+    std::size_t words;
+    std::chrono::steady_clock::time_point at;
+};
+
+struct Registry {
+    std::mutex mutex;
+    std::unordered_map<std::uint64_t, std::size_t> programs;
+    std::unordered_map<std::uint64_t, Started> started;
+};
+
+Registry& registry() {
+    static auto* instance = new Registry();
+    return *instance;
+}
+
+std::uint64_t Fold(const ShaderRecompiler::SpirvContentHash& hash) {
+    return hash.low ^ (hash.high * 0x9e3779b97f4a7c15ull);
+}
+
+constexpr std::size_t StartedLimit = 4096;
+
+}
+
+Totals& Counters() {
+    static Totals totals;
+    return totals;
+}
+
+bool Enabled() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_NO_COMPUTE_LOOKAHEAD");
+        return text == nullptr || std::strcmp(text, "0") == 0;
+    }();
+    return enabled;
+}
+
+std::uint64_t MinimumWords() {
+    static const std::uint64_t words = Number("APS5_COMPUTE_LOOKAHEAD_WORDS", 100000);
+    return words;
+}
+
+std::size_t MaximumResolved() {
+    static const std::size_t limit = static_cast<std::size_t>(Number("APS5_COMPUTE_LOOKAHEAD_MAX", 512));
+    return limit;
+}
+
+bool WorthResolving(std::uint64_t address) {
+    auto& state = registry();
+    std::lock_guard lock(state.mutex);
+    const auto found = state.programs.find(address);
+    return found == state.programs.end() || found->second >= MinimumWords();
+}
+
+void NoteProgram(std::uint64_t address, std::size_t words) {
+    auto& state = registry();
+    std::lock_guard lock(state.mutex);
+    auto& known = state.programs[address];
+    if (words > known) known = words;
+}
+
+void NoteStarted(const ShaderRecompiler::SpirvContentHash& hash, std::uint64_t address, std::size_t words) {
+    auto& state = registry();
+    std::lock_guard lock(state.mutex);
+    if (state.started.size() >= StartedLimit) state.started.clear();
+    state.started.emplace(Fold(hash), Started{address, words, std::chrono::steady_clock::now()});
+    Counters().started.fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteDispatched(const ShaderRecompiler::SpirvContentHash& hash, std::uint64_t address, std::size_t words, bool pipelinePresent) {
+    Started found{};
+    bool hit = false;
+    {
+        auto& state = registry();
+        std::lock_guard lock(state.mutex);
+        if (const auto it = state.started.find(Fold(hash)); it != state.started.end()) {
+            found = it->second;
+            hit = true;
+            state.started.erase(it);
+        }
+    }
+    if (hit) {
+        Counters().hits.fetch_add(1, std::memory_order_relaxed);
+        std::fprintf(stderr, "[lookahead] program 0x%llx (%zu SPIR-V words): its pipeline was started %.1f s before its dispatch reached it\n", static_cast<unsigned long long>(address), words, std::chrono::duration<double>(std::chrono::steady_clock::now() - found.at).count());
+    } else if (!pipelinePresent) {
+        Counters().misses.fetch_add(1, std::memory_order_relaxed);
+        std::fprintf(stderr, "[lookahead] program 0x%llx (%zu SPIR-V words): its dispatch was reached with no pipeline started ahead\n", static_cast<unsigned long long>(address), words);
+    }
+}
+
+}
