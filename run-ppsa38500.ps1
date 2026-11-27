@@ -62,3 +62,14 @@ while (-not $p.HasExited) {
 $p.WaitForExit()
 $how = if ($stopped) { "stopped at -MaxS" } else { "exit code $($p.ExitCode)" }
 "$how after $([int]((Get-Date) - $start).TotalSeconds) s; X presses sent: $sent"
+
+# Keep every run: E:\raw_dump-pc\runs\<time>\ gets run.log, the summary, the presses and the env.
+$archive = Join-Path $OutDir ("runs\" + $start.ToString("yyyyMMdd-HHmmss"))
+New-Item -ItemType Directory -Force -Path $archive | Out-Null
+foreach ($f in "run.log", "aps5-summary.jsonl", "pad-sent.txt") {
+    $source = Join-Path $OutDir $f
+    if (Test-Path -LiteralPath $source) { Copy-Item -LiteralPath $source -Destination $archive }
+}
+"$how after $([int]((Get-Date) - $start).TotalSeconds) s; env: $($Env -join ',')" | Set-Content -LiteralPath (Join-Path $archive "run-info.txt")
+python (Join-Path $AnyPS5 "tools\ppsa\analyze_run.py") $archive --warnings 15 | Tee-Object -FilePath (Join-Path $archive "analysis.txt")
+"archived: $archive"

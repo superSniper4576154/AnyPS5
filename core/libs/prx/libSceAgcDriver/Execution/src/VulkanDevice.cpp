@@ -3257,6 +3257,7 @@ bool VulkanDevice::StoresPendingOver(std::uint64_t address, std::size_t bytes) c
 }
 
 int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool reapFirst) {
+    const int outcome = [&]() -> int {
     static const bool storeAtLabel = Graphics::StorageTexture::StoreAtLabelRequested(std::getenv("APS5_STORE_AT_LABEL"));
     if (storeAtLabel) Graphics::StorageTexture::FlushAllPending("label", state->device);
     if (queue == 0) static_cast<void>(Graphics::StorageTexture::StoreDrawnLinear("label"));
@@ -3375,6 +3376,15 @@ int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::by
     static const bool submitNow = std::getenv("APS5_LABEL_SUBMIT_NOW") != nullptr;
     if (submitNow) recorder.Submit();
     return 0;
+    }();
+    // APS5_TRACE_LABEL=<hex address>: the path each store to that label took (0 GPU store into the
+    // import, 1 idle recorder: CPU store, 3 no import, 4 refused, 5 behind a completion, 7 synced).
+    static const std::uint64_t traced = [] {
+        const char* value = std::getenv("APS5_TRACE_LABEL");
+        return value ? std::strtoull(value, nullptr, 16) : 0ull;
+    }();
+    if (traced != 0 && address <= traced && traced < address + bytes.size()) std::fprintf(stderr, "[label-write] queue 0x%x 0x%llx stamp %llu reason %d value 0x%x\n", queue, static_cast<unsigned long long>(address), static_cast<unsigned long long>(stamp), outcome, bytes.size() >= 4 ? *reinterpret_cast<const std::uint32_t*>(bytes.data() + (traced - address)) : 0u);
+    return outcome;
 }
 
 bool VulkanDevice::AfterRecordedWork(std::function<void()> action, bool reapFirst) {
@@ -5222,6 +5232,7 @@ bool VulkanDevice::PrebuildGraphicsLibraries(const Graphics::ShaderStages& stage
 }
 
 bool VulkanDevice::PrebuildGraphicsLibrariesOnFirstVisit(const Graphics::ShaderStages& stages, std::span<const Graphics::CompiledShader> shaders) {
+    if (Graphics::DefersPipelineBuild(shaders)) return false;
     std::uint64_t key = 0xcbf29ce484222325ull;
     for (const auto& shader : shaders) key = (key ^ (shader.program != nullptr ? shader.program->variantId : 0ull)) * 0x100000001b3ull;
     {
