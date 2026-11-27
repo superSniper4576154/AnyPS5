@@ -95,15 +95,15 @@ public:
 
 bool failed = false;
 
-void expect(const char* name, const Module& module, bool rejected, std::span<const std::uint32_t> snapshots = {}) {
-    const auto reason = ShaderRecompiler::SpannedBarrierInDivergentFlow(module.words, snapshots);
+void expect(const char* name, const Module& module, bool rejected, std::span<const std::uint32_t> snapshots = {}, std::span<const std::uint32_t> scalarLoads = {}, bool barrierStores = true) {
+    const auto reason = ShaderRecompiler::SpannedBarrierInDivergentFlow(module.words, snapshots, scalarLoads, barrierStores);
     if (reason.has_value() == rejected) return;
     std::fprintf(stderr, "%s: expected %s, got %s\n", name, rejected ? "a rejection" : "no rejection", reason ? reason->c_str() : "none");
     failed = true;
 }
 
-void expectReason(const char* name, const Module& module, const char* part) {
-    const auto reason = ShaderRecompiler::SpannedBarrierInDivergentFlow(module.words, {});
+void expectReason(const char* name, const Module& module, const char* part, bool barrierStores = true) {
+    const auto reason = ShaderRecompiler::SpannedBarrierInDivergentFlow(module.words, {}, {}, barrierStores);
     if (reason.has_value() && reason->find(part) != std::string::npos) return;
     std::fprintf(stderr, "%s: expected a rejection naming \"%s\", got %s\n", name, part, reason ? reason->c_str() : "none");
     failed = true;
@@ -228,6 +228,70 @@ Module joined(const std::function<void(Module&)>& condition) {
     module.emit(spv::OpVariable, {FunctionPointer, First + 20u, spv::StorageClassFunction});
     module.lane(First + 1u);
     condition(module);
+    module.emit(spv::OpSelectionMerge, {First + 9u, spv::SelectionControlMaskNone});
+    module.emit(spv::OpBranchConditional, {First + 8u, First + 7u, First + 9u});
+    module.emit(spv::OpLabel, {First + 7u});
+    module.barrier();
+    module.emit(spv::OpBranch, {First + 9u});
+    module.emit(spv::OpLabel, {First + 9u});
+    module.end();
+    return module;
+}
+
+enum class Joint { AfterBarrier, BeforeBarrier, SubgroupBarrier, LaneValue };
+
+Module storeLoop(Joint joint) {
+    Module module;
+    module.function(Main);
+    module.emit(spv::OpLabel, {First});
+    module.emit(spv::OpVariable, {FunctionPointer, First + 20u, spv::StorageClassFunction});
+    module.lane(First + 1u);
+    module.emit(spv::OpStore, {First + 20u, Two});
+    module.emit(spv::OpBranch, {First + 30u});
+    module.emit(spv::OpLabel, {First + 30u});
+    module.emit(spv::OpLoopMerge, {First + 36u, First + 35u, spv::LoopControlMaskNone});
+    module.emit(spv::OpBranch, {First + 31u});
+    module.emit(spv::OpLabel, {First + 31u});
+    module.emit(spv::OpLoad, {Uint, First + 40u, First + 20u});
+    module.emit(spv::OpIEqual, {Bool, First + 41u, First + 40u, Two});
+    module.emit(spv::OpSelectionMerge, {First + 33u, spv::SelectionControlMaskNone});
+    module.emit(spv::OpBranchConditional, {First + 41u, First + 32u, First + 33u});
+    module.emit(spv::OpLabel, {First + 32u});
+    module.barrier();
+    module.emit(spv::OpBranch, {First + 33u});
+    module.emit(spv::OpLabel, {First + 33u});
+    module.emit(spv::OpULessThan, {Bool, First + 42u, First + 1u, Three});
+    module.emit(spv::OpSelectionMerge, {First + 34u, spv::SelectionControlMaskNone});
+    module.emit(spv::OpBranchConditional, {First + 42u, First + 37u, First + 34u});
+    module.emit(spv::OpLabel, {First + 37u});
+    if (joint == Joint::BeforeBarrier) module.emit(spv::OpStore, {First + 20u, Three});
+    if (joint == Joint::SubgroupBarrier) module.emit(spv::OpControlBarrier, {Three, Three, Semantics});
+    else module.barrier();
+    if (joint == Joint::AfterBarrier || joint == Joint::SubgroupBarrier) module.emit(spv::OpStore, {First + 20u, Three});
+    if (joint == Joint::LaneValue) module.emit(spv::OpStore, {First + 20u, First + 1u});
+    module.emit(spv::OpBranch, {First + 34u});
+    module.emit(spv::OpLabel, {First + 34u});
+    module.emit(spv::OpBranch, {First + 35u});
+    module.emit(spv::OpLabel, {First + 35u});
+    module.emit(spv::OpBranchConditional, {True, First + 30u, First + 36u});
+    module.emit(spv::OpLabel, {First + 36u});
+    module.end();
+    return module;
+}
+
+Module scalarCall(bool perLaneArgument) {
+    Module module;
+    module.function(Helper);
+    module.emit(spv::OpFunctionParameter, {Uint, First + 50u});
+    module.emit(spv::OpLabel, {First + 10u});
+    module.emit(spv::OpIAdd, {Uint, First + 51u, First + 50u, Two});
+    module.emit(spv::OpReturnValue, {First + 51u});
+    module.emit(spv::OpFunctionEnd, {});
+    module.function(Main);
+    module.emit(spv::OpLabel, {First});
+    module.lane(First + 1u);
+    module.emit(spv::OpFunctionCall, {Uint, First + 6u, Helper, perLaneArgument ? First + 1u : Two});
+    module.emit(spv::OpIEqual, {Bool, First + 8u, First + 6u, Two});
     module.emit(spv::OpSelectionMerge, {First + 9u, spv::SelectionControlMaskNone});
     module.emit(spv::OpBranchConditional, {First + 8u, First + 7u, First + 9u});
     module.emit(spv::OpLabel, {First + 7u});
@@ -382,5 +446,44 @@ int main() {
     };
     expect("a barrier under a snapshot word read at a uniform index with the default", joined(snapshotRead(Snapshot)), false, snapshotsFor(nullptr));
     expect("a barrier under a snapshot word read at a uniform index with the opt-out set", joined(snapshotRead(Snapshot)), true, snapshotsFor("1"));
+    expectReason("a barrier under a variable stored after a barrier on a lane path names the lane comparison", storeLoop(Joint::AfterBarrier), "decides it, and %142 comes from a load of the LocalInvocationIndex built-in");
+    expectReason("the same variable stored after a barrier names its store without the store proof", storeLoop(Joint::AfterBarrier), "comes from a load of %120, which is stored in divergent flow in block %137", false);
+    expectReason("a variable stored before the barrier of its block names its store", storeLoop(Joint::BeforeBarrier), "comes from a load of %120, which is stored in divergent flow in block %137");
+    expectReason("a variable stored after a subgroup-scope barrier names its store", storeLoop(Joint::SubgroupBarrier), "comes from a load of %120, which is stored in divergent flow in block %137");
+    expectReason("a variable stored a lane value after a barrier names the lane value", storeLoop(Joint::LaneValue), "comes from a load of %120, which is stored %101, which comes from a load of the LocalInvocationIndex built-in");
+    expect("a barrier after a store that follows a barrier on a lane path", storeLoop(Joint::AfterBarrier), true);
+    expect("a barrier after a store that follows a barrier on a lane path without the store proof", storeLoop(Joint::AfterBarrier), true, {}, {}, false);
+    expect("a barrier after a store before the barrier of its block", storeLoop(Joint::BeforeBarrier), true);
+    expect("a barrier after a store that follows a subgroup-scope barrier", storeLoop(Joint::SubgroupBarrier), true);
+    expect("a barrier after a store of a lane value that follows a barrier", storeLoop(Joint::LaneValue), true);
+    const std::uint32_t listedLoad[] = {First + 6u};
+    const std::uint32_t otherLoad[] = {First + 7u};
+    const auto scalarRead = [](bool laneIndex) {
+        return [laneIndex](Module& module) {
+            module.emit(spv::OpConvertUToPtr, {PhysicalPointer, First + 10u, Two});
+            module.emit(spv::OpStore, {First + 10u, Three});
+            if (laneIndex) {
+                module.emit(spv::OpAccessChain, {StoragePointer, First + 5u, Writable, First + 1u});
+                module.emit(spv::OpLoad, {Uint, First + 6u, First + 5u});
+            } else {
+                module.emit(spv::OpLoad, {Uint, First + 6u, Writable});
+            }
+            module.emit(spv::OpIEqual, {Bool, First + 8u, First + 6u, Two});
+        };
+    };
+    expect("a barrier under a listed scalar load at a uniform index after a device-address store", joined(scalarRead(false)), false, {}, listedLoad);
+    expect("a barrier under an unlisted scalar load at a uniform index after a device-address store", joined(scalarRead(false)), true);
+    expect("a barrier under a scalar load list naming another result", joined(scalarRead(false)), true, {}, otherLoad);
+    expect("a barrier under a listed scalar load at a lane index", joined(scalarRead(true)), true, {}, listedLoad);
+    expectReason("a barrier under a scalar load at a uniform index of a written buffer names the memory", joined(scalarRead(false)), "memory the shader writes, with no barrier before the load");
+    expect("a barrier under a listed call result with a uniform argument", scalarCall(false), false, {}, listedLoad);
+    expect("a barrier under an unlisted call result with a uniform argument", scalarCall(false), true);
+    expect("a barrier under a listed call result with a lane argument", scalarCall(true), true, {}, listedLoad);
+    expect("a barrier under the store proof with the default", storeLoop(Joint::AfterBarrier), true, {}, {}, ShaderRecompiler::SpannedStoreProofEnabled(nullptr));
+    expect("a barrier under the store proof with the opt-out set", storeLoop(Joint::AfterBarrier), true, {}, {}, ShaderRecompiler::SpannedStoreProofEnabled("1"));
+    if (!ShaderRecompiler::SpannedScalarLoadsEnabled(nullptr) || ShaderRecompiler::SpannedScalarLoadsEnabled("1") || !ShaderRecompiler::SpannedStoreProofEnabled(nullptr) || ShaderRecompiler::SpannedStoreProofEnabled("1")) {
+        std::fputs("the opt-out switches do not turn their proofs off\n", stderr);
+        failed = true;
+    }
     return failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }
