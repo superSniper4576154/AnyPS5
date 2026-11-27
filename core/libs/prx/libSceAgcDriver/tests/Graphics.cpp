@@ -1235,7 +1235,25 @@ void ShaderStageTests() {
         expectFailure([&] { AgcDriver::Graphics::DecodeState(fan); }, "invalid geometry subgroup");
         fan.userConfig[0x25b] = 0x4020;
         fan.userConfig[0x242] = 3;
-        expectFailure([&] { AgcDriver::Graphics::DecodeState(fan); }, "unsupported geometry input or output assembly (input primitive type 3, 8 output vertices per input primitive, VGT_GS_OUT_PRIM_TYPE 2)");
+        const auto lineStrip = AgcDriver::Graphics::DecodeState(fan);
+        Require(AgcDriver::Graphics::DrawRejection(fan, true).empty(), "the precheck rejected an indexed line strip with restart into a geometry shader");
+        Require(lineStrip.topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP && lineStrip.primitiveRestart && lineStrip.stages.path == AgcDriver::Graphics::ShaderPath::Geometry && lineStrip.stages.mesh && AgcDriver::Graphics::RasterPrimitiveOf(lineStrip) == ShaderRecompiler::RasterPrimitive::Triangle, "a line strip did not decode as geometry input rasterized as the program's triangles");
+        const auto& stripMesh = *lineStrip.stages.mesh;
+        Require(stripMesh.inputPrimitive == 3 && stripMesh.primitivesPerGroup == 31 && stripMesh.verticesPerGroup == 32 && stripMesh.maxVertices == 256 && stripMesh.maxPrimitives == 192 && stripMesh.threadsPerGroup == 256 && stripMesh.esgsItemSize == 4 && stripMesh.outputPrimitiveSize == 3, "a line strip subgroup did not share each vertex between consecutive lines");
+        fan.context[0x2ce] = 3;
+        fan.context[0x1ff] = 12;
+        fan.userConfig[0x25b] = (12u << 9u) | 2u;
+        const auto pairs = *AgcDriver::Graphics::DecodeState(fan).stages.mesh;
+        Require(pairs.primitivesPerGroup == 2 && pairs.verticesPerGroup == 3 && pairs.maxPrimitives == 2, "a two-line subgroup of a line strip did not take three vertices");
+        fan.userConfig[0x25b] = (2u << 9u) | 3u;
+        Require(AgcDriver::Graphics::DecodeState(fan).stages.mesh->primitivesPerGroup == 1, "a two-vertex subgroup did not take one line of a strip");
+        fan.userConfig[0x25b] = (1u << 9u) | 3u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(fan); }, "invalid geometry subgroup");
+        fan.context[0x2ce] = 8;
+        fan.context[0x1ff] = 256;
+        fan.userConfig[0x25b] = 0x4020;
+        fan.userConfig[0x242] = 11;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(fan); }, "unsupported geometry input or output assembly (input primitive type 11, 8 output vertices per input primitive, VGT_GS_OUT_PRIM_TYPE 2)");
     }
     {
         auto fast = makeState();
@@ -1501,6 +1519,9 @@ void NggVertexWorkgroupTests() {
     queue.userConfig[0x242] = 6;
     mesh = *AgcDriver::Graphics::DecodeState(queue, true).stages.mesh;
     Require(mesh.primitivesPerGroup == 126 && mesh.verticesPerGroup == 128 && mesh.maxPrimitives == 128, "the NGG vertex subgroup of a triangle strip is not bounded by its vertex budget");
+    queue.userConfig[0x242] = 3;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(queue, true); }, "unsupported geometry input or output assembly (input primitive type 3");
+    queue.userConfig[0x242] = 6;
     queue.shader[0x8a] = 0x222c0005;
     queue.shader[0x8b] = 0x400030;
     Require(AgcDriver::Graphics::DecodeState(queue, true).stages.mesh.has_value(), "an NGG vertex program that loads only its vertex ID was rejected");
