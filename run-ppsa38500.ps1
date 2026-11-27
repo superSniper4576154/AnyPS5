@@ -33,6 +33,14 @@ $env:APS5_STORAGE_CACHE_ENTRIES = "65536"
 $env:APS5_STAGING_POOL_MIB = "8192"
 $env:APS5_IMAGE_POOL_MIB = "6144"
 $env:APS5_BUFFER_POOL_SLOTS = "65536"
+# Measured on PPSA38500: a ~20000-entry untracked texture table is byte-compared once per ordering
+# point instead of once per dispatch (8 GB per dispatch -> ~0), and the title's 166k-451k word
+# compute and graphics pipelines (9-16 s each in the NVIDIA compiler) build in the background with
+# their work skipped until ready, instead of blocking queue 0x20 / the draw committer until the
+# title's 30 s watchdog fires. Pipelines built once land in the pipeline cache for later runs.
+$env:APS5_UNTRACKED_COMPARE_MEMO = "1"
+$env:APS5_ASYNC_DRAW_COMPILE = "1"
+$env:APS5_ASYNC_PIPELINE_WORDS = "32768"
 foreach ($pair in ($Env -split ',')) {
     if ($pair -match '^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2] }
 }
