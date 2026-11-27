@@ -50,6 +50,10 @@ $env:APS5_ASYNC_PIPELINE_WORDS = "32768"
 # prebuild or journal-replay threads there were. NVIDIA compiles them in parallel (measured: 8
 # concurrent 450k-word builds in 41 s against 205 s serial, ~0.5 GB each), so allow 64 MiB.
 $env:APS5_BACKGROUND_COMPILE_KIB = "65536"
+# Compute-ahead leaves recipes of the current recompiler to the pipeline journal, but a run that
+# crashes records recipes for pipelines it never started building, which the journal then lacks
+# (seen: 282 recipes, 31 journal entries). Replay them all; a present pipeline costs ~0.1 ms.
+$env:APS5_COMPUTE_AHEAD_SAME_VERSION = "1"
 foreach ($pair in ($Env -split ',')) {
     if ($pair -match '^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2] }
 }
