@@ -17,7 +17,7 @@ Limitations: the quad combine assumes every quad in the subgroup reduction has a
 
 ### Tested
 <!-- OS, title or homebrew, what was checked. "Not tested" is a valid answer. A performance change: the summary lines of main and of this PR from the same machine and scene, with the traces attached, captured as the Performance report issue form describes. -->
-Windows 11 Pro (build 26300), NVIDIA GeForce RTX 3090 (driver 621.40, subgroup size 32), MinGW-w64 GCC 16.2.0, Ninja, Release, `-DBUILD_TESTING=ON`. Every test log shows `Selected GPU name=NVIDIA GeForce RTX 3090`.
+Windows 11 Pro (build 26300), NVIDIA GeForce RTX 3090 (driver 621.40, subgroup size 32), MinGW-w64 GCC 16.2.0, Ninja, Release, `-DBUILD_TESTING=ON`, on `main` `61426d5bf1`. Every test log shows `Selected GPU name=NVIDIA GeForce RTX 3090`.
 
 `verifyHalfWaveReduction` in `tests/ShaderMemory.cpp` (run by `agc_shader_memory`) adds these cases on a 32-lane host with quad operations:
 - A UMin scan and an OR scan of keys under `s_wqm_b64` now build: one subgroup reduction and at least four quad broadcasts.
@@ -30,7 +30,7 @@ ANYPS5_REQUIRE_VULKAN=1 ANYPS5_NO_SHADER_CACHE=1 VK_LOADER_DEBUG=layer ctest --t
 - `main` + only the unrelated change of another branch of mine (8/16-bit image atomics; it does not touch cross-lane code), same tests: 88/88 passed, without the new cases.
 - this PR's test with `SpirvAluEmitterMath.cpp` reverted to `main`: `agc_shader_memory` fails on `v_readlane_b32 of lane 63 is outside the 32-lane host subgroup that runs this wave64 program at one lane per invocation`, so the new cases reproduce the refusal.
 
-`python tools/check_conventions.py` and `python tools/debt_fold.py --check`: clean. `python tools/pr_overlap.py --branch`: OVERLAP_HALFWAVE
+`python tools/check_conventions.py` and `python tools/debt_fold.py --check`: clean. `python tools/pr_overlap.py --branch`: no line overlap with any open PR that merges with `main`. It cannot compare 56 PRs that conflict with `main` and share `ShaderMemory.cpp`, or, for #12324, #15343, #22439 and #25609, also `SpirvAluEmitterMath.cpp`. None of those four touches the half-wave scan match or the entry-lane proof.
 
 Not run yet with `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`: no Khronos validation layer is installed on this machine. That run (main and this PR, comparing `VUID-` lines) is still owed.
 

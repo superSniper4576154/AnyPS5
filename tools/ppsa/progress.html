@@ -116,7 +116,7 @@ a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outlin
     <div class="meta">
       <span>Host <b>Ryzen 9 9950X3D · RTX 3090 (621.24) · 128 GB</b></span>
       <span>Branch <b class="mono">local/ppsa38500</b> (local only)</span>
-      <span>Updated <b>2026-11-27 10:25</b></span>
+      <span>Updated <b>2026-11-27 11:45</b></span>
     </div>
   </header>
 
@@ -133,7 +133,16 @@ a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outlin
       <p><strong>09:00:</strong> with refused draws skipped, the next stop was <code>unsupported color format 17 … swap 1</code> (alternate-swap 1_5_5_5 render target); open PR #27829 fixes exactly that and is applied. The following run loaded for about 4 minutes and then lost the GPU (<code>VK_ERROR_DEVICE_LOST</code>, no fault address). Suspect: a skipped dispatch leaves an indirect-argument buffer unwritten and a later dispatch runs too long. Running with GPU checkpoints to name the submission. The 8_UINT atomic is being implemented by a separate agent.</p>
       <p><strong>09:35:</strong> with compute compiles synchronous (no skipped dispatches) and the watchdog off, the game did not crash for 15 minutes, but it stopped presenting at ~80 s. Queue 0 spent the time compiling: <strong>161 different 150k–270k-word pipelines, 634 s of compile time in one run</strong>, one at a time. Built pipelines persist; the startup journal now replays 647 of them in 0.8 s, so every long run makes the next faster. Testing <code>APS5_ASYNC_COMPUTE_WAIT</code> (new): background compiles in parallel, but the dispatch waits instead of being skipped.</p>
       <p><strong>10:25:</strong> parallel compute compiles that wait instead of skip (<code>APS5_ASYNC_COMPUTE_WAIT</code>) ran 15 minutes without a device loss, but presenting still stopped at ~80 s: queue 0 sat 88 s in one indirect dispatch whose pipeline is <strong>1,096,980 SPIR-V words and took 96 s to compile</strong>. 177 pipelines compiled in that run (687 s of compile time). The pipeline journal keeps everything that finished (620 → 851 pipelines over the last runs), so each run warms the next. Three fixes are merged and under test together: 8/16-bit image atomics, lane-63 half-wave scans, and the quad sample mask with early tests.</p>
-      <p><strong>Next:</strong> stop re-resolving every texture-table entry on every draw and dispatch. Most entries do not change between uses, so a cheap per-entry recheck shared across threads should replace the full lookup.</p>
+      <p><strong>11:05, shader compile time (the main blocker now):</strong> the giant compute shaders reach 1.66M SPIR-V words and take up to 140 s each. Improvements in place:</p>
+      <ul>
+        <li><code>APS5_UNOPTIMIZED_COMPUTE_WORDS=150000</code> helps less than the first sample showed. On an empty cache, 91 pipelines took 964 s: 150k–400k words 4.1 s each on average, 400k–1M 19 s, 1M+ 72–100 s (the 1.1M-word one 72 s instead of 96 s).</li>
+        <li><strong>New, 11:00:</strong> a recompiler change no longer starts the Vulkan pipeline cache empty. Once per folder, the newest older folder's cache file is merged in; the driver keys entries by SPIR-V and state, so every pipeline the change did not touch still hits. First boot: 3.7 MB merged with 65 MB gave 65 MB, so nearly everything the new folder had rebuilt was already in the old file. Local commit <code>90dfc7abfa</code>; 6 of 6 pipeline-cache tests pass; <code>APS5_NO_PIPELINE_CACHE_SEED=1</code> opts out.</li>
+        <li>Black-screen boots are restarted after 90 s instead of idling for minutes.</li>
+        <li>The journal now records a pipeline when its build <em>starts</em>, so the next boot pre-builds everything the game has asked for, on 16 threads in the background, instead of serially during loading.</li>
+        <li><strong>New crash seen once (11:00):</strong> a guest assert (<code>int 0x41</code> at eboot <code>+0xac3236</code>) during loading. The game translates an address through its table of mapped regions and finds a real address (<code>0x800509a6eb0</code>) instead of one in its <code>0x5xxxxxxx</code> window, which looks like a pointer fixed up twice. Rerunning to see whether it repeats.</li>
+        <li>An agent is measuring where the SPIR-V size comes from in AnyPS5's translation and cutting it, which is the real fix for compile time.</li>
+      </ul>
+      <p><strong>Next:</strong> stop re-resolving every texture-table entry on every draw and dispatch.</p> Most entries do not change between uses, so a cheap per-entry recheck shared across threads should replace the full lookup.</p>
     </div>
     <div class="journey" aria-label="How far the game gets">
       <div class="stage done"><span class="label">Boot &amp; link</span><span class="note">relink, SELF modules, AMM window</span></div>
@@ -216,7 +225,7 @@ a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outlin
         <span class="detail">Texture tables of ~31,000 entries are resolved entry by entry on every draw and dispatch, under the GPU lock for compute. Draw commits slow to 10.6 ms each; queue 0 drains wait seconds per 10 s.</span></div></div>
       <div class="item"><span class="pill warn tag">testing</span><div class="body">
         <span class="title">Image atomics on 8/16-bit texels: implemented, awaiting in-game test</span>
-        <span class="detail">Was "atomic image descriptor uses an unsupported format 5" (pixel shader 0x106e0bc000). Now emulated on the raw 8/16-bit texel under AnyPS5's atomic lock; 68 of 68 related tests pass, including a new one covering 13 ops × 4 formats and contention. Opt-out: APS5_NO_NARROW_IMAGE_ATOMICS=1. Merged as branch fix/agc-narrow-image-atomics.</span></div></div>
+        <span class="detail">Was "atomic image descriptor uses an unsupported format 5" (pixel shader 0x106e0bc000). Now emulated on the raw 8/16-bit texel under AnyPS5's atomic lock; 68 of 68 related tests pass, including a new one covering 13 ops × 4 formats and contention. Opt-out: APS5_NO_NARROW_IMAGE_ATOMICS=1. Merged as branch fix/agc-narrow-image-atomics. Sent upstream as <a href="https://github.com/boykopovar/AnyPS5/pull/27887">PR #27887</a>.</span></div></div>
       <div class="item"><span class="pill warn tag">bug</span><div class="body">
         <span class="title">Two deferred slot-0 label writes did not land in one run</span>
         <span class="detail">Seen once, right before a shader was prepared at use. Not the cause of the freeze (it freezes the same way with deferral off), but worth an upstream report.</span></div></div>
@@ -228,13 +237,16 @@ a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outlin
         <span class="detail">Spread over several locked cache lookups and refresh checks; no clearly safe shortcut yet.</span></div></div>
       <div class="item"><span class="pill warn tag">testing</span><div class="body">
         <span class="title">Lane-63 v_readlane in wave64 pixel scans: fixed, awaiting in-game test</span>
-        <span class="detail">No upstream PR reached this case (helper lanes in a half-wave OR/min scan). Our implementation proves the mask holds only launched lanes, then uses quad broadcasts plus a subgroup reduce. All 4 refused shaders now build offline (967,609 SPIR-V words each). Branch fix/ppsa38500-shader-ports, merged.</span></div></div>
-      <div class="item"><span class="pill info tag">minor</span><div class="body">
-        <span class="title">21 geometry pipelines not built up front (VGT_SHADER_STAGES_EN=0x2030)</span>
-        <span class="detail">This is an NGG geometry pipeline, not legacy ES→GS→VS, so the upstream PRs don't apply. The refusal now names the input primitive type; the next run tells us which type to add to the mesh path.</span></div></div>
-      <div class="item"><span class="pill info tag">minor</span><div class="body">
-        <span class="title">5 GetImageResource refusals: descriptor chosen through constant-buffer loads</span>
-        <span class="detail">Needs the descriptor tracker to rebuild constant-buffer reads at the image read (including offsets from other constant buffers). New feature; no upstream PR.</span></div></div>
+        <span class="detail">No upstream PR reached this case (helper lanes in a half-wave OR/min scan). Our implementation proves the mask holds only launched lanes, then uses quad broadcasts plus a subgroup reduce. All 4 refused shaders now build offline (967,609 SPIR-V words each). Branch fix/ppsa38500-shader-ports, merged. Sent upstream as <a href="https://github.com/boykopovar/AnyPS5/pull/27888">PR #27888</a>.</span></div></div>
+      <div class="item"><span class="pill warn tag">testing</span><div class="body">
+        <span class="title">Line-strip input for NGG geometry: implemented, merged</span>
+        <span class="detail">The 21 refused pipelines were line strips (type 3, 3 output vertices). Now N vertices give N−1 GS invocations, with primitive restart; 14 of 14 related tests pass, including a new real-device test. No upstream PR existed.</span></div></div>
+      <div class="item"><span class="pill warn tag">testing</span><div class="body">
+        <span class="title">GetImageResource refusals (5 shaders): implemented, merged</span>
+        <span class="detail">Three blockers deep: constant-buffer descriptor reads (now rebuilt, 2 levels), lane bits in a sampler's reserved field, and an image atomic whose descriptor is chosen between paths (writes and atomics are now split per path). All 5 shaders prepare; 11 related tests pass. In game: 0 refusals per run.</span></div></div>
+      <div class="item"><span class="pill ok tag">disk</span><div class="body">
+        <span class="title">Old shader cache folders: cleaned, pruned hourly</span>
+        <span class="detail">351 GB of old folders deleted (589 GB free). The hourly merge job keeps only the 2 newest folders, which is also what the pipeline-cache seeding needs.</span></div></div>
       <div class="item"><span class="pill info tag">minor</span><div class="body">
         <span class="title">Offline pipeline replay needs a SPIR-V-tools build</span>
         <span class="detail">agc_compute_pipeline_replay requires ANYPS5_ENABLE_SPIRV_TOOLS=ON; captures are saved in E:\raw_dump-pc\pipelines.</span></div></div>
