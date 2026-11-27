@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "ThreadOwned.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/ComputeLookahead.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
@@ -11,6 +12,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
+#include <set>
 
 namespace AgcDriver::DriverDetail {
 
@@ -32,6 +35,11 @@ std::size_t& Driver::currentPacketOffset() {
 bool& Driver::resolvingAhead() {
     static thread_local bool resolving = false;
     return resolving;
+}
+
+bool& Driver::speculatingAhead() {
+    static thread_local bool speculating = false;
+    return speculating;
 }
 
 bool& Driver::gateOpened() {
@@ -122,7 +130,10 @@ bool OverlapsLabel(std::span<const ShaderRecompiler::MemoryRegion> regions, cons
 
 void Driver::resolveGroupAhead(const Submission& submission, const QueueState& live, std::size_t from) {
     static const bool allQueues = std::getenv("APS5_GROUP_CAPTURE_ALL_QUEUES") != nullptr;
-    if (!allQueues && submission.queue == 0) return;
+    if (!allQueues && submission.queue == 0) {
+        speculateComputeAhead(submission, live, from);
+        return;
+    }
     if (submission.queue == 0 && DrawPipeline::Depth() != 0 && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, (submission.commands[from] >> 8u) & 0xffu);
     auto& resolved = resolvedAhead();
     const auto localDevice = device.Load();
@@ -341,10 +352,193 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
         }
         cursor = next;
     }
+    speculateComputeAhead(submission, live, from);
     const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
     stats.resolveMs += ms;
     stats.resolveMaxMs = std::max(stats.resolveMaxMs, ms);
     reportGroupCapture(submission.queue);
+}
+
+namespace {
+
+struct SpeculationState {
+    std::uint64_t serial = 0;
+    std::uint32_t queue = 0;
+    bool started = false;
+    unsigned scans = 0;
+    std::set<std::size_t> attempted;
+};
+
+SpeculationState& Speculation() {
+    static thread_local SpeculationState state;
+    return state;
+}
+
+constexpr unsigned SpeculationScansPerSubmission = 8;
+
+bool AnyWorthResolving(const Submission& submission, const QueueState& live, std::size_t from, const SpeculationState& state) {
+    std::optional<std::uint32_t> low;
+    std::optional<std::uint32_t> high;
+    if (const auto found = live.shader.find(0x20c); found != live.shader.end()) low = found->second;
+    if (const auto found = live.shader.find(0x20d); found != live.shader.end()) high = found->second;
+    const auto note = [&](std::uint32_t offset, std::uint32_t value) {
+        if (offset == 0x20c) low = value;
+        else if (offset == 0x20d) high = value;
+    };
+    std::uint64_t lastAddress = 0;
+    bool lastWorth = false;
+    const auto& commands = submission.commands;
+    for (std::size_t cursor = from; cursor < commands.size();) {
+        const auto header = commands[cursor];
+        if (Pm4::FillerPacket(header)) {
+            ++cursor;
+            continue;
+        }
+        const auto count = Pm4::PacketWords(header);
+        if (cursor + count > commands.size()) break;
+        const auto opcode = (header >> 8u) & 0xffu;
+        if (opcode == 0x76 && count >= 3) {
+            const auto first = commands[cursor + 1] & ~0x70000000u;
+            for (std::size_t index = 2; index < count; ++index) note(first + static_cast<std::uint32_t>(index - 2), commands[cursor + index]);
+        } else if (opcode == 0x63) {
+            if (const auto found = submission.registerLists.find(cursor); found != submission.registerLists.end()) {
+                for (std::size_t index = 0; index + 1 < found->second.size(); index += 2) note(found->second[index] & ~0x70000000u, found->second[index + 1]);
+            }
+        } else if ((opcode == 0x15 || opcode == 0x16) && low && high && !state.attempted.contains(cursor)) {
+            const auto address = (static_cast<std::uint64_t>(*low) << 8u) | (static_cast<std::uint64_t>(*high & 0xffu) << 40u);
+            if (address != lastAddress) {
+                lastAddress = address;
+                lastWorth = ComputeLookahead::WorthResolving(address);
+            }
+            if (lastWorth) return true;
+        }
+        cursor += count;
+    }
+    return false;
+}
+
+}
+
+void Driver::speculateComputeAhead(const Submission& submission, const QueueState& live, std::size_t from) {
+    if (!ComputeLookahead::Enabled() || submission.shaders == nullptr || from >= submission.commands.size()) return;
+    const auto localDevice = device.Load();
+    if (localDevice == nullptr) return;
+    auto& state = Speculation();
+    if (!state.started || state.serial != submission.serial || state.queue != submission.queue) {
+        state = SpeculationState{};
+        state.started = true;
+        state.serial = submission.serial;
+        state.queue = submission.queue;
+    }
+    if (state.scans >= SpeculationScansPerSubmission || !AnyWorthResolving(submission, live, from, state)) return;
+    ++state.scans;
+    auto& totals = ComputeLookahead::Counters();
+    totals.scans.fetch_add(1, std::memory_order_relaxed);
+    const auto begin = std::chrono::steady_clock::now();
+    const auto startedBefore = totals.started.load(std::memory_order_relaxed);
+    std::uint64_t resolvedHere = 0;
+    QueueState scratch = live;
+    auto& resolved = resolvedAhead();
+    struct Speculating {
+        std::size_t offset;
+        Speculating() : offset(currentPacketOffset()) {
+            resolvingAhead() = true;
+            speculatingAhead() = true;
+        }
+        ~Speculating() {
+            resolvingAhead() = false;
+            speculatingAhead() = false;
+            currentPacketOffset() = offset;
+        }
+    } speculating;
+    bool drained = false;
+    bool retry = false;
+    const auto& commands = submission.commands;
+    for (std::size_t cursor = from; cursor < commands.size();) {
+        const auto header = commands[cursor];
+        if (Pm4::FillerPacket(header)) {
+            ++cursor;
+            continue;
+        }
+        const auto count = Pm4::PacketWords(header);
+        if (cursor + count > commands.size()) break;
+        const auto packet = std::span(commands).subspan(cursor, count);
+        const auto opcode = (header >> 8u) & 0xffu;
+        const auto next = cursor + count;
+        if (opcode == 0x15 || opcode == 0x16) {
+            if (count < (opcode == 0x15 ? 5u : 3u)) break;
+            if (resolvedHere >= ComputeLookahead::MaximumResolved()) {
+                retry = true;
+                break;
+            }
+            const bool skipped = (Pm4::Predicated(header) && scratch.predication.operation != 0) || resolved.contains(cursor) || state.attempted.contains(cursor);
+            const auto low = scratch.shader.find(0x20c);
+            const auto high = scratch.shader.find(0x20d);
+            if (!skipped && low != scratch.shader.end() && high != scratch.shader.end()) {
+                const auto address = (static_cast<std::uint64_t>(low->second) << 8u) | (static_cast<std::uint64_t>(high->second & 0xffu) << 40u);
+                const auto registered = RegisteredProgram(*submission.shaders, address, {0});
+                bool prepared = true;
+                if (registered != nullptr) {
+                    bool isPending = false;
+                    bool isEmpty = false;
+                    {
+                        std::lock_guard lock(registered->prepared->mutex);
+                        isPending = registered->prepared->pending;
+                        isEmpty = registered->prepared->entries.empty();
+                    }
+                    if (isPending) {
+                        PrioritizeRegistrationPreparation(*registered->prepared);
+                        retry = true;
+                    }
+                    prepared = !isPending && !isEmpty;
+                }
+                if (prepared && (registered == nullptr || registered->type == 0) && ComputeLookahead::WorthResolving(address)) {
+                    if (!drained) {
+                        drained = true;
+                        if (submission.queue == 0 && DrawPipeline::Depth() != 0 && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, opcode);
+                    }
+                    const auto pendingBefore = totals.pending.load(std::memory_order_relaxed);
+                    currentPacketOffset() = cursor;
+                    bool failed = false;
+                    try {
+                        if (opcode == 0x15) dispatch(scratch, packet, submission);
+                        else dispatchIndirect(scratch, packet, submission);
+                    } catch (const std::exception&) {
+                        failed = true;
+                        totals.failed.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (const auto found = resolved.find(cursor); found != resolved.end()) {
+                        const auto words = found->second.compiledResult != nullptr ? found->second.compiledResult->spirv.size() : 0u;
+                        if (words < ComputeLookahead::MinimumWords()) totals.small.fetch_add(1, std::memory_order_relaxed);
+                        resolved.erase(found);
+                        totals.resolved.fetch_add(1, std::memory_order_relaxed);
+                        ++resolvedHere;
+                        state.attempted.insert(cursor);
+                    } else if (failed || totals.pending.load(std::memory_order_relaxed) == pendingBefore) {
+                        state.attempted.insert(cursor);
+                    } else {
+                        retry = true;
+                    }
+                }
+            }
+            Pm4::NoteDispatchRegisters(packet, scratch);
+        } else if (Pm4::IndirectRegisterOpcode(opcode)) {
+            const auto found = submission.registerLists.find(cursor);
+            if (count == 5 && found != submission.registerLists.end() && found->second.size() == static_cast<std::size_t>(packet[4]) * 2 && Pm4::IndirectRegistersValid(found->second)) Pm4::ExecuteIndirectRegisters(packet, found->second, scratch);
+        } else if (header != FlipPacketHeader && header != RenderingWaitPacketHeader && opcode != 0x22 && opcode != 0x3f && opcode != 0x42 && opcode != 0x46 && opcode != 0x58 && !Pm4::AccessesMemory(header) && !(Pm4::Predicated(header) && scratch.predication.operation != 0)) {
+            try {
+                Pm4::Execute(packet, scratch);
+            } catch (const std::exception&) {
+            }
+        }
+        cursor = next;
+    }
+    if (!retry) state.scans = SpeculationScansPerSubmission;
+    if (resolvedHere != 0) {
+        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+        const auto started = totals.started.load(std::memory_order_relaxed) - startedBefore;
+        if (started != 0) std::fprintf(stderr, "[lookahead] queue 0x%x submission %llu: resolved %llu dispatches ahead of the queue in %.0f ms and started %llu pipelines of at least %llu SPIR-V words\n", submission.queue, static_cast<unsigned long long>(submission.serial), static_cast<unsigned long long>(resolvedHere), ms, static_cast<unsigned long long>(started), static_cast<unsigned long long>(ComputeLookahead::MinimumWords()));
+    }
 }
 
 void Driver::reportGroupCapture(std::uint32_t queue) {

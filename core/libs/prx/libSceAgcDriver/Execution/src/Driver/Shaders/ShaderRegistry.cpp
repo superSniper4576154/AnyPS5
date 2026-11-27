@@ -2504,7 +2504,10 @@ private:
             const auto sequence = task.sequence;
             const bool budgeted = task.budgeted;
             const auto* const prepared = task.prepared;
-            task.function();
+            {
+                const BudgetedPriority lowered(budgeted);
+                task.function();
+            }
             task = {};
             bool drained = false;
             {
@@ -2525,6 +2528,26 @@ private:
         }
         return nullptr;
     }
+
+    struct BudgetedPriority {
+#ifdef _WIN32
+        bool lowered = false;
+        explicit BudgetedPriority(bool budgeted) {
+            static const bool enabled = [] {
+                const char* text = std::getenv("APS5_PREBUILD_NORMAL_PRIORITY");
+                return text == nullptr || std::strcmp(text, "0") == 0;
+            }();
+            lowered = budgeted && enabled && SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) != 0;
+        }
+        ~BudgetedPriority() {
+            if (lowered) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+        }
+#else
+        explicit BudgetedPriority(bool) {}
+#endif
+        BudgetedPriority(const BudgetedPriority&) = delete;
+        BudgetedPriority& operator=(const BudgetedPriority&) = delete;
+    };
 
     struct Task {
         std::function<void()> function;

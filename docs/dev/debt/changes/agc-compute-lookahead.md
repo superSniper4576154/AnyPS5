@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Functional
+
+- [Compute lookahead](../../../core/libs/prx/libSceAgcDriver/Execution/src/Driver/Dispatch/DispatchAhead.cpp) (libSceAgcDriver) - the dispatches of a submission after the one that runs, up to the end of the submission and past waits, indirect register lists, writes the driver cannot bound and conditional packets, are resolved from the queue state the packets before them leave and from guest memory as it is when the first dispatch runs, and the pipelines of those of at least `APS5_COMPUTE_LOOKAHEAD_WORDS` SPIR-V words are built on the prebuild pool. Memory that an earlier dispatch of the submission or another queue writes afterwards is not seen, so the SPIR-V can differ from the one the dispatch later needs; the dispatch then builds its own pipeline and the speculative build is wasted. A result is never used by a dispatch, only a pipeline whose SPIR-V is identical. Closes when: a run of PPSA38500 reports the share of its giant dispatches whose pipelines the lookahead started (the `[lookahead]` lines) and it is high enough to keep.
