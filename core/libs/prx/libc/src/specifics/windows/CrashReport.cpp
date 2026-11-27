@@ -341,6 +341,31 @@ void ReportUndeliverableException(const EXCEPTION_POINTERS* info, std::uint64_t 
 }
 
 std::atomic<LibcHostFaultHandler> g_hostFaultHandler{nullptr};
+std::atomic<LibcCrashAnnex> g_crashAnnex{nullptr};
+
+void CrashAnnexLine(const char* text) {
+    Report("%s", text);
+}
+
+// Hands the registered annex the addresses a fault is likely to be about: each register, and the eight
+// words each readable register target holds (the object a register points at and the pointers in it).
+void ReportCrashAnnex(const CONTEXT& context) {
+    const auto annex = g_crashAnnex.load(std::memory_order_acquire);
+    if (annex == nullptr) return;
+    static std::uint64_t addresses[15 * 9];
+    std::size_t count = 0;
+    const std::uint64_t registers[] = {context.Rax, context.Rbx, context.Rcx, context.Rdx, context.Rsi, context.Rdi, context.R8, context.R9, context.R10, context.R11, context.R12, context.R13, context.R14, context.R15};
+    for (const auto value : registers) {
+        if (value < 0x10000) continue;
+        addresses[count++] = value;
+        if ((value & 7) != 0 || !IsReadable(value) || !IsReadable(value + 0x38)) continue;
+        const auto* words = reinterpret_cast<const std::uint64_t*>(value);
+        for (std::size_t i = 0; i < 8 && count < std::size(addresses); ++i) {
+            if (words[i] >= 0x10000) addresses[count++] = words[i];
+        }
+    }
+    annex(CrashAnnexLine, addresses, count);
+}
 
 bool HandleHostFault(EXCEPTION_POINTERS* info) {
     const auto handler = g_hostFaultHandler.load(std::memory_order_acquire);
@@ -459,6 +484,7 @@ LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
             if (crash_text::Format(bytes, ReadCode(value, bytes, sizeof(bytes)), text, sizeof(text))) Report("  [%s] %s\n", name, text);
         }
     }
+    ReportCrashAnnex(*context);
     Report("  frame pointer chain:\n");
     std::uint64_t frame = context->Rbp;
     for (int depth = 0; depth < 32 && frame != 0 && (frame & 7) == 0 && IsReadable(frame) && IsReadable(frame + 8); ++depth) {
@@ -725,5 +751,9 @@ const bool g_crashReportInstalled = [] {
 
 extern "C" void LibcSetHostFaultHandler_nid_no_patch(LibcHostFaultHandler handler) noexcept {
     g_hostFaultHandler.store(handler, std::memory_order_release);
+}
+
+extern "C" void LibcSetCrashAnnex_nid_no_patch(LibcCrashAnnex annex) noexcept {
+    g_crashAnnex.store(annex, std::memory_order_release);
 }
 #endif

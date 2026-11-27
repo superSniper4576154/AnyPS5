@@ -42,6 +42,7 @@
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
+#include "prx/libc/include/HostFault.hpp"
 #endif
 
 namespace {
@@ -323,11 +324,221 @@ std::optional<AprFile> _findFile(std::uint32_t id) {
     return g_files[id];
 }
 
+// A journal of what the AMM and APR queues did to guest memory, for explaining memory a guest found
+// wrong (a resource placed over bytes that are not the file's, say). Off unless APS5_APR_JOURNAL is set.
+// On, every read, map, unmap, remap, protect, submission and completion costs one atomic increment and
+// one 80-byte store, never a lock or an allocation, and the fatal-exception report lists the entries
+// that touched any address the fault was about, newest first, so a run says whether the memory under a
+// bad object was read from the file, when, by which thread, and what became of the range afterwards.
+namespace AprJournal {
+
+enum class Kind : std::uint8_t { Read, Map, Unmap, Remap, Protect, Submit, Complete };
+
+struct Entry {
+    std::atomic<std::uint64_t> sequence;
+    std::uint64_t micros;
+    std::uint64_t a, b, c, d, e, f;
+    std::uint32_t thread;
+    std::int32_t status;
+    Kind kind;
+};
+
+constexpr std::size_t Capacity = std::size_t{1} << 14;
+constexpr std::uint64_t Unreadable = ~std::uint64_t{0};
+std::atomic<std::uint64_t> g_next{0};
+
+std::uint64_t Micros() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+std::uint32_t ThisThread() {
+#ifdef _WIN32
+    return GetCurrentThreadId();
+#else
+    return 0;
+#endif
+}
+
+// A word of guest memory read without faulting (the kernel refuses instead of raising), so the journal
+// never trips the read traps that guard memory a GPU is writing.
+std::uint64_t PeekWord(std::uint64_t address) {
+#ifdef _WIN32
+    std::uint64_t value = 0;
+    SIZE_T copied = 0;
+    if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address), &value, sizeof(value), &copied) && copied == sizeof(value)) return value;
+#else
+    static_cast<void>(address);
+#endif
+    return Unreadable;
+}
+
+#ifdef _WIN32
+const char* KindName(Kind kind) {
+    switch (kind) {
+    case Kind::Read: return "read";
+    case Kind::Map: return "map";
+    case Kind::Unmap: return "unmap";
+    case Kind::Remap: return "remap";
+    case Kind::Protect: return "protect";
+    case Kind::Submit: return "submit";
+    case Kind::Complete: return "complete";
+    }
+    return "?";
+}
+
+bool Covers(std::uint64_t base, std::uint64_t size, const std::uint64_t* addresses, std::size_t count) {
+    for (std::size_t index = 0; index < count; ++index) {
+        if (addresses[index] >= base && addresses[index] - base < size) return true;
+    }
+    return false;
+}
+
+unsigned long long Wide(std::uint64_t value) {
+    return static_cast<unsigned long long>(value);
+}
+
+void Describe(const Entry& entry, std::uint64_t newest, char* line, std::size_t bytes) {
+    const double ago = static_cast<double>(newest - entry.micros) / 1000.0;
+    const int length = std::snprintf(line, bytes, "  [apr journal] -%.1f ms thread %u %s", ago, entry.thread, KindName(entry.kind));
+    if (length < 0 || static_cast<std::size_t>(length) >= bytes) return;
+    char* at = line + length;
+    const std::size_t left = bytes - static_cast<std::size_t>(length);
+    switch (entry.kind) {
+    case Kind::Read:
+        std::snprintf(at, left, " file %llu offset 0x%llx size 0x%llx -> 0x%llx status 0x%x; held [+0] %016llx [+8] %016llx once read, [+8] %016llx now\n", Wide(entry.d), Wide(entry.c), Wide(entry.b), Wide(entry.a), static_cast<unsigned>(entry.status), Wide(entry.f), Wide(entry.e), Wide(PeekWord(entry.a + 8)));
+        break;
+    case Kind::Map:
+        std::snprintf(at, left, "%s 0x%llx+0x%llx direct offset 0x%llx type %d protection 0x%x\n", entry.status != 0 ? " direct" : "", Wide(entry.a), Wide(entry.b), Wide(entry.c), static_cast<int>(entry.d >> 32u), static_cast<unsigned>(entry.d & 0xffffffffu));
+        break;
+    case Kind::Unmap:
+        std::snprintf(at, left, " 0x%llx+0x%llx\n", Wide(entry.a), Wide(entry.b));
+        break;
+    case Kind::Remap:
+        std::snprintf(at, left, "%s 0x%llx+0x%llx from 0x%llx protection 0x%x\n", entry.status == 1 ? " (alias)" : entry.status == 2 ? " (into PRT)" : "", Wide(entry.a), Wide(entry.b), Wide(entry.c), static_cast<unsigned>(entry.d));
+        break;
+    case Kind::Protect:
+        std::snprintf(at, left, " 0x%llx+0x%llx protection 0x%x mask 0x%x\n", Wide(entry.a), Wide(entry.b), static_cast<unsigned>(entry.d >> 32u), static_cast<unsigned>(entry.d & 0xffffffffu));
+        break;
+    case Kind::Submit:
+        std::snprintf(at, left, " %s id %llu, %llu bytes, priority %llu\n", entry.c != 0 ? "AMM" : "APR", Wide(entry.a), Wide(entry.b), Wide(entry.d));
+        break;
+    case Kind::Complete:
+        std::snprintf(at, left, " %s id %llu status 0x%x\n", entry.c != 0 ? "AMM" : "APR", Wide(entry.a), static_cast<unsigned>(entry.status));
+        break;
+    }
+}
+#endif
+
+Entry* Ring();
+
+#ifdef _WIN32
+// Runs inside the fatal-exception handler: no allocation, no lock, and a ring entry being rewritten as it
+// is copied is skipped (the sequence word is read before and after).
+void Report(LibcCrashAnnexSink sink, const std::uint64_t* addresses, std::size_t count) noexcept {
+    const std::uint64_t total = g_next.load(std::memory_order_acquire);
+    char line[512];
+    std::snprintf(line, sizeof(line), "  [apr journal] %llu operations recorded; the ring keeps the last %zu. Entries that touch an address in the registers or the words they point at, newest first:\n", Wide(total), Capacity);
+    sink(line);
+    if (total == 0) return;
+    Entry* const ring = Ring();
+    const std::uint64_t first = total > Capacity ? total - Capacity : 0;
+    std::uint64_t newest = 0;
+    for (std::uint64_t index = total; index > first && newest == 0; --index) {
+        const Entry& entry = ring[(index - 1) % Capacity];
+        if (entry.sequence.load(std::memory_order_acquire) == index) newest = entry.micros;
+    }
+    unsigned shown = 0;
+    for (std::uint64_t index = total; index > first && shown < 48; --index) {
+        const Entry& slot = ring[(index - 1) % Capacity];
+        if (slot.sequence.load(std::memory_order_acquire) != index) continue;
+        Entry copy;
+        copy.micros = slot.micros;
+        copy.a = slot.a;
+        copy.b = slot.b;
+        copy.c = slot.c;
+        copy.d = slot.d;
+        copy.e = slot.e;
+        copy.f = slot.f;
+        copy.thread = slot.thread;
+        copy.status = slot.status;
+        copy.kind = slot.kind;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (slot.sequence.load(std::memory_order_relaxed) != index) continue;
+        bool touches = false;
+        switch (copy.kind) {
+        case Kind::Read:
+        case Kind::Map:
+        case Kind::Unmap:
+        case Kind::Protect:
+            touches = Covers(copy.a, copy.b, addresses, count);
+            break;
+        case Kind::Remap:
+            touches = Covers(copy.a, copy.b, addresses, count) || Covers(copy.c, copy.b, addresses, count);
+            break;
+        case Kind::Submit:
+        case Kind::Complete:
+            break;
+        }
+        if (!touches) continue;
+        Describe(copy, newest, line, sizeof(line));
+        sink(line);
+        ++shown;
+    }
+    if (shown == 0) sink("  [apr journal] no entry in the ring touched those addresses\n");
+}
+#endif
+
+Entry* Ring() {
+    static Entry* const ring = [] {
+        auto* created = new Entry[Capacity]();
+#ifdef _WIN32
+        LibcSetCrashAnnex_nid_no_patch(&Report);
+#endif
+        return created;
+    }();
+    return ring;
+}
+
+bool Enabled() {
+    static const bool enabled = std::getenv("APS5_APR_JOURNAL") != nullptr;
+    return enabled;
+}
+
+void Record(Kind kind, std::uint64_t a, std::uint64_t b, std::uint64_t c, std::uint64_t d, std::int32_t status = 0, std::uint64_t e = 0, std::uint64_t f = 0) {
+    if (!Enabled()) return;
+    const std::uint64_t index = g_next.fetch_add(1, std::memory_order_relaxed);
+    Entry& entry = Ring()[index % Capacity];
+    entry.sequence.store(0, std::memory_order_release);
+    entry.micros = Micros();
+    entry.a = a;
+    entry.b = b;
+    entry.c = c;
+    entry.d = d;
+    entry.e = e;
+    entry.f = f;
+    entry.thread = ThisThread();
+    entry.status = status;
+    entry.kind = kind;
+    entry.sequence.store(index + 1, std::memory_order_release);
+}
+
+void RecordRead(const Apr::ReadFileCommand& command, int status) {
+    if (!Enabled()) return;
+    const bool held = status == 0 && command.size >= 16;
+    Record(Kind::Read, command.destination, command.size, command.offset, command.fileId, status, held ? PeekWord(command.destination + 8) : Unreadable, held ? PeekWord(command.destination) : Unreadable);
+}
+
+}
+
 int _readFile(const Apr::ReadFileCommand& command) {
     static const bool trace = std::getenv("APS5_TRACE_APR") != nullptr;
     const auto found = _findFile(command.fileId);
     const auto failed = [&](int status, const char* why) {
-        if (trace) std::fprintf(stderr, "[apr] read of file %u failed: %s (0x%x)\n", command.fileId, why, static_cast<unsigned>(status));
+        // A failed read leaves the destination as it was and the title is told nothing (the status only
+        // reaches a title that waits on the submission), so the first few are always reported: memory
+        // that holds somebody else's bytes when a resource is placed starts here.
+        static std::atomic<unsigned> reported{0};
+        if (trace || reported.fetch_add(1, std::memory_order_relaxed) < 32) std::fprintf(stderr, "[apr] read of file %u%s%s offset=0x%llx size=0x%llx -> 0x%llx failed: %s (0x%x)\n", command.fileId, found ? " " : "", found ? found->path.string().c_str() : "", static_cast<unsigned long long>(command.offset), static_cast<unsigned long long>(command.size), static_cast<unsigned long long>(command.destination), why, static_cast<unsigned>(status));
         return status;
     };
     if (!found) return failed(SCE_KERNEL_ERROR_ENOENT, "unknown file id");
@@ -780,7 +991,9 @@ void _readResolved(Apr::Opcode opcode, Apr::ReadFileCommand command, ReadCursor&
         if (opcode == Apr::Opcode::ReadFileGather) command.destination = read.nextDestination;
         if (opcode == Apr::Opcode::ReadFileScatter) command.offset = read.nextOffset;
     }
-    if (const int failure = _readFile(command); failure != 0 && status == 0) status = failure;
+    const int failure = _readFile(command);
+    AprJournal::RecordRead(command, failure);
+    if (failure != 0 && status == 0) status = failure;
     read = {true, command.fileId, command.destination + command.size, command.offset + command.size};
 }
 
@@ -849,19 +1062,29 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, int& st
             read = {};
             break;
         case Apr::Opcode::AmmMap:
-        case Apr::Opcode::AmmMapDirect:
-            _ammMap(_read<Apr::AmmMapCommand>(buffer, cursor), header.opcode == Apr::Opcode::AmmMapDirect);
+        case Apr::Opcode::AmmMapDirect: {
+            const auto command = _read<Apr::AmmMapCommand>(buffer, cursor);
+            const bool direct = header.opcode == Apr::Opcode::AmmMapDirect;
+            _ammMap(command, direct);
+            AprJournal::Record(AprJournal::Kind::Map, command.address, command.size, direct ? command.directOffset : 0, static_cast<std::uint64_t>(static_cast<std::uint32_t>(command.type)) << 32u | static_cast<std::uint32_t>(command.protection), direct ? 1 : 0);
             break;
-        case Apr::Opcode::AmmUnmap:
-            _ammUnmap(_read<Apr::AmmUnmapCommand>(buffer, cursor));
+        }
+        case Apr::Opcode::AmmUnmap: {
+            const auto command = _read<Apr::AmmUnmapCommand>(buffer, cursor);
+            _ammUnmap(command);
+            AprJournal::Record(AprJournal::Kind::Unmap, command.address, command.size, 0, 0);
             break;
+        }
         case Apr::Opcode::AmmRemap:
         case Apr::Opcode::AmmMultiMap:
-            _ammRemap(_read<Apr::AmmRemapCommand>(buffer, cursor), header.opcode == Apr::Opcode::AmmMultiMap, false);
+        case Apr::Opcode::AmmRemapIntoPrt: {
+            const auto command = _read<Apr::AmmRemapCommand>(buffer, cursor);
+            const bool alias = header.opcode == Apr::Opcode::AmmMultiMap;
+            const bool intoPrt = header.opcode == Apr::Opcode::AmmRemapIntoPrt;
+            _ammRemap(command, alias, intoPrt);
+            AprJournal::Record(AprJournal::Kind::Remap, command.address, command.size, command.source, static_cast<std::uint32_t>(command.protection), alias ? 1 : intoPrt ? 2 : 0);
             break;
-        case Apr::Opcode::AmmRemapIntoPrt:
-            _ammRemap(_read<Apr::AmmRemapCommand>(buffer, cursor), false, true);
-            break;
+        }
         case Apr::Opcode::AmmMapAsPrt:
             _ammMapAsPrt(_read<Apr::AmmUnmapCommand>(buffer, cursor));
             break;
@@ -872,9 +1095,12 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, int& st
             _ammAllocatePrt(_read<Apr::AmmProtectCommand>(buffer, cursor));
             break;
         case Apr::Opcode::AmmModifyProtect:
-        case Apr::Opcode::AmmModifyMtypeProtect:
-            _ammProtect(_read<Apr::AmmProtectCommand>(buffer, cursor), header.opcode == Apr::Opcode::AmmModifyMtypeProtect);
+        case Apr::Opcode::AmmModifyMtypeProtect: {
+            const auto command = _read<Apr::AmmProtectCommand>(buffer, cursor);
+            _ammProtect(command, header.opcode == Apr::Opcode::AmmModifyMtypeProtect);
+            AprJournal::Record(AprJournal::Kind::Protect, command.address, command.size, 0, static_cast<std::uint64_t>(static_cast<std::uint32_t>(command.protection)) << 32u | static_cast<std::uint32_t>(command.mask));
             break;
+        }
         case Apr::Opcode::MapEnd:
             break;
         case Apr::Opcode::WriteAddress: {
@@ -1018,6 +1244,7 @@ AprCompletion& _completion(bool amm) {
 }
 
 void _complete(bool amm, std::uint32_t id, int status) {
+    AprJournal::Record(AprJournal::Kind::Complete, id, 0, amm ? 1 : 0, 0, status);
     auto& completion = _completion(amm);
     {
         std::lock_guard lock(completion.mutex);
@@ -1084,6 +1311,7 @@ std::optional<std::uint32_t> _submit(const std::uint8_t* base, std::uint32_t byt
         id = ++completion.issued;
         completion.outstanding.insert(id);
     }
+    AprJournal::Record(AprJournal::Kind::Submit, id, bytes, amm ? 1 : 0, priority);
     const std::uint32_t succeeded = 0;
     if ((guestId && !GuestCopyOut_nid_no_patch(guestId, &id, sizeof(id))) || (guestResult && !GuestCopyOut_nid_no_patch(guestResult, &succeeded, sizeof(succeeded)))) {
         _complete(amm, id, 0);
