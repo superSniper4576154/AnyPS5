@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/ComputeLookahead.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/BufferCopy.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DwordPatternFill.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
@@ -688,7 +689,8 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
 
         static const bool dumpShaders = std::getenv("APS5_DUMP_SHADERS") != nullptr;
         try {
-            const BackgroundWaitScope backgroundWait;
+            std::optional<BackgroundWaitScope> backgroundWait;
+            if (!speculatingAhead()) backgroundWait.emplace();
             auto invocation = InvocationFor(snapshot, codeOffset, request, AsyncDrawCompile(), &linking);
             timing.Mark("prepared_invocation");
 
@@ -711,7 +713,8 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             compiledResult = MaterializeInBackground(invocation, capture, request.context.memory, address);
             timing.Mark("materialize");
             if (AsyncDrawCompile()) NoteDispatchRecorded(address);
-            if (ComputeAhead::ShouldRecord(key, compiledResult->spirv.size())) ComputeAhead::Record(OwnRecompileRequest(invocation.Request(), request.context.memory), address, *compiledResult);
+            ComputeLookahead::NoteProgram(address, compiledResult->spirv.size());
+            if (!speculatingAhead() && ComputeAhead::ShouldRecord(key, compiledResult->spirv.size())) ComputeAhead::Record(OwnRecompileRequest(invocation.Request(), request.context.memory), address, *compiledResult);
             if (profile && compiledResult->cacheHit) cacheHits.fetch_add(1, std::memory_order_relaxed);
             const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
             static std::atomic<double> totalMs{0};
@@ -722,7 +725,8 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             if (const auto limit = MaxComputeSpirvWords(); limit != 0 && compiledResult->spirv.size() > limit)
                 throw std::runtime_error(std::to_string(compiledResult->spirv.size()) + " SPIR-V words, above APS5_MAX_COMPUTE_SPIRV_WORDS (" + std::to_string(limit) + ")");
         } catch (const DrawCompilePending&) {
-            NoteDispatchDropped(address);
+            if (speculatingAhead()) ++ComputeLookahead::Counters().pending;
+            else NoteDispatchDropped(address);
             return;
         } catch (const std::exception& error) {
             std::string dump;
@@ -777,13 +781,21 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         parked.resolvedAt = std::chrono::steady_clock::now();
         ++groupStats.resolved;
         if (cached) ++groupStats.resolvedHits;
-        if (!cached && compiledResult != nullptr && !localDevice->HasComputePipeline(*compiledResult)) {
-            SubmitComputePrebuild([localDevice, compiledResult, address] {
-                try { localDevice->PrebuildComputePipeline(*compiledResult, address); } catch (const std::exception&) {}
-            });
+        const bool prebuildable = !cached && compiledResult != nullptr && (!speculatingAhead() || compiledResult->spirv.size() >= ComputeLookahead::MinimumWords());
+        if (prebuildable && localDevice->ComputePipelineAhead(*compiledResult) == VulkanDevice::PipelineAhead::Start) {
+            try {
+                SubmitComputePrebuild([localDevice, compiledResult, address] {
+                    try { localDevice->PrebuildComputePipeline(*compiledResult, address); } catch (const std::exception&) {}
+                });
+            } catch (...) {
+                localDevice->AbandonComputePipelineAhead(*compiledResult);
+                throw;
+            }
+            if (speculatingAhead()) ComputeLookahead::NoteStarted(compiledResult->spirv.ContentHash(), address, compiledResult->spirv.size());
         }
         return;
     }
+    if (!cached && compiledResult != nullptr && compiledResult->spirv.size() >= ComputeLookahead::MinimumWords()) ComputeLookahead::NoteDispatched(compiledResult->spirv.ContentHash(), address, compiledResult->spirv.size(), localDevice->HasComputePipeline(*compiledResult));
     if (verifyDataHits() && dataHit) verifyDataHit(snapshot, codeOffset, request, memory, address, *keepVariant, liveWords, *compiledResult);
     if (AsyncDrawCompile() && compiledResult != nullptr && localDevice != nullptr && compiledResult->spirv.size() >= AsyncComputePipelineWords()) {
         const auto ahead = localDevice->ComputePipelineAhead(*compiledResult);
