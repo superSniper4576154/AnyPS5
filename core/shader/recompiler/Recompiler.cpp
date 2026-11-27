@@ -15,6 +15,8 @@
 #include "CompiledVariant.hpp"
 #include "VertexInputSpecialization.hpp"
 #include "FragmentOutputSpecialization.hpp"
+#include "SpirvBackend/SpirvOutliner.hpp"
+#include "SpirvBackend/SpirvRedundancy.hpp"
 #include "SpirvBackend/SpirvSpecialization.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "ShaderDiskCache.hpp"
@@ -1157,6 +1159,10 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
         cursor += count;
     }
     materialized = std::move(compact);
+    if (materialized.size() >= SpirvShrinkMinimumWords()) {
+        if (SpirvRedundancyEnabled()) materialized = EliminateRedundantSpirv(materialized);
+        if (SpirvOutliningEnabled()) materialized = OutlineRepeatedSpirvRegions(materialized);
+    }
 #if ANYPS5_ENABLE_SPIRV_TOOLS
     materialized = ValidateAndOptimizeSpirv(materialized, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, false);
 #endif
@@ -1175,6 +1181,8 @@ std::vector<std::byte> specializedCacheKey(const CompiledShaderArtifact& artifac
     const auto content = artifact.spirv.ContentHash();
     put(content.low);
     put(content.high);
+    put((SpirvRedundancyEnabled() ? 1u : 0u) | (SpirvOutliningEnabled() ? 2u : 0u));
+    put(SpirvShrinkMinimumWords());
     put(artifact.vertexInputPatches.size());
     for (const auto& patch : artifact.vertexInputPatches) {
         put((static_cast<std::uint64_t>(patch.location) << 32u) | patch.word);
