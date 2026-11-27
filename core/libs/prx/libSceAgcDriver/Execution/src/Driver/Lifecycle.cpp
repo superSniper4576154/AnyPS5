@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/AsyncLog.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ComputeAhead.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
@@ -265,6 +266,7 @@ void Driver::stop() {
     device.Reset();
     replacedDevices.clear();
     Graphics::FlushPipelineJournal();
+    ComputeAhead::Flush();
     Graphics::ShutdownGuestBufferWorkers();
     Graphics::StopCompareHelpers();
     ShaderRecompiler::ShaderDiskCache::Shutdown();

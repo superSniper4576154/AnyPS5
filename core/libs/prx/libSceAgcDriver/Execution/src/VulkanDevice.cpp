@@ -771,6 +771,7 @@ struct VulkanDevice::State {
     std::unordered_set<std::uint64_t> prebuiltGraphicsKeys;
     // The journal replay building this device's pipelines on its own threads; drained first at teardown.
     std::shared_ptr<Graphics::PipelineJournalReplay> journalReplay;
+    std::shared_ptr<ComputeAhead::Replay> computeAhead;
     std::atomic<bool> journalReplayPending{false};
     std::atomic<std::uint64_t> computePipelinesCreated{0};
     std::unique_ptr<Graphics::GpuColorTransfer> colorTransfer;
@@ -1203,6 +1204,11 @@ struct VulkanDevice::State {
     }
 
     ~State() {
+        if (computeAhead != nullptr) {
+            computeAhead->Cancel();
+            computeAhead->Wait();
+            computeAhead.reset();
+        }
         if (journalReplay != nullptr) {
             journalReplay->Cancel();
             journalReplay->Wait();
@@ -2967,6 +2973,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
 void VulkanDevice::startJournalReplay() {
     if (!state->journalReplayPending.exchange(false, std::memory_order_acq_rel)) return;
     state->journalReplay = Graphics::StartPipelineJournalReplay(graphicsContext(), Graphics::PipelineJournalDeviceFingerprint(state->properties), {[this](const ShaderRecompiler::RecompileResult& shader, bool pushConstants) { return ReplayComputePipeline(shader, pushConstants); }});
+    state->computeAhead = ComputeAhead::StartReplay(*this, ComputeAhead::CurrentSettings(), ComputeAhead::Directory(), state->journalReplay != nullptr);
 }
 
 VulkanDevice::~VulkanDevice() = default;
@@ -3007,6 +3014,15 @@ bool VulkanDevice::ComputeFullSubgroups() const {
 void VulkanDevice::WaitForPipelineJournalReplay() {
     startJournalReplay();
     if (state->journalReplay != nullptr) state->journalReplay->Wait();
+}
+
+void VulkanDevice::WaitForComputeAheadReplay() {
+    startJournalReplay();
+    if (state->computeAhead != nullptr) state->computeAhead->Wait();
+}
+
+ComputeAhead::ReplayCounters VulkanDevice::ComputeAheadCounters() const {
+    return state->computeAhead != nullptr ? state->computeAhead->Counters() : ComputeAhead::ReplayCounters{};
 }
 
 void VulkanDevice::SavePipelineCache() {
@@ -3082,7 +3098,7 @@ struct PipelineWaitClockPause {
 };
 }
 
-void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress) {
+void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress, CompileBudget* budget) {
     std::optional<ComputePipelineKey> key;
     const auto settle = [&](bool failed) {
         if (!key || key->identity.Empty()) return;
@@ -3108,7 +3124,7 @@ void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResu
             settle(false);
             return;
         }
-        const CompileBudget::Hold hold(BackgroundCompileBudget(), shader.spirv.size() * sizeof(std::uint32_t));
+        const CompileBudget::Hold hold(budget != nullptr ? *budget : BackgroundCompileBudget(), shader.spirv.size() * sizeof(std::uint32_t));
         if (HasComputePipeline(shader)) {
             settle(false);
             return;
@@ -3164,6 +3180,11 @@ void VulkanDevice::PrepareForReplacement() {
     GuestMemory::AssertGpuLockHeld("VulkanDevice::PrepareForReplacement");
     require(state->recorder != nullptr && Graphics::Recorder::Active() == state->recorder.get(), "device replacement requires its active recorder");
     state->journalReplayPending.store(false, std::memory_order_release);
+    if (state->computeAhead != nullptr) {
+        state->computeAhead->Cancel();
+        state->computeAhead->Wait();
+        state->computeAhead.reset();
+    }
     if (state->journalReplay != nullptr) {
         state->journalReplay->Cancel();
         state->journalReplay->Wait();
@@ -6654,6 +6675,12 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
         if (!path.empty()) std::fprintf(stderr, "[compute-capture] %s\n", path.string().c_str());
     }
     if (profile && shader.spirv.size() > 100000) std::fprintf(stderr, "[dispatch] creating a pipeline for %zu SPIR-V words (program 0x%llx)\n", shader.spirv.size(), static_cast<unsigned long long>(programAddress));
+    if (profile && shader.spirv.size() > 100000) {
+        const auto content = shader.spirv.ContentHash();
+        std::uint64_t constants = 0xcbf29ce484222325ull;
+        for (const auto& constant : shader.specialization) constants = (constants ^ (constant.id | (static_cast<std::uint64_t>(constant.value) << 32u))) * 0x100000001b3ull;
+        std::fprintf(stderr, "[dispatch] pipeline key of program 0x%llx: SPIR-V %016llx%016llx, %zu specialization constants %016llx, %zu bindings, subgroup %u, workgroup memory %u dwords\n", static_cast<unsigned long long>(programAddress), static_cast<unsigned long long>(content.high), static_cast<unsigned long long>(content.low), shader.specialization.size(), static_cast<unsigned long long>(constants), shader.bindings.size(), shader.hostSubgroupSize, shader.workgroupMemoryDwords);
+    }
     CreateComputePipeline(state->device, state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines"), context.pipelineCache, objects->module, objects->layout, pipelineFlags, stageFlags, specialization.Info(), subgroupSize, &objects->pipeline, context.pipelineCacheSynchronization);
     objects->destroyModule(objects->device, objects->module, nullptr);
     objects->module = VK_NULL_HANDLE;
