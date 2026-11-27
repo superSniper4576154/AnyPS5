@@ -66,6 +66,11 @@ std::size_t MaximumResolved() {
     return limit;
 }
 
+std::size_t RescanLimit() {
+    static const std::size_t limit = static_cast<std::size_t>(Number("APS5_COMPUTE_LOOKAHEAD_RESCAN", 16));
+    return limit;
+}
+
 std::chrono::milliseconds MaximumWait() {
     static const std::chrono::milliseconds wait{static_cast<std::int64_t>(Number("APS5_COMPUTE_LOOKAHEAD_WAIT_MS", 60000))};
     return wait;
