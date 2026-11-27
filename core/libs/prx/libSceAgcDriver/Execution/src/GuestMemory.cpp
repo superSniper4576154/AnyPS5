@@ -708,6 +708,13 @@ struct PageSpan {
     void settle(std::size_t first, std::size_t last) {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         for (auto block = first / BlockPages; block <= (last - 1) / BlockPages; ++block) {
+            if (chunks != nullptr) {
+                const auto chunk = block * BlockPages / ChunkEntries;
+                if (chunkAt(chunk, false) == nullptr) {
+                    block = (chunk + 1) * (ChunkEntries / BlockPages) - 1;
+                    continue;
+                }
+            }
             const auto value = common(block);
             auto* summary = blockEntry(block, false);
             if (summary == nullptr || loadByte(summary) == value) continue;
@@ -783,24 +790,27 @@ struct PageStates {
     std::atomic<bool> ready{false};
     PageSpan arena;
     PageSpan image;
+    PageSpan mapper;
 
     void initialize();
 
     PageSpan* spanOf(std::uintptr_t address) {
         if (arena.covers(address)) return &arena;
         if (image.covers(address)) return &image;
+        if (mapper.covers(address)) return &mapper;
         return nullptr;
     }
 
     void forget(std::uintptr_t address, std::size_t bytes) {
         arena.forget(address, bytes);
         image.forget(address, bytes);
+        mapper.forget(address, bytes);
     }
 
     std::atomic<std::uint64_t> accessSerial{0};
 
     void record(std::uintptr_t base, std::uintptr_t regionEnd, bool readable, bool writable, std::uint64_t generation, std::uint64_t access) {
-        for (PageSpan* span : {&arena, &image}) {
+        for (PageSpan* span : {&arena, &image, &mapper}) {
             if (span->size == 0 || regionEnd <= span->base || base >= span->base + span->size) continue;
             const std::uint8_t value = readable ? static_cast<std::uint8_t>(PageReadable | (writable ? PageWritable : 0u)) : PageInaccessible;
             const auto first = std::max(base, span->base);
@@ -811,11 +821,20 @@ struct PageStates {
     }
 
     void forgetInaccessible(std::uintptr_t address, std::size_t bytes) {
-        for (PageSpan* span : {&arena, &image}) {
+        for (PageSpan* span : {&arena, &image, &mapper}) {
             if (span->size == 0 || bytes == 0 || address >= span->base + span->size || address + bytes <= span->base) continue;
             const auto last = std::min(address + bytes, span->base + span->size);
-            for (auto at = std::max(address, span->base) & ~static_cast<std::uintptr_t>(PageBytes - 1); at < last; at += PageBytes) {
+            auto at = std::max(address, span->base) & ~static_cast<std::uintptr_t>(PageBytes - 1);
+            while (at < last) {
+                if (span->chunks != nullptr) {
+                    const auto chunk = (at - span->base) / PageBytes / PageSpan::ChunkEntries;
+                    if (span->chunkAt(chunk, false) == nullptr) {
+                        at = span->base + (chunk + 1) * PageSpan::ChunkEntries * PageBytes;
+                        continue;
+                    }
+                }
                 if (span->load(at) == PageInaccessible) span->store(at, at + PageBytes, 0);
+                at += PageBytes;
             }
         }
     }
@@ -912,8 +931,15 @@ void PageStates::initialize() {
             imageCached = image.allocate();
         }
 #endif
-        if (arenaCached || imageCached || WriteIndexEnabled()) GuestAllocations::GuestAllocationsSetInvalidator_nid_postfix(&ForgetPages);
-        if (arenaCached || imageCached) GuestArena::GuestArenaSetAccessObserver_nid_postfix(&ForgetInaccessiblePages);
+        static const bool noMapperCache = std::getenv("APS5_NO_MAPPER_PAGE_CACHE") != nullptr;
+        bool mapperCached = false;
+        if (!noMapperCache) {
+            int mapperError = 0;
+            GuestArena::GuestArenaMapperWindow_nid_no_patch(&mapper.base, &mapper.size, &mapperError);
+            mapperCached = mapper.allocate();
+        }
+        if (arenaCached || imageCached || mapperCached || WriteIndexEnabled()) GuestAllocations::GuestAllocationsSetInvalidator_nid_postfix(&ForgetPages);
+        if (arenaCached || imageCached || mapperCached) GuestArena::GuestArenaSetAccessObserver_nid_postfix(&ForgetInaccessiblePages);
     });
     ready.store(true, std::memory_order_release);
 }
