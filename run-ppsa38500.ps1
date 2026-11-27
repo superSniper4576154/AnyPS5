@@ -18,6 +18,8 @@ param(
     [int]$EveryS     = 5,
     [int]$MaxS       = 420,
     [string]$App     = "app.exe",   # app-nowd.exe: the game's 30 s heartbeat crash disabled (diagnosis only)
+    [int]$BootTimeoutS = 90,        # restart a run that has not loaded its save/trophy data by then (0 = off)
+    [int]$BootRetries  = 4,         # launches allowed before letting a black-screen run continue
     [string[]]$Env   = @()
 )
 
@@ -46,28 +48,53 @@ foreach ($pair in ($Env -split ',')) {
     if ($pair -match '^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2] }
 }
 
-$start = Get-Date
-$p = Start-Process -FilePath (Join-Path $OutDir $App) -WorkingDirectory $OutDir -PassThru
 $tool = Join-Path $AnyPS5 "tools\pad_input.py"
-$sent = 0
-$next = $start.AddSeconds($FirstS)
-$stopped = $false
-while (-not $p.HasExited) {
-    $now = Get-Date
-    $elapsed = ($now - $start).TotalSeconds
-    if ($MaxS -gt 0 -and $elapsed -ge $MaxS) {
-        Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-        $stopped = $true
-        break
+$log = Join-Path $OutDir "run.log"
+$attempt = 0
+do {
+    $attempt++
+    $restart = $false
+    if ($attempt -gt 1) {
+        foreach ($f in $log, (Join-Path $OutDir "aps5-summary.jsonl"), $pad) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force } }
     }
-    if ($now -ge $next -and ($Presses -eq 0 -or $sent -lt $Presses)) {
-        python $tool $pad cross | Out-Null
-        $sent++
-        Add-Content -LiteralPath (Join-Path $OutDir "pad-sent.txt") -Value "$([int]$elapsed) s: cross #$sent"
-        $next = $now.AddSeconds($EveryS)
+    $start = Get-Date
+    $p = Start-Process -FilePath (Join-Path $OutDir $App) -WorkingDirectory $OutDir -PassThru
+    $sent = 0
+    $next = $start.AddSeconds($FirstS)
+    $stopped = $false
+    $booted = $BootTimeoutS -le 0
+    $nextBootCheck = $start.AddSeconds(5)
+    while (-not $p.HasExited) {
+        $now = Get-Date
+        $elapsed = ($now - $start).TotalSeconds
+        if ($MaxS -gt 0 -and $elapsed -ge $MaxS) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            $stopped = $true
+            break
+        }
+        # The title sometimes sits on a black screen for minutes before it loads its save data and
+        # trophy/activity data (the "[trophy]" lines); a run that has not got there in -BootTimeoutS
+        # seconds is restarted instead of left idling.
+        if (-not $booted -and $now -ge $nextBootCheck) {
+            $nextBootCheck = $now.AddSeconds(5)
+            if (Test-Path -LiteralPath $log) { $booted = [bool](Select-String -LiteralPath $log -Pattern '^\[trophy\]' -Quiet) }
+            if (-not $booted -and $elapsed -ge $BootTimeoutS -and $attempt -lt $BootRetries) {
+                "attempt ${attempt}: no save/trophy load after $([int]$elapsed) s (black screen); restarting"
+                Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+                $p.WaitForExit()
+                $restart = $true
+                break
+            }
+        }
+        if ($now -ge $next -and ($Presses -eq 0 -or $sent -lt $Presses)) {
+            python $tool $pad cross | Out-Null
+            $sent++
+            Add-Content -LiteralPath (Join-Path $OutDir "pad-sent.txt") -Value "$([int]$elapsed) s: cross #$sent"
+            $next = $now.AddSeconds($EveryS)
+        }
+        Start-Sleep -Milliseconds 500
     }
-    Start-Sleep -Milliseconds 500
-}
+} while ($restart)
 $p.WaitForExit()
 $how = if ($stopped) { "stopped at -MaxS" } else { "exit code $($p.ExitCode)" }
 "$how after $([int]((Get-Date) - $start).TotalSeconds) s; X presses sent: $sent"

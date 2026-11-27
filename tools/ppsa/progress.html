@@ -116,7 +116,7 @@ a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outlin
     <div class="meta">
       <span>Host <b>Ryzen 9 9950X3D · RTX 3090 (621.24) · 128 GB</b></span>
       <span>Branch <b class="mono">local/ppsa38500</b> (local only)</span>
-      <span>Updated <b>2026-11-27 09:35</b></span>
+      <span>Updated <b>2026-11-27 10:25</b></span>
     </div>
   </header>
 
@@ -132,6 +132,7 @@ a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outlin
       <p><strong>Test with the watchdog disabled (08:40):</strong> a diagnosis-only copy, <code>app-nowd.exe</code>, has both of the game's heartbeat crashes patched out. With it the game ran to 251 s and then hit a real AnyPS5 refusal: a pixel shader does an image atomic on an <code>8_UINT</code> image (<code>shader 0x106e0bc000 stage 5</code>), and by default a refused draw ends the process. Now testing with refused draws and dispatches skipped.</p>
       <p><strong>09:00:</strong> with refused draws skipped, the next stop was <code>unsupported color format 17 … swap 1</code> (alternate-swap 1_5_5_5 render target); open PR #27829 fixes exactly that and is applied. The following run loaded for about 4 minutes and then lost the GPU (<code>VK_ERROR_DEVICE_LOST</code>, no fault address). Suspect: a skipped dispatch leaves an indirect-argument buffer unwritten and a later dispatch runs too long. Running with GPU checkpoints to name the submission. The 8_UINT atomic is being implemented by a separate agent.</p>
       <p><strong>09:35:</strong> with compute compiles synchronous (no skipped dispatches) and the watchdog off, the game did not crash for 15 minutes, but it stopped presenting at ~80 s. Queue 0 spent the time compiling: <strong>161 different 150k–270k-word pipelines, 634 s of compile time in one run</strong>, one at a time. Built pipelines persist; the startup journal now replays 647 of them in 0.8 s, so every long run makes the next faster. Testing <code>APS5_ASYNC_COMPUTE_WAIT</code> (new): background compiles in parallel, but the dispatch waits instead of being skipped.</p>
+      <p><strong>10:25:</strong> parallel compute compiles that wait instead of skip (<code>APS5_ASYNC_COMPUTE_WAIT</code>) ran 15 minutes without a device loss, but presenting still stopped at ~80 s: queue 0 sat 88 s in one indirect dispatch whose pipeline is <strong>1,096,980 SPIR-V words and took 96 s to compile</strong>. 177 pipelines compiled in that run (687 s of compile time). The pipeline journal keeps everything that finished (620 → 851 pipelines over the last runs), so each run warms the next. Three fixes are merged and under test together: 8/16-bit image atomics, lane-63 half-wave scans, and the quad sample mask with early tests.</p>
       <p><strong>Next:</strong> stop re-resolving every texture-table entry on every draw and dispatch. Most entries do not change between uses, so a cheap per-entry recheck shared across threads should replace the full lookup.</p>
     </div>
     <div class="journey" aria-label="How far the game gets">
@@ -213,9 +214,9 @@ a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outlin
       <div class="item"><span class="pill bad tag">blocker</span><div class="body">
         <span class="title">AnyPS5 falls 88 submissions behind during story loading (watchdog at ~210 s)</span>
         <span class="detail">Texture tables of ~31,000 entries are resolved entry by entry on every draw and dispatch, under the GPU lock for compute. Draw commits slow to 10.6 ms each; queue 0 drains wait seconds per 10 s.</span></div></div>
-      <div class="item"><span class="pill bad tag">crash</span><div class="body">
-        <span class="title">Image atomic on an 8_UINT image refused, process ends</span>
-        <span class="detail">"atomic image descriptor uses an unsupported format 5" in pixel shader 0x106e0bc000. Only 32/64-bit atomic formats are accepted. Workaround under test: APS5_SKIP_REFUSED_DRAWS=1 and APS5_SKIP_REFUSED_DISPATCHES=1.</span></div></div>
+      <div class="item"><span class="pill warn tag">testing</span><div class="body">
+        <span class="title">Image atomics on 8/16-bit texels: implemented, awaiting in-game test</span>
+        <span class="detail">Was "atomic image descriptor uses an unsupported format 5" (pixel shader 0x106e0bc000). Now emulated on the raw 8/16-bit texel under AnyPS5's atomic lock; 68 of 68 related tests pass, including a new one covering 13 ops × 4 formats and contention. Opt-out: APS5_NO_NARROW_IMAGE_ATOMICS=1. Merged as branch fix/agc-narrow-image-atomics.</span></div></div>
       <div class="item"><span class="pill warn tag">bug</span><div class="body">
         <span class="title">Two deferred slot-0 label writes did not land in one run</span>
         <span class="detail">Seen once, right before a shader was prepared at use. Not the cause of the freeze (it freezes the same way with deferral off), but worth an upstream report.</span></div></div>
@@ -225,12 +226,15 @@ a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outlin
       <div class="item"><span class="pill warn tag">slow</span><div class="body">
         <span class="title">Sampled storage-image views: ~11,000 per table at ~5 µs</span>
         <span class="detail">Spread over several locked cache lookups and refresh checks; no clearly safe shortcut yet.</span></div></div>
-      <div class="item"><span class="pill warn tag">bug</span><div class="body">
-        <span class="title">4 pipelines fail: v_readlane_b32 of lane 63 on a 32-lane host subgroup</span>
-        <span class="detail">PR #25404 targets this but is written against an older SPIR-V emitter and does not build; needs a rebase.</span></div></div>
+      <div class="item"><span class="pill warn tag">testing</span><div class="body">
+        <span class="title">Lane-63 v_readlane in wave64 pixel scans: fixed, awaiting in-game test</span>
+        <span class="detail">No upstream PR reached this case (helper lanes in a half-wave OR/min scan). Our implementation proves the mask holds only launched lanes, then uses quad broadcasts plus a subgroup reduce. All 4 refused shaders now build offline (967,609 SPIR-V words each). Branch fix/ppsa38500-shader-ports, merged.</span></div></div>
       <div class="item"><span class="pill info tag">minor</span><div class="body">
-        <span class="title">21 geometry-shader draws skipped (VGT_SHADER_STAGES_EN=0x2030)</span>
-        <span class="detail">ES-GS-VS path; open PRs #22439 and #26630 do not apply cleanly.</span></div></div>
+        <span class="title">21 geometry pipelines not built up front (VGT_SHADER_STAGES_EN=0x2030)</span>
+        <span class="detail">This is an NGG geometry pipeline, not legacy ES→GS→VS, so the upstream PRs don't apply. The refusal now names the input primitive type; the next run tells us which type to add to the mesh path.</span></div></div>
+      <div class="item"><span class="pill info tag">minor</span><div class="body">
+        <span class="title">5 GetImageResource refusals: descriptor chosen through constant-buffer loads</span>
+        <span class="detail">Needs the descriptor tracker to rebuild constant-buffer reads at the image read (including offsets from other constant buffers). New feature; no upstream PR.</span></div></div>
       <div class="item"><span class="pill info tag">minor</span><div class="body">
         <span class="title">Offline pipeline replay needs a SPIR-V-tools build</span>
         <span class="detail">agc_compute_pipeline_replay requires ANYPS5_ENABLE_SPIRV_TOOLS=ON; captures are saved in E:\raw_dump-pc\pipelines.</span></div></div>
@@ -255,7 +259,7 @@ a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outlin
         <ul>
           <li>Hourly merge of <code>origin/main</code> into the local branch, built before committing; skipped while a game run is in progress.</li>
           <li>Last merge: <code>2a3d3afab5</code> (168 upstream commits; SubgroupClock conflict resolved to upstream's version).</li>
-          <li>Findings posted to discussion #27523 as a reply to the tracking contributor's update (<a href="https://github.com/boykopovar/AnyPS5/discussions/27523#discussioncomment-19956710">comment 19956710</a>). The first write-up was removed from the thread.</li>
+          <li>Full status posted to discussion #27523 from the contribution account superSniper4576154 (<a href="https://github.com/boykopovar/AnyPS5/discussions/27523#discussioncomment-19957571">comment 19957571</a>). Earlier comments from the personal account were removed.</li>
         </ul>
       </div>
     </div>
