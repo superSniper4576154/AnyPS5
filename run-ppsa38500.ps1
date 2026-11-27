@@ -45,6 +45,11 @@ $env:APS5_BUFFER_POOL_SLOTS = "65536"
 $env:APS5_UNTRACKED_COMPARE_MEMO = "1"
 $env:APS5_ASYNC_DRAW_COMPILE = "1"
 $env:APS5_ASYNC_PIPELINE_WORDS = "32768"
+# The shared background compile budget defaults to 8 MiB of SPIR-V in flight, and this title's giant
+# compute modules are 4.4-6.8 MB each, so at most one giant compiled at a time no matter how many
+# prebuild or journal-replay threads there were. NVIDIA compiles them in parallel (measured: 8
+# concurrent 450k-word builds in 41 s against 205 s serial, ~0.5 GB each), so allow 64 MiB.
+$env:APS5_BACKGROUND_COMPILE_KIB = "65536"
 foreach ($pair in ($Env -split ',')) {
     if ($pair -match '^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2] }
 }
