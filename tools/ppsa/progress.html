@@ -116,7 +116,7 @@ a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outlin
     <div class="meta">
       <span>Host <b>Ryzen 9 9950X3D · RTX 3090 (621.24) · 128 GB</b></span>
       <span>Branch <b class="mono">local/ppsa38500</b> (local only)</span>
-      <span>Updated <b>2026-11-27 08:40</b></span>
+      <span>Updated <b>2026-11-27 09:00</b></span>
     </div>
   </header>
 
@@ -130,6 +130,7 @@ a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outlin
       <p><strong>Where it stops:</strong> the game boots, passes the title and X prompts, and renders the GTA VI loading art at about 50 s. Around 100 s queue 0 (graphics) stops receiving commands. The game's own heartbeat check at <code>app.exe+0x8be3a40</code> then writes to address 0 after 30 missed checks.</p>
       <p><strong>Where it stands (08:25):</strong> no deadlock remains. The game spins on label slot 0 (<code>0x1055c00000</code>) waiting for <code>0x15f6</code> while memory holds <code>0x159e</code>: AnyPS5 is 88 submissions behind. With label deferral off, every executed slot-0 write lands, so labels are not the cause. Queue 0 waits on the draw committer, whose cost per draw climbs from 0.8 ms to 10.6 ms during loading, and compute queues hold the GPU lock for seconds resolving 31,000-entry texture tables. The game's 30 s watchdog fires while AnyPS5 catches up.</p>
       <p><strong>Test with the watchdog disabled (08:40):</strong> a diagnosis-only copy, <code>app-nowd.exe</code>, has both of the game's heartbeat crashes patched out. With it the game ran to 251 s and then hit a real AnyPS5 refusal: a pixel shader does an image atomic on an <code>8_UINT</code> image (<code>shader 0x106e0bc000 stage 5</code>), and by default a refused draw ends the process. Now testing with refused draws and dispatches skipped.</p>
+      <p><strong>09:00:</strong> with refused draws skipped, the next stop was <code>unsupported color format 17 … swap 1</code> (alternate-swap 1_5_5_5 render target); open PR #27829 fixes exactly that and is applied. The following run loaded for about 4 minutes and then lost the GPU (<code>VK_ERROR_DEVICE_LOST</code>, no fault address). Suspect: a skipped dispatch leaves an indirect-argument buffer unwritten and a later dispatch runs too long. Running with GPU checkpoints to name the submission. The 8_UINT atomic is being implemented by a separate agent.</p>
       <p><strong>Next:</strong> stop re-resolving every texture-table entry on every draw and dispatch. Most entries do not change between uses, so a cheap per-entry recheck shared across threads should replace the full lookup.</p>
     </div>
     <div class="journey" aria-label="How far the game gets">

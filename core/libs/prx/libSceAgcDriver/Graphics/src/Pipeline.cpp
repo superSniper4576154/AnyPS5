@@ -362,7 +362,16 @@ void ValidateSampleMask(const Context& context, const State& state, std::span<co
             continue;
         }
         const bool tested = state.depth.has_value() && (state.depthTest || state.stencilTest || state.depthBoundsTest);
-        Require(!state.pixelEarlyZ || !tested || !ShadersWriteMemory(std::span(&shader, 1)), "a sample mask that differs between the pixels of a quad, from a pixel program with early depth or stencil tests that writes memory, is unsupported: the masked pixels are removed in the shader, after the tests");
+        // APS5_SAMPLE_MASK_APPROXIMATE=1 (temporary, PPSA38500 bring-up): draw such pipelines anyway, with the
+        // masked pixels removed in the shader after the early tests, and say so once.
+        static const bool approximate = std::getenv("APS5_SAMPLE_MASK_APPROXIMATE") != nullptr;
+        const bool unsafe = state.pixelEarlyZ && tested && ShadersWriteMemory(std::span(&shader, 1));
+        if (unsafe && approximate) {
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true)) std::fprintf(stderr, "[gpu] drawing a quad-varying sample mask with early tests and memory writes approximately (APS5_SAMPLE_MASK_APPROXIMATE)\n");
+            continue;
+        }
+        Require(!unsafe, "a sample mask that differs between the pixels of a quad, from a pixel program with early depth or stencil tests that writes memory, is unsupported: the masked pixels are removed in the shader, after the tests");
     }
 }
 
