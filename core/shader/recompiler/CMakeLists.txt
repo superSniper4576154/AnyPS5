@@ -150,6 +150,7 @@ function(add_shader_recompiler target runtimeTarget)
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvRuntimeBuffer.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvSpecialization.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvSpannedUniformity.cpp
+            ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvRedundancy.cpp
 
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvMemory/SpirvBufferAccess.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvMemory/SpirvScratchPool.cpp
@@ -424,6 +425,27 @@ function(add_shader_recompiler target runtimeTarget)
         if(MINGW)
             target_link_libraries(spanned_uniformity_tests PRIVATE libc)
             set_tests_properties(spanned_uniformity PROPERTIES ENVIRONMENT_MODIFICATION
+                    "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endif()
+    if(BUILD_TESTING AND NOT TARGET spirv_shrink_tests)
+        add_test_executable(spirv_shrink_tests
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/tests/SpirvShrinkTests.cpp"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvRedundancy.cpp")
+        target_include_directories(spirv_shrink_tests PRIVATE
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/include"
+            ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR})
+        target_compile_definitions(spirv_shrink_tests PRIVATE ANYPS5_ENABLE_SPIRV_TOOLS=$<BOOL:${ANYPS5_ENABLE_SPIRV_TOOLS}>)
+        if(ANYPS5_ENABLE_SPIRV_TOOLS)
+            target_link_libraries(spirv_shrink_tests PRIVATE SPIRV-Tools-static)
+        endif()
+        set_target_properties(spirv_shrink_tests PROPERTIES CXX_EXTENSIONS OFF)
+        configure_windows_unwind(spirv_shrink_tests)
+        add_test(NAME spirv_shrink COMMAND spirv_shrink_tests)
+        set_tests_properties(spirv_shrink PROPERTIES TIMEOUT 20)
+        if(MINGW)
+            target_link_libraries(spirv_shrink_tests PRIVATE libc)
+            set_tests_properties(spirv_shrink PROPERTIES ENVIRONMENT_MODIFICATION
                     "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()
     endif()
