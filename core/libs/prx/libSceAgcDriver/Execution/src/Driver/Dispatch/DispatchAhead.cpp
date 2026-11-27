@@ -14,6 +14,7 @@
 #include <cstring>
 #include <optional>
 #include <set>
+#include <thread>
 
 namespace AgcDriver::DriverDetail {
 
@@ -361,22 +362,14 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
 
 namespace {
 
-struct SpeculationState {
-    std::uint64_t serial = 0;
-    std::uint32_t queue = 0;
-    bool started = false;
-    unsigned scans = 0;
-    std::set<std::size_t> attempted;
-};
-
-SpeculationState& Speculation() {
-    static thread_local SpeculationState state;
+ComputeLookahead::SubmissionState& Speculation() {
+    static thread_local ComputeLookahead::SubmissionState state;
     return state;
 }
 
 constexpr unsigned SpeculationScansPerSubmission = 8;
 
-bool AnyWorthResolving(const Submission& submission, const QueueState& live, std::size_t from, const SpeculationState& state) {
+bool AnyWorthResolving(const Submission& submission, const QueueState& live, std::size_t from, const ComputeLookahead::SubmissionState& state) {
     std::optional<std::uint32_t> low;
     std::optional<std::uint32_t> high;
     if (const auto found = live.shader.find(0x20c); found != live.shader.end()) low = found->second;
@@ -421,17 +414,31 @@ bool AnyWorthResolving(const Submission& submission, const QueueState& live, std
 
 void Driver::speculateComputeAhead(const Submission& submission, const QueueState& live, std::size_t from) {
     if (!ComputeLookahead::Enabled() || submission.shaders == nullptr || from >= submission.commands.size()) return;
-    const auto localDevice = device.Load();
-    if (localDevice == nullptr) return;
+    if (device.Load() == nullptr) return;
     auto& state = Speculation();
     if (!state.started || state.serial != submission.serial || state.queue != submission.queue) {
-        state = SpeculationState{};
+        state = ComputeLookahead::SubmissionState{};
         state.started = true;
         state.serial = submission.serial;
         state.queue = submission.queue;
     }
     if (state.scans >= SpeculationScansPerSubmission || !AnyWorthResolving(submission, live, from, state)) return;
     ++state.scans;
+    const auto deadline = std::chrono::steady_clock::now() + ComputeLookahead::MaximumWait();
+    for (;;) {
+        const auto outcome = speculateScan(submission, live, from, state);
+        if (outcome == ScanOutcome::Done) {
+            state.scans = SpeculationScansPerSubmission;
+            return;
+        }
+        if (outcome == ScanOutcome::Pending) {
+            if (std::chrono::steady_clock::now() >= deadline) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+}
+
+Driver::ScanOutcome Driver::speculateScan(const Submission& submission, const QueueState& live, std::size_t from, SpeculationState& state) {
     auto& totals = ComputeLookahead::Counters();
     totals.scans.fetch_add(1, std::memory_order_relaxed);
     const auto begin = std::chrono::steady_clock::now();
@@ -452,7 +459,8 @@ void Driver::speculateComputeAhead(const Submission& submission, const QueueStat
         }
     } speculating;
     bool drained = false;
-    bool retry = false;
+    bool pendingSeen = false;
+    bool capped = false;
     const auto& commands = submission.commands;
     for (std::size_t cursor = from; cursor < commands.size();) {
         const auto header = commands[cursor];
@@ -468,7 +476,7 @@ void Driver::speculateComputeAhead(const Submission& submission, const QueueStat
         if (opcode == 0x15 || opcode == 0x16) {
             if (count < (opcode == 0x15 ? 5u : 3u)) break;
             if (resolvedHere >= ComputeLookahead::MaximumResolved()) {
-                retry = true;
+                capped = true;
                 break;
             }
             const bool skipped = (Pm4::Predicated(header) && scratch.predication.operation != 0) || resolved.contains(cursor) || state.attempted.contains(cursor);
@@ -480,17 +488,15 @@ void Driver::speculateComputeAhead(const Submission& submission, const QueueStat
                 bool prepared = true;
                 if (registered != nullptr) {
                     bool isPending = false;
-                    bool isEmpty = false;
                     {
                         std::lock_guard lock(registered->prepared->mutex);
                         isPending = registered->prepared->pending;
-                        isEmpty = registered->prepared->entries.empty();
                     }
                     if (isPending) {
                         PrioritizeRegistrationPreparation(*registered->prepared);
-                        retry = true;
+                        pendingSeen = true;
                     }
-                    prepared = !isPending && !isEmpty;
+                    prepared = !isPending;
                 }
                 if (prepared && (registered == nullptr || registered->type == 0) && ComputeLookahead::WorthResolving(address)) {
                     if (!drained) {
@@ -517,7 +523,7 @@ void Driver::speculateComputeAhead(const Submission& submission, const QueueStat
                     } else if (failed || totals.pending.load(std::memory_order_relaxed) == pendingBefore) {
                         state.attempted.insert(cursor);
                     } else {
-                        retry = true;
+                        pendingSeen = true;
                     }
                 }
             }
@@ -533,12 +539,12 @@ void Driver::speculateComputeAhead(const Submission& submission, const QueueStat
         }
         cursor = next;
     }
-    if (!retry) state.scans = SpeculationScansPerSubmission;
-    if (resolvedHere != 0) {
+    {
         const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
         const auto started = totals.started.load(std::memory_order_relaxed) - startedBefore;
-        if (started != 0) std::fprintf(stderr, "[lookahead] queue 0x%x submission %llu: resolved %llu dispatches ahead of the queue in %.0f ms and started %llu pipelines of at least %llu SPIR-V words\n", submission.queue, static_cast<unsigned long long>(submission.serial), static_cast<unsigned long long>(resolvedHere), ms, static_cast<unsigned long long>(started), static_cast<unsigned long long>(ComputeLookahead::MinimumWords()));
+        std::fprintf(stderr, "[lookahead] queue 0x%x submission %llu: scan%s%s resolved %llu dispatches ahead of the queue in %.0f ms and started %llu pipelines of at least %llu SPIR-V words\n", submission.queue, static_cast<unsigned long long>(submission.serial), pendingSeen ? " (shaders still preparing)" : "", capped ? " (capped)" : "", static_cast<unsigned long long>(resolvedHere), ms, static_cast<unsigned long long>(started), static_cast<unsigned long long>(ComputeLookahead::MinimumWords()));
     }
+    return capped ? ScanOutcome::More : pendingSeen ? ScanOutcome::Pending : ScanOutcome::Done;
 }
 
 void Driver::reportGroupCapture(std::uint32_t queue) {
