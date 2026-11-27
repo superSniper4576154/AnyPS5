@@ -1,0 +1,5 @@
+# shader
+
+## change [Descriptor web paths]
+
+- [Descriptor web paths](../../../core/shader/recompiler/Optimization/src/ResourceTracker.cpp) whose T# or S# dwords are not rebuilt from user data, the SRT, constant-buffer loads (at most two deep) and uniform operations select the first descriptor at compile time, where the console reads through them; this assumes the path never reaches the instruction, unproven. It covers dwords from the program counter, EXEC, a lane mask, the lane index, an image load, sample, gather or atomic, and other buffer memory. A lane taking such a path records an `InvalidDescriptor` BDA fault. Image writes and 32-bit atomics split too, each arm running only for its lanes, unless one guarded SRT T# plans them; 64-bit atomics do not. Webs with no rebuildable arm, over 512 states or over 64 descriptors fail to compile. Edge-substituting splits do not fold: a program-counter arm there stays a mandatory T#. PPSA23566, PPSA26344 and PPSA38500 need this. `APS5_STRICT_DESCRIPTOR_WEBS` makes such a read throw.
