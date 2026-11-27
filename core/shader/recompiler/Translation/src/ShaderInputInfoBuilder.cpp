@@ -171,6 +171,7 @@ ShaderStageInputInfo BuildShaderStageInputInfo(ShaderStageKind stage, const Gues
         if (pixel.ditheredAlphaToCoverage && pixel.singleSampleDither == SingleSampleDither::None && pixel.ditheredAlphaSamples != 2u && pixel.ditheredAlphaSamples != 8u) throw std::runtime_error("unsupported dithered alpha-to-coverage sample count");
         pixelStorage.quadPixelMask = pixel.quadPixelMask;
         pixelStorage.quadSampleMask = pixel.quadSampleMask;
+        pixelStorage.quadMaskEarlyTests = pixel.quadMaskEarlyTests;
         pixelStorage.psIteratesSamples = pixel.iteratesSamples;
         pixelStorage.psPositionLocation = pixel.positionLocation;
         pixelStorage.sampleLocations = pixel.sampleLocations;
