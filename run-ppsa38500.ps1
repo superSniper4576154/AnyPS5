@@ -60,6 +60,21 @@ $env:APS5_TABLE_REUSE_COUNT = "32"
 # budget (storage cache + 256 MiB, a sixteenth free): budget 6.5 -> 9.2 GB, 0 refused, 242 -> 30 snapshots
 # per table, 257 -> 162 ms per ~32k-entry table, VRAM 18.8 of 22.6 GB.
 $env:APS5_TEXTURE_BUDGET_DEMAND = "1"
+# zeezey's settings (discussion #27523, RTX 4090, reaches the 3D world) that this tree reads, with upstream
+# #20519 (bindless image heap) merged; APS5_BINDLESS_MESH and APS5_SPECULATIVE_PIPELINES are not read here.
+$env:APS5_BINDLESS_IMAGES = "1"
+$env:APS5_BINDLESS_LAZY = "1"
+$env:APS5_BINDLESS_RING_RECORDS = "1048576"
+$env:APS5_COHERENT_ATOMIC_LOADS = "1"
+$env:APS5_GPU_CHECKPOINTS = "1"
+$env:APS5_SKIP_REFUSED_DRAWS = "1"
+$env:APS5_GROUP_CAPTURE_ALL_QUEUES = "1"
+$env:APS5_PAUSE_CLOCK_FOR_PIPELINES = "1"
+$env:APS5_LIBRARY_PREBUILD = "1"
+$env:APS5_FAST_F32 = "1"
+$env:APS5_RESULT_MEMO_MB = "2048"
+$env:APS5_KEEP_SPECIALIZED_MIB = "2048"
+$env:ANYPS5_PRESENT_MODE = "mailbox"
 $env:APS5_ASYNC_DRAW_COMPILE = "1"
 $env:APS5_ASYNC_PIPELINE_WORDS = "32768"
 # The shared background compile budget defaults to 8 MiB of SPIR-V in flight, and this title's giant
