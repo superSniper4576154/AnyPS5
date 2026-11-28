@@ -2658,12 +2658,19 @@ bool SpanTableReuse() {
     return enabled;
 }
 
+bool EpochTableReuse() {
+    static const bool enabled = std::getenv("APS5_TABLE_REUSE_EPOCHS") != nullptr;
+    return enabled;
+}
+
 // Whether a table recorded under `then` is still valid under `now`: the same state, or a newer
 // allocation generation whose changes leave every range of the table alone.
 bool TableStateHolds(const TableState& then, const TableState& now, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
     if (then == now) return true;
-    if (!SpanTableReuse() || then.epoch == 0 || now.epoch == 0) return false;
-    if (then.epoch != now.epoch || then.unwatched != now.unwatched || then.depthSurfaces != now.depthSurfaces || now.allocations < then.allocations) return false;
+    if (then.epoch == 0 || now.epoch == 0) return false;
+    if ((then.epoch != now.epoch && !EpochTableReuse()) || then.unwatched != now.unwatched || then.depthSurfaces != now.depthSurfaces || now.allocations < then.allocations) return false;
+    if (then.allocations == now.allocations) return true;
+    if (!SpanTableReuse()) return false;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
     std::uint64_t current = 0;
     if (!GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(then.allocations, spans, current) || current < now.allocations) return false;
@@ -2711,6 +2718,7 @@ struct ReusedTable {
     std::vector<ReusedTableElement> elements;
     std::vector<GuestMemory::UnchangedQuery> queries;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> collectSpans;
     std::vector<std::uint64_t> imageSamplers;
     std::vector<std::uint32_t> samplers;
     std::vector<std::string> bound;
@@ -2720,7 +2728,29 @@ struct ReusedTable {
     std::uint64_t cachedErasures = std::numeric_limits<std::uint64_t>::max();
 };
 
-constexpr std::size_t ReusedTableCount = 4;
+std::size_t ReusedTableCount() {
+    static const std::size_t count = [] {
+        const char* text = std::getenv("APS5_TABLE_REUSE_COUNT");
+        const auto value = text != nullptr ? std::strtoull(text, nullptr, 10) : 0ull;
+        return value != 0 ? static_cast<std::size_t>(value) : std::size_t{4};
+    }();
+    return count;
+}
+
+bool RecollectTable(ReusedTable& table) {
+    if (table.collectSpans.empty() && !table.ranges.empty()) {
+        auto spans = table.ranges;
+        std::sort(spans.begin(), spans.end());
+        for (const auto& span : spans) {
+            if (!table.collectSpans.empty() && span.first <= table.collectSpans.back().second) table.collectSpans.back().second = std::max(table.collectSpans.back().second, span.second);
+            else table.collectSpans.push_back(span);
+        }
+    }
+    for (const auto& [begin, end] : table.collectSpans) {
+        if (end > begin && GuestMemory::CollectWrites(begin, static_cast<std::size_t>(end - begin)) == 0) return false;
+    }
+    return true;
+}
 
 std::vector<ReusedTable>& ReusedTables() {
     thread_local std::vector<ReusedTable>* slot = nullptr;
@@ -2736,6 +2766,7 @@ ReusedTable* FindReusedTable(VkDevice device, const ShaderRecompiler::Descriptor
     auto& tables = ReusedTables();
     std::erase_if(tables, [&](ReusedTable& table) {
         if (!TableStateHolds(table.state, state, table.ranges)) return true;
+        if (table.state.epoch != state.epoch && !RecollectTable(table)) return true;
         table.state = state;
         return false;
     });
@@ -2801,7 +2832,7 @@ void RememberTable(ReusedTable&& table, const ShaderRecompiler::DescriptorBindin
     table.shapes = binding.imageShapes;
     table.depthCompare = binding.imageDepthCompare;
     tables.insert(tables.begin(), std::move(table));
-    if (tables.size() > ReusedTableCount) tables.resize(ReusedTableCount);
+    if (tables.size() > ReusedTableCount()) tables.resize(ReusedTableCount());
 }
 
 std::string HexText(std::uint64_t value) {
