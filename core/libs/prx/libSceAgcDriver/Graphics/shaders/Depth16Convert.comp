@@ -1,0 +1,62 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Wide {
+    uint wide[];
+};
+layout(set = 0, binding = 1, std430) buffer Narrow {
+    uint narrow[];
+};
+layout(push_constant) uniform Push {
+    uint texels;
+    uint toNarrow;
+    uint floatHost;
+} push;
+
+uint expand24(uint value) {
+    return value * 256u + (2u * value + 257u) / 514u;
+}
+
+uint narrowFrom24(uint depth) {
+    const uint guess = min(depth >> 8u, 65535u);
+    uint best = guess;
+    uint bestError = 0xffffffffu;
+    for (uint step = 0u; step < 3u; ++step) {
+        if (guess + step < 1u || guess + step > 65536u) continue;
+        const uint candidate = guess + step - 1u;
+        const uint expanded = expand24(candidate);
+        const uint error = expanded > depth ? expanded - depth : depth - expanded;
+        if (error < bestError) {
+            best = candidate;
+            bestError = error;
+        }
+    }
+    return best;
+}
+
+uint toSixteen(uint word) {
+    if (push.floatHost != 0u) return uint(round(clamp(uintBitsToFloat(word), 0.0, 1.0) * 65535.0));
+    return narrowFrom24(word & 0x00ffffffu);
+}
+
+uint fromSixteen(uint value) {
+    if (push.floatHost != 0u) return floatBitsToUint(float(value) / 65535.0);
+    return expand24(value);
+}
+
+void main() {
+    const uint pair = gl_GlobalInvocationID.x;
+    const uint first = pair * 2u;
+    if (first >= push.texels) return;
+    const bool second = first + 1u < push.texels;
+    if (push.toNarrow != 0u) {
+        uint packed = toSixteen(wide[first]);
+        if (second) packed |= toSixteen(wide[first + 1u]) << 16u;
+        else packed |= narrow[pair] & 0xffff0000u;
+        narrow[pair] = packed;
+    } else {
+        const uint packed = narrow[pair];
+        wide[first] = fromSixteen(packed & 0xffffu);
+        if (second) wide[first + 1u] = fromSixteen(packed >> 16u);
+    }
+}
