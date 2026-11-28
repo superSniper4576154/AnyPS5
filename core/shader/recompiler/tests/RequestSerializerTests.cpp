@@ -1297,6 +1297,8 @@ void VerifyQuadMaskEarlyTestsVersion65() {
     auto orphan = DecodeBase64(serializer.Serialize(compute));
     orphan.push_back(2u);
     Require(rejects(orphan, "quad mask early tests without a pixel context"));
+}
+
 void VerifySplitState() {
     const ShaderRecompiler::RequestSerializer serializer;
     const std::vector<std::uint32_t> state{3u, 7u, 11u};
