@@ -32,6 +32,7 @@ struct Totals {
 };
 
 [[nodiscard]] Totals& Counters();
+[[nodiscard]] std::atomic<unsigned>& DemandWaiters();
 [[nodiscard]] bool Enabled();
 [[nodiscard]] std::uint64_t MinimumWords();
 [[nodiscard]] std::size_t MaximumResolved();

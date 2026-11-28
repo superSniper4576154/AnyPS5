@@ -766,6 +766,7 @@ struct VulkanDevice::State {
     std::map<ComputePipelineKey, std::shared_ptr<ComputePipelineObjects>> computePipelines;
     std::map<ComputePipelineKey, std::shared_future<std::shared_ptr<ComputePipelineObjects>>> computePipelinesBuilding;
     std::set<ComputePipelineKey> computePipelinesQueued;
+    std::map<ComputePipelineKey, void*> computePipelineBuilders;
     std::set<ComputePipelineKey> computePipelinesFailed;
     std::mutex prebuiltGraphicsKeysMutex;
     std::unordered_set<std::uint64_t> prebuiltGraphicsKeys;
@@ -3132,18 +3133,51 @@ void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResu
         const auto layouts = Graphics::DescribeSetLayouts(context, shaders);
         buildingAhead = true;
         std::shared_ptr<ComputePipelineObjects> built;
+#ifdef _WIN32
+        void* builder = OpenThread(THREAD_SET_INFORMATION, FALSE, GetCurrentThreadId());
+        if (builder != nullptr) {
+            std::lock_guard pipelines(state->computePipelinesMutex);
+            state->computePipelineBuilders[*key] = builder;
+        }
+#endif
+        const auto forgetBuilder = [&] {
+#ifdef _WIN32
+            if (builder == nullptr) return;
+            {
+                std::lock_guard pipelines(state->computePipelinesMutex);
+                state->computePipelineBuilders.erase(*key);
+            }
+            CloseHandle(builder);
+            builder = nullptr;
+#endif
+        };
         try {
             built = computePipeline(context, shader, layouts.layouts.main, layouts.mainKey, pushStages, programAddress);
         } catch (...) {
             buildingAhead = false;
+            forgetBuilder();
             throw;
         }
+        forgetBuilder();
         buildingAhead = false;
         settle(built == nullptr);
     } catch (...) {
         settle(true);
         throw;
     }
+}
+
+bool VulkanDevice::BoostComputePipelineBuilder(const ShaderRecompiler::RecompileResult& shader) {
+#ifdef _WIN32
+    const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
+    const auto key = ComputePipelineKey::Of(shader, Graphics::PushConstantStages(shaders) != 0);
+    if (key.identity.Empty()) return false;
+    std::lock_guard pipelines(state->computePipelinesMutex);
+    const auto found = state->computePipelineBuilders.find(key);
+    return found != state->computePipelineBuilders.end() && SetThreadPriority(found->second, THREAD_PRIORITY_ABOVE_NORMAL) != 0;
+#else
+    return false;
+#endif
 }
 
 void VulkanDevice::AbandonComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader) {
