@@ -71,9 +71,9 @@ struct TextureCacheUse {
     std::uint64_t sampledBytes = 0;
     std::uint64_t spareBytes = 0;
     std::uint64_t storageBytes = 0;
-    std::uint64_t snapshotBytes = 0;
 };
 TextureCacheUse TextureCacheUsage();
+std::pair<std::uint64_t, std::size_t> SampledSnapshotBytes();
 void OverrideCacheBudgetForTest(std::uint64_t bytes);
 void SampledFromStorageForTest(bool enabled);
 std::uint64_t SampledTextureCacheBudget(const Context& context);

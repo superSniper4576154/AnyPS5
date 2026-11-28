@@ -265,9 +265,9 @@ void printMemoryReport() {
     const auto privateBytes = ReadProcessPrivateBytes();
     const auto privateResident = ReadProcessPrivateResidentBytes();
     const auto imports = Graphics::HostImportCounters();
-    const auto textures = Graphics::TextureCacheUsage();
+    const auto [snapshotBytes, sampledEntries] = Graphics::SampledSnapshotBytes();
     const auto& compiles = BackgroundCompileBudget();
-    std::fprintf(stderr, "[memory] working set %.0f MiB, private working set %.0f MiB, private %.0f MiB; host imports %llu live, %.0f MiB; storage image guest copies %.0f MiB; sampled texture snapshots %.0f MiB in %zu entries, %.0f MiB spare; background pipeline compiles %llu holding %.0f MiB of SPIR-V (%llu waited for memory)\n", resident ? mebibytes(*resident) : -1.0, privateResident ? mebibytes(*privateResident) : -1.0, privateBytes ? mebibytes(*privateBytes) : -1.0, static_cast<unsigned long long>(imports.live), mebibytes(imports.liveBytes), mebibytes(Graphics::StorageTexture::HostCopyBytes()), mebibytes(textures.snapshotBytes), textures.sampledEntries, mebibytes(textures.spareBytes), static_cast<unsigned long long>(compiles.Holds()), mebibytes(compiles.Held()), static_cast<unsigned long long>(compiles.MemoryWaits()));
+    std::fprintf(stderr, "[memory] working set %.0f MiB, private working set %.0f MiB, private %.0f MiB; host imports %llu live, %.0f MiB; storage image guest copies %.0f MiB; sampled texture snapshots %.0f MiB in %zu entries; background pipeline compiles %llu holding %.0f MiB of SPIR-V (%llu waited for memory)\n", resident ? mebibytes(*resident) : -1.0, privateResident ? mebibytes(*privateResident) : -1.0, privateBytes ? mebibytes(*privateBytes) : -1.0, static_cast<unsigned long long>(imports.live), mebibytes(imports.liveBytes), mebibytes(Graphics::StorageTexture::HostCopyBytes()), mebibytes(snapshotBytes), sampledEntries, static_cast<unsigned long long>(compiles.Holds()), mebibytes(compiles.Held()), static_cast<unsigned long long>(compiles.MemoryWaits()));
 }
 
 std::uint64_t compileMemoryLimit() {
