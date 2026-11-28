@@ -786,7 +786,11 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         const bool prebuildable = !cached && compiledResult != nullptr && (!speculatingAhead() || compiledResult->spirv.size() >= ComputeLookahead::MinimumWords());
         if (prebuildable && localDevice->ComputePipelineAhead(*compiledResult) == VulkanDevice::PipelineAhead::Start) {
             try {
-                SubmitComputePrebuild([localDevice, compiledResult, address] {
+                const bool speculative = speculatingAhead();
+                SubmitComputePrebuild([localDevice, compiledResult, address, speculative] {
+                    if (speculative) {
+                        for (unsigned polls = 0; polls < 2400 && ComputeLookahead::DemandWaiters().load(std::memory_order_relaxed) != 0; ++polls) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    }
                     try { localDevice->PrebuildComputePipeline(*compiledResult, address); } catch (const std::exception&) {}
                 });
             } catch (...) {
@@ -821,9 +825,15 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             const auto waitStart = std::chrono::steady_clock::now();
             bool waited = false;
             bool builtHere = false;
+            struct Waiting {
+                Waiting() { ComputeLookahead::DemandWaiters().fetch_add(1, std::memory_order_relaxed); }
+                ~Waiting() { ComputeLookahead::DemandWaiters().fetch_sub(1, std::memory_order_relaxed); }
+            } waiting;
+            bool boosted = false;
             const bool startedQueued = state == VulkanDevice::PipelineAhead::Building && !localDevice->HasComputePipeline(*compiledResult);
             while (state == VulkanDevice::PipelineAhead::Start || state == VulkanDevice::PipelineAhead::Building) {
                 waited = true;
+                if (!boosted && state == VulkanDevice::PipelineAhead::Building && localDevice->HasComputePipeline(*compiledResult)) boosted = localDevice->BoostComputePipelineBuilder(*compiledResult);
                 if (state == VulkanDevice::PipelineAhead::Building && !localDevice->HasComputePipeline(*compiledResult)) {
                     static CompileBudget demandBudget(std::numeric_limits<std::uint64_t>::max());
                     builtHere = true;
