@@ -242,9 +242,12 @@ void PipelineCache::seedFromSibling() try {
         std::fprintf(stderr, "[pipeline-cache] seeding skipped: cannot list %s: %s\n", root.string().c_str(), error.message().c_str());
         return;
     }
-    const auto mark = [&](const std::string& note) { markSeeded(note); };
+    if (unsure) std::fprintf(stderr, "[pipeline-cache] could not inspect every folder in %s; seeding leaves no marker and runs again next start\n", root.string().c_str());
+    const auto mark = [&](const std::string& note) {
+        if (!unsure) markSeeded(note);
+    };
     if (newest.empty()) {
-        if (!unsure) mark("none");
+        mark("none");
         return;
     }
     auto file = readFile(newest);
@@ -269,7 +272,7 @@ void PipelineCache::seedFromSibling() try {
         std::fprintf(stderr, "[pipeline-cache] not seeding from %s: merge failed (Vulkan result %d)\n", newest.string().c_str(), static_cast<int>(result));
         return;
     }
-    seededFrom = newest.parent_path().filename().string();
+    if (!unsure) seededFrom = newest.parent_path().filename().string();
     std::fprintf(stderr, "[pipeline-cache] seeded %.1f KiB from %s into this recompiler's cache\n", static_cast<double>(data.size()) / 1024.0, newest.string().c_str());
 } catch (const std::bad_alloc&) {
     throw;
@@ -375,7 +378,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         auto synchronizationLock = source == cache ? snapshot() : PipelineCacheSynchronization::SnapshotLock{};
         if (source == cache && !synchronizationLock.owns_lock()) return;
         if (getData(context.device, source, &size, nullptr) != VK_SUCCESS || size == 0) return;
-        if (merged != VK_NULL_HANDLE && size == disk.header.dataBytes) {
+        if (merged != VK_NULL_HANDLE && size == disk.header.dataBytes && seededFrom.empty()) {
             settle(disk.header);
             if (!seededFrom.empty()) markSeeded(std::exchange(seededFrom, {}));
             return;
