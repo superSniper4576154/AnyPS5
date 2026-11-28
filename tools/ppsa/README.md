@@ -82,7 +82,9 @@ FAIL on:
 - **Timing hygiene**: `APS5_PROFILE_DRAW` and `APS5_WAIT_WATCH` are cleared. Their logging costs
   queue-0 time (discussion #27759), so pass them with `-Env` only when diagnosing.
 - **Warm vs cold**: a recompiler change gives a new, empty shader-cache folder, so the first boot of
-  that build is cold (about 5 minutes of registration). Run the smoke twice, or compare cold against cold.
+  that build is cold (about 5 minutes of registration). The smoke run sees this in the first
+  `[shader-disk-cache]` window (more misses than hits) and raises its limit by `-ColdExtraMin` (8) minutes;
+  its boot time is then a cold boot, so run it twice to compare warm numbers.
 
 ```powershell
 tools\ppsa\smoke-run.ps1 -Build D:\a5\build\core\libs\libs
