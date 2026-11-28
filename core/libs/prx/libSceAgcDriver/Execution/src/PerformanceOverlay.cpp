@@ -749,6 +749,22 @@ std::optional<std::uint64_t> ReadProcessResidentBytes() {
 #endif
 }
 
+std::optional<std::uint64_t> ReadProcessPrivateResidentBytes() {
+#ifdef _WIN32
+    struct CountersEx2 {
+        PROCESS_MEMORY_COUNTERS_EX base;
+        SIZE_T PrivateWorkingSetSize;
+        ULONG64 SharedCommitUsage;
+    } counters{};
+    counters.base.cb = sizeof(counters);
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters)) == 0) return std::nullopt;
+    if (counters.PrivateWorkingSetSize == 0) return ReadProcessPrivateBytes();
+    return static_cast<std::uint64_t>(counters.PrivateWorkingSetSize);
+#else
+    return ReadProcessPrivateBytes();
+#endif
+}
+
 std::optional<std::uint64_t> ReadPhysicalMemoryBytes() {
 #ifdef _WIN32
     MEMORYSTATUSEX status{};
