@@ -53,7 +53,7 @@ $env:APS5_BACKGROUND_COMPILE_KIB = "65536"
 # Compute pipelines build on at most half of the prebuild pool, which defaults to half the hardware
 # threads: 32 threads let 16 giant modules compile at once (the compute lookahead starts every giant
 # dispatch of a submission ahead of the queue, below normal priority).
-$env:APS5_PREBUILD_THREADS = "64"
+$env:APS5_PREBUILD_THREADS = "40"
 # Compute-ahead leaves recipes of the current recompiler to the pipeline journal, but a run that
 # crashes records recipes for pipelines it never started building, which the journal then lacks
 # (seen: 282 recipes, 31 journal entries). Replay them all; a present pipeline costs ~0.1 ms.
