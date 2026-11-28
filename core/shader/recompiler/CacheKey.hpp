@@ -409,6 +409,7 @@ private:
         append(key, value.twoLaneSpanReadInline);
         append(key, value.spannedUnreachableStays);
         append(key, value.spannedUnreachableVerify);
+        append(key, value.bindlessImages);
     }
 };
 
