@@ -192,7 +192,7 @@ public:
             std::size_t end = index;
             while (end < offsets.size() && OpAt(end) != spv::OpFunctionEnd) ++end;
             if (end == offsets.size()) return {words.begin(), words.end()};
-            Collect(index, end);
+            if (!inlineFunction[At(index)[2]]) Collect(index, end);
             index = end + 1u;
         }
         Select();
@@ -270,6 +270,7 @@ private:
         typeOpcode.assign(bound, 0u);
         intWidth.assign(bound, 0u);
         moduleId.assign(bound, false);
+        inlineFunction.assign(bound, false);
         firstFunction = Absent;
         for (std::size_t cursor = 5u; cursor < words.size();) {
             const auto count = words[cursor] >> 16u;
@@ -292,7 +293,11 @@ private:
                     typeOf[instruction[2]] = instruction[1];
                 }
             }
-            if (op == spv::OpFunction) moduleId[instruction[2]] = true;
+            if (op == spv::OpFunction) {
+                if (count < 5u) return false;
+                moduleId[instruction[2]] = true;
+                inlineFunction[instruction[2]] = (instruction[3] & spv::FunctionControlInlineMask) != 0u;
+            }
             if (firstFunction != Absent) continue;
             if (resultIndex != 0u) moduleId[instruction[resultIndex]] = true;
             if (op >= spv::OpTypeVoid && op <= spv::OpTypeForwardPointer && count >= 2u) typeOpcode[instruction[1]] = static_cast<std::uint16_t>(op);
@@ -429,6 +434,7 @@ private:
         std::size_t size = CountAt(head.last - 1u) + CountAt(head.last) + (phi != Absent ? CountAt(phi) : 0u);
         for (std::size_t index = regionBegin; index < regionEnd; ++index) {
             if (!Outlinable(OpAt(index))) return;
+            if (OpAt(index) == spv::OpFunctionCall && (CountAt(index) < 4u || At(index)[3] >= bound || inlineFunction[At(index)[3]])) return;
             size += CountAt(index);
         }
         if (size < MinimumRegionWords) return;
@@ -668,6 +674,7 @@ private:
     std::vector<std::uint16_t> typeOpcode;
     std::vector<std::uint8_t> intWidth;
     std::vector<bool> moduleId;
+    std::vector<bool> inlineFunction;
     std::map<std::vector<std::uint32_t>, std::uint32_t> signatures;
     std::unordered_map<std::uint32_t, std::vector<std::size_t>> annotations;
     std::vector<std::uint32_t> blockOf;
