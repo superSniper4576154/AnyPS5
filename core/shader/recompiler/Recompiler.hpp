@@ -411,6 +411,8 @@ struct SpirvTarget {
     bool meshInlineFunctions = false;
     bool spannedShuffleThroughMemory = false;
     bool twoLaneSpanReadInline = false;
+    bool spannedUnreachableStays = false;
+    bool spannedUnreachableVerify = false;
 };
 
 struct BindingLayout {
