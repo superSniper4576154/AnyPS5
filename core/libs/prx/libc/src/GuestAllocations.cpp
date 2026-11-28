@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <span>
 #include <string>
@@ -209,6 +210,19 @@ std::chrono::milliseconds pinWait() {
         return text != nullptr ? std::strtoull(text, nullptr, 10) : 60000ull;
     }()};
     return value;
+}
+
+bool importUnmapDrain() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_NO_IMPORT_UNMAP_DRAIN");
+        return text == nullptr || std::strcmp(text, "0") == 0;
+    }();
+    return enabled;
+}
+
+bool traceImportDrain() {
+    static const bool enabled = std::getenv("APS5_TRACE_HOST_IMPORT") != nullptr;
+    return enabled;
 }
 
 void require(bool condition, const char* reason) {
@@ -600,6 +614,7 @@ void GuestAllocationsRequireUnpinned_nid_postfix(void* mutation, const void* poi
     auto* state = static_cast<MutationState*>(mutation);
     const auto deadline = std::chrono::steady_clock::now() + pinWait();
     int syncedRounds = 0;
+    int importDrains = 0;
     bool marked = false;
     std::uint64_t markedAt = 0;
     long holders = 0;
@@ -631,6 +646,24 @@ void GuestAllocationsRequireUnpinned_nid_postfix(void* mutation, const void* poi
             if (marked && spanIsClear(address, bytes, markedAt)) continue;
             pinned = true;
             break;
+        }
+        if (!pinned && importDrains < 2 && bytes != 0 && importUnmapDrain() && state != nullptr && state->lock.owns_lock()) {
+            const auto query = spanQuery.load(std::memory_order_acquire);
+            const auto waiter = pinWaiter.load(std::memory_order_acquire);
+            if (query != nullptr && waiter != nullptr && query(address, bytes)) {
+                ++importDrains;
+                const auto began = std::chrono::steady_clock::now();
+                state->lock.unlock();
+                try {
+                    static_cast<void>(waiter(address, bytes));
+                } catch (...) {
+                    state->lock.lock();
+                    throw;
+                }
+                state->lock.lock();
+                if (traceImportDrain()) std::fprintf(stderr, "[gpu] drained host imports over 0x%llx+0x%llx before its mapping changed in %.2f ms (round %d)\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count(), importDrains);
+                continue;
+            }
         }
         if (!pinned) {
             unmark();
