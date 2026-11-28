@@ -1,0 +1,357 @@
+#include "prx/libSceAgcDriver/Execution/include/ComputeAhead.hpp"
+#include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
+#include "ControlFlow/RequestSerializer.hpp"
+#include "ShaderDiskCache.hpp"
+#include <spirv/unified1/spirv.hpp>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+#if ANYPS5_RECIPE_REPLAY_VALIDATOR
+#include <spirv-tools/libspirv.hpp>
+#endif
+
+namespace {
+
+struct Options {
+    std::vector<std::filesystem::path> sources;
+    std::filesystem::path output;
+    std::filesystem::path spirvDirectory;
+    unsigned threads = 0;
+    unsigned seed = 0;
+    bool pipelines = true;
+    bool validate = true;
+    bool probedTarget = true;
+};
+
+Options Parse(int argc, char** argv) {
+    Options result;
+    result.seed = static_cast<unsigned>(std::chrono::steady_clock::now().time_since_epoch().count());
+    for (int index = 1; index < argc; ++index) {
+        const std::string_view argument(argv[index]);
+        const auto value = [&]() -> std::string_view {
+            if (++index == argc || *argv[index] == '\0') throw std::runtime_error("missing value: " + std::string(argument));
+            return argv[index];
+        };
+        const auto count = [&](unsigned minimum) {
+            const auto text = std::string(value());
+            char* end = nullptr;
+            const auto parsed = std::strtoul(text.c_str(), &end, 10);
+            if (end == text.c_str() || *end != '\0' || parsed < minimum || parsed > 100000000ul) throw std::runtime_error("invalid value for " + std::string(argument));
+            return static_cast<unsigned>(parsed);
+        };
+        if (argument == "--threads") result.threads = count(1);
+        else if (argument == "--seed") result.seed = count(0);
+        else if (argument == "--output") result.output = std::string(value());
+        else if (argument == "--write-spirv") result.spirvDirectory = std::string(value());
+        else if (argument == "--no-pipeline") result.pipelines = false;
+        else if (argument == "--no-validate") result.validate = false;
+        else if (argument == "--compile-only-target") result.probedTarget = false;
+        else if (argument.starts_with("--")) throw std::runtime_error("unknown argument: " + std::string(argument));
+        else result.sources.emplace_back(std::string(argument));
+    }
+    if (result.sources.empty()) throw std::runtime_error("select at least one .ahead recipe or a directory of them");
+    if (!result.output.empty() && std::filesystem::exists(result.output)) throw std::runtime_error("output already exists: " + result.output.string());
+    return result;
+}
+
+std::vector<std::filesystem::path> Recipes(const std::vector<std::filesystem::path>& sources) {
+    std::vector<std::filesystem::path> result;
+    for (const auto& source : sources) {
+        if (std::filesystem::is_directory(source)) {
+            std::vector<std::filesystem::path> found;
+            for (const auto& entry : std::filesystem::directory_iterator(source)) {
+                if (entry.is_regular_file() && entry.path().extension() == ".ahead") found.push_back(entry.path());
+            }
+            std::ranges::sort(found);
+            result.insert(result.end(), found.begin(), found.end());
+        } else {
+            result.push_back(source);
+        }
+    }
+    return result;
+}
+
+std::vector<std::byte> ReadFile(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file) throw std::runtime_error("cannot open " + path.string());
+    const auto size = file.tellg();
+    std::vector<std::byte> bytes(static_cast<std::size_t>(size));
+    file.seekg(0);
+    file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    if (!file) throw std::runtime_error("cannot read " + path.string());
+    return bytes;
+}
+
+std::string Quote(std::string_view text) {
+    std::ostringstream result;
+    result << '"';
+    for (const unsigned char character : text) {
+        if (character == '\\' || character == '"') result << '\\' << character;
+        else if (character < 0x20u) result << "\\u" << std::hex << std::setw(4) << std::setfill('0') << static_cast<unsigned>(character) << std::dec;
+        else result << character;
+    }
+    result << '"';
+    return result.str();
+}
+
+std::string Hex(std::uint64_t high, std::uint64_t low) {
+    char text[40];
+    std::snprintf(text, sizeof(text), "%016llx%016llx", static_cast<unsigned long long>(high), static_cast<unsigned long long>(low));
+    return text;
+}
+
+struct Shape {
+    std::size_t functions = 0;
+    std::size_t blocks = 0;
+    std::size_t entryBlocks = 0;
+    std::size_t calls = 0;
+    std::size_t dontInline = 0;
+    std::vector<std::string> bdaDontInline;
+};
+
+std::string Literal(std::span<const std::uint32_t> words) {
+    std::string text;
+    for (const auto word : words) {
+        for (unsigned shift = 0; shift < 32; shift += 8) {
+            const auto character = static_cast<char>((word >> shift) & 0xffu);
+            if (character == '\0') return text;
+            text.push_back(character);
+        }
+    }
+    return text;
+}
+
+Shape Measure(std::span<const std::uint32_t> words) {
+    Shape shape;
+    if (words.size() < 5) return shape;
+    std::uint32_t entry = 0;
+    std::map<std::uint32_t, std::string> names;
+    std::set<std::uint32_t> dontInline;
+    std::uint32_t current = 0;
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = words[cursor] >> 16u;
+        const auto op = words[cursor] & 0xffffu;
+        if (count == 0 || cursor + count > words.size()) throw std::runtime_error("malformed SPIR-V instruction at word " + std::to_string(cursor));
+        const auto operands = words.subspan(cursor + 1, count - 1);
+        if (op == spv::OpEntryPoint && operands.size() >= 2 && entry == 0) entry = operands[1];
+        else if (op == spv::OpName && operands.size() >= 2) names[operands[0]] = Literal(operands.subspan(1));
+        else if (op == spv::OpFunction && operands.size() >= 3) {
+            ++shape.functions;
+            current = operands[1];
+            if ((operands[2] & spv::FunctionControlDontInlineMask) != 0) {
+                ++shape.dontInline;
+                dontInline.insert(current);
+            }
+        } else if (op == spv::OpLabel) {
+            ++shape.blocks;
+            if (current == entry) ++shape.entryBlocks;
+        } else if (op == spv::OpFunctionCall) {
+            ++shape.calls;
+        } else if (op == spv::OpFunctionEnd) {
+            current = 0;
+        }
+        cursor += count;
+    }
+    for (const auto id : dontInline) {
+        const auto found = names.find(id);
+        if (found != names.end() && found->second.find("bda") != std::string::npos) shape.bdaDontInline.push_back(found->second);
+    }
+    std::ranges::sort(shape.bdaDontInline);
+    shape.bdaDontInline.erase(std::unique(shape.bdaDontInline.begin(), shape.bdaDontInline.end()), shape.bdaDontInline.end());
+    return shape;
+}
+
+std::string Validate(std::span<const std::uint32_t> words, const ShaderRecompiler::SpirvTarget& target) {
+#if ANYPS5_RECIPE_REPLAY_VALIDATOR
+    spv_target_env environment;
+    switch (target.vulkanVersion & ~0xfffu) {
+    case 0x00400000u: environment = SPV_ENV_VULKAN_1_0; break;
+    case 0x00401000u: environment = target.spirvVersion == 0x00010400u ? SPV_ENV_VULKAN_1_1_SPIRV_1_4 : SPV_ENV_VULKAN_1_1; break;
+    case 0x00402000u: environment = SPV_ENV_VULKAN_1_2; break;
+    case 0x00403000u: environment = SPV_ENV_VULKAN_1_3; break;
+    case 0x00404000u: environment = SPV_ENV_VULKAN_1_4; break;
+    default: return "unsupported Vulkan target";
+    }
+    std::string diagnostics;
+    spvtools::SpirvTools tools(environment);
+    if (!tools.IsValid()) return "cannot create the validator";
+    tools.SetMessageConsumer([&](spv_message_level_t, const char*, const spv_position_t& position, const char* message) {
+        if (diagnostics.size() > 2000) return;
+        if (!diagnostics.empty()) diagnostics += " | ";
+        diagnostics += "word " + std::to_string(position.index) + ": " + (message != nullptr ? message : "");
+    });
+    spvtools::ValidatorOptions options;
+    options.SetAllowOffsetTextureOperand(target.nonConstantImageOffsets);
+    options.SetFriendlyNames(false);
+    if (tools.Validate(words.data(), words.size(), options)) return {};
+    return diagnostics.empty() ? std::string("validation failed") : diagnostics;
+#else
+    static_cast<void>(words);
+    static_cast<void>(target);
+    return "skipped";
+#endif
+}
+
+void MakeUnique(std::vector<std::uint32_t>& spirv, std::uint32_t tag) {
+    std::size_t cursor = 5;
+    while (cursor < spirv.size()) {
+        const auto op = spirv[cursor] & 0xffffu;
+        if (op != spv::OpCapability && op != spv::OpExtension && op != spv::OpExtInstImport && op != spv::OpMemoryModel && op != spv::OpEntryPoint && op != spv::OpExecutionMode && op != spv::OpExecutionModeId) break;
+        cursor += spirv[cursor] >> 16u;
+    }
+    char text[16] = {};
+    std::snprintf(text, sizeof(text), "replay%08x", tag);
+    std::vector<std::uint32_t> instruction{(5u << 16u) | spv::OpSourceExtension, 0u, 0u, 0u, 0u};
+    std::memcpy(&instruction[1], text, 16);
+    spirv.insert(spirv.begin() + static_cast<std::ptrdiff_t>(cursor), instruction.begin(), instruction.end());
+}
+
+struct Row {
+    std::string text;
+    bool failed = false;
+};
+
+Row ReplayOne(const AgcDriver::VulkanDevice& targetDevice, AgcDriver::VulkanDevice& device, const Options& options, const std::filesystem::path& path, std::uint32_t tag) {
+    std::ostringstream row;
+    row << std::fixed << std::setprecision(1) << "{\"recipe\":" << Quote(path.filename().string());
+    bool failed = false;
+    std::string phase = "read";
+    try {
+        const auto bytes = ReadFile(path);
+        AgcDriver::ComputeAhead::Recipe recipe;
+        if (!AgcDriver::ComputeAhead::DecodeRecipe(bytes, recipe)) throw std::runtime_error("undecodable recipe");
+        row << ",\"recorded_words\":" << recipe.header.words << ",\"address\":" << recipe.header.address;
+        phase = "deserialize";
+        const auto deserialized = ShaderRecompiler::RequestSerializer{}.Deserialize(recipe.text);
+        auto request = deserialized.request;
+        const auto wave = request.context.waveSize;
+        request.target = targetDevice.ComputeTarget(wave);
+        const auto target = request.target;
+        phase = "recompile";
+        const auto started = std::chrono::steady_clock::now();
+        const auto result = AgcDriver::ComputeAhead::MaterializeRequest(request);
+        const auto recompileMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+        if (result == nullptr) throw std::runtime_error("the recompiler returned no result");
+        const auto words = result->spirv.Words();
+        const auto identity = AgcDriver::Graphics::DescribedPipelineIdentity(*result);
+        const auto shape = Measure(words);
+        const bool twoLane = wave == 64u && result->hostSubgroupSize == 32u && !result->fullSubgroups;
+        row << ",\"wave\":" << wave << ",\"host_subgroup\":" << result->hostSubgroupSize << ",\"two_lane\":" << (twoLane ? "true" : "false")
+            << ",\"words\":" << words.size() << ",\"functions\":" << shape.functions << ",\"blocks\":" << shape.blocks << ",\"main_blocks\":" << shape.entryBlocks
+            << ",\"calls\":" << shape.calls << ",\"dont_inline\":" << shape.dontInline << ",\"bda_dont_inline\":[";
+        for (std::size_t index = 0; index < shape.bdaDontInline.size(); ++index) row << (index != 0 ? "," : "") << Quote(shape.bdaDontInline[index]);
+        row << "],\"hazard_27811\":" << (twoLane && !shape.bdaDontInline.empty() ? "true" : "false")
+            << ",\"identity\":" << Quote(Hex(identity.high, identity.low));
+        if (recipe.header.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion()) row << ",\"identity_matches_recording\":" << (identity.low == recipe.header.identityLow && identity.high == recipe.header.identityHigh ? "true" : "false");
+        else row << ",\"identity_matches_recording\":null";
+        row << ",\"recompile_ms\":" << recompileMs;
+        if (!options.spirvDirectory.empty()) {
+            std::ofstream file(options.spirvDirectory / (path.stem().string() + ".spv"), std::ios::binary | std::ios::trunc);
+            file.write(reinterpret_cast<const char*>(words.data()), static_cast<std::streamsize>(words.size_bytes()));
+        }
+        if (options.validate) {
+            phase = "validate";
+            const auto validationStarted = std::chrono::steady_clock::now();
+            const auto diagnostics = Validate(words, target);
+            const auto validateMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - validationStarted).count();
+            if (diagnostics == "skipped") row << ",\"spirv_val\":\"skipped\"";
+            else if (diagnostics.empty()) row << ",\"spirv_val\":\"pass\",\"validate_ms\":" << validateMs;
+            else {
+                failed = true;
+                row << ",\"spirv_val\":\"fail\",\"validate_ms\":" << validateMs << ",\"spirv_val_error\":" << Quote(diagnostics);
+            }
+        } else {
+            row << ",\"spirv_val\":\"skipped\"";
+        }
+        if (options.pipelines) {
+            phase = "pipeline";
+            auto capture = device.DescribeComputePipeline(*result);
+            MakeUnique(capture.spirv, tag);
+            const auto replay = device.ReplayComputePipeline(capture, {}, false);
+            row << ",\"module_ms\":" << replay.moduleMilliseconds << ",\"pipeline_ms\":" << replay.pipelineMilliseconds;
+        }
+    } catch (const std::exception& error) {
+        failed = true;
+        row << ",\"failed_phase\":" << Quote(phase) << ",\"error\":" << Quote(std::string(error.what()).substr(0, 2000));
+    }
+    row << "}";
+    return {row.str(), failed};
+}
+
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--help") {
+        std::cout << "agc_recipe_replay [--threads N] [--seed S] [--output FILE.jsonl] [--write-spirv DIR] [--no-pipeline] [--no-validate] [--compile-only-target] RECIPE.ahead|DIRECTORY...\n"
+                     "Recompiles compute-ahead recipes with this build's recompiler (no game), measures the SPIR-V\n"
+                     "(words, functions, blocks of the entry point, DontInline BDA helpers), validates it with spirv-val\n"
+                     "when the tool was built with SPIRV-Tools, and times vkCreateComputePipelines on a module made\n"
+                     "unique per run so no driver cache serves it. Prints one JSON object per recipe, then a summary.\n"
+                     "The recompile targets a headless device that ran the float-control probes, as the game's device\n"
+                     "does; --compile-only-target uses the unprobed compile-only device instead.\n"
+                     "Set ANYPS5_NO_SHADER_CACHE=1 so the recompiler's disk cache does not serve the recompile.\n";
+        return 0;
+    }
+    try {
+        const auto options = Parse(argc, argv);
+        const auto recipes = Recipes(options.sources);
+        if (recipes.empty()) throw std::runtime_error("no .ahead recipes found");
+        const unsigned threads = options.threads != 0 ? options.threads : std::min<unsigned>(static_cast<unsigned>(recipes.size()), std::max(1u, std::thread::hardware_concurrency() / 2u));
+        if (!options.spirvDirectory.empty()) std::filesystem::create_directories(options.spirvDirectory);
+        std::ofstream output;
+        if (!options.output.empty()) {
+            output.open(options.output, std::ios::binary);
+            if (!output) throw std::runtime_error("cannot write " + options.output.string());
+        }
+        AgcDriver::VulkanDevice device(AgcDriver::VulkanDevice::CompileOnly{});
+        std::unique_ptr<AgcDriver::VulkanDevice> probed;
+        if (options.probedTarget) probed = std::make_unique<AgcDriver::VulkanDevice>();
+        const auto& targetDevice = probed != nullptr ? *probed : device;
+        std::mutex mutex;
+        std::atomic<std::size_t> next{0};
+        std::atomic<unsigned> failures{0};
+        const auto started = std::chrono::steady_clock::now();
+        std::vector<std::thread> workers;
+        for (unsigned index = 0; index < threads; ++index) {
+            workers.emplace_back([&] {
+                for (;;) {
+                    const auto job = next.fetch_add(1);
+                    if (job >= recipes.size()) return;
+                    const auto row = ReplayOne(targetDevice, device, options, recipes[job], options.seed * 2654435761u + static_cast<std::uint32_t>(job) + 1u);
+                    if (row.failed) failures.fetch_add(1);
+                    std::lock_guard lock(mutex);
+                    std::cout << row.text << '\n' << std::flush;
+                    if (output) output << row.text << '\n' << std::flush;
+                }
+            });
+        }
+        for (auto& worker : workers) worker.join();
+        const auto wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        std::ostringstream summary;
+        summary << std::fixed << std::setprecision(1) << "{\"summary\":true,\"recipes\":" << recipes.size() << ",\"failed\":" << failures.load() << ",\"threads\":" << threads << ",\"wall_s\":" << wall
+                << ",\"target\":" << (options.probedTarget ? "\"probed\"" : "\"compile-only\"") << ",\"validator\":" << (ANYPS5_RECIPE_REPLAY_VALIDATOR ? "true" : "false") << ",\"source_version\":" << ShaderRecompiler::ShaderDiskCache::SourceVersion() << "}";
+        std::cout << summary.str() << '\n';
+        if (output) output << summary.str() << '\n';
+        return failures.load() == 0 ? 0 : 2;
+    } catch (const std::exception& error) {
+        std::cerr << "recipe replay: " << error.what() << '\n';
+        return 1;
+    }
+}
