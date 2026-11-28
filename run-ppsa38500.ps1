@@ -79,6 +79,8 @@ $env:ANYPS5_PRESENT_MODE = "mailbox"
 # frames of entering the world, on top of the 5.6 GB sampled and 4.8 GB storage caches (VRAM 18.0 -> 20.9 GB
 # before the device loss); its default budget follows the sampled budget only at presents (0.01 fps here).
 $env:APS5_BINDLESS_BUDGET_MIB = "1024"
+# Local guess, not for upstream: PPSA38500's save space check unmounts with mode 0x2, which is undocumented.
+$env:APS5_SAVEDATA_UMOUNT2_UNKNOWN_AS_DEFAULT = "1"
 $env:APS5_ASYNC_DRAW_COMPILE = "1"
 $env:APS5_ASYNC_PIPELINE_WORDS = "32768"
 # The shared background compile budget defaults to 8 MiB of SPIR-V in flight, and this title's giant
