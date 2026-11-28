@@ -723,6 +723,32 @@ std::optional<std::uint64_t> ReadPageFaults() {
 #endif
 }
 
+std::optional<std::uint64_t> ReadProcessResidentBytes() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS counters{};
+    counters.cb = sizeof(counters);
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)) == 0) return std::nullopt;
+    return static_cast<std::uint64_t>(counters.WorkingSetSize);
+#elif defined(__APPLE__)
+    task_vm_info_data_t info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS) return std::nullopt;
+    return static_cast<std::uint64_t>(info.resident_size);
+#else
+    std::FILE* status = std::fopen("/proc/self/status", "r");
+    if (status == nullptr) return std::nullopt;
+    std::optional<std::uint64_t> residentKb;
+    char line[256];
+    while (std::fgets(line, sizeof(line), status) != nullptr) {
+        unsigned long long value = 0;
+        if (std::sscanf(line, "VmRSS: %llu kB", &value) == 1) residentKb = value;
+    }
+    std::fclose(status);
+    if (!residentKb) return std::nullopt;
+    return *residentKb * 1024u;
+#endif
+}
+
 std::optional<std::uint64_t> ReadPhysicalMemoryBytes() {
 #ifdef _WIN32
     MEMORYSTATUSEX status{};

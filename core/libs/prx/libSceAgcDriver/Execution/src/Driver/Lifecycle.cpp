@@ -17,6 +17,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "Recompiler.hpp"
 #include "ShaderDiskCache.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -24,6 +25,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cerrno>
 #include <condition_variable>
 #include <exception>
@@ -230,6 +232,68 @@ void stopProfileDumps() {}
 }
 #endif
 
+namespace {
+
+struct MemoryReport {
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::thread thread;
+    bool stopping = false;
+};
+
+MemoryReport& memoryReport() {
+    static auto* const report = new MemoryReport();
+    return *report;
+}
+
+bool memoryReportEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_TRACE_MEMORY");
+        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
+double mebibytes(std::uint64_t bytes) {
+    return static_cast<double>(bytes) / 1048576.0;
+}
+
+void printMemoryReport() {
+    const auto resident = ReadProcessResidentBytes();
+    const auto privateBytes = ReadProcessPrivateBytes();
+    const auto plans = ShaderRecompiler::ResourcePlanTotals();
+    const auto imports = Graphics::HostImportCounters();
+    std::fprintf(stderr, "[memory] working set %.0f MiB, private %.0f MiB; resource plans %llu held, %.0f MiB (%llu evicted, %llu reloaded); result memo %.0f MiB; host imports %llu live, %.0f MiB\n", resident ? mebibytes(*resident) : -1.0, privateBytes ? mebibytes(*privateBytes) : -1.0, static_cast<unsigned long long>(plans.heldPlans), mebibytes(plans.heldBytes), static_cast<unsigned long long>(plans.evictions), static_cast<unsigned long long>(plans.reloads), mebibytes(ShaderRecompiler::ResultMemoBytes()), static_cast<unsigned long long>(imports.live), mebibytes(imports.liveBytes));
+}
+
+void startMemoryReport() {
+    if (!memoryReportEnabled()) return;
+    auto& report = memoryReport();
+    std::lock_guard lock(report.mutex);
+    if (report.stopping || report.thread.joinable()) return;
+    report.thread = std::thread([&report] {
+        std::unique_lock wait(report.mutex);
+        while (!report.wake.wait_for(wait, std::chrono::seconds(10), [&] { return report.stopping; })) {
+            wait.unlock();
+            printMemoryReport();
+            wait.lock();
+        }
+    });
+}
+
+void stopMemoryReport() {
+    auto& report = memoryReport();
+    {
+        std::lock_guard lock(report.mutex);
+        if (report.stopping) return;
+        report.stopping = true;
+    }
+    report.wake.notify_one();
+    if (report.thread.joinable()) report.thread.join();
+}
+
+}
+
 void Driver::stop() {
     require(!onWorkerThread(), "worker cannot stop itself");
     std::lock_guard shutdownLock(shutdownMutex);
@@ -259,6 +323,7 @@ void Driver::stop() {
     DrawPipeline::Queue0().ReleaseRetired();
     DrawFinisher::Get().ReleaseRan();
     StopWorkerSampler();
+    stopMemoryReport();
     CloseRegistrationPreparation();
     Graphics::StopPipelineLibraryWorker();
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
@@ -280,6 +345,7 @@ void Driver::stop() {
 
 Driver::Driver() {
     startProfileDumps();
+    startMemoryReport();
     InstallAsyncLog_nid_no_patch();
     static const bool driverMemory = (MapDriverMemory(), true);
     static_cast<void>(driverMemory);
