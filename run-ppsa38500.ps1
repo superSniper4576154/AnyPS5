@@ -20,7 +20,8 @@ param(
     [string]$App     = "app.exe",   # app-nowd.exe: the game's 30 s heartbeat crash disabled (diagnosis only)
     [int]$BootTimeoutS = 90,        # restart a run that has not loaded its save/trophy data by then (0 = off)
     [int]$BootRetries  = 4,         # launches allowed before letting a black-screen run continue
-    [int]$ColdBootTimeoutS = 480,   # boot timeout when the shader disk cache is cold (cold boots take ~270-300 s)
+    [int]$ColdBootTimeoutS = 480,
+    [int]$CpuCount     = 24,        # logical CPUs the game may use (0 = all); 24 of 32 leaves headroom   # boot timeout when the shader disk cache is cold (cold boots take ~270-300 s)
     [string[]]$Env   = @()
 )
 
@@ -76,6 +77,8 @@ do {
     }
     $start = Get-Date
     $p = Start-Process -FilePath (Join-Path $OutDir $App) -WorkingDirectory $OutDir -PassThru
+    # Leave some logical CPUs free for the desktop: the game (and its NVIDIA compile threads) runs on the first -CpuCount.
+    if ($CpuCount -gt 0 -and $CpuCount -lt [Environment]::ProcessorCount) { try { $p.ProcessorAffinity = [IntPtr]([Int64](1 -shl $CpuCount) - 1) } catch { "could not set CPU affinity: $_" } }
     $sent = 0
     $next = $start.AddSeconds($FirstS)
     $stopped = $false
