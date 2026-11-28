@@ -1922,6 +1922,7 @@ TextureCacheUse TextureCacheUsage() {
         use.sampledBytes = sampled.bytes;
         use.spareEntries = sampled.spare.size();
         use.spareBytes = sampled.spareBytes;
+        for (const auto& entry : sampled.entries) use.snapshotBytes += entry.bytes.capacity();
     }
     use.storageBytes = storageCacheBytes();
     return use;

@@ -15,6 +15,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "ShaderDiskCache.hpp"
@@ -261,7 +262,8 @@ void printMemoryReport() {
     const auto resident = ReadProcessResidentBytes();
     const auto privateBytes = ReadProcessPrivateBytes();
     const auto imports = Graphics::HostImportCounters();
-    std::fprintf(stderr, "[memory] working set %.0f MiB, private %.0f MiB; host imports %llu live, %.0f MiB\n", resident ? mebibytes(*resident) : -1.0, privateBytes ? mebibytes(*privateBytes) : -1.0, static_cast<unsigned long long>(imports.live), mebibytes(imports.liveBytes));
+    const auto textures = Graphics::TextureCacheUsage();
+    std::fprintf(stderr, "[memory] working set %.0f MiB, private %.0f MiB; host imports %llu live, %.0f MiB; storage image guest copies %.0f MiB; sampled texture snapshots %.0f MiB in %zu entries, %.0f MiB spare\n", resident ? mebibytes(*resident) : -1.0, privateBytes ? mebibytes(*privateBytes) : -1.0, static_cast<unsigned long long>(imports.live), mebibytes(imports.liveBytes), mebibytes(Graphics::StorageTexture::HostCopyBytes()), mebibytes(textures.snapshotBytes), textures.sampledEntries, mebibytes(textures.spareBytes));
 }
 
 void startMemoryReport() {
