@@ -258,6 +258,7 @@ bool OverlaySampleDue(std::optional<OverlayStatistics::Clock::time_point> sample
 std::optional<OverlayMemory> ReadVramBudget(const Graphics::Context& context);
 std::optional<std::uint64_t> ReadProcessPrivateBytes();
 std::optional<std::uint64_t> ReadProcessResidentBytes();
+std::optional<std::uint64_t> ReadProcessPrivateResidentBytes();
 std::optional<OverlayMemory> ParseCommitCharge(std::string_view meminfo);
 std::optional<OverlayMemory> ReadCommitCharge();
 std::optional<std::uint64_t> ReadPageFaults();
