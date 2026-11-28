@@ -2051,7 +2051,7 @@ static int unmountMountPoint(const SaveDataMountPoint* mount_point, std::string*
 
 static int umount2(uint32_t mode, const SaveDataMountPoint* mount_point, std::string* tracePoint) {
     if ((mode & ~(SAVE_DATA_UMOUNT_MODE_BACKUP | SAVE_DATA_UMOUNT_MODE_BACKUP_FORCE)) != 0) {
-        throw std::runtime_error("sceSaveDataUmount2: unknown mode");
+        throw std::runtime_error("sceSaveDataUmount2: unknown mode 0x" + [&] { char text[16]; std::snprintf(text, sizeof(text), "%x", mode); return std::string(text); }());
     }
     return unmountMountPoint(mount_point, tracePoint, (mode & SAVE_DATA_UMOUNT_MODE_BACKUP) != 0);
 }
