@@ -2658,11 +2658,6 @@ bool SpanTableReuse() {
     return enabled;
 }
 
-bool PartnerTableReuse() {
-    static const bool enabled = std::getenv("APS5_NO_TABLE_PARTNER_REUSE") == nullptr;
-    return enabled;
-}
-
 bool EpochTableReuse() {
     static const bool enabled = std::getenv("APS5_TABLE_REUSE_EPOCHS") != nullptr;
     return enabled;
@@ -2711,7 +2706,6 @@ struct ReusedTableElement {
     bool substitute = false;
     std::uint32_t representative = NoRepresentative;
     GuestTextureResource representativeResource{};
-    bool partner = false;
 };
 
 struct ReusedTable {
@@ -2803,7 +2797,7 @@ bool CachedTableTextures(ReusedTable& table, std::vector<std::shared_ptr<Texture
         entries.clear();
         entries.reserve(table.queries.size());
         for (const auto& element : table.elements) {
-            if (element.rejected || element.live || element.substitute || element.partner) continue;
+            if (element.rejected || element.live || element.substitute) continue;
             const auto it = findTexture(cache, element.key);
             if (it == cache.entries.end() || it->texture != element.texture.lock()) {
                 entries.clear();
@@ -2825,7 +2819,7 @@ void logTableLookups(const ReusedTable& table, const std::vector<std::shared_ptr
     if (RuntimeSwitches::Set(RuntimeSwitch::NoExtendedFastProofs)) return;
     std::size_t kept = 0;
     for (const auto& element : table.elements) {
-        if (element.rejected || element.live || element.substitute || element.partner) continue;
+        if (element.rejected || element.live || element.substitute) continue;
         if (kept >= cached.size() || kept >= table.queries.size()) return;
         logLookup({cached[kept].get(), element.resource, element.guestBytes, DccKeys::Uncompressed, table.queries[kept].generation, nullptr});
         ++kept;
@@ -5145,10 +5139,6 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
                         same = index == std::numeric_limits<std::size_t>::max();
                         continue;
                     }
-                    if (entry.partner) {
-                        same = false;
-                        continue;
-                    }
                     if (entry.substitute) continue;
                     if (entry.live) {
                         if (index == std::numeric_limits<std::size_t>::max()) continue;
@@ -7194,11 +7184,11 @@ void ShaderResources::resolveImageTables() {
                 const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
                 const auto& entry = reused->elements[element];
                 if (static_cast<std::uint64_t>(table.elementBase) + element >= context.imageTableCapacity) {
-                    if (!entry.rejected && !entry.live && !entry.substitute && !entry.partner) ++next;
+                    if (!entry.rejected && !entry.live && !entry.substitute) ++next;
                     table.map[faults + element] = rejectTableElement(table, words, capacityMessage());
                 } else if (entry.rejected) {
                     table.map[faults + element] = rejectTableElement(table, words, entry.message);
-                } else if (entry.substitute || entry.partner) {
+                } else if (entry.substitute) {
                     continue;
                 } else if (entry.live) {
                     auto message = resolveLive(element, words);
@@ -7230,25 +7220,6 @@ void ShaderResources::resolveImageTables() {
                 item->imageAllocations[static_cast<std::size_t>(table.elementBase) + element] = index;
                 counters.variantSubstituted.fetch_add(1, std::memory_order_relaxed);
             }
-            for (std::uint32_t element = 0; element < binding.count; ++element) {
-                const auto& entry = reused->elements[element];
-                if (!entry.partner || static_cast<std::uint64_t>(table.elementBase) + element >= context.imageTableCapacity) continue;
-                const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
-                const auto index = table.elementTextures[entry.representative];
-                std::string message;
-                if (index != std::numeric_limits<std::size_t>::max() && textures[index] != nullptr && textures[index]->HasArrayView()) {
-                    const auto partnerWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(entry.representative) * 8u, 8u);
-                    const auto partnerResource = DecodeTextureResource(partnerWords);
-                    message = bind(element, words, textures[index], partnerResource, DescribeSurface(partnerResource).guestBytes, false);
-                    if (message.empty()) {
-                        arrayViewTextures.insert(textures.size() - 1u);
-                        counters.arrayViewsShared.fetch_add(1, std::memory_order_relaxed);
-                    }
-                } else {
-                    message = resolveLive(element, words);
-                }
-                if (!replay) reused->bound[element] = std::move(message);
-            }
             if (!replay) {
                 reused->imageSamplers = binding.imageSamplers;
                 reused->samplers = samplerKey;
@@ -7271,7 +7242,7 @@ void ShaderResources::resolveImageTables() {
         std::vector<std::uint32_t> substitutes;
         std::vector<std::uint32_t> order;
         if (!partners.empty()) {
-            if (!PartnerTableReuse()) reusable = false;
+            reusable = false;
             order.reserve(binding.count);
             for (std::uint32_t element = 0; element < binding.count; ++element) {
                 if (partners[element] == NoRepresentative) order.push_back(element);
@@ -7305,14 +7276,7 @@ void ShaderResources::resolveImageTables() {
                 if (index != std::numeric_limits<std::size_t>::max() && textures[index] != nullptr && textures[index]->HasArrayView()) {
                     const auto partnerWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(partner) * 8u, 8u);
                     const auto partnerResource = DecodeTextureResource(partnerWords);
-                    if (!PartnerTableReuse()) {
-                        reusable = false;
-                    } else if (reusable) {
-                        ReusedTableElement entry;
-                        entry.partner = true;
-                        entry.representative = partner;
-                        fresh.elements.push_back(std::move(entry));
-                    }
+                    reusable = false;
                     fresh.bound[element] = bind(element, words, textures[index], partnerResource, DescribeSurface(partnerResource).guestBytes, false);
                     if (fresh.bound[element].empty()) {
                         arrayViewTextures.insert(textures.size() - 1u);
@@ -7407,22 +7371,6 @@ void ShaderResources::resolveImageTables() {
             if (!representativeNeeded.empty() && representativeNeeded[element]) representativeSources.emplace(element, sampled.resource);
             StepTimer bindStep(StepBind);
             fresh.bound[element] = bind(element, sampled.words, std::move(texture), sampled.resource, sampled.guestBytes, firstLayer);
-        }
-        if (reusable && !order.empty()) {
-            if (fresh.elements.size() != binding.count) {
-                reusable = false;
-            } else {
-                std::vector<ReusedTableElement> byElement(binding.count);
-                for (std::uint32_t position = 0; position < binding.count; ++position) byElement[order[position]] = std::move(fresh.elements[position]);
-                fresh.elements = std::move(byElement);
-                for (std::uint32_t element = 0; element < binding.count; ++element) {
-                    if (partners[element] == NoRepresentative) continue;
-                    ReusedTableElement entry;
-                    entry.partner = true;
-                    entry.representative = partners[element];
-                    fresh.elements[element] = std::move(entry);
-                }
-            }
         }
         for (const auto element : substitutes) {
             const auto representative = representatives[element];
