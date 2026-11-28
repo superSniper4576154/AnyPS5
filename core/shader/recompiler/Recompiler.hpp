@@ -410,6 +410,7 @@ struct SpirvTarget {
     bool float16HostNans = false;
     bool meshInlineFunctions = false;
     bool spannedShuffleThroughMemory = false;
+    bool twoLaneSpanReadInline = false;
 };
 
 struct BindingLayout {
