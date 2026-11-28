@@ -72,6 +72,10 @@ struct TextureCacheUse {
     std::uint64_t sampledBytes = 0;
     std::uint64_t spareBytes = 0;
     std::uint64_t storageBytes = 0;
+    std::size_t snapshotEntries = 0;
+    std::uint64_t snapshotBytes = 0;
+    std::size_t digestEntries = 0;
+    std::uint64_t digestBytes = 0;
 };
 TextureCacheUse TextureCacheUsage();
 std::pair<std::uint64_t, std::size_t> SampledSnapshotBytes();
@@ -204,6 +208,7 @@ struct ImageTableReuseCounts {
 };
 ImageTableReuseCounts ImageTableReuses();
 std::uint64_t SampledTexturesCleared();
+std::uint64_t SampledSnapshotsDigested();
 std::uint64_t SampledTexturesImported();
 std::uint64_t SampledLookupKeyScans();
 std::uint64_t SampledLookupKeyProofs();
