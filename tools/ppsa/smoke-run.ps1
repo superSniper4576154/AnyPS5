@@ -7,6 +7,8 @@
     -NoDeploy       run whatever libs the game already has
     -CheckpointMin  minutes to run after the [trophy] load (default 5)
     -MaxMin         hard limit for the whole run, boot included (default 10)
+    -ColdExtraMin   minutes added to the limit when the shader disk cache is cold (default 8): a
+                    recompiler change gives a new, empty cache folder and a ~5 min registration boot
     -Env            extra environment as NAME=VALUE,NAME=VALUE
     -SaveBaseline   store this run as the smoke baseline when it passes
     -Session        name written into the game lock (default the user and this script)
@@ -24,6 +26,7 @@ param(
     [switch]$NoDeploy,
     [double]$CheckpointMin = 5,
     [double]$MaxMin = 10,
+    [double]$ColdExtraMin = 8,
     [string[]]$Env = @(),
     [switch]$SaveBaseline,
     [string]$Baseline = "E:\raw_dump-pc\replay-set\smoke-baseline.json",
@@ -56,7 +59,7 @@ try {
     }
     foreach ($name in "APS5_PROFILE_DRAW", "APS5_WAIT_WATCH") { Remove-Item "Env:$name" -ErrorAction SilentlyContinue }
     $runnerOut = Join-Path $env:TEMP ("smoke-runner-" + $started.ToString("yyyyMMdd-HHmmss") + ".txt")
-    $maxS = [int]($MaxMin * 60) + 60
+    $maxS = [int](($MaxMin + $ColdExtraMin) * 60) + 60
     $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $Runner, "-App", "app-nowd.exe", "-MaxS", $maxS)
     if ($Env.Count) { $argList += @("-Env", ($Env -join ',')) }
     $runnerProcess = Start-Process powershell -ArgumentList $argList -PassThru -WindowStyle Hidden -RedirectStandardOutput $runnerOut
@@ -68,6 +71,7 @@ try {
     $reached = $false
     $deadline = $started.AddMinutes($MaxMin)
     $nextNote = (Get-Date).AddSeconds(60)
+    $coldChecked = $false
     while (-not $runnerProcess.HasExited) {
         Start-Sleep -Seconds 2
         $now = Get-Date
@@ -77,6 +81,16 @@ try {
                 $bootS = ($now - $(if ($g) { $g.StartTime } else { $started })).TotalSeconds
                 $checkpointAt = $now.AddMinutes($CheckpointMin)
                 "booted: save/trophy data loaded after $([int]$bootS) s"
+            }
+        }
+        if (-not $coldChecked -and $null -eq $bootS -and (Test-Path $log)) {
+            $m = Select-String -LiteralPath $log -Pattern '^\[shader-disk-cache\] \(10 s\): (\d+) hits, (\d+) misses' | Select-Object -First 1
+            if ($m) {
+                $coldChecked = $true
+                if ([int]$m.Matches[0].Groups[2].Value -gt [int]$m.Matches[0].Groups[1].Value) {
+                    $deadline = $deadline.AddMinutes($ColdExtraMin)
+                    "cold shader cache ($($m.Matches[0].Groups[1].Value) hits, $($m.Matches[0].Groups[2].Value) misses in the first 10 s): limit raised to $($MaxMin + $ColdExtraMin) min"
+                }
             }
         }
         if ($now -ge $nextNote) {
