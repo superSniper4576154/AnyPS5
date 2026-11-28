@@ -422,6 +422,78 @@ std::vector<std::uint32_t> RoundTrip(Context context, std::uint8_t* block, VkFor
     return words;
 }
 
+constexpr std::uint32_t FormatR16Unorm = 7;
+
+std::uint16_t D16Word(std::size_t texel) {
+    constexpr std::array<std::uint16_t, 8> edges{0u, 1u, 2u, 255u, 256u, 32767u, 32768u, 65535u};
+    if (texel < edges.size()) return edges[texel];
+    return static_cast<std::uint16_t>(texel * 16u + (texel >> 8u));
+}
+
+void RunD16StencilRoundTrip(Context context, std::uint8_t* block) {
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    const auto stencilAddress = address + BlockBytes / 2;
+    const auto submit = [&](Recorder& recorder) {
+        recorder.Submit();
+        Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle");
+    };
+    const auto host = HostDepthFormat(context, VK_FORMAT_D16_UNORM_S8_UINT);
+    const bool converted = host != VK_FORMAT_D16_UNORM_S8_UINT;
+    if (converted && !context.pushDescriptors) {
+        std::printf("16-bit depth with stencil stored as vk format %d: skipped, the device lacks VK_KHR_push_descriptor\n", static_cast<int>(host));
+        return;
+    }
+    Recorder recorder(context);
+    recorder.Activate();
+    const auto depthPitch = ComputeMipLayout(TextureTileMode::kLinear, FormatR16Unorm, Side, Side, 1)[0].pitchBytes;
+    const auto stencilPitch = ComputeMipLayout(TextureTileMode::kLinear, Format8Uint, Side, Side, 1)[0].pitchBytes;
+    Require(depthPitch * Side <= BlockBytes / 2 && stencilPitch * Side <= BlockBytes / 2, "the 16-bit depth test planes do not fit their halves of the block");
+    const auto depthAt = [&](std::size_t texel) { return block + (texel / Side) * depthPitch + (texel % Side) * 2u; };
+    const auto stencilAt = [&](std::size_t texel) { return block + BlockBytes / 2 + (texel / Side) * stencilPitch + texel % Side; };
+    for (std::size_t texel = 0; texel < Side * Side; ++texel) {
+        const auto word = D16Word(texel);
+        std::memcpy(depthAt(texel), &word, 2);
+    }
+    constexpr std::uint8_t clearStencil = 7;
+    const DepthTarget target{address, stencilAddress, {Side, Side}, VK_FORMAT_D16_UNORM_S8_UINT, 0.25f, clearStencil};
+    Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "the 16-bit depth surface with stencil was not created");
+    const auto before = Depth16ConversionCount();
+    const auto stored = StorageTexture::Create(context, *context.detiler, PlaneResource(address, FormatR16Unorm), 0);
+    submit(recorder);
+    Require(DepthSurfaceStoreBack(context, *stored), "the 16-bit storage image was not stored into the depth plane");
+    submit(recorder);
+    constexpr std::uint16_t sentinel = 0x1234u;
+    for (std::size_t texel = 0; texel < Side * Side; ++texel) std::memcpy(depthAt(texel), &sentinel, 2);
+    auto layered = PlaneResource(address, FormatR16Unorm);
+    layered.dimension = TextureDimension::k2DArray;
+    const auto read = DepthSurfaceStorage(context, {}, layered, 0);
+    Require(read != nullptr, "the 16-bit depth plane stored in another depth format has no storage image");
+    submit(recorder);
+    read->MarkDirty();
+    read->WriteBack();
+    submit(recorder);
+    for (std::size_t texel = 0; texel < Side * Side; ++texel) {
+        std::uint16_t word = 0;
+        std::memcpy(&word, depthAt(texel), 2);
+        if (word != D16Word(texel)) {
+            char text[160];
+            std::snprintf(text, sizeof(text), "16-bit depth texel %zu came back as 0x%04x instead of 0x%04x through vk format %d", texel, word, D16Word(texel), static_cast<int>(host));
+            throw std::runtime_error(text);
+        }
+    }
+    Require(!converted || Depth16ConversionCount() >= before + 2u, "the 16-bit depth plane stored in another depth format was not converted in both directions");
+    std::memset(block + BlockBytes / 2, 0, static_cast<std::size_t>(stencilPitch) * Side);
+    const auto stencil = DepthSurfaceStorage(context, {}, PlaneResource(stencilAddress, Format8Uint), 0);
+    Require(stencil != nullptr, "the stencil plane of the 16-bit depth surface has no storage image");
+    submit(recorder);
+    stencil->MarkDirty();
+    stencil->WriteBack();
+    submit(recorder);
+    for (std::size_t texel = 0; texel < Side * Side; ++texel) Require(*stencilAt(texel) == clearStencil, "storing the 16-bit depth plane changed the stencil plane");
+    ClearDepthSurfaces(context.device);
+    std::printf("16-bit depth with stencil stored as vk format %d: %zu depth values came back exactly, stencil kept\n", static_cast<int>(host), static_cast<std::size_t>(Side * Side));
+}
+
 void RunRoundTrips(Context context, std::uint8_t* block) {
     const bool passesOff = std::getenv("APS5_NO_DEPTH_TRANSFER_PASS") != nullptr;
     for (const auto format : {VK_FORMAT_D32_SFLOAT, VK_FORMAT_D32_SFLOAT_S8_UINT}) {
@@ -480,6 +552,8 @@ int main(int argc, char** argv) {
             RunPairings(context, block);
             ClearDepthSurfaces(context.device);
             RunRoundTrips(context, block);
+            ClearDepthSurfaces(context.device);
+            RunD16StencilRoundTrip(context, block);
         }
         const bool passesOff = std::getenv("APS5_NO_DEPTH_TRANSFER_PASS") != nullptr;
         Require(passesOff ? DepthTransferPassCount() == 0 : !context.pushDescriptors || DepthTransferPassCount() > 0, passesOff ? "a depth plane transfer ran in shader passes with APS5_NO_DEPTH_TRANSFER_PASS set" : "the device enables VK_KHR_push_descriptor but no depth plane transfer ran in shader passes");
