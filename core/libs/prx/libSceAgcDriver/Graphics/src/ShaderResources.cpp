@@ -3034,8 +3034,8 @@ bool SplitsSets(const Context& context, std::span<const CompiledShader> shaders)
     return std::any_of(shaders.begin(), shaders.end(), fragmentSet) || (context.graphicsPipelineLibrary && std::any_of(shaders.begin(), shaders.end(), fragmentStage));
 }
 
-DescribedSetLayouts DescribeSetLayouts(const Context& context, std::span<const CompiledShader> shaders) {
-    Require(context.descriptorCache != nullptr, "described set layouts need the descriptor cache");
+DescribedSetLayouts DescribeSetLayouts(const Context& context, std::span<const CompiledShader> shaders, bool createLayouts) {
+    Require(!createLayouts || context.descriptorCache != nullptr, "described set layouts need the descriptor cache");
     DescribedSetLayouts result;
     std::array<std::vector<VkDescriptorSetLayoutBinding>, 2> descriptions;
     const bool split = SplitsSets(context, shaders);
@@ -3106,6 +3106,7 @@ DescribedSetLayouts DescribeSetLayouts(const Context& context, std::span<const C
         if (updateAfterBind && (set == 0 || split)) key.push_back(VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT);
     }
     result.layouts.split = split;
+    if (!createLayouts) return result;
     result.layouts.main = context.descriptorCache->Layout(result.mainKey, descriptions[0], updateAfterBind, bindingFlags[0]);
     if (split) result.layouts.fragment = context.descriptorCache->Layout(result.fragmentKey, descriptions[1], updateAfterBind, bindingFlags[1]);
     return result;
