@@ -62,6 +62,13 @@ $env:APS5_COMPUTE_AHEAD_SAME_VERSION = "1"
 # Measured 2026-11-27: 17,500 dispatches, 1,989 dispatch-cache hits and 14,316 evictions at the 1 GiB
 # default; this title's entries carry very large image tables. 8 GiB keeps them resident.
 $env:APS5_DISPATCH_CACHE_BYTES = "8589934592"
+# Measured 2026-11-27: the recompiler kept every resource plan it built, 8.6 GiB by 5 minutes into the
+# story load (13,898 plans). Plans not in use reload from the shader disk cache, so 512 MiB keeps the
+# hot set; APS5_RESOURCE_PLAN_MB=0 restores the unbounded cache.
+if (-not $env:APS5_RESOURCE_PLAN_MB) { $env:APS5_RESOURCE_PLAN_MB = "512" }
+# One [memory] line every 10 s: working set, private bytes (on NVIDIA/Windows these include every
+# device-local allocation, so they track VRAM too) and the driver's largest host-side holders.
+$env:APS5_TRACE_MEMORY = "1"
 foreach ($pair in ($Env -split ',')) {
     if ($pair -match '^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2] }
 }
