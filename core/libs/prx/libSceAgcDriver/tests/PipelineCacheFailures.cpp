@@ -130,9 +130,9 @@ std::vector<char> Read(const std::filesystem::path& path) {
     return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
 }
 
-void Grow(VkPipelineCache cache, std::size_t bytes = 128) {
+void Grow(VkPipelineCache cache, std::size_t bytes = 128, std::byte fill = std::byte{9}) {
     std::lock_guard lock(mutex);
-    caches.at(cache).resize(bytes, std::byte{9});
+    caches.at(cache).resize(bytes, fill);
 }
 
 std::string VersionFolder() {
@@ -188,7 +188,7 @@ std::filesystem::path MakeSibling(const std::filesystem::path& root, const Conte
     return sibling / FileName();
 }
 
-constexpr std::array<std::string_view, 12> SeedingModes{"own-file", "seed-merge", "seed-once", "seed-newest", "seed-invalid", "seed-foreign", "seed-truncated", "seed-optout", "seed-alloc", "seed-unloaded", "seed-scan-fails", "seed-not-persisted"};
+constexpr std::array<std::string_view, 13> SeedingModes{"own-file", "seed-merge", "seed-once", "seed-newest", "seed-invalid", "seed-foreign", "seed-truncated", "seed-optout", "seed-alloc", "seed-unloaded", "seed-scan-fails", "seed-not-persisted", "seed-same-size"};
 
 int RunSeeding(std::string_view mode, const std::filesystem::path& root, const Context& context, const VkPhysicalDeviceProperties& properties) {
     const auto own = root / VersionFolder() / FileName();
@@ -340,6 +340,30 @@ int RunSeeding(std::string_view mode, const std::filesystem::path& root, const C
         Check(Read(own).size() == 24 + 4096, "the retried merge was not saved to the folder's own file");
         Check(Text(marker) == older + "\n", "the retried merge left no marker once saved");
         std::puts("seed-not-persisted: a merge whose cache was never saved left no marker and seeded again on the next start");
+        return 0;
+    }
+    if (mode == "seed-same-size") {
+        MakeSibling(root, context, properties, older, 4096);
+        merges = 0;
+        {
+            PipelineCache cache(context, properties);
+            Check(merges == 1 && CacheSize(cache.Handle()) == 4096, "the sibling was not merged");
+            std::vector<char> seeded;
+            {
+                SetEnvironment("APS5_NO_PIPELINE_CACHE_SEED", "1");
+                PipelineCache other(context, properties);
+                Grow(other.Handle(), 4096, std::byte{7});
+                other.SaveNow();
+                SetEnvironment("APS5_NO_PIPELINE_CACHE_SEED", nullptr);
+            }
+            const auto foreign = Read(own);
+            Check(foreign.size() == 24 + 4096, "the other writer's cache was not saved");
+            cache.SaveNow();
+            seeded = Read(own);
+            Check(seeded.size() == 24 + 4096 && seeded != foreign, "a merged cache of the same size as the file on disk was not saved over it");
+            Check(Text(marker) == older + "\n", "the saved merge left no marker");
+        }
+        std::puts("seed-same-size: a merged cache of the same size as another writer's file was saved before the marker");
         return 0;
     }
     MakeSibling(root, context, properties, older, 4096);

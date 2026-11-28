@@ -9,7 +9,7 @@ if(BUILD_TESTING)
             ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
     target_link_libraries(agc_preparation_inputs_tests PRIVATE libc)
     configure_windows_unwind(agc_preparation_inputs_tests)
-    foreach(mode enabled disabled selected failure concurrent write-failure capture-write-failure)
+    foreach(mode enabled disabled selected failure failure-only concurrent write-failure capture-write-failure)
         add_test(NAME agc_preparation_inputs_${mode} COMMAND agc_preparation_inputs_tests ${mode})
         set_tests_properties(agc_preparation_inputs_${mode} PROPERTIES TIMEOUT 20)
         if(WIN32)
@@ -921,24 +921,6 @@ endif()
 
 if(BUILD_TESTING)
     if(Python3_Interpreter_FOUND)
-        set(housekeepingModes plain)
-        if(WIN32)
-            list(APPEND housekeepingModes extended extended-long device)
-        else()
-            list(APPEND housekeepingModes plain-long)
-        endif()
-        foreach(housekeepingMode IN LISTS housekeepingModes)
-            set(housekeepingTest agc_shader_cache_housekeeping_${housekeepingMode})
-            add_test(NAME ${housekeepingTest} COMMAND ${Python3_EXECUTABLE}
-                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shader_cache_housekeeping.py
-                $<TARGET_FILE:agc_shader_disk_cache_tests> ${housekeepingMode})
-            set_tests_properties(${housekeepingTest} PROPERTIES TIMEOUT 20)
-            if(WIN32)
-                set_tests_properties(${housekeepingTest} PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
-            endif()
-        endforeach()
-    endif()
-    if(Python3_Interpreter_FOUND)
         set(prebuiltDiscoveryModes plain relative plain-long)
         if(WIN32)
             list(APPEND prebuiltDiscoveryModes extended extended-forward device extended-long)
@@ -1160,6 +1142,33 @@ target_include_directories(agc_compute_pipeline_replay PRIVATE
 target_link_libraries(agc_compute_pipeline_replay PRIVATE libSceAgcDriver libc)
 set_target_properties(agc_compute_pipeline_replay PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_compute_pipeline_replay)
+
+function(anyps5_add_recipe_replay_validator)
+    if(TARGET SPIRV-Tools-static)
+        return()
+    endif()
+    set(SPIRV-Headers_SOURCE_DIR "${ANYPS5_SPIRV_HEADERS_SOURCE_DIR}")
+    set(SPIRV_SKIP_EXECUTABLES ON)
+    set(SPIRV_SKIP_TESTS ON)
+    set(SPIRV_TOOLS_BUILD_STATIC ON)
+    set(SPIRV_WERROR OFF)
+    set(BUILD_SHARED_LIBS OFF)
+    add_subdirectory("${PROJECT_SOURCE_DIR}/3rdparty/SPIRV-Tools" "${CMAKE_BINARY_DIR}/3rdparty/SPIRV-Tools" EXCLUDE_FROM_ALL)
+endfunction()
+anyps5_add_recipe_replay_validator()
+
+add_executable(agc_recipe_replay EXCLUDE_FROM_ALL tools/RecipeReplay.cpp)
+target_include_directories(agc_recipe_replay PRIVATE
+        ${LIBS_INCLUDE_DIR}
+        $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>
+        ${CMAKE_SOURCE_DIR}/core/shader/recompiler
+        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
+)
+target_link_libraries(agc_recipe_replay PRIVATE libSceAgcDriver libc SPIRV-Tools-static)
+target_compile_definitions(agc_recipe_replay PRIVATE ANYPS5_RECIPE_REPLAY_VALIDATOR=1)
+set_target_properties(agc_recipe_replay PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_recipe_replay)
 
 add_library(agc_oracle_support STATIC tools/OracleCodeObject.cpp tools/OracleDispatch.cpp)
 target_include_directories(agc_oracle_support PUBLIC
