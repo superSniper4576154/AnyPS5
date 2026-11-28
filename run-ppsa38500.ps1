@@ -41,7 +41,6 @@ $env:APS5_STORAGE_CACHE_ENTRIES = "65536"
 # 2048/1024 cut that to ~100-2700 per 10 s and loading runs on (queue 0 reached 5411 submissions).
 $env:APS5_STAGING_POOL_MIB = "2048"
 $env:APS5_IMAGE_POOL_MIB = "1024"
-$env:APS5_BUFFER_POOL_SLOTS = "65536"
 # Measured on PPSA38500: a ~20000-entry untracked texture table is byte-compared once per ordering
 # point instead of once per dispatch (8 GB per dispatch -> ~0), and the title's 166k-451k word
 # compute and graphics pipelines (9-16 s each in the NVIDIA compiler) build in the background with
@@ -63,9 +62,10 @@ $env:APS5_PREBUILD_THREADS = "40"
 # crashes records recipes for pipelines it never started building, which the journal then lacks
 # (seen: 282 recipes, 31 journal entries). Replay them all; a present pipeline costs ~0.1 ms.
 $env:APS5_COMPUTE_AHEAD_SAME_VERSION = "1"
-# Measured 2026-11-27: 17,500 dispatches, 1,989 dispatch-cache hits and 14,316 evictions at the 1 GiB
-# default; this title's entries carry very large image tables. 8 GiB keeps them resident.
-$env:APS5_DISPATCH_CACHE_BYTES = "8589934592"
+# Measured 2026-11-28: an 8 GiB dispatch cache (entries carry very large image tables) and 65536 buffer-pool
+# slots kept story loading at 20.4 of 23.1 GB of VRAM, so the sampled texture cache rebuilt ~18k textures
+# per 10 s and queue 0 took ~1.8 s per dispatch; at the defaults (1 GiB, 4096) VRAM stayed at 17-18 GB,
+# rebuilds fell to single digits and loading ran through the character cards (queue 0 5725).
 # Measured 2026-11-27: the recompiler kept every resource plan it built, 8.6 GiB by 5 minutes into the
 # story load (13,898 plans). Plans not in use reload from the shader disk cache, so 512 MiB keeps the
 # hot set; APS5_RESOURCE_PLAN_MB=0 restores the unbounded cache.
