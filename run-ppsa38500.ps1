@@ -58,6 +58,9 @@ $env:APS5_PREBUILD_THREADS = "64"
 # crashes records recipes for pipelines it never started building, which the journal then lacks
 # (seen: 282 recipes, 31 journal entries). Replay them all; a present pipeline costs ~0.1 ms.
 $env:APS5_COMPUTE_AHEAD_SAME_VERSION = "1"
+# Measured 2026-11-27: 17,500 dispatches, 1,989 dispatch-cache hits and 14,316 evictions at the 1 GiB
+# default; this title's entries carry very large image tables. 8 GiB keeps them resident.
+$env:APS5_DISPATCH_CACHE_BYTES = "8589934592"
 foreach ($pair in ($Env -split ',')) {
     if ($pair -match '^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2] }
 }
