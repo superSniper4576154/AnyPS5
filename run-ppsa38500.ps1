@@ -54,6 +54,12 @@ $env:APS5_UNTRACKED_COMPARE_MEMO = "1"
 $env:APS5_TABLE_REUSE_EPOCHS = "1"
 $env:APS5_TABLE_REUSE_SPANS = "1"
 $env:APS5_TABLE_REUSE_COUNT = "32"
+# Measured 2026-11-28: the default sampled texture budget reserved a quarter of the 24 GB heap and an eighth
+# free, which left the cache ~200 MiB under story loading's working set; with no presents every entry counted
+# as used this frame, so ~240 textures were refused and snapshotted again at every heavy dispatch. The demand
+# budget (storage cache + 256 MiB, a sixteenth free): budget 6.5 -> 9.2 GB, 0 refused, 242 -> 30 snapshots
+# per table, 257 -> 162 ms per ~32k-entry table, VRAM 18.8 of 22.6 GB.
+$env:APS5_TEXTURE_BUDGET_DEMAND = "1"
 $env:APS5_ASYNC_DRAW_COMPILE = "1"
 $env:APS5_ASYNC_PIPELINE_WORDS = "32768"
 # The shared background compile budget defaults to 8 MiB of SPIR-V in flight, and this title's giant
