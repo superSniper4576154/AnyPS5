@@ -641,6 +641,7 @@ public:
     static std::uint64_t UntrackedCompares();
     static std::uint64_t RewatchedConfirms();
     static std::uint64_t GuestSnapshots();
+    static std::uint64_t HostCopyBytes();
     static std::uint64_t OccasionalLabelStores();
     std::uint64_t GuestBytes() const;
     std::uint64_t BudgetBytes() const;
@@ -926,6 +927,8 @@ private:
     mutable std::array<ComparedRange, 4> comparedRanges{};
     mutable std::uint32_t nextComparedRange = 0;
     std::vector<std::byte> generationBaseline;
+    std::uint64_t hostCopyAccounted = 0;
+    void noteHostCopy() noexcept;
     struct UnwatchHash {
         std::array<std::uint64_t, 2> hash{};
         std::uint64_t generation = 0;

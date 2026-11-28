@@ -168,6 +168,7 @@ std::atomic<std::uint64_t> refreshesProvedPendingKeys{0};
 std::atomic<std::uint64_t> untrackedCompares{0};
 std::atomic<std::uint64_t> rewatchedConfirms{0};
 std::atomic<std::uint64_t> guestSnapshots{0};
+std::atomic<std::uint64_t> storageHostCopyBytes{0};
 
 struct StorageTraffic {
     AgcDriver::Mutex mutex;
@@ -3243,9 +3244,21 @@ void traceKeyStore(const char* path, const GuestTextureResource& descriptor, std
 
 }
 
+std::uint64_t StorageTexture::HostCopyBytes() {
+    return storageHostCopyBytes.load(std::memory_order_relaxed);
+}
+
+void StorageTexture::noteHostCopy() noexcept {
+    const auto held = static_cast<std::uint64_t>(original.capacity()) + static_cast<std::uint64_t>(generationBaseline.capacity());
+    if (held >= hostCopyAccounted) storageHostCopyBytes.fetch_add(held - hostCopyAccounted, std::memory_order_relaxed);
+    else storageHostCopyBytes.fetch_sub(hostCopyAccounted - held, std::memory_order_relaxed);
+    hostCopyAccounted = held;
+}
+
 void StorageTexture::captureGuestBytes(const std::vector<bool>* layers, bool keepWritten) {
     guestSnapshots.fetch_add(1, std::memory_order_relaxed);
     original.resize(static_cast<std::size_t>(guestBytes));
+    noteHostCopy();
     comparedRanges = {};
     std::vector<bool> selected(trackedLayers, true);
     if (layers != nullptr) selected = *layers;
@@ -3628,6 +3641,7 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
         const bool whole = !selectedOnly || layers == nullptr;
         if (guestBytes > GenerationBaselineBytes) generationBaseline.clear();
         else if (whole && generationBaseline.size() != guestBytes) generationBaseline.resize(static_cast<std::size_t>(guestBytes));
+        noteHostCopy();
         bool unsettled = false;
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
             if (!whole && !(*layers)[layer]) continue;
@@ -3884,6 +3898,7 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
         forgetBorrowed(0, trackedLayers);
         stampLayers(false);
         original.resize(static_cast<std::size_t>(guestBytes));
+        noteHostCopy();
         GuestMemory::ReadCommitted(descriptor.baseAddress, original);
     }
     {
@@ -5359,6 +5374,7 @@ std::uint64_t StorageTexture::storeDrawnRect(const DrawnArea& area, std::span<co
     }
     if (!saveUnits.empty()) {
         if (original.size() != guestBytes) original.resize(static_cast<std::size_t>(guestBytes));
+        noteHostCopy();
         const auto saved = savedBytes->Bytes();
         for (const auto unit : saveUnits) {
             const auto offset = static_cast<std::size_t>(layerBegin(unit) - descriptor.baseAddress);
@@ -5929,6 +5945,7 @@ void StorageTexture::saveBeforeUnwatch(std::uint64_t address, std::size_t bytes)
     const auto runs = unitRuns(units);
     if (runs.empty()) return;
     original.resize(static_cast<std::size_t>(guestBytes));
+    noteHostCopy();
     comparedRanges = {};
     for (const auto& [begin, end] : runs) GuestMemory::ReadCommittedUnsynced(descriptor.baseAddress + begin, std::span(original).subspan(static_cast<std::size_t>(begin), static_cast<std::size_t>(end - begin)));
     for (const auto& [begin, end] : runs) GuestMemory::CollectWritesUncached(descriptor.baseAddress + begin, static_cast<std::size_t>(end - begin));
@@ -5976,6 +5993,7 @@ void StorageTexture::applyStoredSave(std::uint64_t ticket, const std::vector<std
     for (const auto unit : units) {
         if (savedTicket[unit] != ticket) continue;
         if (original.size() != guestBytes) original.resize(static_cast<std::size_t>(guestBytes));
+        noteHostCopy();
         comparedRanges = {};
         const auto offset = static_cast<std::size_t>(layerBegin(unit) - descriptor.baseAddress);
         std::memcpy(original.data() + offset, stored.data() + offset, static_cast<std::size_t>(layerBytes(unit)));
@@ -8810,6 +8828,7 @@ void StorageTexture::writeBackLayers(const std::vector<bool>& layers) {
         return;
     }
     original.resize(static_cast<std::size_t>(guestBytes));
+    noteHostCopy();
     // The store below compares against the guest bytes, read now when `original` does not hold
     // them (a GPU clear, a dropped or kept unit). Reading them says nothing about the image: a
     // stale unit (dropped, or kept for the CPU) still differs from them, so `original` vouches for
@@ -8930,6 +8949,7 @@ void StorageTexture::writeBackLayers(const std::vector<bool>& layers) {
 }
 
 StorageTexture::~StorageTexture() {
+    storageHostCopyBytes.fetch_sub(hostCopyAccounted, std::memory_order_relaxed);
     {
         auto& live = Live();
         std::lock_guard lock(live.mutex);
