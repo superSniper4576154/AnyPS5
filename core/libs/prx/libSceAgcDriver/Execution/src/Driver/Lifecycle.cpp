@@ -17,7 +17,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
-#include "Recompiler.hpp"
 #include "ShaderDiskCache.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -261,9 +260,8 @@ double mebibytes(std::uint64_t bytes) {
 void printMemoryReport() {
     const auto resident = ReadProcessResidentBytes();
     const auto privateBytes = ReadProcessPrivateBytes();
-    const auto plans = ShaderRecompiler::ResourcePlanTotals();
     const auto imports = Graphics::HostImportCounters();
-    std::fprintf(stderr, "[memory] working set %.0f MiB, private %.0f MiB; resource plans %llu held, %.0f MiB (%llu evicted, %llu reloaded); result memo %.0f MiB; host imports %llu live, %.0f MiB\n", resident ? mebibytes(*resident) : -1.0, privateBytes ? mebibytes(*privateBytes) : -1.0, static_cast<unsigned long long>(plans.heldPlans), mebibytes(plans.heldBytes), static_cast<unsigned long long>(plans.evictions), static_cast<unsigned long long>(plans.reloads), mebibytes(ShaderRecompiler::ResultMemoBytes()), static_cast<unsigned long long>(imports.live), mebibytes(imports.liveBytes));
+    std::fprintf(stderr, "[memory] working set %.0f MiB, private %.0f MiB; host imports %llu live, %.0f MiB\n", resident ? mebibytes(*resident) : -1.0, privateBytes ? mebibytes(*privateBytes) : -1.0, static_cast<unsigned long long>(imports.live), mebibytes(imports.liveBytes));
 }
 
 void startMemoryReport() {
