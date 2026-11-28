@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "Recompiler.hpp"
+#include "CompiledVariant.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "Optimization/DescriptorBindingBuilder.hpp"
 #include "Optimization/ResourceProgram.hpp"
@@ -316,8 +317,33 @@ void DisabledDescriptors(AgcDriver::VulkanDevice& device) {
 
 }
 
+// A table's learned slots survive a run: Encode/Decode round-trips them, a table of another slot
+// count is refused, and Learn hands the whole table to the store only when a slot becomes known.
+void PersistedSubstitutes() {
+    using ShaderRecompiler::BufferSubstitute;
+    using ShaderRecompiler::BufferSubstituteTable;
+    std::vector<BufferSubstitute> slots(3);
+    slots[1] = {0x00040000u, 0x5204u, 1u, 2u, true};
+    const auto words = BufferSubstituteTable::Encode(slots);
+    std::vector<BufferSubstitute> decoded;
+    Require(BufferSubstituteTable::Decode(words, 3u, decoded) && decoded == slots, "learned buffer substitutes do not survive Encode and Decode");
+    Require(!BufferSubstituteTable::Decode(words, 4u, decoded), "a stored table of another slot count was accepted");
+    auto corrupt = words;
+    corrupt.back() = 2u;
+    Require(!BufferSubstituteTable::Decode(corrupt, 3u, decoded), "a stored table with a bad flag was accepted");
+    BufferSubstituteTable table(std::vector<BufferSubstitute>(3));
+    std::vector<std::vector<BufferSubstitute>> stored;
+    table.Seed(slots, [&](const std::vector<BufferSubstitute>& learned) { stored.push_back(learned); });
+    Require(table.Slots() == slots && stored.empty(), "seeding a table stored it or lost its slots");
+    table.Learn(1, {7u, 7u, 7u, 7u, true});
+    Require(stored.empty() && table.Slots()[1] == slots[1], "a slot a seed already knew was learned again");
+    table.Learn(2, {0x00080000u, 0x14204u, 0u, 0u, true});
+    Require(stored.size() == 1 && stored[0][2].known && stored[0][2].word1 == 0x00080000u && stored[0][1] == slots[1], "a newly learned slot was not stored with the table");
+}
+
 int main() {
     try {
+        PersistedSubstitutes();
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         for (std::uint32_t index = 0; index < InputBytes; ++index) Input[index] = static_cast<std::uint8_t>(index * 41u + 3u + (index >> 3u));

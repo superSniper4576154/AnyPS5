@@ -1778,7 +1778,38 @@ void attachSubstitutes(CompiledVariant& variant) {
     static std::map<std::tuple<std::uint64_t, std::uint64_t, std::size_t>, std::shared_ptr<BufferSubstituteTable>> tables;
     std::lock_guard lock(mutex);
     auto& table = tables[{hash.low, hash.high, slots}];
-    if (table == nullptr) table = std::make_shared<BufferSubstituteTable>(std::vector<BufferSubstitute>(slots));
+    if (table == nullptr) {
+        table = std::make_shared<BufferSubstituteTable>(std::vector<BufferSubstitute>(slots));
+        // A big program's absent buffer descriptors (a null V# in one dispatch's captured memory, the
+        // real one in the next) used to fold as zeros until a dispatch with the descriptor present
+        // taught the table, so whichever dispatch came first built a whole extra variant of a module
+        // that costs a minute to compile. What the table learned is kept on disk, keyed by the
+        // program's own SPIR-V, so the next run starts knowing it. The values are the ones the
+        // in-process substitution already uses; only their lifetime changes.
+        // APS5_NO_PERSISTED_SUBSTITUTES=1 restores the per-run table; APS5_PERSISTED_SUBSTITUTES_MIN_WORDS
+        // (default 100000) is the smallest program that is kept.
+        static const bool persisted = std::getenv("APS5_NO_PERSISTED_SUBSTITUTES") == nullptr && ShaderDiskCache::Enabled();
+        static const std::size_t minimumWords = [] {
+            const char* text = std::getenv("APS5_PERSISTED_SUBSTITUTES_MIN_WORDS");
+            if (text == nullptr) return std::size_t{100000};
+            char* end = nullptr;
+            const auto value = std::strtoull(text, &end, 0);
+            if (end == text || *end != '\0') throw std::runtime_error("ShaderRecompiler: APS5_PERSISTED_SUBSTITUTES_MIN_WORDS must be a whole number of SPIR-V words");
+            return static_cast<std::size_t>(value);
+        }();
+        if (persisted && variant.artifact.spirv.size() >= minimumWords) {
+            constexpr std::string_view tag = "buffer-substitutes";
+            std::vector<std::byte> key(tag.size() + 3u * sizeof(std::uint64_t));
+            std::memcpy(key.data(), tag.data(), tag.size());
+            const std::uint64_t parts[] = {hash.low, hash.high, slots};
+            std::memcpy(key.data() + tag.size(), parts, sizeof(parts));
+            std::vector<std::uint32_t> words;
+            std::vector<BufferSubstitute> stored;
+            std::vector<BufferSubstitute> seed;
+            if (ShaderDiskCache::LoadSpecialized(key, words) && BufferSubstituteTable::Decode(words, slots, stored)) seed = std::move(stored);
+            table->Seed(seed, [key = std::move(key)](const std::vector<BufferSubstitute>& learned) { ShaderDiskCache::StoreSpecialized(key, BufferSubstituteTable::Encode(learned)); });
+        }
+    }
     variant.substitutes = table;
 }
 
