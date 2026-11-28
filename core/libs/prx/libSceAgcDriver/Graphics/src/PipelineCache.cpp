@@ -26,6 +26,18 @@ namespace AgcDriver::Graphics {
 
 namespace {
 
+std::int64_t SteadyNanoseconds() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+std::chrono::seconds ConcurrentSnapshotAfter() {
+    static const std::chrono::seconds after = [] {
+        const char* text = std::getenv("APS5_PIPELINE_CACHE_CONCURRENT_SAVE_S");
+        return std::chrono::seconds(text != nullptr ? std::strtoll(text, nullptr, 10) : 60);
+    }();
+    return after;
+}
+
 constexpr std::uint32_t FileMagic = 0x50565041u;
 constexpr std::uint32_t FileFormat = 1;
 
@@ -312,8 +324,21 @@ void PipelineCache::load(std::vector<std::byte>& initialData) {
 void PipelineCache::save(bool final, bool waitForPipelines) try {
     if (path.empty()) return;
     const bool retried = skippedSave.exchange(false, std::memory_order_acq_rel);
+    const auto skippingSince = skippedSince.load(std::memory_order_acquire);
+    const bool concurrent = !waitForPipelines && skippingSince != 0 && ConcurrentSnapshotAfter().count() > 0 && SteadyNanoseconds() - skippingSince >= std::chrono::duration_cast<std::chrono::nanoseconds>(ConcurrentSnapshotAfter()).count();
+    bool wasSkipped = false;
+    struct SkipClock {
+        std::atomic<std::int64_t>& since;
+        const bool& wasSkipped;
+        ~SkipClock() {
+            if (!wasSkipped) since.store(0, std::memory_order_release);
+        }
+    } skipClock{skippedSince, wasSkipped};
     const auto skipped = [&] {
         if (waitForPipelines) return;
+        wasSkipped = true;
+        std::int64_t unset = 0;
+        skippedSince.compare_exchange_strong(unset, SteadyNanoseconds(), std::memory_order_acq_rel);
         {
             std::lock_guard guard(mutex);
             skippedSave.store(true, std::memory_order_release);
@@ -322,11 +347,15 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
     };
     std::lock_guard pathLock(pathMutex(path));
     const auto getData = context.Function<PFN_vkGetPipelineCacheData>("vkGetPipelineCacheData");
-    const auto snapshot = [&] { return waitForPipelines ? synchronization.LockForSnapshot() : synchronization.TryLockForSnapshot(); };
+    const auto snapshot = [&] {
+        if (concurrent) return PipelineCacheSynchronization::SnapshotLock{};
+        return waitForPipelines ? synchronization.LockForSnapshot() : synchronization.TryLockForSnapshot();
+    };
+    const auto held = [&](const PipelineCacheSynchronization::SnapshotLock& lock) { return concurrent || lock.owns_lock(); };
     std::size_t liveBytes = 0;
     {
         auto synchronizationLock = snapshot();
-        if (!synchronizationLock.owns_lock()) {
+        if (!held(synchronizationLock)) {
             skipped();
             return;
         }
@@ -376,7 +405,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
     std::vector<std::byte>().swap(disk.contents);
     if (merged != VK_NULL_HANDLE) {
         auto synchronizationLock = snapshot();
-        if (!synchronizationLock.owns_lock()) {
+        if (!held(synchronizationLock)) {
             skipped();
             return;
         }
@@ -391,7 +420,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
     std::vector<std::byte> file;
     {
         auto synchronizationLock = source == cache ? snapshot() : PipelineCacheSynchronization::SnapshotLock{};
-        if (source == cache && !synchronizationLock.owns_lock()) {
+        if (source == cache && !held(synchronizationLock)) {
             skipped();
             return;
         }
@@ -420,7 +449,8 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
     }
     settle(header);
     if (!seededFrom.empty()) markSeeded(std::exchange(seededFrom, {}));
-    if (retried) std::fprintf(stderr, "[pipeline-cache] saved after a skipped save: %.1f KiB to %s in %.1f ms\n", static_cast<double>(size) / 1024.0, path.string().c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
+    if (concurrent) std::fprintf(stderr, "[pipeline-cache] saved %.1f KiB to %s in %.1f ms beside pipeline creations, after %.0f s of skipped saves\n", static_cast<double>(size) / 1024.0, path.string().c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), static_cast<double>(SteadyNanoseconds() - skippingSince) / 1e9);
+    else if (retried) std::fprintf(stderr, "[pipeline-cache] saved after a skipped save: %.1f KiB to %s in %.1f ms\n", static_cast<double>(size) / 1024.0, path.string().c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
     else if (final || profiling()) std::fprintf(stderr, "[pipeline-cache] saved %.1f KiB to %s in %.1f ms%s%s\n", static_cast<double>(size) / 1024.0, path.string().c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), mergedWithFile ? " (merged with the file)" : "", final ? " (teardown)" : "");
 } catch (const std::bad_alloc&) {
     std::fputs("[pipeline-cache] save skipped: host memory exhausted\n", stderr);
