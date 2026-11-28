@@ -388,6 +388,61 @@ void inlineRequests() {
     }
 }
 
+std::vector<std::uint32_t> deadConstantModule(std::uint32_t value) {
+    Module module;
+    const auto vector = module.id();
+    const auto array = module.id();
+    const auto length = module.id();
+    const auto lone = module.id();
+    const auto part = module.id();
+    const auto composite = module.id();
+    const auto kept = module.id();
+    module.emit(spv::OpTypeVector, {vector, Uint, 2u});
+    module.emit(spv::OpConstant, {Uint, length, 3u});
+    module.emit(spv::OpTypeArray, {array, Uint, length});
+    module.emit(spv::OpConstant, {Uint, lone, value});
+    module.emit(spv::OpConstant, {Uint, part, value + 1u});
+    module.emit(spv::OpConstantComposite, {vector, composite, part, part});
+    module.emit(spv::OpConstant, {Uint, kept, 9u});
+    module.begin();
+    module.store(Zero, module.binary(spv::OpIAdd, Uint, module.lane(), kept));
+    module.end();
+    std::size_t cursor = 5;
+    while ((module.words[cursor] & 0xffffu) != spv::OpDecorate) cursor += module.words[cursor] >> 16u;
+    module.words.insert(module.words.begin() + static_cast<std::ptrdiff_t>(cursor), {(3u << 16u) | spv::OpName, lone, 0x00656e6fu});
+    return module.words;
+}
+
+bool defines(std::span<const std::uint32_t> words, std::uint32_t id) {
+    for (std::size_t cursor = 5; cursor < words.size() && (words[cursor] >> 16u) != 0u; cursor += words[cursor] >> 16u) {
+        const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
+        if ((op == spv::OpConstant || op == spv::OpConstantComposite || op == spv::OpConstantTrue) && words[cursor + 2u] == id) return true;
+        if (op == spv::OpName && words[cursor + 1u] == id) return true;
+    }
+    return false;
+}
+
+void deadConstants() {
+    const auto first = deadConstantModule(5u);
+    const auto second = deadConstantModule(212u);
+    validate("dead constant input", first);
+    require(first != second, "the dead constant inputs should differ");
+    std::size_t removed = 0;
+    const auto reducedFirst = ShaderRecompiler::EliminateDeadConstants(first, &removed);
+    const auto reducedSecond = ShaderRecompiler::EliminateDeadConstants(second);
+    validate("dead constant output", reducedFirst);
+    require(reducedFirst == reducedSecond, "modules that differ only in unreferenced constants should become identical");
+    require(count(reducedFirst, spv::OpConstantComposite) == 0u, "the unreferenced composite survived");
+    require(!defines(reducedFirst, First + 3u), "the unreferenced constant or its name survived");
+    require(!defines(reducedFirst, First + 4u), "the constant used only by a dead composite survived");
+    require(defines(reducedFirst, First + 2u), "the array length constant was removed");
+    require(defines(reducedFirst, First + 6u), "the used constant was removed");
+    require(defines(reducedFirst, Zero), "the used index constant was removed");
+    require(!defines(reducedFirst, Mask) && !defines(reducedFirst, True), "unused base constants survived");
+    require(removed == 6u, "expected 6 constants removed, got " + std::to_string(removed));
+    require(ShaderRecompiler::EliminateDeadConstants(reducedFirst) == reducedFirst, "a second pass changed the module");
+}
+
 void combined() {
     const auto module = repeated(4u, false);
     const auto reduced = ShaderRecompiler::OutlineRepeatedSpirvRegions(ShaderRecompiler::EliminateRedundantSpirv(module.words));
@@ -403,6 +458,7 @@ int main() {
     outline();
     inlineRequests();
     combined();
+    deadConstants();
     if (failed) return EXIT_FAILURE;
     std::puts("spirv shrink tests passed");
     return EXIT_SUCCESS;

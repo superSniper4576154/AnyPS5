@@ -694,4 +694,92 @@ std::vector<std::uint32_t> EliminateRedundantSpirv(std::span<const std::uint32_t
     return Pass(words).Run(stats);
 }
 
+bool SpirvDeadConstantsEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_SPIRV_DEAD_CONSTANTS");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
+    return enabled;
+}
+
+std::vector<std::uint32_t> EliminateDeadConstants(std::span<const std::uint32_t> words, std::size_t* removed) {
+    if (removed != nullptr) *removed = 0;
+    if (words.size() < 5u || words[0] != spv::MagicNumber) return {words.begin(), words.end()};
+    const auto bound = words[3];
+    const auto isConstant = [](spv::Op op) {
+        return op == spv::OpConstantTrue || op == spv::OpConstantFalse || op == spv::OpConstant || op == spv::OpConstantComposite || op == spv::OpConstantNull;
+    };
+    const auto annotates = [](spv::Op op) {
+        return op == spv::OpName || op == spv::OpMemberName || op == spv::OpDecorate || op == spv::OpMemberDecorate || op == spv::OpDecorateString || op == spv::OpMemberDecorateString || op == spv::OpDecorateId;
+    };
+    std::vector<std::size_t> starts;
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = words[cursor] >> 16u;
+        if (count == 0u || cursor + count > words.size()) return {words.begin(), words.end()};
+        starts.push_back(cursor);
+        cursor += count;
+    }
+    std::vector<std::uint32_t> uses(bound, 0u);
+    std::vector<bool> constant(bound, false);
+    std::vector<bool> dead(bound, false);
+    const auto reference = [&](std::uint32_t id, int delta) {
+        if (id < bound) uses[id] = static_cast<std::uint32_t>(static_cast<int>(uses[id]) + delta);
+    };
+    const auto visit = [&](std::size_t start, int delta) {
+        const auto count = words[start] >> 16u;
+        const auto op = static_cast<spv::Op>(words[start] & 0xffffu);
+        if (annotates(op)) {
+            if (op == spv::OpDecorateId) for (std::size_t index = 3; index < count; ++index) reference(words[start + index], delta);
+            return;
+        }
+        for (std::size_t index = 1; index < count; ++index) {
+            if (isConstant(op) && index == 2u) continue;
+            reference(words[start + index], delta);
+        }
+    };
+    for (const auto start : starts) {
+        const auto op = static_cast<spv::Op>(words[start] & 0xffffu);
+        if (isConstant(op) && (words[start] >> 16u) >= 3u && words[start + 2u] < bound) constant[words[start + 2u]] = true;
+        visit(start, 1);
+    }
+    std::vector<std::size_t> definition(bound, 0u);
+    std::vector<std::uint32_t> pending;
+    for (const auto start : starts) {
+        const auto op = static_cast<spv::Op>(words[start] & 0xffffu);
+        if (!isConstant(op) || (words[start] >> 16u) < 3u) continue;
+        const auto id = words[start + 2u];
+        if (id >= bound) continue;
+        definition[id] = start;
+        if (uses[id] == 0u) pending.push_back(id);
+    }
+    std::size_t count = 0;
+    while (!pending.empty()) {
+        const auto id = pending.back();
+        pending.pop_back();
+        if (dead[id] || uses[id] != 0u) continue;
+        dead[id] = true;
+        ++count;
+        const auto start = definition[id];
+        const auto length = words[start] >> 16u;
+        for (std::size_t index = 1; index < length; ++index) {
+            if (index == 2u) continue;
+            const auto operand = words[start + index];
+            if (operand >= bound) continue;
+            reference(operand, -1);
+            if (uses[operand] == 0u && constant[operand] && !dead[operand]) pending.push_back(operand);
+        }
+    }
+    if (removed != nullptr) *removed = count;
+    if (count == 0u) return {words.begin(), words.end()};
+    std::vector<std::uint32_t> result(words.begin(), words.begin() + 5);
+    result.reserve(words.size());
+    for (const auto start : starts) {
+        const auto length = words[start] >> 16u;
+        const auto op = static_cast<spv::Op>(words[start] & 0xffffu);
+        const bool drop = (isConstant(op) && length >= 3u && words[start + 2u] < bound && dead[words[start + 2u]]) || (annotates(op) && length >= 2u && words[start + 1u] < bound && dead[words[start + 1u]]);
+        if (!drop) result.insert(result.end(), words.begin() + start, words.begin() + start + length);
+    }
+    return result;
+}
+
 }
