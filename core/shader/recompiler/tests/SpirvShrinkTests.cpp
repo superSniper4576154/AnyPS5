@@ -308,6 +308,86 @@ void outline() {
     require(count(kept, spv::OpFunctionCall) == 0u, "a region whose value is read after its merge was outlined");
 }
 
+std::uint32_t guardedCall(Module& module, std::uint32_t condition, std::uint32_t helper, std::uint32_t lane) {
+    const auto then = module.id();
+    const auto merge = module.id();
+    const auto entry = module.current;
+    module.emit(spv::OpSelectionMerge, {merge, spv::SelectionControlMaskNone});
+    module.emit(spv::OpBranchConditional, {condition, then, merge});
+    module.emit(spv::OpLabel, {then});
+    const auto called = module.id();
+    module.emit(spv::OpFunctionCall, {Uint, called, helper});
+    const auto computed = module.chain(module.binary(spv::OpIAdd, Uint, lane, called), 40u);
+    module.emit(spv::OpBranch, {merge});
+    module.emit(spv::OpLabel, {merge});
+    module.current = merge;
+    const auto result = module.id();
+    module.emit(spv::OpPhi, {Uint, result, computed, then, Zero, entry});
+    return result;
+}
+
+Module callingHelper(std::uint32_t control) {
+    Module module;
+    const auto type = module.id();
+    module.emit(spv::OpTypeFunction, {type, Uint});
+    const auto helper = module.id();
+    module.emit(spv::OpFunction, {Uint, helper, control, type});
+    module.emit(spv::OpLabel, {module.id()});
+    module.emit(spv::OpReturnValue, {module.lane()});
+    module.emit(spv::OpFunctionEnd, {});
+    module.current = module.next;
+    module.begin();
+    const auto lane = module.lane();
+    const auto condition = module.binary(spv::OpULessThan, Bool, lane, Seven);
+    std::uint32_t total = Zero;
+    for (std::uint32_t copy = 0; copy < 3u; ++copy) total = module.binary(spv::OpIAdd, Uint, total, guardedCall(module, condition, helper, lane));
+    module.store(Zero, total);
+    module.end();
+    return module;
+}
+
+Module insideHelper(std::uint32_t control) {
+    Module module;
+    const auto type = module.id();
+    module.emit(spv::OpTypeFunction, {type, Uint});
+    const auto helper = module.id();
+    module.emit(spv::OpFunction, {Uint, helper, control, type});
+    module.current = module.id();
+    module.emit(spv::OpLabel, {module.current});
+    const auto lane = module.lane();
+    const auto condition = module.binary(spv::OpULessThan, Bool, lane, Seven);
+    std::uint32_t total = Zero;
+    for (std::uint32_t copy = 0; copy < 3u; ++copy) total = module.binary(spv::OpIAdd, Uint, total, module.guarded(condition, module.binary(spv::OpIAdd, Uint, lane, copy == 0u ? One : Seven), 40u));
+    module.emit(spv::OpReturnValue, {total});
+    module.emit(spv::OpFunctionEnd, {});
+    module.current = module.next;
+    module.begin();
+    const auto called = module.id();
+    module.emit(spv::OpFunctionCall, {Uint, called, helper});
+    module.store(Zero, called);
+    module.end();
+    return module;
+}
+
+void inlineRequests() {
+    for (const auto inlined : {false, true}) {
+        const auto control = static_cast<std::uint32_t>(inlined ? spv::FunctionControlInlineMask : spv::FunctionControlMaskNone);
+        const auto expected = inlined ? 0u : 3u;
+        const auto calling = callingHelper(control);
+        validate("calling input", calling.words);
+        ShaderRecompiler::SpirvOutlineStats callingStats;
+        const auto callingOutput = ShaderRecompiler::OutlineRepeatedSpirvRegions(calling.words, &callingStats);
+        validate("calling output", callingOutput);
+        require(callingStats.calls == expected, std::string(inlined ? "a region calling an Inline function was outlined" : "a region calling a plain function was not outlined") + ", got " + std::to_string(callingStats.calls) + " calls");
+        const auto inside = insideHelper(control);
+        validate("inside input", inside.words);
+        ShaderRecompiler::SpirvOutlineStats insideStats;
+        const auto insideOutput = ShaderRecompiler::OutlineRepeatedSpirvRegions(inside.words, &insideStats);
+        validate("inside output", insideOutput);
+        require(insideStats.calls == expected, std::string(inlined ? "a region inside an Inline function was outlined" : "a region inside a plain function was not outlined") + ", got " + std::to_string(insideStats.calls) + " calls");
+    }
+}
+
 void combined() {
     const auto module = repeated(4u, false);
     const auto reduced = ShaderRecompiler::OutlineRepeatedSpirvRegions(ShaderRecompiler::EliminateRedundantSpirv(module.words));
@@ -321,6 +401,7 @@ int main() {
     redundancy();
     siblings();
     outline();
+    inlineRequests();
     combined();
     if (failed) return EXIT_FAILURE;
     std::puts("spirv shrink tests passed");
