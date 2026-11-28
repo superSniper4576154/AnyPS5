@@ -7241,6 +7241,9 @@ void ShaderResources::resolveImageTables() {
         std::unordered_map<std::uint32_t, GuestTextureResource> representativeSources;
         std::vector<std::uint32_t> substitutes;
         std::vector<std::uint32_t> order;
+        static const bool traceSources = std::getenv("APS5_TRACE_TABLE_REUSE") != nullptr;
+        std::unordered_set<const void*> viewSources;
+        std::size_t viewEntries = 0;
         if (!partners.empty()) {
             reusable = false;
             order.reserve(binding.count);
@@ -7357,6 +7360,10 @@ void ShaderResources::resolveImageTables() {
                 continue;
             }
             lookupStep.stop();
+            if (traceSources && !lookupLog().empty() && lookupLog().back().object == texture.get() && lookupLog().back().source != nullptr) {
+                ++viewEntries;
+                viewSources.insert(lookupLog().back().source);
+            }
             if (reusable) {
                 const auto& log = lookupLog();
                 const auto* looked = log.empty() ? nullptr : &log.back();
@@ -7415,6 +7422,7 @@ void ShaderResources::resolveImageTables() {
                     firstDiffering = first;
                 }
             }
+            std::fprintf(stderr, "[table-reuse] %zu entries are views of %zu distinct storage images\n", viewEntries, viewSources.size());
             std::fprintf(stderr, "[table-reuse] cached tables %zu, %zu of this size, fewest differing words %lld (first at word %zu)\n", ReusedTables().size(), sameSize, fewestDiffering == std::numeric_limits<std::size_t>::max() ? -1LL : static_cast<long long>(fewestDiffering), firstDiffering);
             std::fprintf(stderr, "[table-reuse] resolved %u entries: reusable %d, kept %zu live %lld, state then/now epoch %llu/%llu unwatched %llu/%llu alloc %llu/%llu depth %llu/%llu, holds %d, pending overlap %d, found reused %d\n",
                 binding.count, reusable ? 1 : 0, fresh.elements.size() - static_cast<std::size_t>(live), static_cast<long long>(live),
