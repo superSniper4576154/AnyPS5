@@ -19,6 +19,10 @@ struct SpirvRedundancyStats {
 
 [[nodiscard]] std::vector<std::uint32_t> EliminateRedundantSpirv(std::span<const std::uint32_t> words, SpirvRedundancyStats* stats = nullptr);
 
+[[nodiscard]] bool SpirvDeadConstantsEnabled();
+
+[[nodiscard]] std::vector<std::uint32_t> EliminateDeadConstants(std::span<const std::uint32_t> words, std::size_t* removed = nullptr);
+
 }
 
 #endif
