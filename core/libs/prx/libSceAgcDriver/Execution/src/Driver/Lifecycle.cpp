@@ -23,6 +23,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include <atomic>
+#include <limits>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -265,7 +266,34 @@ void printMemoryReport() {
     const auto imports = Graphics::HostImportCounters();
     const auto textures = Graphics::TextureCacheUsage();
     const auto& compiles = BackgroundCompileBudget();
-    std::fprintf(stderr, "[memory] working set %.0f MiB, private %.0f MiB; host imports %llu live, %.0f MiB; storage image guest copies %.0f MiB; sampled texture snapshots %.0f MiB in %zu entries, %.0f MiB spare; background pipeline compiles %llu holding %.0f MiB of SPIR-V\n", resident ? mebibytes(*resident) : -1.0, privateBytes ? mebibytes(*privateBytes) : -1.0, static_cast<unsigned long long>(imports.live), mebibytes(imports.liveBytes), mebibytes(Graphics::StorageTexture::HostCopyBytes()), mebibytes(textures.snapshotBytes), textures.sampledEntries, mebibytes(textures.spareBytes), static_cast<unsigned long long>(compiles.Holds()), mebibytes(compiles.Held()));
+    std::fprintf(stderr, "[memory] working set %.0f MiB, private %.0f MiB; host imports %llu live, %.0f MiB; storage image guest copies %.0f MiB; sampled texture snapshots %.0f MiB in %zu entries, %.0f MiB spare; background pipeline compiles %llu holding %.0f MiB of SPIR-V (%llu waited for memory)\n", resident ? mebibytes(*resident) : -1.0, privateBytes ? mebibytes(*privateBytes) : -1.0, static_cast<unsigned long long>(imports.live), mebibytes(imports.liveBytes), mebibytes(Graphics::StorageTexture::HostCopyBytes()), mebibytes(textures.snapshotBytes), textures.sampledEntries, mebibytes(textures.spareBytes), static_cast<unsigned long long>(compiles.Holds()), mebibytes(compiles.Held()), static_cast<unsigned long long>(compiles.MemoryWaits()));
+}
+
+std::uint64_t compileMemoryLimit() {
+    static const std::uint64_t limit = [] {
+        const char* value = std::getenv("APS5_COMPILE_MEMORY_MIB");
+        if (value != nullptr && *value != '\0') return static_cast<std::uint64_t>(std::strtoull(value, nullptr, 10)) << 20u;
+        const auto physical = ReadPhysicalMemoryBytes();
+        return physical ? *physical / 8u : std::uint64_t{0};
+    }();
+    return limit;
+}
+
+bool compileMemoryOverLimit() {
+    static std::atomic<std::int64_t> readMs{std::numeric_limits<std::int64_t>::min()};
+    static std::atomic<bool> over{false};
+    const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (const auto last = readMs.load(std::memory_order_relaxed); last == std::numeric_limits<std::int64_t>::min() || nowMs - last >= 50) {
+        readMs.store(nowMs, std::memory_order_relaxed);
+        const auto privateBytes = ReadProcessPrivateBytes();
+        over.store(privateBytes.has_value() && *privateBytes > compileMemoryLimit(), std::memory_order_relaxed);
+    }
+    return over.load(std::memory_order_relaxed);
+}
+
+void installCompileMemoryGate() {
+    if (compileMemoryLimit() == 0) return;
+    BackgroundCompileBudget().SetMemoryGate(&compileMemoryOverLimit);
 }
 
 void startMemoryReport() {
@@ -348,6 +376,7 @@ void Driver::stop() {
 Driver::Driver() {
     startProfileDumps();
     startMemoryReport();
+    installCompileMemoryGate();
     InstallAsyncLog_nid_no_patch();
     static const bool driverMemory = (MapDriverMemory(), true);
     static_cast<void>(driverMemory);
