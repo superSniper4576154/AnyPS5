@@ -22,6 +22,7 @@ public:
                 budget.released.wait(lock, [&] { return budget.waitingAlone == 0 && budget.held + bytes <= budget.limit; });
             }
             budget.held += bytes;
+            ++budget.holds;
             if (budget.held > budget.peak) budget.peak = budget.held;
         }
 
@@ -29,6 +30,7 @@ public:
             {
                 std::lock_guard lock(budget.mutex);
                 budget.held -= bytes;
+                --budget.holds;
             }
             budget.released.notify_all();
         }
@@ -48,6 +50,16 @@ public:
         return peak;
     }
 
+    std::uint64_t Held() const {
+        std::lock_guard lock(mutex);
+        return held;
+    }
+
+    std::uint64_t Holds() const {
+        std::lock_guard lock(mutex);
+        return holds;
+    }
+
     std::uint64_t WaitingAlone() const {
         std::lock_guard lock(mutex);
         return waitingAlone;
@@ -58,6 +70,7 @@ private:
     std::condition_variable released;
     std::uint64_t limit;
     std::uint64_t held = 0;
+    std::uint64_t holds = 0;
     std::uint64_t peak = 0;
     std::uint64_t waitingAlone = 0;
 };

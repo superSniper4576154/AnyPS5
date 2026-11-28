@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/AsyncLog.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ComputeAhead.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
@@ -263,7 +264,8 @@ void printMemoryReport() {
     const auto privateBytes = ReadProcessPrivateBytes();
     const auto imports = Graphics::HostImportCounters();
     const auto textures = Graphics::TextureCacheUsage();
-    std::fprintf(stderr, "[memory] working set %.0f MiB, private %.0f MiB; host imports %llu live, %.0f MiB; storage image guest copies %.0f MiB; sampled texture snapshots %.0f MiB in %zu entries, %.0f MiB spare\n", resident ? mebibytes(*resident) : -1.0, privateBytes ? mebibytes(*privateBytes) : -1.0, static_cast<unsigned long long>(imports.live), mebibytes(imports.liveBytes), mebibytes(Graphics::StorageTexture::HostCopyBytes()), mebibytes(textures.snapshotBytes), textures.sampledEntries, mebibytes(textures.spareBytes));
+    const auto& compiles = BackgroundCompileBudget();
+    std::fprintf(stderr, "[memory] working set %.0f MiB, private %.0f MiB; host imports %llu live, %.0f MiB; storage image guest copies %.0f MiB; sampled texture snapshots %.0f MiB in %zu entries, %.0f MiB spare; background pipeline compiles %llu holding %.0f MiB of SPIR-V\n", resident ? mebibytes(*resident) : -1.0, privateBytes ? mebibytes(*privateBytes) : -1.0, static_cast<unsigned long long>(imports.live), mebibytes(imports.liveBytes), mebibytes(Graphics::StorageTexture::HostCopyBytes()), mebibytes(textures.snapshotBytes), textures.sampledEntries, mebibytes(textures.spareBytes), static_cast<unsigned long long>(compiles.Holds()), mebibytes(compiles.Held()));
 }
 
 void startMemoryReport() {
