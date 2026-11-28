@@ -273,9 +273,8 @@ void printMemoryReport() {
 std::uint64_t compileMemoryLimit() {
     static const std::uint64_t limit = [] {
         const char* value = std::getenv("APS5_COMPILE_MEMORY_MIB");
-        if (value != nullptr && *value != '\0') return static_cast<std::uint64_t>(std::strtoull(value, nullptr, 10)) << 20u;
-        const auto physical = ReadPhysicalMemoryBytes();
-        return physical ? *physical / 4u : std::uint64_t{0};
+        if (value == nullptr || *value == '\0') return std::uint64_t{0};
+        return static_cast<std::uint64_t>(std::strtoull(value, nullptr, 10)) << 20u;
     }();
     return limit;
 }
