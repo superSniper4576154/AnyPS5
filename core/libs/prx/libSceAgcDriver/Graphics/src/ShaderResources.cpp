@@ -1923,10 +1923,17 @@ TextureCacheUse TextureCacheUsage() {
         use.sampledBytes = sampled.bytes;
         use.spareEntries = sampled.spare.size();
         use.spareBytes = sampled.spareBytes;
-        for (const auto& entry : sampled.entries) use.snapshotBytes += entry.bytes.capacity();
     }
     use.storageBytes = storageCacheBytes();
     return use;
+}
+
+std::pair<std::uint64_t, std::size_t> SampledSnapshotBytes() {
+    auto& sampled = Textures();
+    std::lock_guard lock(sampled.mutex);
+    std::uint64_t bytes = sampled.spareBytes;
+    for (const auto& entry : sampled.entries) bytes += entry.bytes.capacity();
+    return {bytes, sampled.entries.size()};
 }
 
 std::uint64_t SampledTextureCacheBudget(const Context& context) {
