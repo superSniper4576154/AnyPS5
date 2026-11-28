@@ -2050,7 +2050,14 @@ static int unmountMountPoint(const SaveDataMountPoint* mount_point, std::string*
 }
 
 static int umount2(uint32_t mode, const SaveDataMountPoint* mount_point, std::string* tracePoint) {
-    if ((mode & ~(SAVE_DATA_UMOUNT_MODE_BACKUP | SAVE_DATA_UMOUNT_MODE_BACKUP_FORCE)) != 0) {
+    static const bool unknownAsDefault = [] {
+        const char* text = std::getenv("APS5_SAVEDATA_UMOUNT2_UNKNOWN_AS_DEFAULT");
+        return text != nullptr && std::string_view(text) == "1";
+    }();
+    if ((mode & ~(SAVE_DATA_UMOUNT_MODE_BACKUP | SAVE_DATA_UMOUNT_MODE_BACKUP_FORCE)) != 0 && unknownAsDefault) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) std::fprintf(stderr, "[savedata] sceSaveDataUmount2 mode 0x%x is unknown; unmounting it as a plain unmount, a guess (APS5_SAVEDATA_UMOUNT2_UNKNOWN_AS_DEFAULT)\n", mode);
+    } else if ((mode & ~(SAVE_DATA_UMOUNT_MODE_BACKUP | SAVE_DATA_UMOUNT_MODE_BACKUP_FORCE)) != 0) {
         throw std::runtime_error("sceSaveDataUmount2: unknown mode 0x" + [&] { char text[16]; std::snprintf(text, sizeof(text), "%x", mode); return std::string(text); }());
     }
     return unmountMountPoint(mount_point, tracePoint, (mode & SAVE_DATA_UMOUNT_MODE_BACKUP) != 0);
