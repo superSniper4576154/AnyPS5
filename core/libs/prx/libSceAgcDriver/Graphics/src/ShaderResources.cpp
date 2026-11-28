@@ -2764,14 +2764,15 @@ bool SameTable(const ReusedTable& table, VkDevice device, const ShaderRecompiler
 ReusedTable* FindReusedTable(VkDevice device, const ShaderRecompiler::DescriptorBinding& binding, const TableState& state) {
     if (state.epoch == 0) return nullptr;
     auto& tables = ReusedTables();
-    std::erase_if(tables, [&](ReusedTable& table) {
-        if (!TableStateHolds(table.state, state, table.ranges)) return true;
-        if (table.state.epoch != state.epoch && !RecollectTable(table)) return true;
-        table.state = state;
-        return false;
-    });
-    for (auto& table : tables) {
-        if (SameTable(table, device, binding)) return &table;
+    std::erase_if(tables, [&](ReusedTable& table) { return !TableStateHolds(table.state, state, table.ranges); });
+    for (auto it = tables.begin(); it != tables.end(); ++it) {
+        if (!SameTable(*it, device, binding)) continue;
+        if (it->state.epoch != state.epoch && !RecollectTable(*it)) {
+            tables.erase(it);
+            return nullptr;
+        }
+        it->state = state;
+        return &*it;
     }
     return nullptr;
 }
