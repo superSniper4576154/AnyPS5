@@ -75,6 +75,10 @@ $env:APS5_FAST_F32 = "1"
 $env:APS5_RESULT_MEMO_MB = "2048"
 $env:APS5_KEEP_SPECIALIZED_MIB = "2048"
 $env:ANYPS5_PRESENT_MODE = "mailbox"
+# Measured 2026-11-28 (first 3D-world run): the bindless service pinned 0 -> 1417 MiB of textures within a few
+# frames of entering the world, on top of the 5.6 GB sampled and 4.8 GB storage caches (VRAM 18.0 -> 20.9 GB
+# before the device loss); its default budget follows the sampled budget only at presents (0.01 fps here).
+$env:APS5_BINDLESS_BUDGET_MIB = "1024"
 $env:APS5_ASYNC_DRAW_COMPILE = "1"
 $env:APS5_ASYNC_PIPELINE_WORDS = "32768"
 # The shared background compile budget defaults to 8 MiB of SPIR-V in flight, and this title's giant
