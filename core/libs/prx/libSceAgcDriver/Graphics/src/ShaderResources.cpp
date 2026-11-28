@@ -7397,6 +7397,25 @@ void ShaderResources::resolveImageTables() {
         if (traceReuse && binding.count >= 1024) {
             const auto now = CurrentTableState();
             const auto live = std::count_if(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) { return element.live; });
+            std::size_t sameSize = 0;
+            std::size_t fewestDiffering = std::numeric_limits<std::size_t>::max();
+            std::size_t firstDiffering = 0;
+            for (const auto& cachedTable : ReusedTables()) {
+                if (cachedTable.words.size() != binding.guestDescriptor.size()) continue;
+                ++sameSize;
+                std::size_t differing = 0;
+                std::size_t first = 0;
+                for (std::size_t word = 0; word < cachedTable.words.size(); ++word) {
+                    if (cachedTable.words[word] == binding.guestDescriptor[word]) continue;
+                    if (differing == 0) first = word;
+                    ++differing;
+                }
+                if (differing < fewestDiffering) {
+                    fewestDiffering = differing;
+                    firstDiffering = first;
+                }
+            }
+            std::fprintf(stderr, "[table-reuse] cached tables %zu, %zu of this size, fewest differing words %lld (first at word %zu)\n", ReusedTables().size(), sameSize, fewestDiffering == std::numeric_limits<std::size_t>::max() ? -1LL : static_cast<long long>(fewestDiffering), firstDiffering);
             std::fprintf(stderr, "[table-reuse] resolved %u entries: reusable %d, kept %zu live %lld, state then/now epoch %llu/%llu unwatched %llu/%llu alloc %llu/%llu depth %llu/%llu, holds %d, pending overlap %d, found reused %d\n",
                 binding.count, reusable ? 1 : 0, fresh.elements.size() - static_cast<std::size_t>(live), static_cast<long long>(live),
                 static_cast<unsigned long long>(state.epoch), static_cast<unsigned long long>(now.epoch), static_cast<unsigned long long>(state.unwatched), static_cast<unsigned long long>(now.unwatched),
