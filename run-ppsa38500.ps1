@@ -47,6 +47,13 @@ $env:APS5_IMAGE_POOL_MIB = "1024"
 # their work skipped until ready, instead of blocking queue 0x20 / the draw committer until the
 # title's 30 s watchdog fires. Pipelines built once land in the pipeline cache for later runs.
 $env:APS5_UNTRACKED_COMPARE_MEMO = "1"
+# Measured 2026-11-28: every guest remap or collect epoch dropped the resolved image tables, so story loading
+# re-resolved a ~27000-entry bindless table at each heavy dispatch (~180 ms each, 5% table reuse). Keeping tables
+# across epochs (spans collected again) and allocation changes that miss their textures, 32 per thread: 27%
+# reuse, queue 0 6037 against 4949 in one warm pair, and the run reached the loading fade.
+$env:APS5_TABLE_REUSE_EPOCHS = "1"
+$env:APS5_TABLE_REUSE_SPANS = "1"
+$env:APS5_TABLE_REUSE_COUNT = "32"
 $env:APS5_ASYNC_DRAW_COMPILE = "1"
 $env:APS5_ASYNC_PIPELINE_WORDS = "32768"
 # The shared background compile budget defaults to 8 MiB of SPIR-V in flight, and this title's giant
