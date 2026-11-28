@@ -866,6 +866,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
         out.Value(image.sampledOnly);
         out.Value(image.foldTexelOffsetsOnly);
         out.Value(image.convertedSamples);
+        out.Value(image.unsignedPacked32Modes);
         out.Value(image.remappedDepth1D);
         out.Value(image.gathered);
         out.Value(image.layerRowsCompatible);
@@ -985,6 +986,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(image.sampledOnly);
         in.Value(image.foldTexelOffsetsOnly);
         in.Value(image.convertedSamples);
+        in.Value(image.unsignedPacked32Modes);
         in.Value(image.remappedDepth1D);
         in.Value(image.gathered);
         in.Value(image.layerRowsCompatible);
