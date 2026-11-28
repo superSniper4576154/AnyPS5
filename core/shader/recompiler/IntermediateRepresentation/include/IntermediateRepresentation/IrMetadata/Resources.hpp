@@ -31,6 +31,10 @@ struct BufferResource {
     bool operator==(const BufferResource& other) const = default;
 };
 
+inline bool ReadsBaseMisalignmentAtRunTime(const BufferResource& buffer) {
+    return !buffer.written && !buffer.atomic;
+}
+
 enum class ImageMipMode { None, DynamicStorage };
 
 namespace EmulatedCompare {
@@ -113,6 +117,7 @@ struct ImageResource {
     bool sampledOnly = true;
     bool foldTexelOffsetsOnly = false;
     bool convertedSamples = false;
+    bool unsignedPacked32Modes = false;
     bool remappedDepth1D = false;
     bool gathered = false;
     bool layerRowsCompatible = true;
