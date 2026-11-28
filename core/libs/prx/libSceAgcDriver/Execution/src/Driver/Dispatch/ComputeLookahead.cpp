@@ -43,6 +43,11 @@ constexpr std::size_t StartedLimit = 4096;
 
 }
 
+std::atomic<unsigned>& DemandWaiters() {
+    static std::atomic<unsigned> waiters{0};
+    return waiters;
+}
+
 Totals& Counters() {
     static Totals totals;
     return totals;
