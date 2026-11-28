@@ -2419,6 +2419,7 @@ ImageResource bindlessInterfaceImage(const ImageResource& image) {
     auto normalized = image;
     normalized.source = 0u;
     normalized.firstUsePc = 0u;
+    normalized.overwrite = {};
     if (normalized.table != NoTable) normalized.table = 0u;
     return normalized;
 }
@@ -2444,6 +2445,9 @@ std::uint64_t mixBindlessInterface(std::uint64_t hash, const ImageResource& imag
     mix(static_cast<std::uint64_t>(image.packedFormat));
     mix(image.emulatedCompare);
     mix(static_cast<std::uint64_t>(image.tableOperation));
+    mix((image.narrowAtomicCompatible ? 1u : 0u) | (image.volumeArraySampleCompatible ? 2u : 0u) | (image.adjustedSample ? 4u : 0u) | (image.dimensionQueryOnly ? 8u : 0u) | (image.sampledOnly ? 16u : 0u) | (image.convertedSamples ? 32u : 0u) | (image.unsignedPacked32Modes ? 64u : 0u) | (image.remappedDepth1D ? 128u : 0u));
+    mix((image.gathered ? 1u : 0u) | (image.layerRowsCompatible ? 2u : 0u) | (image.layerRows ? 4u : 0u) | (image.optionalDescriptor ? 8u : 0u) | (image.volumeGather ? 16u : 0u) | (image.nestedTable ? 32u : 0u) | (image.targetMerge ? 64u : 0u));
+    mix(image.maxArrayLayers);
     return hash;
 }
 
