@@ -555,6 +555,10 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> MaterializeRequest(Shad
         } catch (const ShaderRecompiler::ConvertedSampleRequired&) {
             if (request.context.convertedSamples) throw;
             request.context.convertedSamples = true;
+        } catch (const ShaderRecompiler::UnsignedPacked32ModesRequired&) {
+            if (ShaderRecompiler::UnsignedPacked32ModesWanted(request.context)) throw;
+            ShaderRecompiler::NoteUnsignedPacked32ModeRetry();
+            request.context.unsignedPacked32Modes = true;
         } catch (const ShaderRecompiler::LayerRowSamplesRequired&) {
             if (request.context.layerRowSamples) throw;
             request.context.layerRowSamples = true;
