@@ -1,6 +1,7 @@
 #include "prx/libc/include/general/LogMacros.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "ControlFlow/GraphBuilder.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
@@ -2408,7 +2409,7 @@ private:
         backlogReported = !drained;
         lastReport = now;
         const auto waitedNs = RegistrationWaits().nanoseconds.load(std::memory_order_relaxed);
-        std::fprintf(stderr, "[shader-prepare] %s %s: %zu queued, %zu background, %u running on %u threads, %llu finished in total; the title's thread has waited %.1f s in %llu registration waits (+%.1f s since the last line)\n", this == PrebuildSlot().load() ? "prebuild" : "registration", drained ? "drained" : "backlog", tasks.size(), background.size(), running, threads, static_cast<unsigned long long>(completed), static_cast<double>(waitedNs) / 1e9, static_cast<unsigned long long>(RegistrationWaits().waits.load(std::memory_order_relaxed)), static_cast<double>(waitedNs - reportedWaitNs) / 1e9);
+        std::fprintf(stderr, "[shader-prepare] %s %s: %zu queued, %zu background, %u running on %u threads (%llu starts held for memory), %llu finished in total; the title's thread has waited %.1f s in %llu registration waits (+%.1f s since the last line)\n", this == PrebuildSlot().load() ? "prebuild" : "registration", drained ? "drained" : "backlog", tasks.size(), background.size(), running, threads, static_cast<unsigned long long>(memoryHolds), static_cast<unsigned long long>(completed), static_cast<double>(waitedNs) / 1e9, static_cast<unsigned long long>(RegistrationWaits().waits.load(std::memory_order_relaxed)), static_cast<double>(waitedNs - reportedWaitNs) / 1e9);
         reportedWaitNs = waitedNs;
     }
 
@@ -2489,11 +2490,23 @@ private:
                 std::unique_lock lock(pool.mutex);
                 auto next = pool.tasks.end();
                 bool fromBackground = false;
-                pool.ready.wait(lock, [&] {
+                const bool gated = &pool == PrebuildSlot().load();
+                bool heldForMemory = false;
+                const auto pick = [&] {
                     next = std::ranges::find_if(pool.tasks, [&](const Task& queued) { return !queued.budgeted || pool.budgetedRunning < pool.budgetedLimit; });
                     fromBackground = !pool.background.empty() && (next == pool.tasks.end() || pool.foregroundRun >= ForegroundBeforeBackground);
+                    heldForMemory = gated && pool.running != 0 && (fromBackground || next != pool.tasks.end()) && BackgroundCompileBudget().OverMemory();
+                    if (heldForMemory) return false;
                     return fromBackground || next != pool.tasks.end() || (pool.closed && pool.tasks.empty());
-                });
+                };
+                while (!pick()) {
+                    if (heldForMemory) {
+                        ++pool.memoryHolds;
+                        pool.ready.wait_for(lock, std::chrono::milliseconds(100));
+                    } else {
+                        pool.ready.wait(lock);
+                    }
+                }
                 if (fromBackground) {
                     task = std::move(pool.background.front());
                     pool.background.pop_front();
@@ -2581,6 +2594,7 @@ private:
     unsigned threads = 0;
     inline static std::atomic<unsigned> liveWorkers{0};
     unsigned running = 0;
+    std::uint64_t memoryHolds = 0;
     unsigned budgetedRunning = 0;
     unsigned budgetedLimit = 1;
     std::uint64_t submitted = 0;

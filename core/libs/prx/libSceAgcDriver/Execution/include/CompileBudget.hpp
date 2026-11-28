@@ -56,6 +56,15 @@ public:
         memoryGate = std::move(gate);
     }
 
+    bool OverMemory() const {
+        std::function<bool()> gate;
+        {
+            std::lock_guard lock(mutex);
+            gate = memoryGate;
+        }
+        return gate && gate();
+    }
+
     std::uint64_t MemoryWaits() const {
         std::lock_guard lock(mutex);
         return memoryWaits;
