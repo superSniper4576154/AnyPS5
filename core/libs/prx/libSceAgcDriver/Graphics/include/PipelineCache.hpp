@@ -73,6 +73,7 @@ private:
     std::condition_variable wake;
     bool stopping = false;
     std::atomic<bool> skippedSave{false};
+    std::atomic<std::int64_t> skippedSince{0};
     std::thread saver;
 };
 
