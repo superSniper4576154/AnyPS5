@@ -35,8 +35,12 @@ $env:APS5_PAD_INPUT_FILE = $pad
 # Measured on PPSA38500: the texture cache holds ~32000 entries a bindless table needs instead of 2048
 # (uploads per 10 s 52000 -> 10500), and the image pool reuses released memory (hits 15% -> 84%).
 $env:APS5_STORAGE_CACHE_ENTRIES = "65536"
-$env:APS5_STAGING_POOL_MIB = "8192"
-$env:APS5_IMAGE_POOL_MIB = "6144"
+# Measured on PPSA38500 (24 GB RTX 3090): an 8192 MiB device-local staging pool and a 6144 MiB image pool
+# left the sampled texture cache 4 GB under its 6.3 GB working set in story loading, so every dispatch
+# re-snapshotted ~3000 bindless textures (40k per 10 s, up to 15 s per dispatch) and loading never advanced.
+# 2048/1024 cut that to ~100-2700 per 10 s and loading runs on (queue 0 reached 5411 submissions).
+$env:APS5_STAGING_POOL_MIB = "2048"
+$env:APS5_IMAGE_POOL_MIB = "1024"
 $env:APS5_BUFFER_POOL_SLOTS = "65536"
 # Measured on PPSA38500: a ~20000-entry untracked texture table is byte-compared once per ordering
 # point instead of once per dispatch (8 GB per dispatch -> ~0), and the title's 166k-451k word
