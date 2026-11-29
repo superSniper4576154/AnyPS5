@@ -15,10 +15,13 @@ struct SubmissionState {
     std::uint32_t queue = 0;
     bool started = false;
     unsigned scans = 0;
+    std::chrono::steady_clock::time_point retryAt{};
     std::set<std::size_t> attempted;
 };
 
 enum class ScanOutcome { Done, More, Pending };
+
+constexpr unsigned ScansPerSubmission = 8;
 
 struct Totals {
     std::atomic<std::uint64_t> scans{0};
@@ -34,11 +37,15 @@ struct Totals {
 [[nodiscard]] Totals& Counters();
 [[nodiscard]] std::atomic<unsigned>& DemandWaiters();
 [[nodiscard]] bool Enabled();
+[[nodiscard]] bool Blocking();
 [[nodiscard]] std::uint64_t MinimumWords();
 [[nodiscard]] std::size_t MaximumResolved();
 [[nodiscard]] std::chrono::milliseconds MaximumWait();
 [[nodiscard]] std::size_t RescanLimit();
 [[nodiscard]] std::uint64_t FruitlessLimit();
+[[nodiscard]] std::chrono::steady_clock::time_point ScanDeadline(std::chrono::steady_clock::time_point now);
+[[nodiscard]] bool ReadyToScan(const SubmissionState& state, std::chrono::steady_clock::time_point now);
+void SettleScan(SubmissionState& state, ScanOutcome outcome, std::chrono::steady_clock::time_point now);
 [[nodiscard]] bool WorthResolving(std::uint64_t address);
 void NoteResolvedAhead(std::uint64_t address, bool startedPipeline);
 void LogReason(unsigned reason, std::uint32_t queue, std::uint64_t serial, std::size_t from);

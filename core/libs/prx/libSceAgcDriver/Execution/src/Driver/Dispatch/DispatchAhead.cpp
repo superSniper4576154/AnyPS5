@@ -367,8 +367,6 @@ ComputeLookahead::SubmissionState& Speculation() {
     return state;
 }
 
-constexpr unsigned SpeculationScansPerSubmission = 8;
-
 bool AnyWorthResolving(const Submission& submission, const QueueState& live, std::size_t from, const ComputeLookahead::SubmissionState& state) {
     std::optional<std::uint32_t> low;
     std::optional<std::uint32_t> high;
@@ -425,22 +423,31 @@ void Driver::speculateComputeAhead(const Submission& submission, const QueueStat
         state.serial = submission.serial;
         state.queue = submission.queue;
     }
+    const auto now = std::chrono::steady_clock::now();
     if (again) {
         state.scans = 0;
+        state.retryAt = {};
         state.attempted.erase(state.attempted.lower_bound(from), state.attempted.end());
     }
-    if (state.scans >= SpeculationScansPerSubmission) return ComputeLookahead::LogReason(5, submission.queue, submission.serial, from);
+    if (state.scans >= ComputeLookahead::ScansPerSubmission) return ComputeLookahead::LogReason(5, submission.queue, submission.serial, from);
+    if (!ComputeLookahead::ReadyToScan(state, now)) return ComputeLookahead::LogReason(7, submission.queue, submission.serial, from);
     if (!AnyWorthResolving(submission, live, from, state)) return ComputeLookahead::LogReason(6, submission.queue, submission.serial, from);
     ++state.scans;
     if (again) {
-        static_cast<void>(speculateScan(submission, live, from, state, true));
+        const auto outcome = speculateScan(submission, live, from, state, true, ComputeLookahead::ScanDeadline(now));
+        if (outcome == ScanOutcome::Pending && !ComputeLookahead::Blocking()) ComputeLookahead::SettleScan(state, outcome, std::chrono::steady_clock::now());
         return;
     }
-    const auto deadline = std::chrono::steady_clock::now() + ComputeLookahead::MaximumWait();
+    if (!ComputeLookahead::Blocking()) {
+        const auto outcome = speculateScan(submission, live, from, state, false, ComputeLookahead::ScanDeadline(now));
+        ComputeLookahead::SettleScan(state, outcome, std::chrono::steady_clock::now());
+        return;
+    }
+    const auto deadline = now + ComputeLookahead::MaximumWait();
     for (;;) {
-        const auto outcome = speculateScan(submission, live, from, state, false);
+        const auto outcome = speculateScan(submission, live, from, state, false, ComputeLookahead::ScanDeadline(now));
         if (outcome == ScanOutcome::Done) {
-            state.scans = SpeculationScansPerSubmission;
+            state.scans = ComputeLookahead::ScansPerSubmission;
             return;
         }
         if (outcome == ScanOutcome::Pending) {
@@ -450,7 +457,7 @@ void Driver::speculateComputeAhead(const Submission& submission, const QueueStat
     }
 }
 
-Driver::ScanOutcome Driver::speculateScan(const Submission& submission, const QueueState& live, std::size_t from, SpeculationState& state, bool rescan) {
+Driver::ScanOutcome Driver::speculateScan(const Submission& submission, const QueueState& live, std::size_t from, SpeculationState& state, bool rescan, std::chrono::steady_clock::time_point deadline) {
     auto& totals = ComputeLookahead::Counters();
     totals.scans.fetch_add(1, std::memory_order_relaxed);
     const auto begin = std::chrono::steady_clock::now();
@@ -473,6 +480,8 @@ Driver::ScanOutcome Driver::speculateScan(const Submission& submission, const Qu
     bool drained = false;
     bool pendingSeen = false;
     bool capped = false;
+    std::uint64_t tried = 0;
+    const bool blocking = ComputeLookahead::Blocking();
     const auto& commands = submission.commands;
     for (std::size_t cursor = from; cursor < commands.size();) {
         const auto header = commands[cursor];
@@ -497,6 +506,7 @@ Driver::ScanOutcome Driver::speculateScan(const Submission& submission, const Qu
             if (!skipped && low != scratch.shader.end() && high != scratch.shader.end()) {
                 const auto address = (static_cast<std::uint64_t>(low->second) << 8u) | (static_cast<std::uint64_t>(high->second & 0xffu) << 40u);
                 const auto registered = RegisteredProgram(*submission.shaders, address, {0});
+                const bool worth = ComputeLookahead::WorthResolving(address);
                 bool prepared = true;
                 if (registered != nullptr) {
                     bool isPending = false;
@@ -506,11 +516,16 @@ Driver::ScanOutcome Driver::speculateScan(const Submission& submission, const Qu
                     }
                     if (isPending) {
                         PrioritizeRegistrationPreparation(*registered->prepared);
-                        pendingSeen = true;
+                        if (worth || blocking) pendingSeen = true;
                     }
                     prepared = !isPending;
                 }
-                if (prepared && (registered == nullptr || registered->type == 0) && ComputeLookahead::WorthResolving(address)) {
+                if (prepared && (registered == nullptr || registered->type == 0) && worth) {
+                    if (tried != 0 && std::chrono::steady_clock::now() >= deadline) {
+                        capped = true;
+                        break;
+                    }
+                    ++tried;
                     if (!drained) {
                         drained = true;
                         if (submission.queue == 0 && DrawPipeline::Depth() != 0 && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, opcode);
