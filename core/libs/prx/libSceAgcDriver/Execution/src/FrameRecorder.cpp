@@ -575,8 +575,32 @@ void FrameRecorder::stop(const char* reason) {
     } catch (const std::exception& failure) {
         std::fprintf(stderr, "[frame-capture] %s\n", failure.what());
     }
+    publish(nullptr);
     writer.reset();
     state = State::Done;
+}
+
+void FrameRecorder::publish(std::shared_ptr<FrameCaptureWriter> current) {
+    std::lock_guard lock(publishedMutex);
+    published = std::move(current);
+}
+
+void FrameRecorder::FlushForDeviceLoss() noexcept {
+    try {
+        auto* recorder = Active();
+        if (recorder == nullptr) return;
+        std::shared_ptr<FrameCaptureWriter> current;
+        {
+            std::lock_guard lock(recorder->publishedMutex);
+            current = recorder->published;
+        }
+        if (current == nullptr) return;
+        current->Flush();
+        std::fprintf(stderr, "[frame-capture] flushed the capture in %s at the device loss\n", current->Directory().string().c_str());
+    } catch (const std::exception& failure) {
+        std::fprintf(stderr, "[frame-capture] flush at the device loss failed: %s\n", failure.what());
+    } catch (...) {
+    }
 }
 
 void FrameRecorder::SetStartIdleWaitForTest(std::function<bool()> wait) {
@@ -606,7 +630,8 @@ void FrameRecorder::start() {
     startBoundary = boundaries;
     allocationsGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     ranges = committedRanges();
-    writer = std::make_unique<FrameCaptureWriter>(directory);
+    writer = std::make_shared<FrameCaptureWriter>(directory);
+    publish(writer);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
     for (auto& range : ranges) {
         if (range.kind == FrameRangeKind::Watched || range.kind == FrameRangeKind::Unwatched) range.since = GuestMemory::CollectWrittenBlocks(range.address, static_cast<std::size_t>(range.bytes), std::numeric_limits<std::uint64_t>::max(), written);
@@ -670,6 +695,7 @@ void FrameRecorder::finish() {
     std::fprintf(stderr, "[frame-capture] %llu frames, %llu calls, %llu memory deltas (%.1f MiB), %.1f MiB raw, %.1f MiB stored in %s\n", static_cast<unsigned long long>(recordedFrames),
                  static_cast<unsigned long long>(recordedCalls), static_cast<unsigned long long>(deltaGroups), static_cast<double>(deltaBytes) / (1024.0 * 1024.0),
                  static_cast<double>(writer->RawBytes()) / (1024.0 * 1024.0), static_cast<double>(writer->StoredBytes()) / (1024.0 * 1024.0), directory.string().c_str());
+    publish(nullptr);
     writer.reset();
     state = State::Done;
 }
