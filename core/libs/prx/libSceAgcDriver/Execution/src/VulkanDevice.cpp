@@ -2774,6 +2774,16 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
                                     std::snprintf(tokenLine, sizeof(tokenLine), "[device-fault] last dispatch %s: token %u not in the ring", i == 0 ? "reached" : "finished", static_cast<unsigned>(words[i]));
                                 }
                                 std::fprintf(stderr, "%s\n", tokenLine);
+                                if (const auto found = ring.Find(static_cast<AgcDriver::FaultToken>(words[i])); found && found->argBuffer != 0) {
+                                    std::fprintf(stderr, "%s\n", AgcDriver::DeviceFaultIndirectLine(found->token, *found).c_str());
+                                    std::array<std::uint32_t, 3> now{};
+                                    try {
+                                        GuestMemory::ReadCommittedUnsynced(found->argBuffer, std::as_writable_bytes(std::span(now)));
+                                        std::fprintf(stderr, "[device-fault] indirect token %u args at the loss: %08x %08x %08x\n", static_cast<unsigned>(found->token), now[0], now[1], now[2]);
+                                    } catch (...) {
+                                        std::fprintf(stderr, "[device-fault] indirect token %u args at the loss: unreadable\n", static_cast<unsigned>(found->token));
+                                    }
+                                }
                             }
                         }
                     }
