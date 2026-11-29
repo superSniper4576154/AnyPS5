@@ -7195,6 +7195,18 @@ void GuestBufferMemory::UploadPrepare(bool addressable) {
         }
     }
     regions = std::move(merged);
+    static const bool wholeRegionWrites = std::getenv("APS5_NO_WHOLE_REGION_WRITES") == nullptr;
+    if (wholeRegionWrites && !writes.empty()) {
+        const auto declared = writes.size();
+        for (const auto& region : regions) {
+            if (region.mirror != nullptr || region.sparse || !region.writable) continue;
+            const auto first = writes.begin();
+            const auto last = writes.begin() + static_cast<std::ptrdiff_t>(declared);
+            const bool written = std::any_of(first, last, [&](const auto& range) { return range.first < region.end && region.begin < range.second; });
+            const bool covered = std::any_of(first, last, [&](const auto& range) { return range.first <= region.begin && region.end <= range.second; });
+            if (written && !covered) writes.emplace_back(region.begin, region.end);
+        }
+    }
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto started = std::chrono::steady_clock::now();
     for (auto& region : regions) {
