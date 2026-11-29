@@ -95,6 +95,7 @@ public:
     void WriteDelta(std::uint64_t group, std::uint64_t completed, std::uint64_t address, std::span<const std::byte> bytes);
     void WriteReference(std::uint64_t index, std::uint64_t address, std::span<const std::byte> pixels);
     void Finish(std::string_view header);
+    void Flush();
 
     std::uint64_t RawBytes() const;
     std::uint64_t StoredBytes() const;
