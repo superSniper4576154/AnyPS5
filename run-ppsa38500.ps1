@@ -6,6 +6,8 @@
                long as the game runs, so a prompt that appears late (a slow load) is still answered
     -FirstS    seconds after launch before the first press (default 15)
     -EveryS    seconds between presses (default 5)
+    -PressCapS stop pressing once the game is in the world (the first summary window whose one present
+               took over 5 s) or after this many seconds, whichever comes first (default 480; 0 = never stop)
     -MaxS      stop the game after this many seconds (default 420; 0 = never), so a run that idles
                or hangs ends on its own
     -Env       extra environment variables as NAME=VALUE, e.g. -Env APS5_TRACE_GPU=1,APS5_PIN_SPAN_ONLY=1
@@ -16,6 +18,7 @@ param(
     [int]$Presses    = 0,
     [int]$FirstS     = 15,
     [int]$EveryS     = 5,
+    [int]$PressCapS  = 480,
     [int]$MaxS       = 420,
     [string]$App     = "app.exe",   # app-nowd.exe: the game's 30 s heartbeat crash disabled (diagnosis only)
     [int]$BootTimeoutS = 90,        # restart a run that has not loaded its save/trophy data by then (0 = off)
@@ -140,6 +143,8 @@ do {
     if ($CpuCount -gt 0 -and $CpuCount -lt [Environment]::ProcessorCount) { try { $p.ProcessorAffinity = [IntPtr]([Int64](1 -shl $CpuCount) - 1) } catch { "could not set CPU affinity: $_" } }
     $sent = 0
     $next = $start.AddSeconds($FirstS)
+    $pressing = $true
+    $nextWorldCheck = $start
     $stopped = $false
     $booted = $BootTimeoutS -le 0
     $nextBootCheck = $start.AddSeconds(5)
@@ -187,7 +192,25 @@ do {
                 break
             }
         }
-        if ($now -ge $next -and ($Presses -eq 0 -or $sent -lt $Presses)) {
+        if ($pressing -and $PressCapS -gt 0 -and $now -ge $nextWorldCheck) {
+            $nextWorldCheck = $now.AddSeconds(5)
+            $why = $null
+            if ($elapsed -ge $PressCapS) { $why = "press cap $PressCapS s" }
+            else {
+                $summary = Join-Path $OutDir "aps5-summary.jsonl"
+                if (Test-Path -LiteralPath $summary) {
+                    foreach ($row in Get-Content -LiteralPath $summary -Tail 3) {
+                        try { $j = $row | ConvertFrom-Json } catch { continue }
+                        if ($j.presents -eq 1 -and $j.frame_ms.p50 -gt 5000) { $why = "in the world (a present took $([int]($j.frame_ms.p50 / 1000)) s)"; break }
+                    }
+                }
+            }
+            if ($why) {
+                $pressing = $false
+                Add-Content -LiteralPath (Join-Path $OutDir "pad-sent.txt") -Value "$([int]$elapsed) s: presses stopped, $why"
+            }
+        }
+        if ($pressing -and $now -ge $next -and ($Presses -eq 0 -or $sent -lt $Presses)) {
             python $tool $pad cross | Out-Null
             $sent++
             Add-Content -LiteralPath (Join-Path $OutDir "pad-sent.txt") -Value "$([int]$elapsed) s: cross #$sent"
