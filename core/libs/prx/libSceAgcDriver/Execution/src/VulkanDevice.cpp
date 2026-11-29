@@ -5716,7 +5716,7 @@ void TraceUndeclaredWrites(Graphics::Recorder& recorder, const Graphics::ShaderR
     std::size_t total = 0;
     for (const auto& [begin, end] : resources.InPlaceReads()) {
         const auto bytes = static_cast<std::size_t>(end - begin);
-        if (bytes == 0 || total + bytes > maxBytes || resources.WritesOverlap(begin, bytes) || !GuestMemory::Accessible(reinterpret_cast<const void*>(begin), bytes)) continue;
+        if (bytes == 0 || total + bytes > maxBytes || resources.WritesOverlap(begin, bytes) || recorder.PendingWriteOverlaps(begin, bytes) || !GuestMemory::Accessible(reinterpret_cast<const void*>(begin), bytes)) continue;
         const auto generation = GuestMemory::CollectWrites(begin, bytes);
         if (generation == 0) continue;
         total += bytes;
