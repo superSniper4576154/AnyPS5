@@ -28,6 +28,7 @@ struct Registry {
     std::mutex mutex;
     std::unordered_map<std::uint64_t, std::size_t> programs;
     std::unordered_map<std::uint64_t, Started> started;
+    std::unordered_map<std::uint64_t, std::uint64_t> fruitless;
 };
 
 Registry& registry() {
@@ -81,11 +82,26 @@ std::chrono::milliseconds MaximumWait() {
     return wait;
 }
 
+std::uint64_t FruitlessLimit() {
+    static const std::uint64_t limit = Number("APS5_COMPUTE_LOOKAHEAD_FRUITLESS", 2);
+    return limit;
+}
+
 bool WorthResolving(std::uint64_t address) {
     auto& state = registry();
     std::lock_guard lock(state.mutex);
     const auto found = state.programs.find(address);
-    return found == state.programs.end() || found->second >= MinimumWords();
+    if (found != state.programs.end() && found->second < MinimumWords()) return false;
+    if (FruitlessLimit() == 0) return true;
+    const auto fruitless = state.fruitless.find(address);
+    return fruitless == state.fruitless.end() || fruitless->second < FruitlessLimit();
+}
+
+void NoteResolvedAhead(std::uint64_t address, bool startedPipeline) {
+    auto& state = registry();
+    std::lock_guard lock(state.mutex);
+    if (startedPipeline) state.fruitless.erase(address);
+    else ++state.fruitless[address];
 }
 
 void LogReason(unsigned reason, std::uint32_t queue, std::uint64_t serial, std::size_t from) {
@@ -132,6 +148,11 @@ void NoteDispatched(const ShaderRecompiler::SpirvContentHash& hash, std::uint64_
         Counters().hits.fetch_add(1, std::memory_order_relaxed);
         std::fprintf(stderr, "[lookahead] program 0x%llx (%zu SPIR-V words): its pipeline was started %.1f s before its dispatch reached it\n", static_cast<unsigned long long>(address), words, std::chrono::duration<double>(std::chrono::steady_clock::now() - found.at).count());
     } else if (!pipelinePresent) {
+        {
+            auto& state = registry();
+            std::lock_guard lock(state.mutex);
+            state.fruitless.erase(address);
+        }
         Counters().misses.fetch_add(1, std::memory_order_relaxed);
         std::fprintf(stderr, "[lookahead] program 0x%llx (%zu SPIR-V words): its dispatch was reached with no pipeline started ahead\n", static_cast<unsigned long long>(address), words);
     }
