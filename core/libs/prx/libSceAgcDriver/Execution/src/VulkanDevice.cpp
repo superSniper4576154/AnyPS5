@@ -5686,6 +5686,56 @@ bool SyncEachDispatch() {
     return syncEachDispatch;
 }
 
+bool UndeclaredWriteTrace() {
+    static const bool enabled = std::getenv("APS5_TRACE_UNDECLARED_WRITES") != nullptr;
+    return enabled;
+}
+
+std::uint64_t HashGuestBytes(std::uint64_t address, std::size_t bytes) {
+    const auto* data = reinterpret_cast<const unsigned char*>(address);
+    std::uint64_t hash = 1469598103934665603ull;
+    std::size_t offset = 0;
+    for (; offset + sizeof(std::uint64_t) <= bytes; offset += sizeof(std::uint64_t)) {
+        std::uint64_t word = 0;
+        std::memcpy(&word, data + offset, sizeof(word));
+        hash = (hash ^ word) * 1099511628211ull;
+    }
+    for (; offset < bytes; ++offset) hash = (hash ^ data[offset]) * 1099511628211ull;
+    return hash;
+}
+
+void TraceUndeclaredWrites(Graphics::Recorder& recorder, const Graphics::ShaderResources& resources, std::uint64_t program, std::uint64_t variant) {
+    struct Watched {
+        std::uint64_t begin;
+        std::size_t bytes;
+        std::uint64_t generation;
+        std::uint64_t hash;
+    };
+    constexpr std::size_t maxBytes = std::size_t{4} << 20u;
+    std::vector<Watched> watched;
+    std::size_t total = 0;
+    for (const auto& [begin, end] : resources.InPlaceReads()) {
+        const auto bytes = static_cast<std::size_t>(end - begin);
+        if (bytes == 0 || total + bytes > maxBytes || resources.WritesOverlap(begin, bytes) || !GuestMemory::Accessible(reinterpret_cast<const void*>(begin), bytes)) continue;
+        const auto generation = GuestMemory::CollectWrites(begin, bytes);
+        if (generation == 0) continue;
+        total += bytes;
+        watched.push_back({begin, bytes, generation, HashGuestBytes(begin, bytes)});
+    }
+    if (watched.empty()) return;
+    recorder.OnComplete([watched = std::move(watched), program, variant] {
+        static std::atomic<std::uint32_t> reported{0};
+        for (const auto& range : watched) {
+            if (!GuestMemory::Accessible(reinterpret_cast<const void*>(range.begin), range.bytes)) continue;
+            if (HashGuestBytes(range.begin, range.bytes) == range.hash) continue;
+            GuestMemory::CollectWrites(range.begin, range.bytes);
+            if (!GuestMemory::UnchangedSince(range.begin, range.bytes, range.generation)) continue;
+            if (reported.fetch_add(1, std::memory_order_relaxed) >= 400) return;
+            std::fprintf(stderr, "[undeclared-write] program 0x%llx variant 0x%llx: read-only range 0x%llx+0x%zx changed on the GPU with no recorded writer\n", static_cast<unsigned long long>(program), static_cast<unsigned long long>(variant), static_cast<unsigned long long>(range.begin), range.bytes);
+        }
+    });
+}
+
 // Debug aid: APS5_TRACE_DISPATCH_IO prints every dispatch's resources (after write-back when synced).
 bool TraceDispatchIo() {
     static const bool traceIo = std::getenv("APS5_TRACE_DISPATCH_IO") != nullptr;
@@ -6802,6 +6852,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         recorder.ChangeUndoneOnDiscard([htileClear] { Graphics::ArmHtileDepthClear(htileClear.first, htileClear.second); }, [htileClear, htileDispatch] { Graphics::DiscardHtileDepthClear(*htileDispatch, htileClear.first, htileClear.second); });
     }
     resources.MarkGpuWrites(recorder);
+    if (UndeclaredWriteTrace()) TraceUndeclaredWrites(recorder, resources, record.programAddress, record.shader->program->variantId);
     if (record.htileClear.has_value()) {
         Graphics::QueueHtileDepthClear(*htileDispatch, record.htileClear->first, record.htileClear->second);
         recorder.NotePendingWrite(record.htileClear->first, record.htileClear->second);
