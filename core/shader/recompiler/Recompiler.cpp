@@ -30,6 +30,7 @@
 #include <shared_mutex>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include "ControlFlow/include/ControlFlow/GraphBuilder.hpp"
 #include "ControlFlow/include/ControlFlow/Structurizer.hpp"
 #include "RdnaDecoder/include/RdnaDecoder/RdnaInstructionDecoder.hpp"
@@ -2080,6 +2081,33 @@ ResultMemoEntry* memoSet(const std::unique_ptr<ResultMemoTable>& table, std::uin
     return table->data() + static_cast<std::size_t>((index ^ (index >> 32u)) % ResultMemoSets) * ResultMemoWays;
 }
 
+constexpr std::size_t MemoPartCount = 7;
+constexpr std::array<const char*, MemoPartCount + 1> MemoPartNames{"buffers", "images", "samplers", "registered images", "flat SRT and user data", "tables", "other", "none (already seen)"};
+
+struct MemoPartNovelty {
+    std::mutex mutex;
+    std::unordered_map<std::uint64_t, std::array<std::unordered_set<std::uint64_t>, MemoPartCount>> seen;
+    std::array<std::atomic<std::uint64_t>, MemoPartCount + 1> firstNew{};
+};
+
+MemoPartNovelty& memoPartNovelty() {
+    static MemoPartNovelty novelty;
+    return novelty;
+}
+
+void noteMemoMiss(std::uint64_t variantId, const std::array<std::uint64_t, MemoPartCount>& parts) {
+    auto& novelty = memoPartNovelty();
+    std::size_t first = MemoPartCount;
+    {
+        std::lock_guard lock(novelty.mutex);
+        auto& seen = novelty.seen[variantId];
+        for (std::size_t part = 0; part < MemoPartCount; ++part) {
+            if (seen[part].insert(parts[part]).second && first == MemoPartCount) first = part;
+        }
+    }
+    novelty.firstNew[first].fetch_add(1, std::memory_order_relaxed);
+}
+
 struct ResultMemoCounters {
     std::atomic<std::uint64_t> hits{0}, patched{0}, misses{0}, evictions{0}, trimmed{0}, populateNanoseconds{0}, patchNanoseconds{0}, mismatches{0};
     std::atomic<std::int64_t> lastReport{0};
@@ -2280,6 +2308,16 @@ void reportResultMemo() {
     const auto mismatches = counters.mismatches.exchange(0, std::memory_order_relaxed);
     const auto total = static_cast<double>(hits + patched + misses);
     ProfileLine("[recompile] result memo (10 s): %llu hits, %llu patched, %llu misses (%.1f%% hits, %.1f%% patched), Populate %.1f us per miss / %.1f ms in total, patch %.1f us each / %.1f ms in total, %llu evictions, %llu patch mismatches, %llu trimmed; %llu results held, %.1f MiB\n", static_cast<unsigned long long>(hits), static_cast<unsigned long long>(patched), static_cast<unsigned long long>(misses), total != 0.0 ? 100.0 * static_cast<double>(hits) / total : 0.0, total != 0.0 ? 100.0 * static_cast<double>(patched) / total : 0.0, misses != 0 ? static_cast<double>(populate) / 1000.0 / static_cast<double>(misses) : 0.0, static_cast<double>(populate) / 1e6, patched != 0 ? static_cast<double>(patching) / 1000.0 / static_cast<double>(patched) : 0.0, static_cast<double>(patching) / 1e6, static_cast<unsigned long long>(evictions), static_cast<unsigned long long>(mismatches), static_cast<unsigned long long>(trimmed), static_cast<unsigned long long>(counters.heldEntries.load(std::memory_order_relaxed)), static_cast<double>(counters.heldBytes.load(std::memory_order_relaxed)) / 1048576.0);
+    {
+        auto& novelty = memoPartNovelty();
+        std::string text;
+        for (std::size_t part = 0; part <= MemoPartCount; ++part) {
+            char item[96];
+            std::snprintf(item, sizeof(item), "%s%s %llu", part == 0 ? "" : ", ", MemoPartNames[part], static_cast<unsigned long long>(novelty.firstNew[part].exchange(0, std::memory_order_relaxed)));
+            text += item;
+        }
+        ProfileLine("[recompile] result memo misses by the first part of the snapshot not seen before for its variant (10 s): %s\n", text.c_str());
+    }
     auto& plans = resourcePlans();
     const auto interval = TakeResourcePlanInterval();
     ProfileLine("[recompile] resource plans (10 s): %llu reloaded, %llu evicted; %llu plans held, %.1f MiB of a %.1f MiB budget\n", static_cast<unsigned long long>(interval.reloads), static_cast<unsigned long long>(interval.evictions), static_cast<unsigned long long>(plans.heldPlans.load(std::memory_order_relaxed)), static_cast<double>(plans.heldBytes.load(std::memory_order_relaxed)) / 1048576.0, static_cast<double>(resourcePlanBudgetBytes().load(std::memory_order_relaxed)) / 1048576.0);
@@ -2288,7 +2326,7 @@ void reportResultMemo() {
 // Everything materializeResult reads besides the variant: the snapshot (the descriptor words, the
 // flattened SRT, the user data, the uniform fill) and, for the vertex family, the V# table the
 // attributes are resolved from.
-std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapshot& snapshot, bool masked, std::span<const BufferSubstitute> substitutes = {}) {
+std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapshot& snapshot, bool masked, std::span<const BufferSubstitute> substitutes = {}, std::array<std::uint64_t, MemoPartCount>* prefixes = nullptr) {
     std::uint64_t hash = 0xcbf29ce484222325ull;
     const auto mix = [&](std::uint64_t value) {
         hash ^= value;
@@ -2327,8 +2365,11 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
             mix(fields.known ? 4u | fields.misalignment | fields.tail << 3u : 0u);
         }
     }
+    if (prefixes != nullptr) (*prefixes)[0] = hash;
     mixDescriptors(snapshot.images);
+    if (prefixes != nullptr) (*prefixes)[1] = hash;
     mixDescriptors(snapshot.samplers);
+    if (prefixes != nullptr) (*prefixes)[2] = hash;
     mix(snapshot.registeredImages.size());
     for (const auto& view : snapshot.registeredImages) {
         mix(view.resource);
@@ -2346,6 +2387,7 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
         for (const auto word : view.provenance.dwords) mix(word);
         for (const auto word : view.effective.dwords) mix(word);
     }
+    if (prefixes != nullptr) (*prefixes)[3] = hash;
     if (masked) {
         mix(snapshot.flattenedSrt.size());
         mix(snapshot.userData.size());
@@ -2358,6 +2400,7 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
     for (const auto stride : snapshot.uniformFill.groupStride) mix(stride);
     mix(snapshot.uniformFill.words);
     mix(snapshot.uniformFill.value);
+    if (prefixes != nullptr) (*prefixes)[4] = hash;
     const auto& tables = snapshot.tables;
     mix(tables.shader);
     const auto mixTable = [&](const ImageTableColumnSnapshot& table) {
@@ -2383,6 +2426,7 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
         mix(base);
         mix(size);
     }
+    if (prefixes != nullptr) (*prefixes)[5] = hash;
     for (const auto threads : partialThreads(request)) mix(threads);
     mix(request.layout.pushConstantOffsetBytes);
     if (request.context.pixel) {
@@ -2426,6 +2470,7 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
     } else {
         mix(1ull << 32u);
     }
+    if (prefixes != nullptr) (*prefixes)[6] = hash;
     return hash;
 }
 
@@ -2464,7 +2509,8 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         }
     }
     const bool masking = MaskedResultMemo();
-    const auto maskedHash = masking ? snapshotHash(request, snapshot, true, substitutes) : 0u;
+    std::array<std::uint64_t, MemoPartCount> parts{};
+    const auto maskedHash = masking ? snapshotHash(request, snapshot, true, substitutes, profile ? &parts : nullptr) : 0u;
     const auto maskedIndex = (variantId * 0x9e3779b97f4a7c15ull) ^ maskedHash;
     std::shared_ptr<const RecompileResult> donor;
     std::shared_ptr<const MemoPatch> donorPatch;
@@ -2497,6 +2543,7 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         result = std::make_shared<RecompileResult>(materializeResult(*variant, request, snapshot, false, patch.get(), &substitutes));
         if (profile) counters.populateNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
         counters.misses.fetch_add(1, std::memory_order_relaxed);
+        if (profile && masking) noteMemoMiss(variantId, parts);
     }
     result->cacheHit = cacheHit;
     std::shared_ptr<const RecompileResult> shared = std::move(result);
