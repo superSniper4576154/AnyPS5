@@ -106,7 +106,7 @@ void CheckScanSlicing() {
     namespace Lookahead = AgcDriver::DriverDetail::ComputeLookahead;
     using namespace std::chrono_literals;
     const auto now = std::chrono::steady_clock::now();
-    Require(!Lookahead::Blocking(), "the compute lookahead blocks without APS5_NO_COMPUTE_LOOKAHEAD_SLICE");
+    Require(!Lookahead::Blocking(), "the compute lookahead blocks with APS5_COMPUTE_LOOKAHEAD_SLICE");
     Require(Lookahead::ScanDeadline(now) > now && Lookahead::ScanDeadline(now) < now + 1s, "a scan has no short deadline");
     Lookahead::SubmissionState state;
     Require(Lookahead::ReadyToScan(state, now), "a new submission is not ready to scan");
@@ -141,6 +141,7 @@ void CheckFruitlessPrograms() {
 int main() {
     try {
         setenv("APS5_COMPUTE_LOOKAHEAD_WORDS", "1", 1);
+        setenv("APS5_COMPUTE_LOOKAHEAD_SLICE", "1", 1);
         CheckScanSlicing();
         CheckFruitlessPrograms();
         auto device = OpenVulkanTestDevice();
