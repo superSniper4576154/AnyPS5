@@ -54,6 +54,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Screenshot.hpp"
 #include "prx/libSceAgcDriver/Execution/include/SubmissionSnapshots.hpp"
 #include "prx/libSceAgcDriver/TraceRevision.hpp"
+#include "prx/libSceAgcDriver/Execution/include/LabProfile.hpp"
 #include "prx/libSceAgcDriver/Execution/include/UpscaleMode.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
@@ -7540,4 +7541,19 @@ RecipeOutcome VulkanDevice::DispatchRecipe(const ShaderRecompiler::RecompileResu
     return RecipeOutcome::Recorded;
 }
 
+
+namespace LabProfile {
+
+void EmitDeviceDispatchPhases(const Sink& sink) {
+    const auto& counters = Dispatches();
+    double total = 0;
+    for (std::size_t row = 0; row < DispatchRows; ++row) {
+        sink(std::string("device.dispatch.phase.") + DispatchRowName(row) + ".ms", counters.phaseTotals[row]);
+        if (row < DispatchPhaseCount) total += counters.phaseTotals[row];
+    }
+    sink("device.dispatch.phases_total.ms", total);
+    sink("device.dispatch.dispatches", static_cast<double>(counters.profiledDispatches));
+}
+
+}
 }
