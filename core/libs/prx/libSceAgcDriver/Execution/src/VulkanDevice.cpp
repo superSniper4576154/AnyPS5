@@ -2655,11 +2655,14 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         state->InstanceFunction<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2")(selected, &queriedLimits);
         state->exactRobustLoads = robustnessLimits.robustStorageBufferAccessSizeAlignment == 1u;
     }
-    if (robustness2.nullDescriptor == VK_TRUE || state->robustBufferAccess2) {
+    const bool robustImages = robustness2.robustImageAccess2 == VK_TRUE && std::getenv("APS5_ROBUST_IMAGE_ACCESS2") != nullptr;
+    if (std::getenv("APS5_ROBUST_IMAGE_ACCESS2") != nullptr) std::fprintf(stderr, "[gpu] APS5_ROBUST_IMAGE_ACCESS2: robustImageAccess2 %s\n", robustImages ? "enabled" : "not supported by the device");
+    if (robustness2.nullDescriptor == VK_TRUE || state->robustBufferAccess2 || robustImages) {
         const bool nullDescriptor = robustness2.nullDescriptor == VK_TRUE;
         robustness2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
         robustness2.nullDescriptor = nullDescriptor ? VK_TRUE : VK_FALSE;
         robustness2.robustBufferAccess2 = state->robustBufferAccess2 ? VK_TRUE : VK_FALSE;
+        robustness2.robustImageAccess2 = robustImages ? VK_TRUE : VK_FALSE;
         robustness2.pNext = bdaFeatures.pNext;
         bdaFeatures.pNext = &robustness2;
         deviceExtensions.push_back(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
