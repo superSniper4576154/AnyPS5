@@ -41,6 +41,8 @@ std::uint64_t Fold(const ShaderRecompiler::SpirvContentHash& hash) {
 }
 
 constexpr std::size_t StartedLimit = 4096;
+constexpr std::chrono::milliseconds ScanSlice{10};
+constexpr std::chrono::milliseconds PendingRetry{200};
 
 }
 
@@ -60,6 +62,14 @@ bool Enabled() {
         return text == nullptr || std::strcmp(text, "0") == 0;
     }();
     return enabled;
+}
+
+bool Blocking() {
+    static const bool blocking = [] {
+        const char* text = std::getenv("APS5_NO_COMPUTE_LOOKAHEAD_SLICE");
+        return text != nullptr && std::strcmp(text, "0") != 0;
+    }();
+    return blocking;
 }
 
 std::uint64_t MinimumWords() {
@@ -87,6 +97,24 @@ std::uint64_t FruitlessLimit() {
     return limit;
 }
 
+std::chrono::steady_clock::time_point ScanDeadline(std::chrono::steady_clock::time_point now) {
+    if (Blocking()) return std::chrono::steady_clock::time_point::max();
+    return now + ScanSlice;
+}
+
+bool ReadyToScan(const SubmissionState& state, std::chrono::steady_clock::time_point now) {
+    return Blocking() || now >= state.retryAt;
+}
+
+void SettleScan(SubmissionState& state, ScanOutcome outcome, std::chrono::steady_clock::time_point now) {
+    if (outcome == ScanOutcome::Done) {
+        state.scans = ScansPerSubmission;
+        return;
+    }
+    if (state.scans != 0) --state.scans;
+    if (outcome == ScanOutcome::Pending) state.retryAt = now + PendingRetry;
+}
+
 bool WorthResolving(std::uint64_t address) {
     auto& state = registry();
     std::lock_guard lock(state.mutex);
@@ -105,10 +133,10 @@ void NoteResolvedAhead(std::uint64_t address, bool startedPipeline) {
 }
 
 void LogReason(unsigned reason, std::uint32_t queue, std::uint64_t serial, std::size_t from) {
-    constexpr const char* names[] = {"called", "off", "no shader registry", "no packets left", "no device", "scans used up", "nothing worth resolving ahead"};
+    constexpr const char* names[] = {"called", "off", "no shader registry", "no packets left", "no device", "scans used up", "nothing worth resolving ahead", "waiting for shaders to prepare"};
     static std::mutex mutex;
-    static std::chrono::steady_clock::time_point last[7]{};
-    static std::uint64_t counts[7]{};
+    static std::chrono::steady_clock::time_point last[8]{};
+    static std::uint64_t counts[8]{};
     std::lock_guard lock(mutex);
     ++counts[reason];
     const auto now = std::chrono::steady_clock::now();

@@ -402,7 +402,7 @@ private:
     using SpeculationState = ComputeLookahead::SubmissionState;
     using ScanOutcome = ComputeLookahead::ScanOutcome;
     void speculateComputeAhead(const Submission& submission, const QueueState& live, std::size_t from, bool again);
-    ScanOutcome speculateScan(const Submission& submission, const QueueState& live, std::size_t from, SpeculationState& state, bool rescan);
+    ScanOutcome speculateScan(const Submission& submission, const QueueState& live, std::size_t from, SpeculationState& state, bool rescan, std::chrono::steady_clock::time_point deadline);
     static void clearResolvedAhead();
     static void reportGroupCapture(std::uint32_t queue);
     static PollStats& pollStats();
