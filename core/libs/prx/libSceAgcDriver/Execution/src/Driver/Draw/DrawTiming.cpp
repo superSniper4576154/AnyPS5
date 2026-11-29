@@ -43,6 +43,10 @@ void Driver::addDrawPhases(const std::array<double, DrawDriverPhaseCount>& ms, b
     ++totals.packets;
     if (drawn) ++totals.drawn;
     totals.captures += captures;
+    for (std::size_t i = 0; i < DrawDriverPhaseCount; ++i) drawPhaseLifetime.ms[i] += ms[i];
+    ++drawPhaseLifetime.packets;
+    if (drawn) ++drawPhaseLifetime.drawn;
+    drawPhaseLifetime.captures += captures;
     const auto now = std::chrono::steady_clock::now();
     if (now - totals.lastReport < std::chrono::seconds(10)) return;
     totals.lastReport = now;
@@ -77,6 +81,11 @@ void Driver::addFinisherDrawPhases(const std::array<double, DrawDriverPhaseCount
     if (drawn) ++totals.handedDrawn;
     totals.handedCaptures += captures;
     totals.queueMs += queueMs;
+    for (std::size_t i = 0; i < DrawDriverPhaseCount; ++i) drawPhaseLifetime.finisherMs[i] += ms[i];
+    ++drawPhaseLifetime.handed;
+    if (drawn) ++drawPhaseLifetime.handedDrawn;
+    drawPhaseLifetime.handedCaptures += captures;
+    drawPhaseLifetime.queueMs += queueMs;
 }
 
 void DrawPhaseTiming::Phase(DrawDriverPhase which) {
