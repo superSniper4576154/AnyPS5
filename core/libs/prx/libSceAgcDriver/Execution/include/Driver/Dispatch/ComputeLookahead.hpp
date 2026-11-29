@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <set>
 
 namespace AgcDriver::DriverDetail::ComputeLookahead {
@@ -17,6 +18,12 @@ struct SubmissionState {
     unsigned scans = 0;
     std::chrono::steady_clock::time_point retryAt{};
     std::set<std::size_t> attempted;
+};
+
+struct Progress {
+    std::mutex mutex;
+    std::atomic<std::uint64_t> serial{0};
+    std::atomic<std::size_t> executing{0};
 };
 
 enum class ScanOutcome { Done, More, Pending };
@@ -38,6 +45,7 @@ struct Totals {
 [[nodiscard]] std::atomic<unsigned>& DemandWaiters();
 [[nodiscard]] bool Enabled();
 [[nodiscard]] bool Blocking();
+[[nodiscard]] unsigned AsyncThreads();
 [[nodiscard]] std::uint64_t MinimumWords();
 [[nodiscard]] std::size_t MaximumResolved();
 [[nodiscard]] std::chrono::milliseconds MaximumWait();

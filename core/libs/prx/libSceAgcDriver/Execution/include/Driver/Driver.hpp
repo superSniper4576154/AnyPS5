@@ -65,6 +65,7 @@ public:
     static std::uint64_t GpuMapImportThreads();
     ~Driver();
     void Shutdown();
+    static void StopAsyncLookahead();
     void WaitIdle();
     std::uint64_t DispatchesAdoptedAhead() const;
     std::uint64_t DispatchesRejectedAhead() const;
@@ -402,7 +403,9 @@ private:
     using SpeculationState = ComputeLookahead::SubmissionState;
     using ScanOutcome = ComputeLookahead::ScanOutcome;
     void speculateComputeAhead(const Submission& submission, const QueueState& live, std::size_t from, bool again);
-    ScanOutcome speculateScan(const Submission& submission, const QueueState& live, std::size_t from, SpeculationState& state, bool rescan, std::chrono::steady_clock::time_point deadline);
+    ScanOutcome speculateScan(const Submission& submission, const QueueState& live, std::size_t from, SpeculationState& state, bool rescan, std::chrono::steady_clock::time_point deadline, ComputeLookahead::Progress* progress = nullptr);
+    bool speculateAsync(const Submission& submission, const QueueState& live, std::size_t from, bool again);
+    static void noteSpeculationProgress(std::uint64_t serial, std::size_t cursor);
     static void clearResolvedAhead();
     static void reportGroupCapture(std::uint32_t queue);
     static PollStats& pollStats();

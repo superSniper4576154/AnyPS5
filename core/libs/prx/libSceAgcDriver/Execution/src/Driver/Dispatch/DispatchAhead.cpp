@@ -1,17 +1,23 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "ThreadOwned.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CoalescingWorkers.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/ComputeLookahead.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <thread>
@@ -416,6 +422,7 @@ void Driver::speculateComputeAhead(const Submission& submission, const QueueStat
     if (submission.shaders == nullptr) return ComputeLookahead::LogReason(2, submission.queue, submission.serial, from);
     if (from >= submission.commands.size()) return ComputeLookahead::LogReason(3, submission.queue, submission.serial, from);
     if (device.Load() == nullptr) return ComputeLookahead::LogReason(4, submission.queue, submission.serial, from);
+    if (ComputeLookahead::AsyncThreads() != 0 && speculateAsync(submission, live, from, again)) return;
     auto& state = Speculation();
     if (!state.started || state.serial != submission.serial || state.queue != submission.queue) {
         state = ComputeLookahead::SubmissionState{};
@@ -457,7 +464,113 @@ void Driver::speculateComputeAhead(const Submission& submission, const QueueStat
     }
 }
 
-Driver::ScanOutcome Driver::speculateScan(const Submission& submission, const QueueState& live, std::size_t from, SpeculationState& state, bool rescan, std::chrono::steady_clock::time_point deadline) {
+namespace {
+
+struct AsyncSpeculation {
+    ComputeLookahead::Progress progress;
+    ComputeLookahead::SubmissionState state;
+    std::shared_ptr<CoalescingWorkers::Lane> lane;
+    std::shared_ptr<const Submission> view;
+};
+
+std::atomic<CoalescingWorkers*>& LookaheadWorkersSlot() {
+    static std::atomic<CoalescingWorkers*> slot{nullptr};
+    return slot;
+}
+
+CoalescingWorkers& LookaheadWorkers() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        LookaheadWorkersSlot().store(new CoalescingWorkers(ComputeLookahead::AsyncThreads(), [] { NameDriverThread("lookahead"); }), std::memory_order_release);
+    });
+    return *LookaheadWorkersSlot().load(std::memory_order_acquire);
+}
+
+std::shared_ptr<AsyncSpeculation>& AsyncSlot() {
+    static thread_local std::shared_ptr<AsyncSpeculation> slot;
+    return slot;
+}
+
+constexpr std::size_t GateScan = 0;
+constexpr std::size_t Rescan = 1;
+
+}
+
+void Driver::StopAsyncLookahead() {
+    if (auto* workers = LookaheadWorkersSlot().load(std::memory_order_acquire)) workers->Stop();
+}
+
+void Driver::noteSpeculationProgress(std::uint64_t serial, std::size_t cursor) {
+    const auto& slot = AsyncSlot();
+    if (slot == nullptr) return;
+    slot->progress.executing.store(cursor, std::memory_order_release);
+    slot->progress.serial.store(serial, std::memory_order_release);
+}
+
+bool Driver::speculateAsync(const Submission& submission, const QueueState& live, std::size_t from, bool again) {
+    auto& workers = LookaheadWorkers();
+    auto& slot = AsyncSlot();
+    if (slot == nullptr) {
+        slot = std::make_shared<AsyncSpeculation>();
+        slot->lane = workers.MakeLane();
+    }
+    const auto async = slot;
+    {
+        std::lock_guard lock(async->progress.mutex);
+        auto& state = async->state;
+        if (!state.started || state.serial != submission.serial || state.queue != submission.queue) {
+            state = ComputeLookahead::SubmissionState{};
+            state.started = true;
+            state.serial = submission.serial;
+            state.queue = submission.queue;
+        }
+        if (async->progress.serial.load(std::memory_order_acquire) != submission.serial) {
+            async->progress.executing.store(from, std::memory_order_release);
+            async->progress.serial.store(submission.serial, std::memory_order_release);
+        }
+        if (again) {
+            state.scans = 0;
+            state.attempted.erase(state.attempted.lower_bound(from), state.attempted.end());
+        }
+        if (state.scans >= ComputeLookahead::ScansPerSubmission) {
+            ComputeLookahead::LogReason(5, submission.queue, submission.serial, from);
+            return true;
+        }
+        if (!AnyWorthResolving(submission, live, from, state)) {
+            ComputeLookahead::LogReason(6, submission.queue, submission.serial, from);
+            return true;
+        }
+        ++state.scans;
+    }
+    if (async->view == nullptr || async->view->serial != submission.serial || async->view->queue != submission.queue || async->view->commands.size() != submission.commands.size()) {
+        auto copy = std::make_shared<Submission>();
+        copy->serial = submission.serial;
+        copy->queue = submission.queue;
+        copy->commands = submission.commands;
+        copy->shaders = submission.shaders;
+        copy->registerLists = submission.registerLists;
+        async->view = std::move(copy);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + ComputeLookahead::MaximumWait();
+    workers.Post(async->lane, again ? Rescan : GateScan, [this, async, view = async->view, live, from, again, deadline]() -> CoalescingWorkers::Step {
+        if (device.Load() == nullptr || async->progress.serial.load(std::memory_order_acquire) != view->serial) return {};
+        GuestMemory::TagGpuLockThread(view->queue);
+        GuestMemory::SetCurrentPacket(0x15, view->queue);
+        const auto outcome = speculateScan(*view, live, from, async->state, again, std::chrono::steady_clock::time_point::max(), &async->progress);
+        if (again) return {};
+        if (outcome == ScanOutcome::Done) {
+            std::lock_guard lock(async->progress.mutex);
+            if (async->state.serial == view->serial) async->state.scans = ComputeLookahead::ScansPerSubmission;
+            return {};
+        }
+        if (outcome == ScanOutcome::More) return {true, std::chrono::milliseconds(0)};
+        if (std::chrono::steady_clock::now() >= deadline) return {};
+        return {true, std::chrono::milliseconds(100)};
+    });
+    return true;
+}
+
+Driver::ScanOutcome Driver::speculateScan(const Submission& submission, const QueueState& live, std::size_t from, SpeculationState& state, bool rescan, std::chrono::steady_clock::time_point deadline, ComputeLookahead::Progress* progress) {
     auto& totals = ComputeLookahead::Counters();
     totals.scans.fetch_add(1, std::memory_order_relaxed);
     const auto begin = std::chrono::steady_clock::now();
@@ -482,6 +595,19 @@ Driver::ScanOutcome Driver::speculateScan(const Submission& submission, const Qu
     bool capped = false;
     std::uint64_t tried = 0;
     const bool blocking = ComputeLookahead::Blocking();
+    const auto attempted = [&](std::size_t cursor) {
+        if (progress == nullptr) return state.attempted.contains(cursor);
+        std::lock_guard lock(progress->mutex);
+        return state.attempted.contains(cursor);
+    };
+    const auto markAttempted = [&](std::size_t cursor) {
+        if (progress == nullptr) {
+            state.attempted.insert(cursor);
+            return;
+        }
+        std::lock_guard lock(progress->mutex);
+        state.attempted.insert(cursor);
+    };
     const auto& commands = submission.commands;
     for (std::size_t cursor = from; cursor < commands.size();) {
         const auto header = commands[cursor];
@@ -500,7 +626,9 @@ Driver::ScanOutcome Driver::speculateScan(const Submission& submission, const Qu
                 capped = true;
                 break;
             }
-            const bool skipped = (Pm4::Predicated(header) && scratch.predication.operation != 0) || resolved.contains(cursor) || state.attempted.contains(cursor);
+            if (progress != nullptr && progress->serial.load(std::memory_order_acquire) != submission.serial) break;
+            const bool behind = progress != nullptr && cursor <= progress->executing.load(std::memory_order_acquire);
+            const bool skipped = behind || (Pm4::Predicated(header) && scratch.predication.operation != 0) || resolved.contains(cursor) || attempted(cursor);
             const auto low = scratch.shader.find(0x20c);
             const auto high = scratch.shader.find(0x20d);
             if (!skipped && low != scratch.shader.end() && high != scratch.shader.end()) {
@@ -528,7 +656,7 @@ Driver::ScanOutcome Driver::speculateScan(const Submission& submission, const Qu
                     ++tried;
                     if (!drained) {
                         drained = true;
-                        if (submission.queue == 0 && DrawPipeline::Depth() != 0 && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, opcode);
+                        if (progress == nullptr && submission.queue == 0 && DrawPipeline::Depth() != 0 && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, opcode);
                     }
                     const auto pendingBefore = totals.pending.load(std::memory_order_relaxed);
                     const auto startedBeforeDispatch = totals.started.load(std::memory_order_relaxed);
@@ -548,9 +676,9 @@ Driver::ScanOutcome Driver::speculateScan(const Submission& submission, const Qu
                         if (!failed) ComputeLookahead::NoteResolvedAhead(address, totals.started.load(std::memory_order_relaxed) != startedBeforeDispatch);
                         totals.resolved.fetch_add(1, std::memory_order_relaxed);
                         ++resolvedHere;
-                        state.attempted.insert(cursor);
+                        markAttempted(cursor);
                     } else if (failed || totals.pending.load(std::memory_order_relaxed) == pendingBefore) {
-                        state.attempted.insert(cursor);
+                        markAttempted(cursor);
                     } else {
                         pendingSeen = true;
                     }
