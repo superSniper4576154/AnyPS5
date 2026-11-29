@@ -7743,6 +7743,7 @@ bool carriedShadowsEnabled() {
 }
 
 std::atomic<std::uint64_t> carriedShadowCopies{0};
+std::atomic<std::uint64_t> carriedShadowReadDrops{0};
 
 struct CarriedShadow {
     std::shared_ptr<Buffer> buffer;
@@ -8037,6 +8038,10 @@ std::uint64_t GuestBufferMemory::CarriedShadowCopies() {
     return carriedShadowCopies.load(std::memory_order_relaxed);
 }
 
+std::uint64_t GuestBufferMemory::CarriedShadowReadDrops() {
+    return carriedShadowReadDrops.load(std::memory_order_relaxed);
+}
+
 GuestBufferMemory::PassStagingCounts GuestBufferMemory::PassStagingTotals() {
     return {passShadowsJoined.load(std::memory_order_relaxed), passShadowsDeferred.load(std::memory_order_relaxed), passShadowsLanded.load(std::memory_order_relaxed), passShadowsShared.load(std::memory_order_relaxed)};
 }
@@ -8120,6 +8125,23 @@ void GuestBufferMemory::NotePassShadows(const Recorder& recorder) {
         shadow->importSerial = HostImportSerial(context, region.begin, bytes, false);
         shadow->note = recorder.NewestWriteNote(region.begin, bytes);
         shadow->generation = shadow->generation == 0 ? GuestMemory::CollectWrites(region.begin, bytes) : GuestMemory::TrackerGeneration();
+    }
+}
+
+void GuestBufferMemory::DropCarriedShadowsOver(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    static const bool enabled = std::getenv("APS5_NO_CARRIED_SHADOW_READ_DROP") == nullptr;
+    if (!enabled || ranges.empty() || !carriedShadowsEnabled()) return;
+    auto& shadows = Carried();
+    std::lock_guard lock(shadows.mutex);
+    for (auto entry = shadows.entries.begin(); entry != shadows.entries.end();) {
+        const auto [begin, end] = entry->first;
+        if (std::none_of(ranges.begin(), ranges.end(), [&](const auto& range) { return range.first < end && begin < range.second; })) {
+            ++entry;
+            continue;
+        }
+        shadows.bytes -= end - begin;
+        entry = shadows.entries.erase(entry);
+        carriedShadowReadDrops.fetch_add(1, std::memory_order_relaxed);
     }
 }
 

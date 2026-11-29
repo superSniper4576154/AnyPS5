@@ -8254,8 +8254,11 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder) {
     if (auto split = guestMemory.SplitInPlaceReads()) {
         recorder.NotePendingReadList(std::move(split->space), kind);
         recorder.NotePendingReads(split->own, kind);
+        GuestBufferMemory::DropCarriedShadowsOver(split->own);
     } else {
-        recorder.NotePendingReads(guestMemory.InPlaceReads(), kind);
+        const auto reads = guestMemory.InPlaceReads();
+        recorder.NotePendingReads(reads, kind);
+        GuestBufferMemory::DropCarriedShadowsOver(reads);
     }
     const auto inRun = std::exchange(afterRunSelf, nullptr);
     if (SkipWriteBack()) return;
