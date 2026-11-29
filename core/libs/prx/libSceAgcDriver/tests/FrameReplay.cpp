@@ -1595,6 +1595,239 @@ void testQueueBusyPastPacing(const std::filesystem::path& tool) {
     check(replayed(tool, checkCapture(0), layout.firstTarget, DataBytes, " --pace-timeout-ms 1") == copied, "the replay gave up pacing or released the compute queue while the graphics queue was still copying");
 }
 
+void testForcedCaptureWhileBusy(const std::filesystem::path& tool) {
+    constexpr std::uint32_t ComputeQueue = 0x20;
+    constexpr std::size_t CopyBytes = 4u << 20;
+    constexpr std::size_t KeeperSlots = 16;
+    constexpr std::size_t KeeperCommandBytes = 1024;
+    constexpr std::size_t MaximumFrames = 100;
+    constexpr std::size_t TriggerFrame = 6;
+    const char* directory = std::getenv("APS5_FRAME_CAPTURE");
+    const char* triggerName = std::getenv("APS5_FRAME_CAPTURE_TRIGGER");
+    check(directory != nullptr && *directory != '\0' && triggerName != nullptr && *triggerName != '\0', "APS5_FRAME_CAPTURE or APS5_FRAME_CAPTURE_TRIGGER is not set");
+    check(std::getenv("APS5_FRAME_CAPTURE_FORCE") != nullptr, "APS5_FRAME_CAPTURE_FORCE is not set");
+    const std::filesystem::path capture(directory);
+    const std::filesystem::path trigger(triggerName);
+    std::filesystem::remove(trigger);
+    std::filesystem::remove_all(capture);
+    const auto layout = allocate();
+    const auto big = allocate(2 * CopyBytes);
+    auto* const frameCommands = layout.firstCommands;
+    auto* const frameSource = layout.source;
+    auto* const targets = layout.base + 256 * 1024;
+    auto* const frameLabel = layout.label;
+    auto* const keeperSource = big.base;
+    auto* const keeperTarget = big.base + CopyBytes;
+    for (std::size_t index = 0; index < CopyBytes; ++index) keeperSource[index] = static_cast<std::byte>((index * 13 + 5) & 0xff);
+    auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+
+    std::atomic<bool> stop{false};
+    std::atomic<std::uint64_t> keeperSubmits{0};
+    std::atomic<bool> keeperFailed{false};
+    std::thread keeper([&] {
+        try {
+            for (std::size_t slot = 0; !stop.load(); slot = (slot + 1) % KeeperSlots) {
+                std::uint64_t accepted = 0, completed = 0;
+                AgcDriverSerialProgress_nid_postfix(&accepted, &completed);
+                if (accepted - completed >= 3) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(200));
+                    continue;
+                }
+                auto* const words = reinterpret_cast<std::uint32_t*>(layout.base + 768 * 1024 + slot * KeeperCommandBytes);
+                CommandBuffer compute{words, words + KeeperCommandBytes / sizeof(std::uint32_t), words, words + KeeperCommandBytes / sizeof(std::uint32_t), nullptr, nullptr, 0};
+                sceAgcAcbDmaData(&compute, DmaMemory, 0, at(keeperTarget), DmaMemory, 0, at(keeperSource), CopyBytes, 0, 1);
+                Packet packet{words, static_cast<std::uint32_t>(compute.cursor_up - words), 0, {}};
+                if (sceAgcDriverSubmitAcb(ComputeQueue, &packet) != 0) {
+                    keeperFailed = true;
+                    return;
+                }
+                ++keeperSubmits;
+            }
+        } catch (...) {
+            keeperFailed = true;
+        }
+    });
+    struct Join {
+        std::atomic<bool>& stop;
+        std::thread& keeper;
+        ~Join() {
+            stop = true;
+            if (keeper.joinable()) keeper.join();
+        }
+    } join{stop, keeper};
+
+    std::size_t busyBoundaries = 0, frames = 0;
+    bool finished = false;
+    flip();
+    for (; frames < MaximumFrames && !finished; ++frames) {
+        const auto bytes = pattern(static_cast<std::uint8_t>(frames + 1));
+        std::memcpy(frameSource, bytes.data(), bytes.size());
+        copy(frameCommands, CommandBytes, frameSource, targets + frames * DataBytes, frameLabel);
+        flip();
+        std::uint64_t accepted = 0, completed = 0;
+        AgcDriverSerialProgress_nid_postfix(&accepted, &completed);
+        if (frames < TriggerFrame && accepted > completed) ++busyBoundaries;
+        if (frames == TriggerFrame) std::ofstream(trigger) << "";
+        finished = std::filesystem::exists(capture / AgcDriver::FrameCaptureWriter::HeaderName);
+        check(!keeperFailed.load(), "the background compute submission failed");
+    }
+    check(finished, "the forced capture did not finish within " + std::to_string(frames) + " frames of a never-idle driver");
+    check(busyBoundaries >= 2, "the driver was busy at only " + std::to_string(busyBoundaries) + " of the " + std::to_string(TriggerFrame) + " frame boundaries before the trigger, so the test does not show a busy driver");
+    stop = true;
+    keeper.join();
+    check(keeperSubmits.load() > TriggerFrame, "the background thread submitted too little work to keep the driver busy");
+    AgcDriverWaitIdle_nid_postfix();
+
+    const FrameCaptureReader reader(capture);
+    check(!reader.Truncated(), "the capture is truncated");
+    check(reader.Header().find("stopped") == std::string::npos, "the capture stopped: " + reader.Header());
+    check(reader.Header().find("\"frames\":3,") != std::string::npos, "the forced capture did not default to three frames: " + reader.Header());
+    check(reader.Header().find("\"forced\":true") != std::string::npos, "the capture header does not say the start was forced: " + reader.Header());
+    std::size_t starts = 0, flips = 0, keeperCalls = 0, mainCalls = 0;
+    std::uint64_t startAccepted = 0, startCompleted = 1;
+    for (const auto& call : reader.Calls()) {
+        if (call.kind == FrameCallKind::FrameStart) {
+            ++starts;
+            startAccepted = call.accepted;
+            startCompleted = call.completed;
+        }
+        flips += call.kind == FrameCallKind::Flip;
+        keeperCalls += call.kind == FrameCallKind::Submit && call.queue == ComputeQueue;
+        mainCalls += call.kind == FrameCallKind::Submit && call.queue == 0;
+    }
+    check(starts == 1, "the capture holds " + std::to_string(starts) + " frame starts");
+    check(startAccepted == startCompleted, "the forced capture started with " + std::to_string(startAccepted - startCompleted) + " submissions unfinished");
+    check(flips == 3 && mainCalls == 3, "the capture holds " + std::to_string(flips) + " flips and " + std::to_string(mainCalls) + " graphics submissions, not three of each");
+    check(keeperCalls != 0, "the capture holds none of the work that kept the driver busy");
+
+    const auto coveredBytes = frames * DataBytes;
+    const auto liveTargets = std::vector<std::byte>(targets, targets + coveredBytes);
+    const auto liveKeeper = std::vector<std::byte>(keeperTarget, keeperTarget + CopyBytes);
+    check(std::equal(liveKeeper.begin(), liveKeeper.end(), keeperSource), "the driver did not run the background copies");
+    const auto targetsDump = capture / "targets.bin";
+    const auto keeperDump = capture / "keeper.bin";
+    auto command = "\"" + tool.string() + "\" \"" + capture.string() + "\" --strict --dump " + std::to_string(at(targets)) + ":" + std::to_string(coveredBytes) + ":\"" + targetsDump.string() + "\" --dump " +
+                   std::to_string(at(keeperTarget)) + ":" + std::to_string(CopyBytes) + ":\"" + keeperDump.string() + "\"";
+#ifdef _WIN32
+    command = "\"" + command + "\"";
+#endif
+    const auto code = std::system(command.c_str());
+    check(code == 0, "agc_frame_replay exited with " + std::to_string(code));
+    check(readFile(targetsDump) == liveTargets, "the replay of the forced capture did not reproduce the frames' copies");
+    check(readFile(keeperDump) == liveKeeper, "the replay of the forced capture did not reproduce the background copies");
+}
+
+void testForcedCaptureBehindHeldLabel(const std::filesystem::path& tool) {
+    constexpr std::uint32_t ComputeQueue = 0x20;
+    constexpr std::size_t MaximumFrames = 20;
+    const char* directory = std::getenv("APS5_FRAME_CAPTURE");
+    const char* triggerName = std::getenv("APS5_FRAME_CAPTURE_TRIGGER");
+    check(directory != nullptr && *directory != '\0' && triggerName != nullptr && *triggerName != '\0', "APS5_FRAME_CAPTURE or APS5_FRAME_CAPTURE_TRIGGER is not set");
+    check(std::getenv("APS5_FRAME_CAPTURE_FORCE") != nullptr, "APS5_FRAME_CAPTURE_FORCE is not set");
+    const std::filesystem::path capture(directory);
+    const std::filesystem::path trigger(triggerName);
+    std::filesystem::remove(trigger);
+    std::filesystem::remove_all(capture);
+    const auto layout = allocate();
+    const auto aux = allocate();
+    const auto held = pattern(77);
+    std::memcpy(layout.source, held.data(), held.size());
+    auto* const targets = aux.base + 256 * 1024;
+    auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+
+    std::atomic<bool> go{false};
+    std::atomic<bool> produced{false};
+    std::atomic<bool> producerFailed{false};
+    std::thread producer([&] {
+        try {
+            while (!go.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            auto buffer = commands(aux.firstCommands);
+            writeDone(buffer, layout.label);
+            Packet packet{aux.firstCommands, static_cast<std::uint32_t>(buffer.cursor_up - aux.firstCommands), 0, {}};
+            if (sceAgcDriverSubmitDcb(&packet) != 0) producerFailed = true;
+            produced = true;
+        } catch (...) {
+            producerFailed = true;
+            produced = true;
+        }
+    });
+    struct Join {
+        std::atomic<bool>& go;
+        std::thread& producer;
+        ~Join() {
+            go = true;
+            if (producer.joinable()) producer.join();
+        }
+    } join{go, producer};
+
+    flip();
+    std::size_t frames = 0;
+    const auto frame = [&] {
+        const auto bytes = pattern(static_cast<std::uint8_t>(frames + 1));
+        std::memcpy(aux.source, bytes.data(), bytes.size());
+        copy(layout.firstCommands, CommandBytes, aux.source, targets + frames * DataBytes, aux.label);
+        flip();
+        ++frames;
+    };
+    frame();
+    frame();
+    std::ofstream(trigger) << "";
+    auto compute = commands(layout.secondCommands);
+    sceAgcAcbWaitRegMem(&compute, 0, 3, 0, layout.label, Done, 0xffffffffu, 0);
+    sceAgcAcbDmaData(&compute, DmaMemory, 0, at(layout.firstTarget), DmaMemory, 0, at(layout.source), DataBytes, 0, 1);
+    Packet consumer{layout.secondCommands, static_cast<std::uint32_t>(compute.cursor_up - layout.secondCommands), 0, {}};
+    check(sceAgcDriverSubmitAcb(ComputeQueue, &consumer) == 0, "compute submission failed");
+    waitUntil([&] { return parkedOn(layout.label); }, "the compute queue did not park on the label");
+    go = true;
+    const auto began = std::chrono::steady_clock::now();
+    const auto firstFrame = frames;
+    for (; frames < firstFrame + MaximumFrames && !std::filesystem::exists(capture / AgcDriver::FrameCaptureWriter::HeaderName);) frame();
+    const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    check(std::filesystem::exists(capture / AgcDriver::FrameCaptureWriter::HeaderName), "the forced capture did not finish while a submission waited for a label that a held call writes");
+    producer.join();
+    check(produced.load() && !producerFailed.load(), "the submission that writes the label failed");
+    AgcDriverWaitIdle_nid_postfix();
+    check(equal(layout.firstTarget, held), "the driver did not copy behind the label");
+    check(elapsed < 2.5, "the forced capture took " + std::to_string(elapsed) + " s, so its drain gave up and tried again instead of letting the held call through");
+
+    const FrameCaptureReader reader(capture);
+    check(!reader.Truncated(), "the capture is truncated");
+    check(reader.Header().find("stopped") == std::string::npos, "the capture stopped: " + reader.Header());
+    check(reader.Header().find("\"start_attempts\":1,") != std::string::npos, "the forced capture did not start at its first attempt: " + reader.Header());
+    check(reader.Header().find("\"frames\":3,") != std::string::npos, "the forced capture did not default to three frames: " + reader.Header());
+    std::size_t starts = 0, flips = 0, graphics = 0, computeCalls = 0;
+    std::uint64_t startAccepted = 0, startCompleted = 1;
+    for (const auto& call : reader.Calls()) {
+        if (call.kind == FrameCallKind::FrameStart) {
+            ++starts;
+            startAccepted = call.accepted;
+            startCompleted = call.completed;
+        }
+        flips += call.kind == FrameCallKind::Flip;
+        graphics += call.kind == FrameCallKind::Submit && call.queue == 0;
+        computeCalls += call.kind == FrameCallKind::Submit && call.queue == ComputeQueue;
+    }
+    check(starts == 1 && startAccepted == startCompleted, "the forced capture started with " + std::to_string(startAccepted - startCompleted) + " submissions unfinished");
+    check(flips == 3 && graphics == 3 && computeCalls == 0, "the capture holds " + std::to_string(flips) + " flips, " + std::to_string(graphics) + " graphics and " + std::to_string(computeCalls) + " compute submissions: the drained ones should not be in it");
+
+    const auto coveredBytes = frames * DataBytes;
+    const auto liveTargets = std::vector<std::byte>(targets, targets + coveredBytes);
+    const auto targetsDump = capture / "targets.bin";
+    const auto heldDump = capture / "held.bin";
+    auto command = "\"" + tool.string() + "\" \"" + capture.string() + "\" --strict --dump " + std::to_string(at(targets)) + ":" + std::to_string(coveredBytes) + ":\"" + targetsDump.string() + "\" --dump " +
+                   std::to_string(at(layout.firstTarget)) + ":" + std::to_string(DataBytes) + ":\"" + heldDump.string() + "\"";
+#ifdef _WIN32
+    command = "\"" + command + "\"";
+#endif
+    const auto code = std::system(command.c_str());
+    check(code == 0, "agc_frame_replay exited with " + std::to_string(code));
+    check(readFile(targetsDump) == liveTargets, "the replay of the forced capture did not reproduce the frames' copies");
+    check(readFile(heldDump) == held, "the replay of the forced capture did not start from the copy the drain waited for");
+}
+
 void testRewindPageRestored(const std::filesystem::path& tool) {
     constexpr std::uint32_t ComputeQueue = 0x20;
     constexpr std::size_t Deltas = 8;
@@ -1835,11 +2068,11 @@ void testLabProfile(const std::filesystem::path& tool) {
 int main(int argc, char** argv) {
     const std::string mode = argc == 3 ? argv[2] : "";
     const std::map<std::string, void (*)(const std::filesystem::path&)> rewound{
-        {"rewind_store", testStoreAfterGatedCopy}, {"rewind_copy", testCopyInFlightAtDelta}, {"rewind_compute", testComputeWaitBehindRewind}, {"rewind_release", testReleaseDuringDelta}, {"rewind_fill", testFilledRewindTail}, {"rewind_split", testRewindFilledAcrossChunks}, {"wait_label", testLabelFromLaterSubmission}, {"fence_reuse", testFenceReused}, {"busy_queue", testQueueBusyPastPacing}, {"rewind_page", testRewindPageRestored}, {"allocation_ranges", testRegisteredRangeBoundaries}, {"gpu_only", testGpuOnlyRange}};
+        {"rewind_store", testStoreAfterGatedCopy}, {"rewind_copy", testCopyInFlightAtDelta}, {"rewind_compute", testComputeWaitBehindRewind}, {"rewind_release", testReleaseDuringDelta}, {"rewind_fill", testFilledRewindTail}, {"rewind_split", testRewindFilledAcrossChunks}, {"wait_label", testLabelFromLaterSubmission}, {"fence_reuse", testFenceReused}, {"busy_queue", testQueueBusyPastPacing}, {"rewind_page", testRewindPageRestored}, {"allocation_ranges", testRegisteredRangeBoundaries}, {"gpu_only", testGpuOnlyRange}, {"forced_busy", testForcedCaptureWhileBusy}, {"forced_held", testForcedCaptureBehindHeldLabel}};
     const std::map<std::string, void (*)(const std::filesystem::path&)> restored{
         {"rewind_chained", testChainedRewindGates}, {"rewind_page_start", testRewindControlAtPageStart}, {"rewind_zero_control", testZeroRewindControlRewritten}, {"rewind_zero_control_parked", testZeroRewindControlRestoredAtPark}, {"rewind_in_order", testEarlyReleaseRestoredInOrder}, {"rewind_kept_words", testRewindControlsKeptAnywhere}, {"multisample_depth", testMultisampleDepthPasses}, {"single_sample_depth", testSingleSampleDepthPasses}};
     if (argc != 2 && !(argc == 3 && (mode == "concurrent" || mode == "lab" || mode == "subpage" || mode == "pipelines" || mode == "reservation_error" || mode == "rewind" || mode == "rewind_reuse" || mode == "rewind_shared_tail" || mode == "rewind_settled_tail" || rewound.contains(mode) || restored.contains(mode)))) {
-        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|lab|subpage|pipelines|reservation_error|rewind|rewind_store|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|fence_reuse|busy_queue|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|multisample_depth|single_sample_depth|allocation_ranges|gpu_only]\n");
+        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|lab|subpage|pipelines|reservation_error|rewind|rewind_store|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|fence_reuse|busy_queue|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|multisample_depth|single_sample_depth|allocation_ranges|gpu_only|forced_busy|forced_held]\n");
         return 2;
     }
     int status = 0;
