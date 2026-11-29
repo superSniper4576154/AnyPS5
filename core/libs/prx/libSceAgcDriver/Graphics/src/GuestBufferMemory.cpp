@@ -200,6 +200,16 @@ bool SpaceGenerationBump() {
     return spaceGenerationBump.load(std::memory_order_relaxed);
 }
 
+std::atomic<bool> spaceTrimLease{std::getenv("APS5_SPACE_TRIM_LEASE") != nullptr};
+
+void SetSpaceTrimLease(bool enabled) {
+    spaceTrimLease.store(enabled, std::memory_order_relaxed);
+}
+
+bool SpaceTrimLease() {
+    return spaceTrimLease.load(std::memory_order_relaxed);
+}
+
 std::atomic<bool> importRetireCredit{std::getenv("APS5_IMPORT_RETIRE_CREDIT") != nullptr};
 
 void SetImportRetireCredit(bool enabled) {
@@ -292,6 +302,21 @@ bool sameAddressRanges(const GuestAllocations::Lease& left, const GuestAllocatio
         ++first;
         ++second;
     }
+}
+
+GuestAllocations::Lease trimmedAddressLease(const GuestAllocations::Lease& full) {
+    if (!SpaceTrimLease()) return full;
+    GuestAllocations::Mapped mapped;
+    mapped.reserve(full.size());
+    for (const auto& range : full) {
+        if (range != nullptr && range->gpu && range->HostReadable() && range->bytes != 0) mapped.push_back(range);
+    }
+    if (mapped.size() == full.size()) return full;
+    // A snapshot of its own, registered with the registry like any lease, so a mutation still waits for
+    // the batches that hold the space. It is taken after the full lease, so a range a mutation marked
+    // retiring in between is missing from it: then the space keeps the full lease it was built from.
+    auto trimmed = GuestAllocations::GuestAllocationsAcquireMapped_nid_no_patch(mapped);
+    return sameAddressRanges(full, trimmed) ? trimmed : full;
 }
 
 bool addressSpaceCacheEnabled() {
@@ -6255,7 +6280,7 @@ void GuestBufferMemory::AcquireRegistered() {
                 built->importsEpoch = importsEpoch;
                 built->device = context.device;
                 built->serial = spaces.serials.fetch_add(1, std::memory_order_relaxed) + 1;
-                built->lease = std::move(lease);
+                built->lease = trimmedAddressLease(lease);
                 built->ranges = std::move(ranges);
                 std::vector<Region> extras;
                 for (auto& region : regions) {
