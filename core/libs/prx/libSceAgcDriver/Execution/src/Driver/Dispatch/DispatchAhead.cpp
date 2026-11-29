@@ -516,6 +516,7 @@ Driver::ScanOutcome Driver::speculateScan(const Submission& submission, const Qu
                         if (submission.queue == 0 && DrawPipeline::Depth() != 0 && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, opcode);
                     }
                     const auto pendingBefore = totals.pending.load(std::memory_order_relaxed);
+                    const auto startedBeforeDispatch = totals.started.load(std::memory_order_relaxed);
                     currentPacketOffset() = cursor;
                     bool failed = false;
                     try {
@@ -529,6 +530,7 @@ Driver::ScanOutcome Driver::speculateScan(const Submission& submission, const Qu
                         const auto words = found->second.compiledResult != nullptr ? found->second.compiledResult->spirv.size() : 0u;
                         if (words < ComputeLookahead::MinimumWords()) totals.small.fetch_add(1, std::memory_order_relaxed);
                         resolved.erase(found);
+                        if (!failed) ComputeLookahead::NoteResolvedAhead(address, totals.started.load(std::memory_order_relaxed) != startedBeforeDispatch);
                         totals.resolved.fetch_add(1, std::memory_order_relaxed);
                         ++resolvedHere;
                         state.attempted.insert(cursor);
