@@ -561,6 +561,36 @@ void verifyResultMemoBudgetMasked() {
     require(ResultMemoBytes() == first, std::string("result memo budget masked: the trim left a masked entry to patch from (" + std::to_string(ResultMemoBytes()) + " bytes after one compile, " + std::to_string(first) + " for a full one)").c_str());
 }
 
+bool compileResultMemoBuffer(std::uint32_t address, std::uint32_t stride);
+
+void verifyResultMemoChargesOnce() {
+    using namespace ShaderRecompiler;
+    SetResultMemoBudget(1u);
+    SetResultMemoBudget(0u);
+    require(ResultMemoBytes() == 0u && ResultMemoAuditBytes() == 0u, "result memo accounting: the memo was not empty before the test");
+    const auto audit = [](const char* what) {
+        require(ResultMemoBytes() == ResultMemoAuditBytes(), std::string("result memo accounting: after " + std::string(what) + " the memo is charged " + std::to_string(ResultMemoBytes()) + " bytes for results and patches worth " + std::to_string(ResultMemoAuditBytes())).c_str());
+    };
+    for (const auto value : {1u, 2u, 3u}) {
+        require(!compileResultMemoPixel(value), "result memo accounting: a new snapshot hit the memo");
+        audit("a pixel compile");
+    }
+    for (const auto stride : {4u, 8u, 16u, 32u}) {
+        require(!compileResultMemoBuffer(0x10000000u, stride), "result memo accounting: a new buffer stride hit the memo");
+        audit("a buffer compile");
+    }
+    require(compileResultMemoBuffer(0x10000000u, 8u), "result memo accounting: a repeated snapshot missed the memo");
+    audit("a memo hit");
+    const auto held = ResultMemoBytes();
+    require(held != 0u, "result memo accounting: the memo held nothing after three compiles");
+    SetResultMemoBudget(held / 2u);
+    require(ResultMemoBytes() <= held / 2u, "result memo accounting: a trim to half left the memo over its budget");
+    require(ResultMemoBytes() == ResultMemoAuditBytes(), "result memo accounting: a trim left the charge different from the bytes the entries hold");
+    SetResultMemoBudget(1u);
+    require(ResultMemoBytes() == 0u && ResultMemoAuditBytes() == 0u, "result memo accounting: a trim to one byte left a charge or an entry behind");
+    SetResultMemoBudget(0u);
+}
+
 void verifyResultMemoBudget() {
     using namespace ShaderRecompiler;
     const auto compile = [](std::uint32_t value) { return compileResultMemoPixel(value); };
@@ -14605,6 +14635,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--result-memo-budget-masked") {
             verifyResultMemoBudgetMasked();
+            verifyResultMemoChargesOnce();
             std::cout << "The result memo budget counts and trims the masked table's entries\n";
             return 0;
         }
