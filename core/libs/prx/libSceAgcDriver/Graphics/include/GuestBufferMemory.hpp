@@ -517,6 +517,8 @@ public:
     }
     void MarkStagedWrites() const;
     void NoteCarriedShadows(const Recorder& recorder) const;
+    static void DropCarriedShadowsOver(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+    static std::uint64_t CarriedShadowReadDrops();
     static std::uint64_t CarriedShadowCopies();
     // Whether registered allocations are pinned until write-back (address-based shaders): by this
     // build's own lease, or by the cached address space it holds.
