@@ -96,6 +96,7 @@ private:
 
 bool AbConfigured();
 std::vector<std::string> AbAtPresent(std::uint64_t present, double seconds);
+bool DispatchIoTraceOpen();
 
 }
 
