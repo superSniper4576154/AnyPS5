@@ -3,12 +3,16 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cerrno>
 #include <cmath>
+#include <filesystem>
+#include <limits>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 
 namespace AgcDriver::Graphics {
@@ -319,6 +323,22 @@ std::vector<std::string> AbAtPresent(std::uint64_t present, double seconds) {
     }
     lines.emplace_back(text);
     return lines;
+}
+
+bool DispatchIoTraceOpen() {
+    static const bool enabled = std::getenv("APS5_TRACE_DISPATCH_IO") != nullptr;
+    if (!enabled) return false;
+    static const char* const file = std::getenv("APS5_TRACE_DISPATCH_IO_FILE");
+    if (file == nullptr || *file == 0) return true;
+    static std::atomic<std::int64_t> checkedMs{std::numeric_limits<std::int64_t>::min() / 2};
+    static std::atomic<bool> open{false};
+    const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    auto last = checkedMs.load(std::memory_order_relaxed);
+    if (nowMs - last >= 250 && checkedMs.compare_exchange_strong(last, nowMs, std::memory_order_relaxed)) {
+        std::error_code error;
+        open.store(std::filesystem::is_regular_file(std::filesystem::path(file), error), std::memory_order_relaxed);
+    }
+    return open.load(std::memory_order_relaxed);
 }
 
 }
