@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameCapture.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
@@ -45,6 +46,8 @@
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <sys/wait.h>
 #endif
 
 namespace AgcDriver::DriverDetail {
@@ -1674,14 +1677,169 @@ void testSettledBesideReleasedTail() {
 }
 }
 
+struct LabRun {
+    int code = -1;
+    std::string output;
+    std::string log;
+};
+
+std::string textOf(const std::filesystem::path& path) {
+    const auto bytes = readFile(path);
+    return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+}
+
+LabRun runLab(const std::filesystem::path& tool, const std::filesystem::path& capture, const std::string& arguments, const std::string& name) {
+    const auto result = capture / (name + ".json");
+    auto command = "\"" + tool.string() + "\" \"" + capture.string() + "\" --strict " + arguments + " > \"" + result.string() + "\" 2> \"" + result.string() + ".log\"";
+#ifdef _WIN32
+    command = "\"" + command + "\"";
+#endif
+    const auto status = std::system(command.c_str());
+    LabRun run;
+#ifdef _WIN32
+    run.code = status;
+#else
+    run.code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
+    run.output = textOf(result);
+    run.log = textOf(result.string() + ".log");
+    return run;
+}
+
+void requireText(const std::string& text, const std::string& needle, const std::string& what) {
+    check(text.find(needle) != std::string::npos, what + ": missing '" + needle + "' in\n" + text);
+}
+
+double summaryMedian(const std::string& json, const std::string& name) {
+    const auto summary = json.find("\"summary\":");
+    const auto key = "\"" + name + "\":{\"median\":";
+    const auto found = summary == std::string::npos ? std::string::npos : json.find(key, summary);
+    check(found != std::string::npos, "the profile JSON has no summary counter " + name);
+    return std::strtod(json.c_str() + found + key.size(), nullptr);
+}
+
+void testLabProfile(const std::filesystem::path& tool) {
+    const char* directory = std::getenv("APS5_FRAME_CAPTURE");
+    check(directory != nullptr && *directory != '\0', "APS5_FRAME_CAPTURE is not set");
+    const std::filesystem::path capture(directory);
+    const auto layout = allocate();
+    const auto display = allocate();
+    constexpr std::size_t CodeOffset = 4 * CommandBytes;
+    constexpr std::size_t DispatchOffset = 6 * CommandBytes;
+    constexpr std::array<std::uint32_t, 7> CounterCode{0xf4080200u, 0xfa000000u, 0xbf8cc07fu, 0x7e000281u, 0xe0c80000u, 0x80020000u, 0xbf810000u};
+    auto* const code = reinterpret_cast<std::uint32_t*>(layout.base + CodeOffset);
+    std::copy(CounterCode.begin(), CounterCode.end(), code);
+    auto* const descriptor = reinterpret_cast<std::uint32_t*>(layout.base + CodeOffset + 256);
+    auto* const counter = reinterpret_cast<std::uint32_t*>(layout.base + CodeOffset + 512);
+    *counter = 0;
+    descriptor[0] = static_cast<std::uint32_t>(at(counter));
+    descriptor[1] = static_cast<std::uint32_t>(at(counter) >> 32u) & 0xffffu;
+    descriptor[2] = 16;
+    descriptor[3] = 0x31016facu;
+    const auto dispatches = [&](std::size_t slot) {
+        auto* const words = reinterpret_cast<std::uint32_t*>(layout.base + DispatchOffset + slot * CommandBytes);
+        std::vector<std::uint32_t> commands;
+        for (int dispatch = 0; dispatch < 4; ++dispatch) {
+            appendRegister(commands, 0x76, 0x20c, static_cast<std::uint32_t>(at(code) >> 8u));
+            appendRegister(commands, 0x76, 0x20d, static_cast<std::uint32_t>(at(code) >> 40u) & 0xffu);
+            for (const std::uint32_t offset : {0x207u, 0x208u, 0x209u}) appendRegister(commands, 0x76, offset, 1);
+            appendRegister(commands, 0x76, 0x212, 0);
+            appendRegister(commands, 0x76, 0x213, 2u << 1u);
+            appendRegister(commands, 0x76, 0x240, static_cast<std::uint32_t>(at(descriptor)));
+            appendRegister(commands, 0x76, 0x241, static_cast<std::uint32_t>(at(descriptor) >> 32u));
+            commands.insert(commands.end(), {0xc0031500u, 1, 1, 1, 0x8041u});
+        }
+        std::copy(commands.begin(), commands.end(), words);
+        Packet packet{words, static_cast<std::uint32_t>(commands.size()), 0, {}};
+        check(sceAgcDriverSubmitDcb(&packet) == 0, "dispatch submission failed");
+    };
+    const auto first = pattern(11);
+    const auto second = pattern(77);
+    auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+    flip();
+    std::memcpy(layout.source, first.data(), first.size());
+    copyFrame(layout.firstCommands, layout, display.base);
+    dispatches(0);
+    flip();
+    std::memcpy(layout.source, second.data(), second.size());
+    copyFrame(layout.secondCommands, layout, display.base + 65536);
+    dispatches(1);
+    auto* const recorder = AgcDriver::FrameRecorder::Active();
+    check(recorder != nullptr, "the frame recorder is not active");
+    recorder->PresentBuffer(AgcDriver::DisplayBuffer{.address = at(display.base), .pixelFormat = 0x8000000000000000ull, .width = 32, .height = 32, .tilingMode = 1});
+    recorder->PresentBuffer(AgcDriver::DisplayBuffer{.address = at(display.base + 65536), .pixelFormat = 0x8000000000000000ull, .width = 32, .height = 32, .tilingMode = 1});
+    flip();
+    AgcDriverWaitIdle_nid_postfix();
+    check(equal(display.base, first) && equal(display.base + 65536, second), "the driver did not run the display copies while capturing");
+    check(*counter == 8, "the driver ran " + std::to_string(*counter) + " of the 8 counting dispatches while capturing");
+
+    const auto images = capture / "lab images";
+    const auto profile = capture / "lab profile.json";
+    const auto run = runLab(tool, capture, "--profile --repeat 3 --profile-json \"" + profile.string() + "\" --png \"" + images.string() + "\"", "lab-run");
+    check(run.code == 0, "agc_frame_replay --profile exited with " + std::to_string(run.code) + "\n" + run.log);
+    requireText(run.output, "\"frames\":2", "the result line");
+    requireText(run.log, "[lab] driver ", "the driver identity");
+    requireText(run.log, "profile counters available", "the driver identity");
+    requireText(run.log, "[lab] pass 1 (warm-up): 2 frames", "the first pass");
+    requireText(run.log, "[lab] pass 2 (measured): 2 frames", "the second pass");
+    requireText(run.log, "[lab] pass 3 (measured): 2 frames", "the third pass");
+    requireText(run.log, "[lab]   frame 1:", "the per-frame lines");
+    requireText(run.log, "queue 0 direct dispatches:", "the dispatch phase lines");
+    requireText(run.log, "determinism: ok", "the determinism check");
+    requireText(run.log, "[lab] image pass: 2 flips, 2 display buffers", "the image pass");
+    requireText(run.log, "[lab] images: 2 written", "the image output");
+    const auto json = textOf(profile);
+    requireText(json, "\"format\":\"aps5-frame-lab/1\"", "the profile JSON");
+    requireText(json, "\"measured_passes\":[2,3]", "the profile JSON");
+    requireText(json, "\"deterministic\":true", "the profile JSON");
+    check(summaryMedian(json, "dispatch.q0direct.dispatches") == 8.0, "the profile JSON does not count the 8 dispatches of a pass");
+    check(summaryMedian(json, "dispatch.q0direct.phase.device call.ms") > 0.0, "the profile JSON has no device call time");
+    requireText(json, "\"process.cpu.ms\":{\"median\":", "the profile JSON");
+    for (const auto* name : {"frame-0000.png", "frame-0001.png"}) check(std::filesystem::exists(images / name) && std::filesystem::file_size(images / name) > 8, std::string("the image pass did not write ") + name);
+
+    const auto same = runLab(tool, capture, "--compare \"" + images.string() + "\"", "lab-same");
+    check(same.code == 0, "comparing a replay with its own images exited with " + std::to_string(same.code) + "\n" + same.log);
+    requireText(same.log, "2 compared", "the comparison");
+    requireText(same.log, "UNCHANGED", "the comparison");
+    requireText(same.log, "max channel difference 0", "the comparison");
+
+    const auto swapped = capture / "lab swapped images";
+    std::filesystem::create_directories(swapped);
+    std::filesystem::copy_file(images / "frame-0001.png", swapped / "frame-0000.png", std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::copy_file(images / "frame-0001.png", swapped / "frame-0001.png", std::filesystem::copy_options::overwrite_existing);
+    const auto different = runLab(tool, capture, "--compare \"" + swapped.string() + "\"", "lab-different");
+    check(different.code == 4, "comparing with a changed image exited with " + std::to_string(different.code) + "\n" + different.log);
+    requireText(different.log, "DIFFERENT", "the changed comparison");
+    requireText(different.log, "image frame-0000.png:", "the changed comparison");
+    check(different.log.find("image frame-0001.png: 32x32, max channel difference 0") != std::string::npos, "the unchanged image was reported as changed\n" + different.log);
+
+    const auto tolerant = runLab(tool, capture, "--compare \"" + swapped.string() + "\" --compare-tolerance 255", "lab-tolerant");
+    check(tolerant.code == 0, "a tolerance of 255 still failed the comparison\n" + tolerant.log);
+
+    const auto extra = capture / "lab extra images";
+    std::filesystem::create_directories(extra);
+    std::filesystem::copy_file(images / "frame-0000.png", extra / "frame-0000.png", std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::copy_file(images / "frame-0001.png", extra / "frame-0001.png", std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::copy_file(images / "frame-0001.png", extra / "frame-0002.png", std::filesystem::copy_options::overwrite_existing);
+    const auto missing = runLab(tool, capture, "--compare \"" + extra.string() + "\"", "lab-missing");
+    check(missing.code == 4, "a reference image this replay does not produce exited with " + std::to_string(missing.code) + "\n" + missing.log);
+    requireText(missing.log, "image frame-0002.png: in the reference directory but not produced", "the extra reference image");
+
+    const auto stable = runLab(tool, capture, "--profile --repeat 2 --require-stable", "lab-stable");
+    check(stable.code == 0, "--require-stable failed a stable replay\n" + stable.log);
+    const auto bad = runLab(tool, capture, "--compare-tolerance 300", "lab-bad");
+    check(bad.code == 2, "an out-of-range tolerance exited with " + std::to_string(bad.code));
+}
+
 int main(int argc, char** argv) {
     const std::string mode = argc == 3 ? argv[2] : "";
     const std::map<std::string, void (*)(const std::filesystem::path&)> rewound{
         {"rewind_store", testStoreAfterGatedCopy}, {"rewind_copy", testCopyInFlightAtDelta}, {"rewind_compute", testComputeWaitBehindRewind}, {"rewind_release", testReleaseDuringDelta}, {"rewind_fill", testFilledRewindTail}, {"rewind_split", testRewindFilledAcrossChunks}, {"wait_label", testLabelFromLaterSubmission}, {"fence_reuse", testFenceReused}, {"busy_queue", testQueueBusyPastPacing}, {"rewind_page", testRewindPageRestored}, {"allocation_ranges", testRegisteredRangeBoundaries}, {"gpu_only", testGpuOnlyRange}};
     const std::map<std::string, void (*)(const std::filesystem::path&)> restored{
         {"rewind_chained", testChainedRewindGates}, {"rewind_page_start", testRewindControlAtPageStart}, {"rewind_zero_control", testZeroRewindControlRewritten}, {"rewind_zero_control_parked", testZeroRewindControlRestoredAtPark}, {"rewind_in_order", testEarlyReleaseRestoredInOrder}, {"rewind_kept_words", testRewindControlsKeptAnywhere}, {"multisample_depth", testMultisampleDepthPasses}, {"single_sample_depth", testSingleSampleDepthPasses}};
-    if (argc != 2 && !(argc == 3 && (mode == "concurrent" || mode == "subpage" || mode == "pipelines" || mode == "reservation_error" || mode == "rewind" || mode == "rewind_reuse" || mode == "rewind_shared_tail" || mode == "rewind_settled_tail" || rewound.contains(mode) || restored.contains(mode)))) {
-        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|fence_reuse|busy_queue|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|multisample_depth|single_sample_depth|allocation_ranges|gpu_only]\n");
+    if (argc != 2 && !(argc == 3 && (mode == "concurrent" || mode == "lab" || mode == "subpage" || mode == "pipelines" || mode == "reservation_error" || mode == "rewind" || mode == "rewind_reuse" || mode == "rewind_shared_tail" || mode == "rewind_settled_tail" || rewound.contains(mode) || restored.contains(mode)))) {
+        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|lab|subpage|pipelines|reservation_error|rewind|rewind_store|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|fence_reuse|busy_queue|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|multisample_depth|single_sample_depth|allocation_ranges|gpu_only]\n");
         return 2;
     }
     int status = 0;
@@ -1697,6 +1855,7 @@ int main(int argc, char** argv) {
             test->second(argv[1]);
         } else if (mode == "concurrent") testConcurrentCopies(argv[1]);
         else if (mode == "subpage") testSubpageRanges(argv[1]);
+        else if (mode == "lab") testLabProfile(argv[1]);
         else if (mode == "reservation_error") testReservationError(argv[1]);
         else if (mode == "rewind") testParkedRewindReplays(argv[1]);
         else if (mode == "rewind_reuse") testRewindTargetReuse(argv[1]);
