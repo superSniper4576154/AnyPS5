@@ -2484,8 +2484,13 @@ BindlessInterfaceRegistry& bindlessInterfaces() {
 
 }
 
+bool ResourceMaterializer::MeshBindless() {
+    static const bool enabled = std::getenv("APS5_NO_MESH_BINDLESS") == nullptr;
+    return enabled;
+}
+
 bool ResourceMaterializer::BindlessCandidate(const ImageResource& image, IrShaderStage stage) {
-    if (stage == IrShaderStage::Unknown || stage == IrShaderStage::Fetch || stage == IrShaderStage::Mesh) return false;
+    if (stage == IrShaderStage::Unknown || stage == IrShaderStage::Fetch || (stage == IrShaderStage::Mesh && !MeshBindless())) return false;
     return image.table != NoTable && !image.nestedTable && !image.packed && image.byElements == 0u && image.resourceClass == ImageResourceClass::Sampled && image.tableOperation == TableOperation::Supported;
 }
 
