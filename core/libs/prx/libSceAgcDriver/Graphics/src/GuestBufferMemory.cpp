@@ -142,7 +142,7 @@ struct ImageMirror {
 // drops the cache's reference first, lock-free, so a guest free of a range held only by the cache
 // costs no GPU wait. APS5_NO_ADDRESS_SPACE_CACHE=1 restores the per-build path.
 struct GuestBufferMemory::AddressSpace {
-    std::uint64_t generation = 0;
+    mutable std::atomic<std::uint64_t> generation{0};
     std::uint64_t importsEpoch = 0;
     VkDevice device = VK_NULL_HANDLE;
     // Identity for the life of this space (see CachedAddressTable).
@@ -190,6 +190,16 @@ void SetHeapMirrorRetry(bool enabled) {
     heapMirrorRetry.store(enabled, std::memory_order_relaxed);
 }
 
+std::atomic<bool> spaceGenerationBump{std::getenv("APS5_SPACE_GENERATION_BUMP") != nullptr};
+
+void SetSpaceGenerationBump(bool enabled) {
+    spaceGenerationBump.store(enabled, std::memory_order_relaxed);
+}
+
+bool SpaceGenerationBump() {
+    return spaceGenerationBump.load(std::memory_order_relaxed);
+}
+
 std::atomic<bool> importRetireCredit{std::getenv("APS5_IMPORT_RETIRE_CREDIT") != nullptr};
 
 void SetImportRetireCredit(bool enabled) {
@@ -221,6 +231,12 @@ struct AddressSpaceCache {
     std::atomic<std::uint64_t> hits{0};
     std::atomic<std::uint64_t> rebuiltFirst{0};
     std::atomic<std::uint64_t> rebuiltGeneration{0};
+    std::atomic<std::uint64_t> bumpedGeneration{0};
+    std::atomic<std::uint64_t> refusedBump{0};
+    std::atomic<std::uint64_t> waiterDropsGpu{0};
+    std::atomic<std::uint64_t> waiterDropsOther{0};
+    std::atomic<std::uint64_t> builtAnew{0};
+    std::atomic<std::uint64_t> builtAnewUs{0};
     std::atomic<std::uint64_t> rebuiltEpoch{0};
     std::atomic<std::uint64_t> rebuiltDevice{0};
     std::atomic<std::uint64_t> rebuiltWaiterDrop{0};
@@ -256,6 +272,25 @@ void pruneRetained(Done done) {
         if (done(*node)) delete node;
         else pushRetained(node);
         node = next;
+    }
+}
+
+bool spaceGenerationBumpEnabled() {
+    return spaceGenerationBump.load(std::memory_order_relaxed);
+}
+
+bool sameAddressRanges(const GuestAllocations::Lease& left, const GuestAllocations::Lease& right) {
+    if (left.Snapshot() != nullptr && left.Snapshot() == right.Snapshot()) return true;
+    const auto relevant = [](const std::shared_ptr<const GuestAllocations::Range>& range) { return range != nullptr && range->gpu && range->HostReadable() && range->bytes != 0; };
+    auto first = left.begin();
+    auto second = right.begin();
+    for (;;) {
+        while (first != left.end() && !relevant(*first)) ++first;
+        while (second != right.end() && !relevant(*second)) ++second;
+        if (first == left.end() || second == right.end()) return first == left.end() && second == right.end();
+        if (*first != *second) return false;
+        ++first;
+        ++second;
     }
 }
 
@@ -4564,6 +4599,15 @@ bool WaitForLeasesAndImports(std::uintptr_t address, std::size_t bytes) {
     if (auto dropped = Spaces().current.exchange(nullptr); dropped != nullptr) {
         Spaces().droppedByWaiter.store(true, std::memory_order_relaxed);
         Spaces().waiterDrops.fetch_add(1, std::memory_order_relaxed);
+        {
+            const auto mutatedEnd = static_cast<std::uint64_t>(address) + bytes;
+            const auto holds = [&](const auto& list) {
+                const auto found = std::upper_bound(list.begin(), list.end(), static_cast<std::uint64_t>(address), [](std::uint64_t value, const auto& entry) { return value < entry.end; });
+                return found != list.end() && found->begin < mutatedEnd;
+            };
+            const bool gpu = holds(dropped->base) || holds(dropped->copied);
+            (gpu ? Spaces().waiterDropsGpu : Spaces().waiterDropsOther).fetch_add(1, std::memory_order_relaxed);
+        }
         dropped.reset();
         droppedAddressSpace = true;
         auto& imports = Imports();
@@ -4767,7 +4811,7 @@ LeaseStats LeaseCounters() {
 AddressSpaceStats AddressSpaceCounters() {
     const auto& cache = Spaces();
     const auto load = [](const std::atomic<std::uint64_t>& counter) { return counter.load(std::memory_order_relaxed); };
-    return {addressSpaceCacheEnabled(), load(cache.hits), load(cache.rebuiltFirst), load(cache.rebuiltGeneration), load(cache.rebuiltEpoch), load(cache.rebuiltDevice), load(cache.rebuiltWaiterDrop), load(cache.unpublished), load(cache.dissolvedOverlap), load(cache.dissolvedImports), load(cache.waiterDrops), load(cache.patchedEpoch), load(cache.rebuiltGrowth), load(cache.heapRetries), load(cache.heapRetryImports), load(cache.heapRetryOwed), load(cache.heapRetryRetakes)};
+    return {addressSpaceCacheEnabled(), load(cache.hits), load(cache.rebuiltFirst), load(cache.rebuiltGeneration), load(cache.rebuiltEpoch), load(cache.rebuiltDevice), load(cache.rebuiltWaiterDrop), load(cache.unpublished), load(cache.dissolvedOverlap), load(cache.dissolvedImports), load(cache.waiterDrops), load(cache.patchedEpoch), load(cache.rebuiltGrowth), load(cache.heapRetries), load(cache.heapRetryImports), load(cache.heapRetryOwed), load(cache.heapRetryRetakes), load(cache.bumpedGeneration), load(cache.refusedBump), load(cache.builtAnew), load(cache.builtAnewUs), load(cache.waiterDropsGpu), load(cache.waiterDropsOther)};
 }
 
 std::string AddressCopyOverflow(std::vector<AddressCopy> copies, std::uint64_t limit) {
@@ -5755,7 +5799,7 @@ void GuestBufferMemory::CountAddressBuild(double snapshotsUs) {
     const auto delta = [](std::uint64_t now, std::uint64_t before) { return static_cast<unsigned long long>(now - before); };
     const auto space = AddressSpaceCounters();
     const auto& spaceSeen = totals.spaceSeen;
-    AgcDriver::ProfilePrint_nid_no_patch("[address] %llu address-based builds (10 s), us per build: lease %.0f, imports pass %.0f, mirror prepare %.0f, compare %.0f (%.0f blocks, %.1f copied), snapshots %.0f; space hits %llu (patched after an import change %llu) / rebuilds: generation %llu, epoch %llu, growth %llu, device %llu, waiter drop %llu, first %llu; unpublished %llu, dissolved: overlap %llu, imports %llu%s; heap mirror retries %llu (imported %llu, owed %llu, %llu reuses sent to a build); [bda-table] hits %llu / misses %llu (space tables %llu), first entry: expired %llu, hash differs low %llu / heap %llu, same hash %llu, none held %llu\n", static_cast<unsigned long long>(totals.builds), per(totals.sums.leaseUs), per(totals.sums.importsUs), per(totals.sums.mirrorsUs), per(totals.sums.compareUs), per(static_cast<double>(totals.sums.blocksCompared)), per(static_cast<double>(totals.sums.blocksCopied)), per(totals.snapshotsUs), delta(space.hits, spaceSeen.hits), delta(space.patchedEpoch, spaceSeen.patchedEpoch), delta(space.rebuiltGeneration, spaceSeen.rebuiltGeneration), delta(space.rebuiltEpoch, spaceSeen.rebuiltEpoch), delta(space.rebuiltGrowth, spaceSeen.rebuiltGrowth), delta(space.rebuiltDevice, spaceSeen.rebuiltDevice), delta(space.rebuiltWaiterDrop, spaceSeen.rebuiltWaiterDrop), delta(space.rebuiltFirst, spaceSeen.rebuiltFirst), delta(space.unpublished, spaceSeen.unpublished), delta(space.dissolvedOverlap, spaceSeen.dissolvedOverlap), delta(space.dissolvedImports, spaceSeen.dissolvedImports), space.enabled ? "" : " (cache off)", delta(space.heapRetries, spaceSeen.heapRetries), delta(space.heapRetryImports, spaceSeen.heapRetryImports), delta(space.heapRetryOwed, spaceSeen.heapRetryOwed), delta(space.heapRetryRetakes, spaceSeen.heapRetryRetakes), delta(table.hits, seen.hits), delta(table.misses, seen.misses), delta(table.spaceTables, seen.spaceTables), delta(table.firstExpired, seen.firstExpired), delta(table.firstDiffersLow, seen.firstDiffersLow), delta(table.firstDiffersHeap, seen.firstDiffersHeap), delta(table.firstSameHash, seen.firstSameHash), delta(table.firstEmpty, seen.firstEmpty));
+    AgcDriver::ProfilePrint_nid_no_patch("[address] %llu address-based builds (10 s), us per build: lease %.0f, imports pass %.0f, mirror prepare %.0f, compare %.0f (%.0f blocks, %.1f copied), snapshots %.0f; space hits %llu (patched after an import change %llu) / rebuilds: generation %llu, epoch %llu, growth %llu, device %llu, waiter drop %llu, first %llu; unpublished %llu, dissolved: overlap %llu, imports %llu%s; heap mirror retries %llu (imported %llu, owed %llu, %llu reuses sent to a build); [bda-table] hits %llu / misses %llu (space tables %llu), first entry: expired %llu, hash differs low %llu / heap %llu, same hash %llu, none held %llu; generation bumped in place %llu, refused %llu; %llu builds without a cached space took %.0f us each; pin-waiter drops over ranges the space maps %llu, over other ranges of its lease %llu\n", static_cast<unsigned long long>(totals.builds), per(totals.sums.leaseUs), per(totals.sums.importsUs), per(totals.sums.mirrorsUs), per(totals.sums.compareUs), per(static_cast<double>(totals.sums.blocksCompared)), per(static_cast<double>(totals.sums.blocksCopied)), per(totals.snapshotsUs), delta(space.hits, spaceSeen.hits), delta(space.patchedEpoch, spaceSeen.patchedEpoch), delta(space.rebuiltGeneration, spaceSeen.rebuiltGeneration), delta(space.rebuiltEpoch, spaceSeen.rebuiltEpoch), delta(space.rebuiltGrowth, spaceSeen.rebuiltGrowth), delta(space.rebuiltDevice, spaceSeen.rebuiltDevice), delta(space.rebuiltWaiterDrop, spaceSeen.rebuiltWaiterDrop), delta(space.rebuiltFirst, spaceSeen.rebuiltFirst), delta(space.unpublished, spaceSeen.unpublished), delta(space.dissolvedOverlap, spaceSeen.dissolvedOverlap), delta(space.dissolvedImports, spaceSeen.dissolvedImports), space.enabled ? "" : " (cache off)", delta(space.heapRetries, spaceSeen.heapRetries), delta(space.heapRetryImports, spaceSeen.heapRetryImports), delta(space.heapRetryOwed, spaceSeen.heapRetryOwed), delta(space.heapRetryRetakes, spaceSeen.heapRetryRetakes), delta(table.hits, seen.hits), delta(table.misses, seen.misses), delta(table.spaceTables, seen.spaceTables), delta(table.firstExpired, seen.firstExpired), delta(table.firstDiffersLow, seen.firstDiffersLow), delta(table.firstDiffersHeap, seen.firstDiffersHeap), delta(table.firstSameHash, seen.firstSameHash), delta(table.firstEmpty, seen.firstEmpty), delta(space.bumpedGeneration, spaceSeen.bumpedGeneration), delta(space.refusedBump, spaceSeen.refusedBump), delta(space.builtAnew, spaceSeen.builtAnew), delta(space.builtAnew, spaceSeen.builtAnew) != 0 ? static_cast<double>(delta(space.builtAnewUs, spaceSeen.builtAnewUs)) / static_cast<double>(delta(space.builtAnew, spaceSeen.builtAnew)) : 0.0, delta(space.waiterDropsGpu, spaceSeen.waiterDropsGpu), delta(space.waiterDropsOther, spaceSeen.waiterDropsOther));
     static StorageTexture::MirrorPublishCounts publishSeen{};
     const auto publish = StorageTexture::MirrorPublishTotals();
     std::string fallbackReasons;
@@ -5871,19 +5915,45 @@ void GuestBufferMemory::AcquireRegistered() {
     bool mirrored = false;
     bool served = false;
     auto& spaces = Spaces();
+    struct BuiltAnewTimer {
+        const bool& served;
+        std::chrono::steady_clock::time_point start;
+        bool on;
+        ~BuiltAnewTimer() {
+            if (!on || served) return;
+            auto& cache = Spaces();
+            cache.builtAnew.fetch_add(1, std::memory_order_relaxed);
+            cache.builtAnewUs.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed);
+        }
+    } builtAnewTimer{served, profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}, profile};
     // Read before the lease below is acquired: a mutation ending in between leaves the space
     // stale by its generation, never newer than it (see AddressSpace).
     const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     if (addressSpaceCacheEnabled()) {
         auto current = spaces.current.load();
         const auto published = current;
+        if (current != nullptr && current->device == context.device && current->generation.load(std::memory_order_acquire) < generation && spaceGenerationBumpEnabled()) {
+            // A bump of the registry generation is any mutation, GPU-visible or not. When the ranges
+            // a build maps are the very ranges (same Range objects, which are immutable) the space
+            // was built from, the space stands: it is the pure function of its lease, and this lease
+            // is taken after `generation` was read, as a rebuild's would be. The space then
+            // carries the newer generation, never newer than the one read above.
+            const auto fresh = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+            if (sameAddressRanges(current->lease, fresh)) {
+                auto seen = current->generation.load(std::memory_order_acquire);
+                while (seen < generation && !current->generation.compare_exchange_weak(seen, generation, std::memory_order_acq_rel, std::memory_order_acquire)) {}
+                spaces.bumpedGeneration.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                spaces.refusedBump.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         bool hit = false;
         static const bool patchSpaces = std::getenv("APS5_NO_SPACE_PATCH") == nullptr;
         const auto patchedSpace = [&](HostImports& state, std::shared_ptr<const AddressSpace> old) -> std::shared_ptr<const AddressSpace> {
             if (!patchSpaces) return nullptr;
             if (heapMirrorRetry.load(std::memory_order_relaxed) && !old->heapMirrors.empty()) return nullptr;
             if (importable) refreshImports(context, state, old->lease);
-            if (old->generation != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) return nullptr;
+            if (old->generation.load(std::memory_order_acquire) != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) return nullptr;
             auto built = std::make_shared<AddressSpace>();
             built->base = old->base;
             for (auto& region : built->base) {
@@ -5892,7 +5962,7 @@ void GuestBufferMemory::AcquireRegistered() {
                 if (entry == nullptr) return nullptr;
                 region.direct = entry;
             }
-            built->generation = old->generation;
+            built->generation.store(old->generation.load(std::memory_order_acquire), std::memory_order_relaxed);
             built->importsEpoch = state.epoch;
             built->device = old->device;
             built->serial = spaces.serials.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -6181,7 +6251,7 @@ void GuestBufferMemory::AcquireRegistered() {
             }
             if (publish) {
                 auto built = std::make_shared<AddressSpace>();
-                built->generation = generation;
+                built->generation.store(generation, std::memory_order_relaxed);
                 built->importsEpoch = importsEpoch;
                 built->device = context.device;
                 built->serial = spaces.serials.fetch_add(1, std::memory_order_relaxed) + 1;
