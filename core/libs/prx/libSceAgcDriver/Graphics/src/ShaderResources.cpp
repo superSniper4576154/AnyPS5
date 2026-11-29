@@ -6245,9 +6245,23 @@ std::string ShaderResources::Describe() const {
     };
     std::string text;
     char line[160];
+    // APS5_TRACE_DISPATCH_IO=2 also lists the words of small buffers (constants).
+    static const bool words = [] { const char* value = std::getenv("APS5_TRACE_DISPATCH_IO"); return value != nullptr && value[0] == '2'; }();
+    static const std::size_t wordBytes = [] { const char* value = std::getenv("APS5_TRACE_DISPATCH_IO_WORDS"); return value != nullptr ? static_cast<std::size_t>(std::strtoull(value, nullptr, 0)) : std::size_t{0x200}; }();
+    const auto appendWords = [&](const std::uint32_t* data, std::size_t bytes) {
+        if (!words || bytes > wordBytes) return;
+        text += " [";
+        for (std::size_t i = 0; i < bytes / 4; ++i) {
+            char word[12];
+            std::snprintf(word, sizeof(word), "%s%08x", i == 0 ? "" : " ", data[i]);
+            text += word;
+        }
+        text += "]";
+    };
     for (const auto& range : describedRanges) {
         std::snprintf(line, sizeof(line), " %s 0x%llx+0x%llx(%ux%u f%u t%d) nz=%.2f", range.kind, static_cast<unsigned long long>(range.address), static_cast<unsigned long long>(range.bytes), range.width, range.height, range.format, range.tileMode, sample(range.address, range.bytes));
         text += line;
+        if (range.bytes <= wordBytes && GuestMemory::Accessible(reinterpret_cast<const void*>(range.address), static_cast<std::size_t>(range.bytes))) appendWords(reinterpret_cast<const std::uint32_t*>(range.address), static_cast<std::size_t>(range.bytes));
         if (range.dccAddress != 0) {
             const auto keys = ReadDccKeys(range.dccAddress, range.bytes);
             std::snprintf(line, sizeof(line), " dcc=%s@0x%llx", DccKeysName(keys), static_cast<unsigned long long>(range.dccAddress));
@@ -6263,18 +6277,6 @@ std::string ShaderResources::Describe() const {
             }
         }
     }
-    // APS5_TRACE_DISPATCH_IO=2 also lists the words of small buffers (constants).
-    static const bool words = [] { const char* value = std::getenv("APS5_TRACE_DISPATCH_IO"); return value != nullptr && value[0] == '2'; }();
-    const auto appendWords = [&](const std::uint32_t* data, std::size_t bytes) {
-        if (!words || bytes > 0x200) return;
-        text += " [";
-        for (std::size_t i = 0; i < bytes / 4; ++i) {
-            char word[12];
-            std::snprintf(word, sizeof(word), "%s%08x", i == 0 ? "" : " ", data[i]);
-            text += word;
-        }
-        text += "]";
-    };
     for (const auto& allocation : allocations) {
         if (allocation.guest) {
             std::snprintf(line, sizeof(line), " buffer%s 0x%llx+0x%zx nz=%.2f", allocation.written ? "" : "(ro)", static_cast<unsigned long long>(allocation.address), allocation.size, sample(allocation.address, allocation.size));
