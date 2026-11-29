@@ -319,6 +319,13 @@ void FrameCaptureWriter::Finish(std::string_view header) {
     requireCapture(file.good(), "cannot write " + (directory / HeaderName).string());
 }
 
+void FrameCaptureWriter::Flush() {
+    std::lock_guard lock(mutex);
+    if (finished) return;
+    calls.flush();
+    memory.flush();
+}
+
 std::uint64_t FrameCaptureWriter::RawBytes() const {
     std::lock_guard lock(mutex);
     return rawBytes;

@@ -46,6 +46,7 @@ public:
     void FrameBoundary();
     void RewindTailFlips(std::uint64_t flips);
     static void SetStartIdleWaitForTest(std::function<bool()> wait);
+    static void FlushForDeviceLoss() noexcept;
 
 private:
     enum class State { Waiting, Recording, Done };
@@ -95,7 +96,10 @@ private:
     bool beforeFirstSubmit = false;
     std::mutex mutex;
     State state = State::Waiting;
-    std::unique_ptr<FrameCaptureWriter> writer;
+    std::shared_ptr<FrameCaptureWriter> writer;
+    std::mutex publishedMutex;
+    std::shared_ptr<FrameCaptureWriter> published;
+    void publish(std::shared_ptr<FrameCaptureWriter> current);
     std::vector<FrameCall> prologue;
     std::set<std::uint64_t> prologueHostPages;
     std::deque<FrameCall> reservations;
