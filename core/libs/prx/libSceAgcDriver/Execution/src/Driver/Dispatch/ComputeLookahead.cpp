@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/ComputeLookahead.hpp"
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -70,6 +71,11 @@ bool Blocking() {
         return text != nullptr && std::strcmp(text, "0") != 0;
     }();
     return blocking;
+}
+
+unsigned AsyncThreads() {
+    static const unsigned threads = static_cast<unsigned>(std::min<std::uint64_t>(Number("APS5_ASYNC_LOOKAHEAD", 0), 64));
+    return threads;
 }
 
 std::uint64_t MinimumWords() {

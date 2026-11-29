@@ -354,6 +354,7 @@ void Driver::stop() {
     DrawFinisher::Get().ReleaseRan();
     StopWorkerSampler();
     stopMemoryReport();
+    StopAsyncLookahead();
     CloseRegistrationPreparation();
     Graphics::StopPipelineLibraryWorker();
     std::lock_guard gpuLock(GuestMemory::GpuMutex());

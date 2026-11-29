@@ -1,0 +1,10 @@
+if(BUILD_TESTING)
+    add_test(NAME agc_driver_compute_lookahead_async COMMAND agc_driver_compute_lookahead_tests)
+    set_tests_properties(agc_driver_compute_lookahead_async PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_ASYNC_LOOKAHEAD=2" TIMEOUT 60 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    add_test(NAME agc_driver_compute_lookahead_async_one_thread COMMAND agc_driver_compute_lookahead_tests)
+    set_tests_properties(agc_driver_compute_lookahead_async_one_thread PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_ASYNC_LOOKAHEAD=1" TIMEOUT 60 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_tests_properties(agc_driver_compute_lookahead_async agc_driver_compute_lookahead_async_one_thread PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
