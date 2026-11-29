@@ -466,13 +466,18 @@ struct MemoPatch {
     bool valid = false;
 };
 
+namespace {
+struct MemoCharge;
+}
+
 struct ResultMemoEntry {
     std::uint64_t variantId = 0;
     std::uint64_t hash = 0;
     std::shared_ptr<const RecompileResult> result;
     std::uint64_t used = 0;
     std::shared_ptr<const MemoPatch> patch;
-    std::uint64_t bytes = 0;
+    std::shared_ptr<MemoCharge> charge;
+    std::uint64_t recipeBytes = 0;
 };
 
 struct EmissionFailure {
@@ -2211,6 +2216,14 @@ std::uint64_t nextMemoUse() {
     return resultMemoCounters().clock.fetch_add(1, std::memory_order_relaxed) + 1u;
 }
 
+struct MemoCharge {
+    explicit MemoCharge(std::uint64_t held) : bytes(held) { resultMemoCounters().heldBytes.fetch_add(bytes, std::memory_order_relaxed); }
+    MemoCharge(const MemoCharge&) = delete;
+    MemoCharge& operator=(const MemoCharge&) = delete;
+    ~MemoCharge() { resultMemoCounters().heldBytes.fetch_sub(bytes, std::memory_order_relaxed); }
+    std::uint64_t bytes;
+};
+
 template <typename T>
 std::uint64_t vectorBytes(const std::vector<T>& values) {
     return static_cast<std::uint64_t>(values.capacity()) * sizeof(T);
@@ -2295,7 +2308,7 @@ void trimResultMemo(std::uint64_t budget) {
             for (const auto* table : {source->memo.get(), source->maskedMemo.get()}) {
                 if (table == nullptr) continue;
                 for (const auto& entry : *table) {
-                    if (entry.result != nullptr) stamps.emplace_back(entry.used, entry.bytes);
+                    if (entry.result != nullptr) stamps.emplace_back(entry.used, entry.charge->bytes / static_cast<std::uint64_t>(std::max<long>(1, entry.charge.use_count())) + entry.recipeBytes);
                 }
             }
         }
@@ -2317,7 +2330,7 @@ void trimResultMemo(std::uint64_t budget) {
                 const bool maskedTable = table == source->maskedMemo.get();
                 for (auto& entry : *table) {
                     if (entry.result == nullptr || entry.used > threshold) continue;
-                    counters.heldBytes.fetch_sub(entry.bytes, std::memory_order_relaxed);
+                    counters.heldBytes.fetch_sub(entry.recipeBytes, std::memory_order_relaxed);
                     counters.heldEntries.fetch_sub(1, std::memory_order_relaxed);
                     counters.trimmed.fetch_add(1, std::memory_order_relaxed);
                     if (memoDiagnostics()) noteMemoLoss(entry.variantId, entry.hash, maskedTable ? 1 : 0);
@@ -2622,7 +2635,7 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         reportResultMemo();
         return shared;
     }
-    const auto bytes = resultBytes(*shared);
+    const auto charge = std::make_shared<MemoCharge>(resultBytes(*shared));
     const auto insert = [&](std::unique_ptr<ResultMemoTable>& table, std::uint64_t at, std::uint64_t key, std::shared_ptr<const MemoPatch> recipe, bool count) {
         if (table == nullptr) {
             table = std::make_unique<ResultMemoTable>();
@@ -2645,11 +2658,11 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         if (victim->result != nullptr) {
             if (count) counters.evictions.fetch_add(1, std::memory_order_relaxed);
             if (profile && count) noteMemoLoss(victim->variantId, victim->hash, 2);
-            counters.heldBytes.fetch_sub(victim->bytes, std::memory_order_relaxed);
+            counters.heldBytes.fetch_sub(victim->recipeBytes, std::memory_order_relaxed);
             counters.heldEntries.fetch_sub(1, std::memory_order_relaxed);
         }
-        const auto held = bytes + (recipe != nullptr ? patchBytes(*recipe) : 0u);
-        *victim = {variantId, key, shared, nextMemoUse(), std::move(recipe), held};
+        const auto held = recipe != nullptr ? patchBytes(*recipe) : 0u;
+        *victim = {variantId, key, shared, nextMemoUse(), std::move(recipe), charge, held};
         counters.heldBytes.fetch_add(held, std::memory_order_relaxed);
         counters.heldEntries.fetch_add(1, std::memory_order_relaxed);
         return shared;
@@ -3008,6 +3021,31 @@ void InjectNanSpeculationFailures(std::uint32_t count, bool includingExact) {
     auto& injected = injectedNanFailures();
     injected.includingExact.store(includingExact, std::memory_order_relaxed);
     injected.remaining.store(count, std::memory_order_relaxed);
+}
+
+std::uint64_t ResultMemoAuditBytes() {
+    std::vector<std::shared_ptr<SourceEntry>> sources;
+    {
+        auto& registry = resultMemoRegistry();
+        std::lock_guard lock(registry.mutex);
+        for (const auto& weak : registry.sources) {
+            if (auto source = weak.lock()) sources.push_back(std::move(source));
+        }
+    }
+    std::unordered_set<const MemoCharge*> counted;
+    std::uint64_t total = 0;
+    for (const auto& source : sources) {
+        std::lock_guard lock(source->mutex);
+        for (const auto* table : {source->memo.get(), source->maskedMemo.get()}) {
+            if (table == nullptr) continue;
+            for (const auto& entry : *table) {
+                if (entry.result == nullptr) continue;
+                if (counted.insert(entry.charge.get()).second) total += resultBytes(*entry.result);
+                if (entry.patch != nullptr) total += patchBytes(*entry.patch);
+            }
+        }
+    }
+    return total;
 }
 
 void SetResultMemoBudget(std::uint64_t bytes) {

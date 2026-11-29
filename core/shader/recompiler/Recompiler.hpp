@@ -1075,6 +1075,7 @@ void NoteUnsignedPacked32ModeRetry();
 [[nodiscard]] std::uint64_t UnsignedPacked32ModeRetries();
 void SetResultMemoBudget(std::uint64_t bytes);
 [[nodiscard]] std::uint64_t ResultMemoBytes();
+[[nodiscard]] std::uint64_t ResultMemoAuditBytes();
 void SetResultMemoTrimHook(std::function<void()> hook);
 struct ResourcePlanCounters {
     std::uint64_t heldBytes = 0;
