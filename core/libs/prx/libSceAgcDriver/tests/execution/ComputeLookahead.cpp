@@ -102,11 +102,47 @@ void WaitIdle() {
     AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Sum.data()), sizeof(Sum));
 }
 
+void CheckScanSlicing() {
+    namespace Lookahead = AgcDriver::DriverDetail::ComputeLookahead;
+    using namespace std::chrono_literals;
+    const auto now = std::chrono::steady_clock::now();
+    Require(!Lookahead::Blocking(), "the compute lookahead blocks without APS5_NO_COMPUTE_LOOKAHEAD_SLICE");
+    Require(Lookahead::ScanDeadline(now) > now && Lookahead::ScanDeadline(now) < now + 1s, "a scan has no short deadline");
+    Lookahead::SubmissionState state;
+    Require(Lookahead::ReadyToScan(state, now), "a new submission is not ready to scan");
+    state.scans = 3;
+    Lookahead::SettleScan(state, Lookahead::ScanOutcome::Pending, now);
+    Require(state.scans == 2, "a scan that found shaders still preparing used up a scan");
+    Require(!Lookahead::ReadyToScan(state, now) && !Lookahead::ReadyToScan(state, now + 100ms), "a scan retried before its shaders had time to prepare");
+    Require(Lookahead::ReadyToScan(state, now + 1s), "a scan was never retried after shaders were still preparing");
+    Lookahead::SettleScan(state, Lookahead::ScanOutcome::More, now);
+    Require(state.scans == 1, "a scan that ran out of its slice used up a scan");
+    Lookahead::SettleScan(state, Lookahead::ScanOutcome::More, now);
+    Lookahead::SettleScan(state, Lookahead::ScanOutcome::More, now);
+    Require(state.scans == 0, "the scan count went below zero");
+    Lookahead::SettleScan(state, Lookahead::ScanOutcome::Done, now);
+    Require(state.scans == Lookahead::ScansPerSubmission, "a scan that resolved everything ahead left scans for the submission");
+}
+
+void CheckFruitlessPrograms() {
+    namespace Lookahead = AgcDriver::DriverDetail::ComputeLookahead;
+    constexpr std::uint64_t address = 0x7a00000100ull;
+    Require(Lookahead::WorthResolving(address), "an unknown program is not worth resolving ahead");
+    Lookahead::NoteProgram(address, 64);
+    Require(Lookahead::WorthResolving(address), "a known large program is not worth resolving ahead");
+    for (std::uint64_t index = 0; index < Lookahead::FruitlessLimit(); ++index) Lookahead::NoteResolvedAhead(address, false);
+    Require(!Lookahead::WorthResolving(address), "a program whose resolves started nothing is still resolved ahead");
+    Lookahead::NoteResolvedAhead(address, true);
+    Require(Lookahead::WorthResolving(address), "a resolve that started a pipeline did not turn the program back on");
+}
+
 }
 
 int main() {
     try {
         setenv("APS5_COMPUTE_LOOKAHEAD_WORDS", "1", 1);
+        CheckScanSlicing();
+        CheckFruitlessPrograms();
         auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         device.reset();
