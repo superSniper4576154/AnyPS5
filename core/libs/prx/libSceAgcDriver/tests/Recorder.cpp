@@ -5177,6 +5177,16 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
     const auto beforeWrite = GuestBufferMemory::CarriedShadowCopies();
     use(recorder);
     Require(GuestBufferMemory::CarriedShadowCopies() == beforeWrite, "a staged region the CPU wrote since its last use was copied in from that use's device shadow");
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> boundInPlace{{{element + 16384, element + 20480}}};
+    const auto dropsBefore = GuestBufferMemory::CarriedShadowReadDrops();
+    GuestBufferMemory::DropCarriedShadowsOver(boundInPlace);
+    Require(GuestBufferMemory::CarriedShadowReadDrops() == dropsBefore + 1, "a range another build bound in place did not drop the carried shadow over it");
+    const auto beforeRead = GuestBufferMemory::CarriedShadowCopies();
+    use(recorder);
+    Require(GuestBufferMemory::CarriedShadowCopies() == beforeRead, "a staged region another build bound in place since its last use was copied in from that use's device shadow");
+    const auto beforeAfterRead = GuestBufferMemory::CarriedShadowCopies();
+    use(recorder);
+    Require(GuestBufferMemory::CarriedShadowCopies() == beforeAfterRead + 1, "a staged region was no longer copied in from its device shadow after the in-place read dropped the previous one");
     recorder.Sync();
     kept.clear();
     use(recorder);
