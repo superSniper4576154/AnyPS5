@@ -2093,9 +2093,45 @@ ResolutionMemo& resolutionMemo() {
     return memo;
 }
 
-constexpr std::size_t ResolutionMemoEntries = 256;
-constexpr std::size_t ResolutionMemoVariantEntries = 4;
-constexpr std::size_t ResolutionMemoWords = std::size_t{1} << 23u;
+std::size_t resolutionMemoSetting(const char* name, std::size_t fallback, std::size_t scale) {
+    const char* text = std::getenv(name);
+    if (text == nullptr || *text == '\0') return fallback;
+    const auto value = std::strtoull(text, nullptr, 10);
+    return value == 0 ? fallback : static_cast<std::size_t>(value) * scale;
+}
+
+std::size_t ResolutionMemoEntries() {
+    static const auto entries = resolutionMemoSetting("APS5_TABLE_RESOLUTION_MEMO_ENTRIES", 256u, 1u);
+    return entries;
+}
+
+std::size_t ResolutionMemoVariantEntries() {
+    static const auto entries = resolutionMemoSetting("APS5_TABLE_RESOLUTION_MEMO_VARIANT_ENTRIES", 4u, 1u);
+    return entries;
+}
+
+std::size_t ResolutionMemoWords() {
+    static const auto words = resolutionMemoSetting("APS5_TABLE_RESOLUTION_MEMO_MB", std::size_t{1} << 23u, (std::size_t{1} << 20u) / sizeof(std::uint32_t));
+    return words;
+}
+
+void reportResolutionMemo(std::size_t entries, std::size_t words) {
+    if (!MaterializeProfiled()) return;
+    static std::atomic<std::int64_t> lastReport{0};
+    static std::atomic<std::uint64_t> reportedResolutions{0}, reportedShared{0};
+    const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    auto last = lastReport.load(std::memory_order_relaxed);
+    if (last == 0) {
+        lastReport.compare_exchange_strong(last, now, std::memory_order_relaxed);
+        return;
+    }
+    if (now - last < 10'000'000'000ll || !lastReport.compare_exchange_strong(last, now, std::memory_order_relaxed)) return;
+    auto& totals = tableReuseTotals();
+    const auto resolutions = totals.resolutions.load(std::memory_order_relaxed);
+    const auto shared = totals.resolutionsShared.load(std::memory_order_relaxed);
+    ShaderRecompiler::ProfileLine("[image-table] resolution memo (10 s): %llu resolved, %llu served from the memo; holds %zu entries and %zu words of %zu entries and %zu words (APS5_TABLE_RESOLUTION_MEMO_MB, APS5_TABLE_RESOLUTION_MEMO_ENTRIES)\n",
+        static_cast<unsigned long long>(resolutions - reportedResolutions.exchange(resolutions, std::memory_order_relaxed)), static_cast<unsigned long long>(shared - reportedShared.exchange(shared, std::memory_order_relaxed)), entries, words, ResolutionMemoEntries(), ResolutionMemoWords());
+}
 
 bool sameColumns(const std::vector<ImageTableColumnSnapshot>& left, const std::vector<ImageTableColumnSnapshot>& right) {
     if (left.size() != right.size()) return false;
@@ -2415,7 +2451,7 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::ResolveImageTab
     auto resolved = std::make_shared<const ResolvedImageTables>(ResolveImageTables(info, snapshot, memoKey));
     totals.resolutions.fetch_add(1, std::memory_order_relaxed);
     const auto footprint = resolutionFootprint(*resolved, snapshot.tables.tables) + resolutionFootprint({}, snapshot.tables.nested);
-    if (footprint > ResolutionMemoWords) return resolved;
+    if (footprint > ResolutionMemoWords()) return resolved;
     std::lock_guard lock(memo.mutex);
     memo.entries.insert(memo.entries.begin(), ResolutionMemoEntry{memoKey, snapshot.tables.tables, snapshot.tables.nested, std::move(reducing), resolved, footprint});
     std::size_t kept = 0;
@@ -2424,13 +2460,14 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::ResolveImageTab
     for (std::size_t index = 0; index < memo.entries.size(); index++) {
         auto& entry = memo.entries[index];
         const bool sameVariant = entry.memoKey == memoKey;
-        if ((sameVariant && variantEntries == ResolutionMemoVariantEntries) || kept == ResolutionMemoEntries || total + entry.footprint > ResolutionMemoWords) continue;
+        if ((sameVariant && variantEntries == ResolutionMemoVariantEntries()) || kept == ResolutionMemoEntries() || total + entry.footprint > ResolutionMemoWords()) continue;
         if (sameVariant) variantEntries++;
         total += entry.footprint;
         if (kept != index) memo.entries[kept] = std::move(entry);
         kept++;
     }
     memo.entries.resize(kept);
+    reportResolutionMemo(kept, total);
     return resolved;
 }
 

@@ -2087,10 +2087,10 @@ ResultMemoEntry* memoSet(const std::unique_ptr<ResultMemoTable>& table, std::uin
 }
 
 constexpr std::size_t MemoPartCount = 7;
-constexpr std::size_t TablePartCount = 6;
+constexpr std::size_t TablePartCount = 8;
 constexpr std::array<const char*, MemoPartCount + 1> MemoPartNames{"buffers", "images", "samplers", "registered images", "flat SRT and user data", "tables", "other", "none"};
-constexpr std::array<const char*, 6> MemoCauseNames{"trimmed", "evicted from its set", "lost otherwise", "masked repeat with its masked entry trimmed", "masked repeat without a masked entry", "new snapshot"};
-constexpr std::array<const char*, 7> TableKindNames{"addresses only", "layout only", "pointers only", "codes only", "descriptor content", "read ranges only", "several"};
+constexpr std::array<const char*, 7> MemoCauseNames{"trimmed", "evicted from its set", "lost otherwise", "masked repeat with its masked entry trimmed", "masked repeat without a masked entry", "new snapshot", "masked repeat, patch invalid"};
+constexpr std::array<const char*, 9> TableKindNames{"descriptor addresses only", "layout only", "pointers only", "codes only", "descriptor content", "read ranges only", "table relocated (base and ranges)", "base only", "several"};
 
 bool memoDiagnostics() {
     static const bool enabled = std::getenv("APS5_PROFILE_DRAW") != nullptr;
@@ -2107,8 +2107,8 @@ struct MemoPartNovelty {
     std::unordered_map<std::uint64_t, std::array<std::unordered_set<std::uint64_t>, TablePartCount>> seenTables;
     std::unordered_set<std::uint64_t> seenFull, trimmed, trimmedMasked, evicted;
     std::array<std::atomic<std::uint64_t>, MemoPartCount + 1> firstNew{};
-    std::array<std::atomic<std::uint64_t>, 6> cause{};
-    std::array<std::atomic<std::uint64_t>, 7> tableKind{};
+    std::array<std::atomic<std::uint64_t>, 7> cause{};
+    std::array<std::atomic<std::uint64_t>, 9> tableKind{};
 };
 
 MemoPartNovelty& memoPartNovelty() {
@@ -2124,11 +2124,11 @@ void noteMemoLoss(std::uint64_t variantId, std::uint64_t hash, int kind) {
     set.insert(memoKey(variantId, hash));
 }
 
-void noteMemoMiss(std::uint64_t variantId, std::uint64_t fullHash, std::uint64_t maskedHash, const std::array<std::uint64_t, MemoPartCount>& parts, const std::array<std::uint64_t, TablePartCount>& tableParts) {
+void noteMemoMiss(std::uint64_t variantId, std::uint64_t fullHash, std::uint64_t maskedHash, const std::array<std::uint64_t, MemoPartCount>& parts, const std::array<std::uint64_t, TablePartCount>& tableParts, bool patchValid) {
     auto& novelty = memoPartNovelty();
     std::size_t first = MemoPartCount;
     std::size_t cause = 5;
-    std::size_t kind = 6;
+    std::size_t kind = 8;
     {
         std::lock_guard lock(novelty.mutex);
         auto& seen = novelty.seen[variantId];
@@ -2141,20 +2141,22 @@ void noteMemoMiss(std::uint64_t variantId, std::uint64_t fullHash, std::uint64_t
         if (novelty.trimmed.erase(full) != 0) cause = 0;
         else if (novelty.evicted.erase(full) != 0) cause = 1;
         else if (fullSeen) cause = 2;
-        else if (first == MemoPartCount) cause = novelty.trimmedMasked.erase(memoKey(variantId, maskedHash)) != 0 ? 3 : 4;
+        else if (first == MemoPartCount) cause = novelty.trimmedMasked.erase(memoKey(variantId, maskedHash)) != 0 ? 3 : patchValid ? 4 : 6;
         if (cause == 5 && first == 5) {
             auto& seenTables = novelty.seenTables[variantId];
-            std::array<bool, TablePartCount> fresh{};
-            std::size_t count = 0, only = 0;
+            unsigned mask = 0;
             for (std::size_t part = 0; part < TablePartCount; ++part) {
-                fresh[part] = seenTables[part].insert(tableParts[part]).second;
-                if (fresh[part]) {
-                    ++count;
-                    only = part;
-                }
+                if (seenTables[part].insert(tableParts[part]).second) mask |= 1u << part;
             }
-            if (count == 1) kind = only == 0 ? 1 : only == 1 ? 2 : only == 2 ? 3 : only == 3 ? 4 : only == 4 ? 0 : 5;
-            else if (count == 2 && fresh[3] && fresh[4]) kind = 4;
+            const unsigned content = (1u << 3u) | (1u << 4u);
+            if (mask == (1u << 4u)) kind = 0;
+            else if (mask == (1u << 0u)) kind = 1;
+            else if (mask == (1u << 1u)) kind = 2;
+            else if (mask == (1u << 2u)) kind = 3;
+            else if (mask != 0 && (mask & ~content) == 0) kind = 4;
+            else if (mask == (1u << 5u)) kind = 5;
+            else if (mask != 0 && (mask & ~((1u << 5u) | (1u << 6u))) == 0 && (mask & (1u << 6u)) != 0 && (mask & (1u << 5u)) != 0) kind = 6;
+            else if (mask == (1u << 6u)) kind = 7;
         }
     }
     novelty.cause[cause].fetch_add(1, std::memory_order_relaxed);
@@ -2488,7 +2490,12 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
         mix(table.readRanges.Hash());
         if (tableParts == nullptr) return;
         const auto component = [&](std::size_t index, std::uint64_t value) { (*tableParts)[index] = ((*tableParts)[index] ^ value) * 0x100000001b3ull; };
-        for (const auto field : {table.base, table.size, static_cast<std::uint64_t>(table.records), static_cast<std::uint64_t>(table.keys), static_cast<std::uint64_t>(table.fault), std::uint64_t{table.outside}, std::uint64_t{table.nested}, std::uint64_t{table.pointerKeyed}}) component(0, field);
+        for (const auto field : {table.size, static_cast<std::uint64_t>(table.records), static_cast<std::uint64_t>(table.keys), static_cast<std::uint64_t>(table.fault), std::uint64_t{table.outside}, std::uint64_t{table.nested}, std::uint64_t{table.pointerKeyed}}) component(0, field);
+        component(6, table.base);
+        for (const auto& range : table.readRanges) {
+            component(7, range.first - table.base);
+            component(7, range.second);
+        }
         component(1, table.pointers.Hash());
         component(2, table.codes.Hash());
         component(4, table.words.Hash());
@@ -2627,7 +2634,7 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         result = std::make_shared<RecompileResult>(materializeResult(*variant, request, snapshot, false, patch.get(), &substitutes));
         if (profile) counters.populateNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
         counters.misses.fetch_add(1, std::memory_order_relaxed);
-        if (profile && masking) noteMemoMiss(variantId, hash, maskedHash, parts, tableParts);
+        if (profile && masking) noteMemoMiss(variantId, hash, maskedHash, parts, tableParts, patch != nullptr && patch->valid);
     }
     result->cacheHit = cacheHit;
     std::shared_ptr<const RecompileResult> shared = std::move(result);
