@@ -66,6 +66,97 @@ void Driver::SetAheadAdoptHook(void (*hook)()) {
     aheadAdoptHook.store(hook, std::memory_order_release);
 }
 
+struct Driver::AheadMail {
+    std::mutex mutex;
+    std::map<std::size_t, ResolvedDispatch> parked;
+    std::set<std::size_t> published;
+    std::uint64_t serial = 0;
+    std::atomic<std::size_t> count{0};
+    std::size_t previewedUntil = 0;
+};
+
+namespace {
+
+struct AsyncSpeculation {
+    ComputeLookahead::Progress progress;
+    ComputeLookahead::SubmissionState state;
+    std::shared_ptr<CoalescingWorkers::Lane> lane;
+    std::shared_ptr<CoalescingWorkers::Lane> groupLane;
+    std::shared_ptr<const Submission> view;
+    std::shared_ptr<Driver::AheadMail> mail = std::make_shared<Driver::AheadMail>();
+};
+
+std::atomic<CoalescingWorkers*>& LookaheadWorkersSlot() {
+    static std::atomic<CoalescingWorkers*> slot{nullptr};
+    return slot;
+}
+
+CoalescingWorkers& LookaheadWorkers() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        LookaheadWorkersSlot().store(new CoalescingWorkers(ComputeLookahead::AsyncThreads(), [] { NameDriverThread("lookahead"); }), std::memory_order_release);
+    });
+    return *LookaheadWorkersSlot().load(std::memory_order_acquire);
+}
+
+std::atomic<CoalescingWorkers*>& GroupWorkersSlot() {
+    static std::atomic<CoalescingWorkers*> slot{nullptr};
+    return slot;
+}
+
+CoalescingWorkers& GroupWorkers() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        GroupWorkersSlot().store(new CoalescingWorkers(ComputeLookahead::AsyncGroupThreads(), [] { NameDriverThread("group-ahead"); }), std::memory_order_release);
+    });
+    return *GroupWorkersSlot().load(std::memory_order_acquire);
+}
+
+std::shared_ptr<AsyncSpeculation>& AsyncSlot() {
+    static thread_local std::shared_ptr<AsyncSpeculation> slot;
+    return slot;
+}
+
+std::shared_ptr<AsyncSpeculation> EnsureAsync(bool scans, bool group) {
+    auto& slot = AsyncSlot();
+    if (slot == nullptr) slot = std::make_shared<AsyncSpeculation>();
+    if (scans && slot->lane == nullptr) slot->lane = LookaheadWorkers().MakeLane();
+    if (group && slot->groupLane == nullptr) slot->groupLane = GroupWorkers().MakeLane();
+    return slot;
+}
+
+std::shared_ptr<const Submission> ViewOf(AsyncSpeculation& async, const Submission& submission) {
+    if (async.view == nullptr || async.view->serial != submission.serial || async.view->queue != submission.queue || async.view->commands.size() != submission.commands.size()) {
+        auto copy = std::make_shared<Submission>();
+        copy->serial = submission.serial;
+        copy->queue = submission.queue;
+        copy->commands = submission.commands;
+        copy->shaders = submission.shaders;
+        copy->registerLists = submission.registerLists;
+        async.view = std::move(copy);
+    }
+    return async.view;
+}
+
+constexpr std::size_t GateScan = 0;
+constexpr std::size_t Rescan = 1;
+constexpr std::size_t GroupRun = 0;
+constexpr std::size_t MailLimit = 4096;
+
+void ClearAheadMail() {
+    const auto& slot = AsyncSlot();
+    if (slot == nullptr) return;
+    auto& mail = *slot->mail;
+    std::lock_guard lock(mail.mutex);
+    mail.parked.clear();
+    mail.published.clear();
+    mail.serial = 0;
+    mail.previewedUntil = 0;
+    mail.count.store(0, std::memory_order_release);
+}
+
+}
+
 namespace {
 
 std::size_t& PreviewedUntil() {
@@ -77,6 +168,7 @@ std::size_t& PreviewedUntil() {
 
 void Driver::clearResolvedAhead() {
     PreviewedUntil() = 0;
+    ClearAheadMail();
     auto& resolved = resolvedAhead();
     if (resolved.empty()) return;
     groupCaptureStats().stale += resolved.size();
@@ -141,17 +233,38 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
         speculateComputeAhead(submission, live, from, false);
         return;
     }
-    if (submission.queue == 0 && DrawPipeline::Depth() != 0 && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, (submission.commands[from] >> 8u) & 0xffu, "group_ahead");
+    if (ComputeLookahead::AsyncGroupThreads() != 0 && device.Load() != nullptr && submission.shaders != nullptr && from < submission.commands.size() && resolveGroupAheadAsync(submission, live, from)) {
+        speculateComputeAhead(submission, live, from, false);
+        return;
+    }
+    if (runGroupAhead(submission, live, from, nullptr, nullptr, nullptr)) speculateComputeAhead(submission, live, from, false);
+}
+
+bool Driver::runGroupAhead(const Submission& submission, const QueueState& live, std::size_t from, AheadMail* mail, ComputeLookahead::Progress* progress, const DeferredLabels* labelSeed) {
+    const auto begin = std::chrono::steady_clock::now();
+    if (mail == nullptr && submission.queue == 0 && DrawPipeline::Depth() != 0 && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, (submission.commands[from] >> 8u) & 0xffu, "group_ahead");
     auto& resolved = resolvedAhead();
     const auto localDevice = device.Load();
-    if (resolved.contains(from) || localDevice == nullptr) return;
+    if (localDevice == nullptr) return false;
+    if (mail == nullptr && resolved.contains(from)) return false;
+    struct Cleanup {
+        std::map<std::size_t, ResolvedDispatch>* map;
+        ~Cleanup() {
+            if (map != nullptr) map->clear();
+        }
+    } cleanup{mail != nullptr ? &resolved : nullptr};
+    const auto published = [&](std::size_t offset) {
+        if (mail == nullptr) return resolved.contains(offset);
+        std::lock_guard lock(mail->mutex);
+        return mail->published.contains(offset);
+    };
+    if (mail != nullptr && published(from)) return false;
     auto& stats = groupCaptureStats();
-    const auto begin = std::chrono::steady_clock::now();
     ++stats.runs;
     QueueState scratch = live;
     std::vector<RunLabel> labels;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
-    for (const auto& label : deferredLabels().labels) NoteLabel(labels, label.address, std::span<const std::byte>(label.bytes).first(label.size));
+    for (const auto& label : (labelSeed != nullptr ? *labelSeed : deferredLabels()).labels) NoteLabel(labels, label.address, std::span<const std::byte>(label.bytes).first(label.size));
     struct Resolving {
         std::size_t offset;
         Resolving() : offset(currentPacketOffset()) { resolvingAhead() = true; }
@@ -161,7 +274,14 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
         }
     } resolving;
     const auto& commands = submission.commands;
-    if (submission.shaders != nullptr && from >= PreviewedUntil()) {
+    std::size_t previewed = 0;
+    if (mail != nullptr) {
+        std::lock_guard lock(mail->mutex);
+        previewed = mail->previewedUntil;
+    } else {
+        previewed = PreviewedUntil();
+    }
+    if (submission.shaders != nullptr && from >= previewed) {
         bool hasFurtherDispatch = false;
         std::size_t limit = from < commands.size() ? from + Pm4::PacketWords(commands[from]) : commands.size();
         while (limit < commands.size()) {
@@ -177,7 +297,12 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
             if (opcode == 0x15 || opcode == 0x16) hasFurtherDispatch = true;
             limit += count;
         }
-        PreviewedUntil() = limit;
+        if (mail != nullptr) {
+            std::lock_guard lock(mail->mutex);
+            mail->previewedUntil = limit;
+        } else {
+            PreviewedUntil() = limit;
+        }
         if (hasFurtherDispatch) {
             static thread_local QueueState* previewSlot = nullptr;
             auto& preview = ShaderRecompiler::ThreadOwned(previewSlot);
@@ -281,7 +406,15 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
         if (opcode == 0x3c || opcode == 0x93) {
             if (!Pm4::WaitSatisfiedUnchecked(packet) && !WrittenByRun(packet, labels)) break;
         } else if (opcode == 0x15 || opcode == 0x16) {
-            if (count < (opcode == 0x15 ? 5u : 3u) || resolved.contains(cursor)) break;
+            if (count < (opcode == 0x15 ? 5u : 3u) || published(cursor)) break;
+            if (mail != nullptr) {
+                if (progress->serial.load(std::memory_order_acquire) != submission.serial || mail->count.load(std::memory_order_acquire) >= MailLimit) break;
+                if (cursor <= progress->executing.load(std::memory_order_acquire)) {
+                    Pm4::NoteDispatchRegisters(packet, scratch);
+                    cursor = next;
+                    continue;
+                }
+            }
             if (opcode == 0x16) {
                 std::uint64_t arguments = 0;
                 try {
@@ -340,6 +473,14 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
                     break;
                 }
                 writes.insert(writes.end(), itemWrites.begin(), itemWrites.end());
+                if (mail != nullptr) {
+                    std::lock_guard lock(mail->mutex);
+                    if (mail->serial != submission.serial || progress->serial.load(std::memory_order_acquire) != submission.serial) break;
+                    mail->parked.insert_or_assign(cursor, std::move(found->second));
+                    mail->published.insert(cursor);
+                    mail->count.store(mail->parked.size(), std::memory_order_release);
+                    resolved.erase(found);
+                }
             } else {
                 ++stats.unknownWrites;
                 break;
@@ -359,11 +500,11 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
         }
         cursor = next;
     }
-    speculateComputeAhead(submission, live, from, false);
     const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
     stats.resolveMs += ms;
     stats.resolveMaxMs = std::max(stats.resolveMaxMs, ms);
     reportGroupCapture(submission.queue);
+    return true;
 }
 
 namespace {
@@ -464,57 +605,72 @@ void Driver::speculateComputeAhead(const Submission& submission, const QueueStat
     }
 }
 
-namespace {
-
-struct AsyncSpeculation {
-    ComputeLookahead::Progress progress;
-    ComputeLookahead::SubmissionState state;
-    std::shared_ptr<CoalescingWorkers::Lane> lane;
-    std::shared_ptr<const Submission> view;
-};
-
-std::atomic<CoalescingWorkers*>& LookaheadWorkersSlot() {
-    static std::atomic<CoalescingWorkers*> slot{nullptr};
-    return slot;
-}
-
-CoalescingWorkers& LookaheadWorkers() {
-    static std::once_flag once;
-    std::call_once(once, [] {
-        LookaheadWorkersSlot().store(new CoalescingWorkers(ComputeLookahead::AsyncThreads(), [] { NameDriverThread("lookahead"); }), std::memory_order_release);
-    });
-    return *LookaheadWorkersSlot().load(std::memory_order_acquire);
-}
-
-std::shared_ptr<AsyncSpeculation>& AsyncSlot() {
-    static thread_local std::shared_ptr<AsyncSpeculation> slot;
-    return slot;
-}
-
-constexpr std::size_t GateScan = 0;
-constexpr std::size_t Rescan = 1;
-
-}
 
 void Driver::StopAsyncLookahead() {
     if (auto* workers = LookaheadWorkersSlot().load(std::memory_order_acquire)) workers->Stop();
+    if (auto* workers = GroupWorkersSlot().load(std::memory_order_acquire)) workers->Stop();
 }
 
-void Driver::noteSpeculationProgress(std::uint64_t serial, std::size_t cursor) {
+void Driver::noteSpeculationProgress(std::uint32_t queue, std::uint64_t serial, std::size_t cursor) {
     const auto& slot = AsyncSlot();
     if (slot == nullptr) return;
     slot->progress.executing.store(cursor, std::memory_order_release);
     slot->progress.serial.store(serial, std::memory_order_release);
+    importAheadMail(queue, serial, cursor);
+}
+
+void Driver::importAheadMail(std::uint32_t queue, std::uint64_t serial, std::size_t cursor) {
+    const auto& slot = AsyncSlot();
+    if (slot == nullptr) return;
+    auto& mail = *slot->mail;
+    if (mail.count.load(std::memory_order_acquire) != 0) {
+        std::lock_guard lock(mail.mutex);
+        if (mail.serial == serial) {
+            auto& local = resolvedAhead();
+            for (auto& [offset, entry] : mail.parked) {
+                if (offset >= cursor) local.insert_or_assign(offset, std::move(entry));
+            }
+        }
+        mail.parked.clear();
+        mail.count.store(0, std::memory_order_release);
+    }
+    reportGroupCapture(queue);
+}
+
+bool Driver::resolveGroupAheadAsync(const Submission& submission, const QueueState& live, std::size_t from) {
+    const auto async = EnsureAsync(false, true);
+    auto& mail = *async->mail;
+    if (async->progress.serial.load(std::memory_order_acquire) != submission.serial) {
+        async->progress.executing.store(from, std::memory_order_release);
+        async->progress.serial.store(submission.serial, std::memory_order_release);
+    }
+    {
+        std::lock_guard lock(mail.mutex);
+        if (mail.serial != submission.serial) {
+            mail.parked.clear();
+            mail.published.clear();
+            mail.count.store(0, std::memory_order_release);
+            mail.serial = submission.serial;
+            mail.previewedUntil = 0;
+        }
+        if (mail.published.contains(from)) return true;
+    }
+    if (resolvedAhead().contains(from)) return true;
+    auto view = ViewOf(*async, submission);
+    DeferredLabels seed = deferredLabels();
+    GroupWorkers().Post(async->groupLane, GroupRun, [this, async, view = std::move(view), live, from, seed = std::move(seed)]() -> CoalescingWorkers::Step {
+        if (device.Load() == nullptr || async->progress.serial.load(std::memory_order_acquire) != view->serial) return {};
+        GuestMemory::TagGpuLockThread(view->queue);
+        GuestMemory::SetCurrentPacket(0x15, view->queue);
+        runGroupAhead(*view, live, from, async->mail.get(), &async->progress, &seed);
+        return {};
+    });
+    return true;
 }
 
 bool Driver::speculateAsync(const Submission& submission, const QueueState& live, std::size_t from, bool again) {
     auto& workers = LookaheadWorkers();
-    auto& slot = AsyncSlot();
-    if (slot == nullptr) {
-        slot = std::make_shared<AsyncSpeculation>();
-        slot->lane = workers.MakeLane();
-    }
-    const auto async = slot;
+    const auto async = EnsureAsync(true, false);
     {
         std::lock_guard lock(async->progress.mutex);
         auto& state = async->state;
@@ -542,17 +698,8 @@ bool Driver::speculateAsync(const Submission& submission, const QueueState& live
         }
         ++state.scans;
     }
-    if (async->view == nullptr || async->view->serial != submission.serial || async->view->queue != submission.queue || async->view->commands.size() != submission.commands.size()) {
-        auto copy = std::make_shared<Submission>();
-        copy->serial = submission.serial;
-        copy->queue = submission.queue;
-        copy->commands = submission.commands;
-        copy->shaders = submission.shaders;
-        copy->registerLists = submission.registerLists;
-        async->view = std::move(copy);
-    }
     const auto deadline = std::chrono::steady_clock::now() + ComputeLookahead::MaximumWait();
-    workers.Post(async->lane, again ? Rescan : GateScan, [this, async, view = async->view, live, from, again, deadline]() -> CoalescingWorkers::Step {
+    workers.Post(async->lane, again ? Rescan : GateScan, [this, async, view = ViewOf(*async, submission), live, from, again, deadline]() -> CoalescingWorkers::Step {
         if (device.Load() == nullptr || async->progress.serial.load(std::memory_order_acquire) != view->serial) return {};
         GuestMemory::TagGpuLockThread(view->queue);
         GuestMemory::SetCurrentPacket(0x15, view->queue);
