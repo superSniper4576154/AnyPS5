@@ -771,9 +771,82 @@ void spaceGenerationBumpScenario(const Context& context, bool bumping) {
 void spaceGenerationBumpTests(const Context& context) {
     if (!AddressSpaceCounters().enabled) return;
     const bool before = SpaceGenerationBump();
+    const bool trimmed = SpaceTrimLease();
+    SetSpaceTrimLease(false);
     spaceGenerationBumpScenario(context, false);
     spaceGenerationBumpScenario(context, true);
     SetSpaceGenerationBump(before);
+    SetSpaceTrimLease(trimmed);
+}
+
+void spaceTrimScenario(const Context& context, bool trimming) {
+    SetSpaceGenerationBump(true);
+    SetSpaceTrimLease(trimming);
+    constexpr std::size_t piece = 65536;
+    void* block = ::operator new(4 * piece, std::align_val_t{piece});
+    std::memset(block, 0x4e, 4 * piece);
+    auto importing = context;
+    importing.hostImportAlignment = piece;
+    auto* guest = static_cast<std::uint8_t*>(block);
+    const auto change = [&](std::uint8_t* range, bool add, bool gpu) {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        if (add) GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, range, piece, true, true, gpu);
+        else GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, range);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    };
+    const auto build = [&]() {
+        GuestBufferMemory leased(importing);
+        leased.AcquireRegistered();
+        leased.Upload(true);
+        const auto split = leased.SplitInPlaceReads();
+        Require(split.has_value() && split->space != nullptr, "an address-based build has no space read list");
+        auto reads = split->space;
+        leased.WriteBack();
+        return reads;
+    };
+    const auto lists = [&](const std::shared_ptr<const Recorder::ReadList>& list, const std::uint8_t* range) {
+        const auto begin = reinterpret_cast<std::uintptr_t>(range);
+        return std::any_of(list->begin(), list->end(), [&](const auto& read) { return read.first <= begin && begin + piece <= read.second; });
+    };
+    change(guest, true, true);
+    change(guest + piece, true, false);
+    change(guest + 3 * piece, true, true);
+    const auto first = build();
+    Require(lists(first, guest) && lists(first, guest + 3 * piece), "the first space does not map the registered GPU ranges");
+    Require(build() == first, "a build in an unchanged registry did not take the cached space");
+
+    auto before = AddressSpaceCounters();
+    change(guest + piece, false, false);
+    auto after = AddressSpaceCounters();
+    const auto settled = build();
+    const auto rebuilt = AddressSpaceCounters();
+    if (trimming) {
+        Require(after.waiterDrops == before.waiterDrops, "unmapping a CPU-only range dropped the cached address space with the lease trimmed");
+        Require(settled == first && rebuilt.bumpedGeneration == after.bumpedGeneration + 1, "the space did not survive the unmapping of a CPU-only range with the lease trimmed");
+    } else {
+        Require(after.waiterDrops == before.waiterDrops + 1, "unmapping a CPU-only range the lease pins did not drop the cached space");
+        Require(settled != first, "the space survived the unmapping of a range its lease pins");
+    }
+    Require(lists(settled, guest) && lists(settled, guest + 3 * piece), "the space lost a GPU range");
+
+    before = AddressSpaceCounters();
+    change(guest + 3 * piece, false, true);
+    after = AddressSpaceCounters();
+    Require(after.waiterDrops == before.waiterDrops + 1, "unmapping a GPU range the space maps did not drop the cached space");
+    const auto without = build();
+    Require(lists(without, guest) && !lists(without, guest + 3 * piece) && without != settled, "the space still maps an unmapped GPU range");
+    change(guest, false, true);
+    ::operator delete(block, std::align_val_t{piece});
+}
+
+void spaceTrimLeaseTests(const Context& context) {
+    if (!AddressSpaceCounters().enabled) return;
+    const bool bump = SpaceGenerationBump();
+    const bool trim = SpaceTrimLease();
+    spaceTrimScenario(context, false);
+    spaceTrimScenario(context, true);
+    SetSpaceGenerationBump(bump);
+    SetSpaceTrimLease(trim);
 }
 
 void importWindowTests(const Context& context) {
@@ -2462,8 +2535,15 @@ void importValidityBackingTests(const Context& context) {
 
 struct SpaceGenerationBumpOff {
     bool was = SpaceGenerationBump();
-    SpaceGenerationBumpOff() { SetSpaceGenerationBump(false); }
-    ~SpaceGenerationBumpOff() { SetSpaceGenerationBump(was); }
+    bool trimmed = SpaceTrimLease();
+    SpaceGenerationBumpOff() {
+        SetSpaceGenerationBump(false);
+        SetSpaceTrimLease(false);
+    }
+    ~SpaceGenerationBumpOff() {
+        SetSpaceGenerationBump(was);
+        SetSpaceTrimLease(trimmed);
+    }
 };
 
 void importRefusalMemoryTests(const Context& context) {
@@ -4804,6 +4884,7 @@ bool RunSparseBufferHoleTests(const Context& context, const BdaTestAccess& acces
 }
 
 void RunHeapMirrorUnwatchTests(const Context& context, const BdaTestAccess& access, bool throughImport) {
+    const SpaceGenerationBumpOff cachePolicy;
     constexpr std::size_t block = 65536;
     constexpr std::size_t heapBytes = 32 * block;
     constexpr std::size_t idleBytes = 16 * block;
@@ -4938,6 +5019,7 @@ void RunHeapMirrorUnwatchTests(const Context& context, const BdaTestAccess& acce
 }
 
 void RunSparseHeapMirrorUnwatchTests(const Context& context, const BdaTestAccess& access) {
+    const SpaceGenerationBumpOff cachePolicy;
     constexpr std::size_t block = 65536;
     constexpr std::size_t reserved = 64 * block;
     constexpr std::size_t committed = 32 * block;
@@ -5009,6 +5091,7 @@ void RunSparseHeapMirrorUnwatchTests(const Context& context, const BdaTestAccess
 }
 
 void RunSparseHeapMirrorBudgetTests(const Context& context, const BdaTestAccess& access) {
+    const SpaceGenerationBumpOff cachePolicy;
     constexpr std::size_t block = 65536;
     constexpr std::size_t reserved = 128 * block;
     constexpr std::size_t committed = 80 * block;
@@ -5067,6 +5150,7 @@ void RunSparseHeapMirrorBudgetTests(const Context& context, const BdaTestAccess&
 }
 
 void RunHeapMirrorReferenceSizeTests(const Context& context, const BdaTestAccess& access) {
+    const SpaceGenerationBumpOff cachePolicy;
     constexpr std::size_t block = 65536;
     constexpr std::size_t heapBytes = 4 * block;
 #ifdef _WIN32
@@ -5129,6 +5213,7 @@ void RunHeapMirrorReferenceSizeTests(const Context& context, const BdaTestAccess
 }
 
 void RunHeapMirrorRunUnwatchTests(const Context& context, const BdaTestAccess& access) {
+    const SpaceGenerationBumpOff cachePolicy;
     constexpr std::size_t block = 65536;
     constexpr std::size_t heapBytes = 32 * block;
     constexpr std::size_t allocated = 2 * heapBytes + block;
@@ -5205,6 +5290,7 @@ void RunHeapMirrorRunUnwatchTests(const Context& context, const BdaTestAccess& a
 }
 
 void RunAddressCopyCapTests(const Context& context, const BdaTestAccess& access, bool remembered, int frames) {
+    const SpaceGenerationBumpOff cachePolicy;
     constexpr std::size_t block = 65536;
     constexpr std::size_t heapBytes = 32 * block;
     constexpr std::size_t idleBytes = 16 * block;
@@ -5338,6 +5424,7 @@ void RunAddressCopyCapTests(const Context& context, const BdaTestAccess& access,
 }
 
 void RunAddressCopyCapMirrorTests(const Context& context, const BdaTestAccess& access, int frames) {
+    const SpaceGenerationBumpOff cachePolicy;
     constexpr std::size_t block = 65536;
     constexpr std::size_t unwatchedBytes = 32 * block;
     constexpr std::size_t mirroredBytes = 16 * block;
@@ -5438,6 +5525,7 @@ void RunAddressCopyCapMirrorTests(const Context& context, const BdaTestAccess& a
 }
 
 void RunUnwatchedMirrorImportTests(const Context& context, const BdaTestAccess& access, int frames) {
+    const SpaceGenerationBumpOff cachePolicy;
     constexpr std::size_t block = 65536;
     constexpr std::size_t rangeBytes = 16 * block;
 #ifdef _WIN32
@@ -5860,6 +5948,7 @@ void sparseHeapMirrorTests(const Context& context, const BdaTestAccess& access) 
 }
 
 void RunHostImportValidityTests(const Context& context, const BdaTestAccess& access) {
+    const SpaceGenerationBumpOff cachePolicy;
     importValidityBudgetTests(context);
     importValidityNeighbourTests(context);
     importValidityUnrelatedTests(context);
@@ -5883,6 +5972,7 @@ void RunHostImportValidityTests(const Context& context, const BdaTestAccess& acc
 }
 
 void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
+    const SpaceGenerationBumpOff cachePolicy;
     faultSlotTests(context, access);
     alignas(64) std::array<std::uint32_t, 16> guest{};
     guest[0] = 123;
@@ -6119,6 +6209,7 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     spaceWritableWritesTests(context);
     spaceReadListTests(context);
     spaceGenerationBumpTests(context);
+    spaceTrimLeaseTests(context);
     importWindowTests(context);
     spaceReadAcrossImportsTests(context, access);
     spaceReadAcrossImportsWrittenTests(context);
