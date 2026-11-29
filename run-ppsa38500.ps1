@@ -87,7 +87,12 @@ $env:APS5_SAVEDATA_UMOUNT2_UNKNOWN_AS_DEFAULT = "1"
 # Marking every storage buffer written: loop-guard trips 85 -> 0, BVH-read write-back failures 38 -> 0, frame time
 # 74.6 -> 21.5 s, and the world renders instead of solid white. A stopgap until the misclassified buffer is fixed;
 # runs no longer need APS5_SKIP_SHADER=a906200.
-$env:APS5_ALL_BUFFERS_WRITTEN = "1"
+# Measured 2026-11-29 (fps-sdigeston vs fps-snocarried, same driver and warm cache): dropping carried device shadows
+# instead leaves 8 loop-guard trips per run in 0xa906200 (0 device losses with the guard) without the pending-write
+# syncs and dispatch-cache misses of marking every buffer written; world frame 48.6 -> 32.1 s median.
+# APS5_ALL_BUFFERS_WRITTEN=1 in -Env restores the old one. The loop guard stays on for that residual race.
+$env:APS5_NO_CARRIED_SHADOWS = "1"
+$env:APS5_LOOP_GUARD = "0x10000"
 $env:APS5_ASYNC_DRAW_COMPILE = "1"
 $env:APS5_ASYNC_PIPELINE_WORDS = "32768"
 # The shared background compile budget defaults to 8 MiB of SPIR-V in flight, and this title's giant
