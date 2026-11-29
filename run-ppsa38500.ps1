@@ -81,6 +81,13 @@ $env:ANYPS5_PRESENT_MODE = "mailbox"
 $env:APS5_BINDLESS_BUDGET_MIB = "1024"
 # Local guess, not for upstream: PPSA38500's save space check unmounts with mode 0x2, which is undocumented.
 $env:APS5_SAVEDATA_UMOUNT2_UNKNOWN_AS_DEFAULT = "1"
+# Measured 2026-11-29 (runs fps-gnsbase vs fps-gnsallwritten, loop guard 0x10000, a906200 not skipped, same warm
+# cache): a BVH-building dispatch's storage buffer is classified read-only, so its stores never reach the heap
+# mirror the ray-traversal shaders read; 0xa906200 and the traversals then loop on stale nodes (the device losses).
+# Marking every storage buffer written: loop-guard trips 85 -> 0, BVH-read write-back failures 38 -> 0, frame time
+# 74.6 -> 21.5 s, and the world renders instead of solid white. A stopgap until the misclassified buffer is fixed;
+# runs no longer need APS5_SKIP_SHADER=a906200.
+$env:APS5_ALL_BUFFERS_WRITTEN = "1"
 $env:APS5_ASYNC_DRAW_COMPILE = "1"
 $env:APS5_ASYNC_PIPELINE_WORDS = "32768"
 # The shared background compile budget defaults to 8 MiB of SPIR-V in flight, and this title's giant
