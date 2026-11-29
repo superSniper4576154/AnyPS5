@@ -338,10 +338,22 @@ struct Skipped {
     }
 };
 
+bool inMapperWindow(const FrameMemoryChunk& chunk) {
+    std::uintptr_t base = 0;
+    std::size_t bytes = 0;
+    int error = 0;
+    GuestArena::GuestArenaMapperWindow_nid_no_patch(&base, &bytes, &error);
+    return error == 0 && bytes != 0 && chunk.address >= base && chunk.bytes <= bytes && chunk.address - base <= bytes - chunk.bytes;
+}
+
+bool placedByHost(const FrameMemoryChunk& chunk) {
+    return chunk.rangeKind == FrameRangeKind::Host && !inMapperWindow(chunk);
+}
+
 void mapHostRanges(const FrameCaptureReader& reader, Skipped& skipped) {
     std::vector<const FrameMemoryChunk*> host;
     for (const auto& chunk : reader.Chunks()) {
-        if (chunk.kind == FrameMemoryKind::Range && chunk.rangeKind == FrameRangeKind::Host) host.push_back(&chunk);
+        if (chunk.kind == FrameMemoryKind::Range && placedByHost(chunk)) host.push_back(&chunk);
     }
 #ifdef _WIN32
     constexpr std::uint64_t Granularity = 64u * 1024u;
@@ -429,12 +441,12 @@ Skipped restoreMemory(const FrameCaptureReader& reader) {
     Skipped skipped;
     mapHostRanges(reader, skipped);
     std::vector<bool> owned;
-    for (const auto& chunk : reader.Chunks()) owned.push_back(chunk.kind == FrameMemoryKind::Range && chunk.rangeKind != FrameRangeKind::Host && committedWritable(chunk.address, chunk.bytes));
+    for (const auto& chunk : reader.Chunks()) owned.push_back(chunk.kind == FrameMemoryKind::Range && !placedByHost(chunk) && committedWritable(chunk.address, chunk.bytes));
     {
         GuestAllocations::Mutation mutation;
         for (std::size_t index = 0; index < reader.Chunks().size(); ++index) {
             const auto& chunk = reader.Chunks()[index];
-            if (chunk.kind != FrameMemoryKind::Range || chunk.rangeKind == FrameRangeKind::Host) continue;
+            if (chunk.kind != FrameMemoryKind::Range || placedByHost(chunk)) continue;
             const bool gpu = (chunk.access & FrameRangeAccess::Gpu) != 0;
             if (owned[index]) {
                 if (!gpu) {
@@ -1854,10 +1866,20 @@ int run(const Options& options) {
     const auto display = std::find_if(calls.begin(), calls.end(), [](const FrameCall& call) { return call.kind == FrameCallKind::DisplayBuffer && call.values.size() >= 4; });
     if (display != calls.end()) replay.frames.SetSize(static_cast<std::uint32_t>(display->values[2]), static_cast<std::uint32_t>(display->values[3]));
     const auto frameStart = std::find_if(calls.begin(), calls.end(), [](const FrameCall& call) { return call.kind == FrameCallKind::FrameStart; });
-    for (auto call = calls.begin(); call != frameStart; ++call) replay.execute(*call);
+    const auto prologueStart = Clock::now();
+    auto prologueReport = prologueStart;
+    if (options.profile) std::fprintf(stderr, "[lab] memory restored in %.1f s, %llu skipped MiB; replaying %llu prologue calls\n", std::chrono::duration<double>(loaded - loadStart).count(), static_cast<unsigned long long>(replay.skipped.bytes >> 20u), static_cast<unsigned long long>(frameStart - calls.begin()));
+    for (auto call = calls.begin(); call != frameStart; ++call) {
+        replay.execute(*call);
+        if (options.profile && Clock::now() - prologueReport >= std::chrono::seconds(30)) {
+            prologueReport = Clock::now();
+            std::fprintf(stderr, "[lab] prologue call %llu of %llu after %.0f s\n", static_cast<unsigned long long>(call - calls.begin()), static_cast<unsigned long long>(frameStart - calls.begin()), std::chrono::duration<double>(prologueReport - prologueStart).count());
+        }
+    }
     const auto journalStart = Clock::now();
     AgcDriverWaitForPipelineJournal_nid_postfix();
     const auto journalSeconds = std::chrono::duration<double>(Clock::now() - journalStart).count();
+    if (options.profile) std::fprintf(stderr, "[lab] prologue replayed in %.1f s, pipeline journal wait %.1f s\n", std::chrono::duration<double>(journalStart - prologueStart).count(), journalSeconds);
     std::set<std::uint32_t> initialOutputs;
     for (const auto& [handle, output] : replay.outputs) initialOutputs.insert(handle);
     std::vector<Pass> passes;
@@ -1878,6 +1900,7 @@ int run(const Options& options) {
     const std::size_t totalPasses = options.repeat + (imagePass ? 1 : 0);
     for (std::size_t pass = 0; pass < totalPasses && (pass == 0 || replay.unfinished == 0); ++pass) {
         const bool imagesNow = imagePass && pass == options.repeat;
+        if (options.profile) std::fprintf(stderr, "[lab] %s %zu of %zu starting\n", imagesNow ? "image pass" : "pass", pass + 1, totalPasses);
         ResetResult reset;
         double resetSeconds = 0.0;
         if (pass > 0) {
