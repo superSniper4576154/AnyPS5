@@ -695,6 +695,87 @@ void spaceReadListTests(const Context& context) {
     ::operator delete(block, std::align_val_t{piece});
 }
 
+void spaceGenerationBumpScenario(const Context& context, bool bumping) {
+    SetSpaceGenerationBump(bumping);
+    constexpr std::size_t piece = 65536;
+    void* block = ::operator new(4 * piece, std::align_val_t{piece});
+    std::memset(block, 0x6d, 4 * piece);
+    auto importing = context;
+    importing.hostImportAlignment = piece;
+    auto* guest = static_cast<std::uint8_t*>(block);
+    const auto change = [&](std::uint8_t* range, bool add, bool gpu) {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        if (add) GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, range, piece, true, true, gpu);
+        else GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, range);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    };
+    const auto build = [&]() {
+        GuestBufferMemory leased(importing);
+        leased.AcquireRegistered();
+        leased.Upload(true);
+        const auto split = leased.SplitInPlaceReads();
+        Require(split.has_value() && split->space != nullptr, "an address-based build has no space read list");
+        auto reads = split->space;
+        leased.WriteBack();
+        return reads;
+    };
+    const auto lists = [&](const std::shared_ptr<const Recorder::ReadList>& list, const std::uint8_t* range) {
+        const auto begin = reinterpret_cast<std::uintptr_t>(range);
+        return std::any_of(list->begin(), list->end(), [&](const auto& read) { return read.first <= begin && begin + piece <= read.second; });
+    };
+    change(guest, true, true);
+    const auto first = build();
+    Require(lists(first, guest), "the first space does not map the registered GPU range");
+    const auto stands = build();
+    Require(stands == first, "a build in an unchanged registry did not take the cached space");
+
+    change(guest + piece, true, false);
+    auto before = AddressSpaceCounters();
+    const auto unrelated = build();
+    auto after = AddressSpaceCounters();
+    if (bumping) {
+        Require(unrelated == first, "a registry change outside the GPU ranges rebuilt the address space");
+        Require(after.bumpedGeneration == before.bumpedGeneration + 1 && after.refusedBump == before.refusedBump && after.rebuiltGeneration == before.rebuiltGeneration, "a registry change outside the GPU ranges was not served by moving the space's generation");
+        Require(build() == first, "the space did not stay cached after its generation moved");
+    } else {
+        Require(unrelated != first, "a registry change rebuilt nothing with the generation bump off");
+        Require(after.bumpedGeneration == before.bumpedGeneration, "the generation bump ran while off");
+    }
+
+    change(guest + 2 * piece, true, true);
+    before = AddressSpaceCounters();
+    const auto added = build();
+    after = AddressSpaceCounters();
+    Require(lists(added, guest) && lists(added, guest + 2 * piece), "a GPU range added to the registry is missing from the space");
+    Require(added != unrelated || !bumping, "a GPU range added to the registry was served by the old space");
+    if (bumping) Require(after.refusedBump == before.refusedBump + 1 && after.rebuiltGeneration == before.rebuiltGeneration + 1 && after.bumpedGeneration == before.bumpedGeneration, "the added GPU range did not refuse the bump and rebuild");
+
+    change(guest + 2 * piece, false, true);
+    before = AddressSpaceCounters();
+    const auto removed = build();
+    after = AddressSpaceCounters();
+    Require(lists(removed, guest) && !lists(removed, guest + 2 * piece), "a removed GPU range is still in the space");
+    if (bumping) Require(after.bumpedGeneration == before.bumpedGeneration, "the removal of a GPU range was served by moving the generation");
+
+    change(guest + piece, false, false);
+    before = AddressSpaceCounters();
+    const auto settled = build();
+    after = AddressSpaceCounters();
+    Require(lists(settled, guest) && !lists(settled, guest + 2 * piece), "the space lost its GPU range after an unrelated removal");
+    Require(settled != removed, "the removal of a range the cached space pins did not drop the space");
+    Require(after.bumpedGeneration == before.bumpedGeneration, "the removal of a pinned range was served by moving the generation");
+    change(guest, false, true);
+    ::operator delete(block, std::align_val_t{piece});
+}
+
+void spaceGenerationBumpTests(const Context& context) {
+    if (!AddressSpaceCounters().enabled) return;
+    const bool before = SpaceGenerationBump();
+    spaceGenerationBumpScenario(context, false);
+    spaceGenerationBumpScenario(context, true);
+    SetSpaceGenerationBump(before);
+}
+
 void importWindowTests(const Context& context) {
     constexpr std::size_t piece = 65536;
     constexpr std::size_t window = 2 * piece;
@@ -2379,7 +2460,14 @@ void importValidityBackingTests(const Context& context) {
     SetHostImportRangeWindow(std::uint64_t{64} << 20u);
 }
 
+struct SpaceGenerationBumpOff {
+    bool was = SpaceGenerationBump();
+    SpaceGenerationBumpOff() { SetSpaceGenerationBump(false); }
+    ~SpaceGenerationBumpOff() { SetSpaceGenerationBump(was); }
+};
+
 void importRefusalMemoryTests(const Context& context) {
+    const SpaceGenerationBumpOff bumpOff;
     constexpr std::size_t piece = 4096;
     constexpr std::size_t count = 12000;
     constexpr std::size_t fitting = count * 6 / 10;
@@ -3345,6 +3433,7 @@ void faultSlotTests(const Context& shared, const BdaTestAccess& access) {
 }
 
 void partialHeapImportBudgetCase(const Context& context, const BdaTestAccess& access, std::size_t bytes, std::size_t budgetBytes, std::size_t prefixBytes) {
+    const SpaceGenerationBumpOff bumpOff;
     if (!GuestArena::GuestArenaAvailable_nid_postfix() || !GuestArena::GuestArenaWriteWatched_nid_postfix()) return;
     constexpr std::size_t window = 2 * 65536;
     const auto allocated = bytes + 65536;
@@ -3458,6 +3547,7 @@ void partialHeapImportBudgetTests(const Context& context, const BdaTestAccess& a
 }
 
 void importedHeapMirrorTests(const Context& context, const BdaTestAccess& access) {
+    const SpaceGenerationBumpOff bumpOff;
     if (!GuestArena::GuestArenaAvailable_nid_postfix() || !GuestArena::GuestArenaWriteWatched_nid_postfix()) {
         std::cout << "guest arena unavailable or not write-watched: heap mirrors of imported ranges not tested\n";
         return;
@@ -5534,6 +5624,7 @@ void sparseJoinedHeapMirrorTests(const Context& context, const BdaTestAccess& ac
 }
 
 void joinedHeapMirrorPartialImportTests(const Context& context, const BdaTestAccess& access) {
+    const SpaceGenerationBumpOff bumpOff;
     constexpr std::size_t half = 1u << 20u;
     constexpr std::size_t committed = 2 * half;
     constexpr std::size_t reserved = 4 * half;
@@ -6027,6 +6118,7 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     spaceImportRunTests(context);
     spaceWritableWritesTests(context);
     spaceReadListTests(context);
+    spaceGenerationBumpTests(context);
     importWindowTests(context);
     spaceReadAcrossImportsTests(context, access);
     spaceReadAcrossImportsWrittenTests(context);

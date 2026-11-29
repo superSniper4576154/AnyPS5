@@ -152,6 +152,8 @@ std::uint64_t HostImportBudgetWith(std::uint64_t configured, bool set, std::uint
 void SetAddressCopyLimit(std::uint64_t bytes);
 void SetHostImportDeferredSettles(bool enabled);
 void SetHeapMirrorRetry(bool enabled);
+void SetSpaceGenerationBump(bool enabled);
+bool SpaceGenerationBump();
 void SetImportRetireCredit(bool enabled);
 // The larger of 6 GiB and half the physical memory, at most the largest host heap less the larger of 2 GiB and half
 // that heap: the other half stays for the buffers, mirrors and textures that share it.
@@ -317,6 +319,12 @@ struct AddressSpaceStats {
     std::uint64_t heapRetryImports = 0;
     std::uint64_t heapRetryOwed = 0;
     std::uint64_t heapRetryRetakes = 0;
+    std::uint64_t bumpedGeneration = 0;
+    std::uint64_t refusedBump = 0;
+    std::uint64_t builtAnew = 0;
+    std::uint64_t builtAnewUs = 0;
+    std::uint64_t waiterDropsGpu = 0;
+    std::uint64_t waiterDropsOther = 0;
 };
 AddressSpaceStats AddressSpaceCounters();
 
