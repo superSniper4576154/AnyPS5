@@ -67,8 +67,8 @@ bool Enabled() {
 
 bool Blocking() {
     static const bool blocking = [] {
-        const char* text = std::getenv("APS5_NO_COMPUTE_LOOKAHEAD_SLICE");
-        return text != nullptr && std::strcmp(text, "0") != 0;
+        const char* text = std::getenv("APS5_COMPUTE_LOOKAHEAD_SLICE");
+        return text == nullptr || std::strcmp(text, "0") == 0;
     }();
     return blocking;
 }
