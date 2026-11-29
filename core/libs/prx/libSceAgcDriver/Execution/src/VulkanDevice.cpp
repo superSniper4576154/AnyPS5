@@ -245,6 +245,21 @@ APS5_RUN_REPORT_COMPONENT("libSceAgcDriver")
 
 namespace {
 
+PFN_vkCmdPipelineBarrier fillMarkerBarrier = nullptr;
+PFN_vkCmdFillBuffer fillMarkerFill = nullptr;
+
+void VKAPI_PTR FillBufferMarker(VkCommandBuffer commands, VkPipelineStageFlagBits, VkBuffer buffer, VkDeviceSize offset, std::uint32_t marker) {
+    VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    before.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    before.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    fillMarkerBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before, 0, nullptr, 0, nullptr);
+    fillMarkerFill(commands, buffer, offset, sizeof(marker), marker);
+    VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    after.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    fillMarkerBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &after, 0, nullptr, 0, nullptr);
+}
+
 class RdnaProbeShaders {
 public:
     RdnaProbeShaders() : gcn(ShaderRecompiler::GcnGuestShaders()) { ShaderRecompiler::SetGcnGuestShaders(false); }
@@ -1015,8 +1030,14 @@ struct VulkanDevice::State {
         }
     }
 
-    void CreateMarkerBuffer() {
-        bufferMarker = DeviceFunction<PFN_vkCmdWriteBufferMarkerAMD>("vkCmdWriteBufferMarkerAMD");
+    void CreateMarkerBuffer(bool fill) {
+        if (fill) {
+            fillMarkerBarrier = DeviceFunction<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+            fillMarkerFill = DeviceFunction<PFN_vkCmdFillBuffer>("vkCmdFillBuffer");
+            bufferMarker = FillBufferMarker;
+        } else {
+            bufferMarker = DeviceFunction<PFN_vkCmdWriteBufferMarkerAMD>("vkCmdWriteBufferMarkerAMD");
+        }
         VkBufferCreateInfo buffer{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         buffer.size = 2 * sizeof(std::uint32_t);
         buffer.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -2613,8 +2634,11 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     else if (vendorDumpRequested) std::fprintf(stderr, "[gpu] APS5_DUMP_DEVICE_FAULT: the device does not support deviceFaultVendorBinary, no vendor binary will be written\n");
     const bool checkpointsRequested = std::getenv("APS5_GPU_CHECKPOINTS") != nullptr;
     const bool checkpoints = checkpointsRequested && hasExtension(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
-    const bool bufferMarkers = checkpointsRequested && !checkpoints && hasExtension(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
-    if (checkpoints || bufferMarkers) {
+    const bool amdMarkers = checkpointsRequested && !checkpoints && hasExtension(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
+    const bool fillMarkers = checkpointsRequested && !amdMarkers && std::getenv("APS5_GPU_FILL_MARKERS") != nullptr;
+    const bool bufferMarkers = amdMarkers || fillMarkers;
+    if (fillMarkers) std::fprintf(stderr, "[gpu] APS5_GPU_FILL_MARKERS: dispatch markers are written with vkCmdFillBuffer between full barriers\n");
+    if (checkpoints || amdMarkers) {
         deviceExtensions.push_back(checkpoints ? VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME : VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
         deviceInfo.enabledExtensionCount = static_cast<std::uint32_t>(deviceExtensions.size());
         deviceInfo.ppEnabledExtensionNames = deviceExtensions.data();
@@ -2719,7 +2743,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     }
     if (state->sparseFamily != VK_QUEUE_FAMILY_IGNORED) state->DeviceFunction<PFN_vkGetDeviceQueue>("vkGetDeviceQueue")(state->device, state->sparseFamily, state->sparseIndex, &state->sparseQueue);
     if (checkpoints) state->checkpointMarker = state->DeviceFunction<PFN_vkCmdSetCheckpointNV>("vkCmdSetCheckpointNV");
-    if (bufferMarkers) state->CreateMarkerBuffer();
+    if (bufferMarkers) state->CreateMarkerBuffer(fillMarkers);
     const bool queueCheckpoints = checkpoints || diagnosticCheckpoints;
     if (deviceFault || queueCheckpoints || bufferMarkers) {
         const auto faultInfo = deviceFault ? state->DeviceFunction<PFN_vkGetDeviceFaultInfoEXT>("vkGetDeviceFaultInfoEXT") : nullptr;
