@@ -93,6 +93,8 @@ $env:APS5_SAVEDATA_UMOUNT2_UNKNOWN_AS_DEFAULT = "1"
 # APS5_ALL_BUFFERS_WRITTEN=1 in -Env restores the old one. The loop guard stays on for that residual race.
 $env:APS5_NO_CARRIED_SHADOWS = "1"
 $env:APS5_LOOP_GUARD = "0x10000"
+# Keeps the ring of recent APR and AMM operations so a crash report lists the reads and remaps of the failing resource.
+$env:APS5_APR_JOURNAL = "1"
 $env:APS5_ASYNC_DRAW_COMPILE = "1"
 $env:APS5_ASYNC_PIPELINE_WORDS = "32768"
 # The shared background compile budget defaults to 8 MiB of SPIR-V in flight, and this title's giant
