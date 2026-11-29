@@ -46,6 +46,7 @@ struct Totals {
 [[nodiscard]] bool Enabled();
 [[nodiscard]] bool Blocking();
 [[nodiscard]] unsigned AsyncThreads();
+[[nodiscard]] unsigned AsyncGroupThreads();
 [[nodiscard]] std::uint64_t MinimumWords();
 [[nodiscard]] std::size_t MaximumResolved();
 [[nodiscard]] std::chrono::milliseconds MaximumWait();

@@ -78,6 +78,11 @@ unsigned AsyncThreads() {
     return threads;
 }
 
+unsigned AsyncGroupThreads() {
+    static const unsigned threads = static_cast<unsigned>(std::min<std::uint64_t>(Number("APS5_ASYNC_GROUP_AHEAD", 0), 64));
+    return threads;
+}
+
 std::uint64_t MinimumWords() {
     static const std::uint64_t words = Number("APS5_COMPUTE_LOOKAHEAD_WORDS", 100000);
     return words;

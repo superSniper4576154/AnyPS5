@@ -14,6 +14,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/IndirectDispatch.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/WriteEvidence.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Packets/PacketTiming.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelTakes.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/WaitMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
@@ -66,6 +67,7 @@ public:
     ~Driver();
     void Shutdown();
     static void StopAsyncLookahead();
+    struct AheadMail;
     void WaitIdle();
     std::uint64_t DispatchesAdoptedAhead() const;
     std::uint64_t DispatchesRejectedAhead() const;
@@ -400,12 +402,15 @@ private:
     static bool& speculatingAhead();
     static bool& gateOpened();
     void resolveGroupAhead(const Submission& submission, const QueueState& live, std::size_t from);
+    bool resolveGroupAheadAsync(const Submission& submission, const QueueState& live, std::size_t from);
+    bool runGroupAhead(const Submission& submission, const QueueState& live, std::size_t from, AheadMail* mail, ComputeLookahead::Progress* progress, const DeferredLabels* labelSeed);
+    static void importAheadMail(std::uint32_t queue, std::uint64_t serial, std::size_t cursor);
     using SpeculationState = ComputeLookahead::SubmissionState;
     using ScanOutcome = ComputeLookahead::ScanOutcome;
     void speculateComputeAhead(const Submission& submission, const QueueState& live, std::size_t from, bool again);
     ScanOutcome speculateScan(const Submission& submission, const QueueState& live, std::size_t from, SpeculationState& state, bool rescan, std::chrono::steady_clock::time_point deadline, ComputeLookahead::Progress* progress = nullptr);
     bool speculateAsync(const Submission& submission, const QueueState& live, std::size_t from, bool again);
-    static void noteSpeculationProgress(std::uint64_t serial, std::size_t cursor);
+    static void noteSpeculationProgress(std::uint32_t queue, std::uint64_t serial, std::size_t cursor);
     static void clearResolvedAhead();
     static void reportGroupCapture(std::uint32_t queue);
     static PollStats& pollStats();
