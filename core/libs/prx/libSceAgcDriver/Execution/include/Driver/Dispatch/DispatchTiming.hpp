@@ -21,8 +21,22 @@ inline constexpr const char* DispatchClassNames[DispatchClassCount] = {"queue 0 
 
 inline constexpr const char* DispatchOutcomeNames[static_cast<std::size_t>(DispatchOutcome::Count)] = {"skipped", "real", "copy HLE", "fill HLE", "skipped (memo)"};
 
+enum CaptureStep { CaptureStepInvocation, CaptureStepMemorySetup, CaptureStepMemoryCapture, CaptureStepPlanLeadIn, CaptureStepWalkReads, CaptureStepWalkCompute, CaptureStepMaterializeTail, CaptureStepPageFetch, CaptureStepWordSyncs, CaptureStepHookWaits, CaptureStepPendingQueries, CaptureStepQueuedWrites, CaptureStepRegions, CaptureStepOther, CaptureStepCount };
+
+inline constexpr const char* CaptureStepNames[CaptureStepCount] = {"invocation prepare", "memory setup", "memory capture (total)", "plan lead-in", "walk: guest reads", "walk: compute between reads", "materialize tail", "of reads: page fetch", "of reads: word syncs", "GPU waits inside capture", "pending-write queries", "queued-write record and submit", "regions copy", "other"};
+
+enum CaptureCount { CaptureCountCaptures, CaptureCountReadCalls, CaptureCountReadWordsCalls, CaptureCountWords, CaptureCountPages, CaptureCountPagesWordwise, CaptureCountWordSyncs, CaptureCountWordsKnown, CaptureCountWordsRaw, CaptureCountQueries, CaptureCountHookWaits, CaptureCountRegions, CaptureCountRegionBytes, CaptureCountDispatches, CaptureCountCount };
+
+inline constexpr const char* CaptureCountNames[CaptureCountCount] = {"memory captures", "word read calls", "range read calls", "words read", "pages added", "pages read word by word", "word reads through the hook", "words served from known values", "words read raw", "pending-write queries", "hook syncs that waited", "regions captured", "region bytes captured", "dispatches that captured"};
+
+struct CaptureBreakdown {
+    std::array<double, CaptureStepCount> ms{};
+    std::array<std::uint64_t, CaptureCountCount> counts{};
+};
+
 struct DriverPhaseTotals {
     std::array<double, DriverPhaseCount> ms{};
+    CaptureBreakdown capture{};
     std::uint64_t dispatches = 0, hits = 0, validations = 0;
 };
 
@@ -31,6 +45,7 @@ struct PendingDispatchPhases {
     bool phases = false;
     bool hit = false;
     bool validated = false;
+    CaptureBreakdown capture{};
     std::array<double, DriverPhaseCount> ms{};
     std::chrono::steady_clock::time_point tailAt{};
 };

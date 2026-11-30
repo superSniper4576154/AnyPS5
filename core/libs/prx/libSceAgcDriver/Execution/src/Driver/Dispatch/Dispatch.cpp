@@ -35,6 +35,39 @@ namespace AgcDriver::DriverDetail {
 
 namespace {
 
+double MillisecondsSince(std::chrono::steady_clock::time_point started) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+}
+
+void NoteCaptureTrace(CaptureBreakdown& breakdown, const ShaderMemory::CaptureTrace& before, const ShaderMemory::CaptureTrace& after, double waitedMs, std::uint64_t hookWaits) {
+    const auto ms = [](std::uint64_t nanoseconds) { return static_cast<double>(nanoseconds) / 1e6; };
+    const auto walkNs = after.captureNs - before.captureNs;
+    const auto leadNs = after.leadInNs - before.leadInNs;
+    const auto tailNs = after.tailNs - before.tailNs;
+    const auto readNs = after.readNs - before.readNs;
+    breakdown.ms[CaptureStepMemoryCapture] += ms(walkNs);
+    breakdown.ms[CaptureStepPlanLeadIn] += ms(leadNs);
+    breakdown.ms[CaptureStepWalkReads] += ms(readNs);
+    breakdown.ms[CaptureStepWalkCompute] += walkNs > leadNs + tailNs + readNs ? ms(walkNs - leadNs - tailNs - readNs) : 0.0;
+    breakdown.ms[CaptureStepMaterializeTail] += ms(tailNs);
+    breakdown.ms[CaptureStepPageFetch] += ms(after.pageFetchNs - before.pageFetchNs);
+    breakdown.ms[CaptureStepWordSyncs] += ms(after.wordSyncNs - before.wordSyncNs);
+    breakdown.ms[CaptureStepHookWaits] += waitedMs;
+    breakdown.ms[CaptureStepPendingQueries] += ms(after.queryNs - before.queryNs);
+    breakdown.ms[CaptureStepQueuedWrites] += ms(after.queuedWriteNs - before.queuedWriteNs);
+    breakdown.counts[CaptureCountCaptures] += after.captures - before.captures;
+    breakdown.counts[CaptureCountReadCalls] += after.readCalls - before.readCalls;
+    breakdown.counts[CaptureCountReadWordsCalls] += after.readWordsCalls - before.readWordsCalls;
+    breakdown.counts[CaptureCountWords] += after.words - before.words;
+    breakdown.counts[CaptureCountPages] += after.pagesAdded - before.pagesAdded;
+    breakdown.counts[CaptureCountPagesWordwise] += after.pagesWordwise - before.pagesWordwise;
+    breakdown.counts[CaptureCountWordSyncs] += after.wordSyncs - before.wordSyncs;
+    breakdown.counts[CaptureCountWordsKnown] += after.wordsKnown - before.wordsKnown;
+    breakdown.counts[CaptureCountWordsRaw] += after.wordsRaw - before.wordsRaw;
+    breakdown.counts[CaptureCountQueries] += after.queries - before.queries;
+    breakdown.counts[CaptureCountHookWaits] += hookWaits;
+}
+
 struct PipelineSkips {
     std::mutex mutex;
     std::map<std::uint64_t, std::uint64_t> skipped;
@@ -500,6 +533,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     auto lap = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     std::array<double, DriverPhaseCount> phaseMs{};
+    CaptureBreakdown captureBreakdown{};
     auto phaseLap = lap;
     DispatchPhaseTiming phaseTiming{profile, lap, phaseMs, phaseLap};
     if (profile && packetStartedAt() != std::chrono::steady_clock::time_point{}) phaseMs[PhasePrologue] = std::chrono::duration<double, std::milli>(lap - packetStartedAt()).count();
@@ -695,26 +729,45 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         require(keepVariant != nullptr && keepVariant->shader == registeredShader, "dispatch cache belongs to another registered shader");
         if (profile) captureMs.fetch_add(phaseTiming.Elapsed(), std::memory_order_relaxed);
     } else if (!fromAhead) {
+        const auto setupStarted = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         shaderMemory = std::make_shared<ShaderMemory>(memory, &queryPendingWrite, &observePendingWrite, hookWaitCounter(), &QueryPendingSpan);
+        if (profile) captureBreakdown.ms[CaptureStepMemorySetup] += MillisecondsSince(setupStarted);
 
         static const bool dumpShaders = std::getenv("APS5_DUMP_SHADERS") != nullptr;
         try {
             std::optional<BackgroundWaitScope> backgroundWait;
             if (!speculatingAhead()) backgroundWait.emplace();
+            const auto invocationStarted = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             auto invocation = InvocationFor(snapshot, codeOffset, request, AsyncDrawCompile(), &linking);
+            if (profile) captureBreakdown.ms[CaptureStepInvocation] += MillisecondsSince(invocationStarted);
             timing.Mark("prepared_invocation");
 
             const auto waitedBefore = traceCapSync() ? Graphics::Recorder::ThreadWaitedMs() : 0.0;
             forgetAtCapture = GuestMemory::ForgetSerial();
+            const auto traceBefore = profile ? ShaderMemory::ThreadTrace() : ShaderMemory::CaptureTrace{};
+            const auto profiledWaitedBefore = profile ? Graphics::Recorder::ThreadWaitedMs() : 0.0;
+            const auto profiledHooksBefore = profile ? Graphics::Recorder::ThreadHookWaits() : 0u;
             capture = [&] {
                 const SampledReadScope sampling(evidenceReads);
                 return CaptureInvocation(*shaderMemory, snapshot, codeOffset, request, invocation, &linking);
             }();
+            if (profile) NoteCaptureTrace(captureBreakdown, traceBefore, ShaderMemory::ThreadTrace(), Graphics::Recorder::ThreadWaitedMs() - profiledWaitedBefore, Graphics::Recorder::ThreadHookWaits() - profiledHooksBefore);
+            const auto regionsStarted = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             captured = shaderMemory->Regions();
             request.context.memory = captured;
+            if (profile) {
+                captureBreakdown.ms[CaptureStepRegions] += MillisecondsSince(regionsStarted);
+                ++captureBreakdown.counts[CaptureCountDispatches];
+                captureBreakdown.counts[CaptureCountRegions] += captured.size();
+                for (const auto& region : captured) captureBreakdown.counts[CaptureCountRegionBytes] += region.bytes.size();
+            }
             if (traceCapSync()) traceCapture("dispatch-capture", address, submission.queue, captured, Graphics::Recorder::ThreadWaitedMs() - waitedBefore);
             if (profile) captureMs.fetch_add(phaseTiming.Elapsed(), std::memory_order_relaxed);
             phaseTiming.Phase(PhaseCapture);
+            if (profile) {
+                const auto accounted = captureBreakdown.ms[CaptureStepInvocation] + captureBreakdown.ms[CaptureStepMemorySetup] + captureBreakdown.ms[CaptureStepMemoryCapture] + captureBreakdown.ms[CaptureStepRegions];
+                captureBreakdown.ms[CaptureStepOther] = phaseMs[PhaseCapture] > accounted ? phaseMs[PhaseCapture] - accounted : 0.0;
+            }
             if (dumpShaders) static_cast<void>(dumpRequest(address, request));
             const auto started = std::chrono::steady_clock::now();
 
@@ -1151,6 +1204,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         pending.hit = cached;
         pending.validated = validated;
         pending.ms = phaseMs;
+        pending.capture = captureBreakdown;
         pending.tailAt = phaseLap;
     }
     if (profile && dispatches.fetch_add(1, std::memory_order_relaxed) % 100 == 99) {

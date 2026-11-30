@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <bitset>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -47,6 +48,32 @@ public:
         std::uint64_t served, verified, mismatches;
     };
     static KnownValueCounts KnownValues();
+    struct CaptureTrace {
+        std::chrono::steady_clock::time_point begin{};
+        std::chrono::steady_clock::time_point firstRead{};
+        std::chrono::steady_clock::time_point lastReadEnd{};
+        std::uint32_t depth = 0;
+        std::uint64_t captures = 0;
+        std::uint64_t captureNs = 0;
+        std::uint64_t leadInNs = 0;
+        std::uint64_t tailNs = 0;
+        std::uint64_t readNs = 0;
+        std::uint64_t pageFetchNs = 0;
+        std::uint64_t queryNs = 0;
+        std::uint64_t queuedWriteNs = 0;
+        std::uint64_t wordSyncNs = 0;
+        std::uint64_t readCalls = 0;
+        std::uint64_t readWordsCalls = 0;
+        std::uint64_t words = 0;
+        std::uint64_t pagesAdded = 0;
+        std::uint64_t pagesWordwise = 0;
+        std::uint64_t wordSyncs = 0;
+        std::uint64_t wordsKnown = 0;
+        std::uint64_t wordsRaw = 0;
+        std::uint64_t queries = 0;
+    };
+    static CaptureTrace& ThreadTrace();
+    static bool TraceEnabled();
     // Told, for a dword read that went through the hook, whether the bytes read before the hook's
     // wait were still there after it (the driver's evidence for later raw reads).
     using PendingWriteObserver = void (*)(std::uint64_t address, bool unchanged);

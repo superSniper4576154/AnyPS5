@@ -252,7 +252,7 @@ bool IsTime(const std::string& name) {
 }
 
 bool IsDeterministic(const std::string& name) {
-    return !IsTime(name) && !startsWith(name, "ahead.") && !startsWith(name, "process.");
+    return !IsTime(name) && !startsWith(name, "ahead.") && !startsWith(name, "process.") && name.find(".capture.") == std::string::npos;
 }
 
 double ProcessCpuMs() {

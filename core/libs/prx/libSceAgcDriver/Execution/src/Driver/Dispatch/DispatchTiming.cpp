@@ -6,7 +6,7 @@
 
 namespace AgcDriver::DriverDetail {
 
-void Driver::addDriverPhases(DispatchClass which, const std::array<double, DriverPhaseCount>& ms, bool hit, bool validated) {
+void Driver::addDriverPhases(DispatchClass which, const std::array<double, DriverPhaseCount>& ms, bool hit, bool validated, const CaptureBreakdown& capture) {
     std::lock_guard lock(driverPhasesMutex);
     auto& totals = driverPhaseTotals[which];
     for (std::size_t i = 0; i < DriverPhaseCount; ++i) totals.ms[i] += ms[i];
@@ -15,6 +15,8 @@ void Driver::addDriverPhases(DispatchClass which, const std::array<double, Drive
     if (validated) ++totals.validations;
     auto& lifetime = driverPhaseLifetime[which];
     for (std::size_t i = 0; i < DriverPhaseCount; ++i) lifetime.ms[i] += ms[i];
+    for (std::size_t i = 0; i < CaptureStepCount; ++i) lifetime.capture.ms[i] += capture.ms[i];
+    for (std::size_t i = 0; i < CaptureCountCount; ++i) lifetime.capture.counts[i] += capture.counts[i];
     ++lifetime.dispatches;
     if (hit) ++lifetime.hits;
     if (validated) ++lifetime.validations;
@@ -54,6 +56,8 @@ void Driver::LabProfileSnapshot(const LabProfile::Sink& sink) {
                 total += line.ms[i];
             }
             sink(key + ".phases_total.ms", total);
+            for (std::size_t i = 0; i < CaptureStepCount; ++i) sink(key + ".capture." + CaptureStepNames[i] + ".ms", line.capture.ms[i]);
+            for (std::size_t i = 0; i < CaptureCountCount; ++i) sink(key + ".capture." + CaptureCountNames[i], static_cast<double>(line.capture.counts[i]));
         }
     }
     {
