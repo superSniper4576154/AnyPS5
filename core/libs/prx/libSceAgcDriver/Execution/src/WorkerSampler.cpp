@@ -48,6 +48,7 @@ struct Rotation {
     std::atomic<std::uint64_t> generation{0};
     std::atomic<unsigned> registered{0};
     std::atomic<unsigned> acknowledged{0};
+    std::atomic<bool> marked{false};
 };
 
 Rotation& RotationState() {
@@ -67,6 +68,11 @@ std::string CurrentSegment() {
     auto& state = RotationState();
     std::lock_guard lock(state.mutex);
     return state.current;
+}
+
+bool WaitingForMark() {
+    static const bool afterMark = std::getenv("APS5_SAMPLE_AFTER_MARK") != nullptr;
+    return afterMark && !RotationState().marked.load(std::memory_order_acquire);
 }
 
 std::chrono::microseconds SampleInterval(std::chrono::microseconds fallback) {
@@ -491,7 +497,7 @@ void StartProcessSampler() {
         auto flushed = std::chrono::steady_clock::now();
         while (!token.stop_requested()) {
             timer.Wait(SampleInterval(std::chrono::milliseconds(2)));
-            sampler->sample();
+            if (!WaitingForMark()) sampler->sample();
             RotateIfMarked(registration.seen, [&](const std::string& name) {
                 sampler->write(name);
                 sampler->reset();
@@ -524,7 +530,7 @@ void StartCallingThreadSampler(const std::optional<std::string>& path, std::jthr
         auto flushed = std::chrono::steady_clock::now();
         while (!token.stop_requested()) {
             timer.Wait(SampleInterval(std::chrono::milliseconds(1)));
-            sampler->sample();
+            if (!WaitingForMark()) sampler->sample();
             RotateIfMarked(registration.seen, [&](const std::string& name) {
                 sampler->write(name);
                 sampler->reset();
@@ -556,6 +562,7 @@ void StartCommitterSampler() {
 void MarkSamplerSegment(const char* name) {
     auto& state = RotationState();
     std::lock_guard serial(state.serial);
+    state.marked.store(true, std::memory_order_release);
     std::string next;
     for (const char* character = name != nullptr ? name : ""; *character != '\0'; ++character) next.push_back(std::isalnum(static_cast<unsigned char>(*character)) != 0 || *character == '-' || *character == '_' ? *character : '_');
     const auto expected = state.registered.load(std::memory_order_acquire);

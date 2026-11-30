@@ -1,6 +1,7 @@
 import argparse
 import bisect
 import collections
+import hashlib
 import json
 import re
 import shutil
@@ -36,7 +37,7 @@ WAIT_LEAVES = {
     "NtYieldExecution", "NtRemoveIoCompletion", "NtRemoveIoCompletionEx", "NtWaitForWorkViaWorkerFactory",
     "NtWaitForKeyedEvent", "NtWaitForAddressEx", "ZwWaitForSingleObject", "ZwWaitForMultipleObjects",
     "ZwDelayExecution", "ZwWaitForAlertByThreadId", "ZwYieldExecution", "NtSignalAndWaitForSingleObject",
-    "NtUserMsgWaitForMultipleObjectsEx", "NtUserWaitMessage", "SwitchToThread", "NtTestAlert",
+    "NtUserMsgWaitForMultipleObjectsEx", "NtUserWaitMessage", "NtUserGetMessage", "NtUserPeekMessage", "NtWaitForMultipleObjects32", "SwitchToThread", "NtTestAlert",
 }
 
 
@@ -54,6 +55,19 @@ def read_pe_header(path):
         entry = optional + optional_size + index * 40
         names.append(data[entry:entry + 8].rstrip(b"\0").decode("ascii", "replace"))
     return image_base, size, timestamp, names
+
+
+def text_digest(path):
+    data = Path(path).read_bytes()
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    sections = struct.unpack_from("<H", data, pe + 6)[0]
+    optional_size = struct.unpack_from("<H", data, pe + 20)[0]
+    for index in range(sections):
+        entry = pe + 24 + optional_size + index * 40
+        if data[entry:entry + 8].rstrip(b"\0") == b".text":
+            size, _, raw_size, raw_pointer = struct.unpack_from("<IIII", data, entry + 8)
+            return hashlib.sha256(data[raw_pointer:raw_pointer + raw_size]).hexdigest()
+    return None
 
 
 def has_dwarf(path):
@@ -160,7 +174,7 @@ class Resolver:
                 candidate = directory / module
                 if candidate.exists() and has_dwarf(candidate):
                     other_base, other_size, other_timestamp, _ = read_pe_header(candidate)
-                    if other_base == image_base and other_timestamp == timestamp and (not recorded or recorded is False or recorded[1] == timestamp):
+                    if other_base == image_base and text_digest(candidate) == text_digest(path):
                         path = candidate
                         size = recorded[0] if recorded and recorded is not False else size
                         break
@@ -282,6 +296,8 @@ def expand(resolver, frames):
 
 def is_blocked(leaf):
     name = leaf.function.split("~")[-1]
+    if name.startswith("Zw"):
+        name = "Nt" + name[2:]
     return name in WAIT_LEAVES
 
 
@@ -465,6 +481,7 @@ def main(argv=None):
     parser.add_argument("--top", type=int, default=30)
     parser.add_argument("--phases", action="store_true", help="also split the thread's time by driver phase")
     parser.add_argument("--lab-json", help="the --profile-json file of the same run, to show the driver's own phase timers beside the samples")
+    parser.add_argument("--by-thread", action="store_true", help="list the busiest threads by name with their hottest functions")
     parser.add_argument("--lines", action="append", default=[], help="also list the source lines of this function that the samples were in or below (repeatable; e.g. Driver::tagVariantRuns)")
     parser.add_argument("--json", help="write the counts to this file")
     parser.add_argument("--demangle", action="store_true", default=True)
@@ -480,6 +497,8 @@ def main(argv=None):
     resolver.prepare(wanted)
     selector = (lambda thread: thread is not None and thread.startswith(args.thread)) if args.thread else (lambda thread: True)
     result = accumulate(resolver, stacks, selector)
+    members = {thread for thread, frames, count, cut in stacks if frames and selector(thread)}
+    base = result.total / max(len(members), 1)
     interval_ms = args.interval_us / 1000.0
     wall_ms = args.wall_ms
     counters = None
@@ -488,15 +507,15 @@ def main(argv=None):
         wall_ms = wall_ms or lab_wall
     out = []
     truncated = sum(count for thread, frames, count, cut in stacks if cut and selector(thread))
-    out.append(f"{result.total} samples over {wall_ms:.0f} ms of wall time ({wall_ms / max(result.total, 1):.2f} ms per sample); {result.blocked} blocked ({100.0 * result.blocked / max(result.total, 1):.1f}%), {truncated} with a stack deeper than the sampler's limit (their outermost frames are cut)")
+    out.append(f"{len(members)} thread(s); ms and shares below are thread-milliseconds, shares of the pass's wall time (200% = two cores' worth); {result.total} samples over {wall_ms:.0f} ms of wall time ({wall_ms / max(base, 1):.2f} ms between samples of one thread); {result.blocked} blocked ({100.0 * result.blocked / max(result.total, 1):.1f}%), {truncated} with a stack deeper than the sampler's limit (their outermost frames are cut)")
     for label, stats in thread_stats.items():
-        if args.thread is None or label.startswith(args.thread):
+        if len(members) <= 4 and (args.thread is None or label.startswith(args.thread)):
             out.append(f"{label}: " + ", ".join(f"{key} {value:g}" for key, value in stats.items()))
     out.append("")
-    out += table("inclusive time, running or blocked below the function (std:: internals hidden)", result.inclusive, result.total, wall_ms, interval_ms, args.top, True)
-    out += table("self time, running (innermost inlined function)", result.self_counts, result.total, wall_ms, interval_ms, args.top)
-    out += table("self time by physical function (inlined callees included), running", result.physical_self, result.total, wall_ms, interval_ms, args.top)
-    out += table("blocked self time (wait function <- caller)", result.blocked_self, result.total, wall_ms, interval_ms, 12)
+    out += table("inclusive time, running or blocked below the function (std:: internals hidden)", result.inclusive, base, wall_ms, interval_ms, args.top, True)
+    out += table("self time, running (innermost inlined function)", result.self_counts, base, wall_ms, interval_ms, args.top)
+    out += table("self time by physical function (inlined callees included), running", result.physical_self, base, wall_ms, interval_ms, args.top)
+    out += table("blocked self time (wait function <- caller)", result.blocked_self, base, wall_ms, interval_ms, 12)
     if args.phases:
         names = phase_names(args.source)
         markers = load_markers(args.source)
@@ -510,11 +529,37 @@ def main(argv=None):
             timer = ""
             if counters is not None and kind in timer_keys:
                 timer = f"{counters.get(timer_keys[kind].format(phase), 0.0):.0f}"
-            out.append(f"| {kind} | {phase} | {milliseconds(count, result.total, wall_ms, interval_ms):.0f} | {100.0 * count / result.total:.1f}% | {timer} |")
+            out.append(f"| {kind} | {phase} | {milliseconds(count, base, wall_ms, interval_ms):.0f} | {100.0 * count / base:.1f}% | {timer} |")
         out.append("")
         for label, count in totals.most_common(14):
-            out += table(f"{label[0]} / {label[1]}: inclusive below the phase ({milliseconds(count, result.total, wall_ms, interval_ms):.0f} ms in total)", by_inclusive[label], result.total, wall_ms, interval_ms, 10, True)
-            out += table(f"{label[0]} / {label[1]}: self", by_self[label], result.total, wall_ms, interval_ms, 8)
+            out += table(f"{label[0]} / {label[1]}: inclusive below the phase ({milliseconds(count, base, wall_ms, interval_ms):.0f} ms in total)", by_inclusive[label], base, wall_ms, interval_ms, 10, True)
+            out += table(f"{label[0]} / {label[1]}: self", by_self[label], base, wall_ms, interval_ms, 8)
+    if args.by_thread:
+        groups = collections.defaultdict(lambda: [0, 0, collections.Counter(), set()])
+        for thread, frames, count, truncated in stacks:
+            if not frames or thread is None:
+                continue
+            group = groups[re.sub(r"-\d+$", "", thread)]
+            logical, physical = expand(resolver, frames)
+            group[0] += count
+            group[3].add(thread)
+            if is_blocked(physical[-1]):
+                group[1] += count
+            else:
+                group[2][display_name(logical[-1])] += count
+        out.append("### threads by name: share of samples running (not blocked on a wait), and their hottest self functions")
+        out.append("")
+        out.append("| thread name | threads | samples | running | running ms (sum over threads) | hottest self functions |")
+        out.append("|---|---:|---:|---:|---:|---|")
+        busy = sorted(groups.items(), key=lambda item: item[1][0] - item[1][1], reverse=True)
+        for name, (total, blocked_count, selfs, members) in busy[:args.top]:
+            running_count = total - blocked_count
+            if running_count == 0:
+                continue
+            per_thread = total / len(members)
+            top = ", ".join(f"{function} {100.0 * count / running_count:.0f}%" for function, count in selfs.most_common(3))
+            out.append(f"| {name} | {len(members)} | {total} | {100.0 * running_count / total:.1f}% | {running_count * wall_ms / per_thread:.0f} | {top} |")
+        out.append("")
     for function in args.lines:
         by_line = collections.Counter()
         for thread, frames, count, truncated in stacks:
@@ -526,7 +571,7 @@ def main(argv=None):
                 if name == function or name.endswith("::" + function):
                     by_line[f"{Path(frame.file).name}:{frame.line}"] += count
                     break
-        out += table(f"lines of {function} on the stack (innermost occurrence)", by_line, result.total, wall_ms, interval_ms, 12)
+        out += table(f"lines of {function} on the stack (innermost occurrence)", by_line, base, wall_ms, interval_ms, 12)
     print("\n".join(out))
     if args.json:
         Path(args.json).write_text(json.dumps({"total": result.total, "blocked": result.blocked, "wall_ms": wall_ms, "self": result.self_counts.most_common(300), "inclusive": result.inclusive.most_common(300), "blocked_self": result.blocked_self.most_common(50)}), encoding="utf-8")
