@@ -471,6 +471,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         std::unique_lock cacheLock(drawCacheMutex);
         ++drawEntryCounters.lookups;
         LabProfile::Add(LabProfile::DrawCacheLookups, 1);
+        if (DrawInsertGuardEnabled()) GlobalDrawInsertGuard().NoteLookup();
         ++drawEntryCounters.registerKeyLookups;
         if (profile) drawEntryCounters.keyUs += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - keyStart).count();
         const auto found = drawCache.find(drawKey);
@@ -511,6 +512,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
                 if (dataEntry != nullptr) {
                     ++drawEntryCounters.dataHits;
                     drawCacheUseful().fetch_add(1, std::memory_order_relaxed);
+                    if (DrawInsertGuardEnabled()) GlobalDrawInsertGuard().NoteHit();
                     drawRelocationPending.donor = dataEntry;
                 }
             }
