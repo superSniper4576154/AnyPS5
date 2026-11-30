@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/ComputeLookahead.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/PlanPins.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/BufferCopy.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DwordPatternFill.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
@@ -34,6 +35,14 @@
 namespace AgcDriver::DriverDetail {
 
 namespace {
+
+PlanPins& indirectPlanPins() {
+    static PlanPins pins([] {
+        const char* text = std::getenv("APS5_PIN_INDIRECT_PLANS");
+        return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::size_t{0};
+    }());
+    return pins;
+}
 
 double MillisecondsSince(std::chrono::steady_clock::time_point started) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
@@ -751,6 +760,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 const SampledReadScope sampling(evidenceReads);
                 return CaptureInvocation(*shaderMemory, snapshot, codeOffset, request, invocation, &linking);
             }();
+            if (indirectArguments != 0 && capture != nullptr && indirectPlanPins().Note(capture->plan)) LabProfile::Add(LabProfile::PlansPinned, 1);
             if (profile) NoteCaptureTrace(captureBreakdown, traceBefore, ShaderMemory::ThreadTrace(), Graphics::Recorder::ThreadWaitedMs() - profiledWaitedBefore, Graphics::Recorder::ThreadHookWaits() - profiledHooksBefore);
             const auto regionsStarted = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             captured = shaderMemory->Regions();

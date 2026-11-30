@@ -1,0 +1,11 @@
+if(BUILD_TESTING)
+    add_test_executable(agc_plan_pins_tests tests/PlanPins.cpp)
+    target_include_directories(agc_plan_pins_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(agc_plan_pins_tests PRIVATE libc)
+    add_test(NAME agc_plan_pins COMMAND agc_plan_pins_tests)
+    set_tests_properties(agc_plan_pins PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(agc_plan_pins PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
