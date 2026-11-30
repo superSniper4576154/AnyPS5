@@ -31,6 +31,7 @@ bool IsTime(const std::string& name);
 bool IsDeterministic(const std::string& name);
 double ProcessCpuMs();
 Counters Snapshot();
+long long PipelinesPending();
 Counters Difference(const Counters& later, const Counters& earlier);
 
 struct Sample {
