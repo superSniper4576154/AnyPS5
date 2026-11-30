@@ -432,10 +432,12 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     std::uint64_t drawIdentity = 0, drawAlias = 0;
     auto& userPatches = tail.userPatches;
     if (registerKey) {
+        const LabProfile::ScopedElapsed keyBlockTimer(LabProfile::DrawKeyBlockNs);
         const auto keyStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::shared_ptr<const DrawRelocation> relocation;
         bool aliasFirst = false;
         if (drawRelocationEnabled()) {
+            const LabProfile::ScopedElapsed relocationTimer(LabProfile::DrawKeyRelocationNs);
             if (DrawFinisher::Busy() && drawRelocationPending.key != 0) DrawFinisher::Get().Drain();
             drawIdentity = drawIdentityKey(queue, *submission.shaders);
             std::lock_guard cacheLock(drawCacheMutex);
@@ -448,9 +450,14 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
                 aliasFirst = relocation != nullptr && trial.productive;
             }
         }
-        drawKey = drawRegisterKey(queue, *submission.shaders, localDevice->Serial(), &shapeKey, traceDrawCache() ? &drawKeyComponents : nullptr, aliasFirst ? relocation.get() : nullptr, aliasFirst ? &drawAlias : nullptr);
+        {
+            const LabProfile::ScopedElapsed buildTimer(LabProfile::DrawKeyBuildNs);
+            drawKey = drawRegisterKey(queue, *submission.shaders, localDevice->Serial(), &shapeKey, traceDrawCache() ? &drawKeyComponents : nullptr, aliasFirst ? relocation.get() : nullptr, aliasFirst ? &drawAlias : nullptr);
+        }
         DrawPipeline::NoteDrawKey(drawKey, shapeKey);
         if (DrawFinisher::Busy()) {
+            const LabProfile::ScopedElapsed finisherTimer(LabProfile::DrawKeyFinisherNs);
+            LabProfile::Add(LabProfile::DrawKeyFinisherDrains, 1);
             bool shapeMatters = false;
             if (DrawFinisher::Overlap() && drawDataHits()) {
                 std::lock_guard peekLock(drawCacheMutex);
@@ -463,6 +470,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         }
         std::unique_lock cacheLock(drawCacheMutex);
         ++drawEntryCounters.lookups;
+        LabProfile::Add(LabProfile::DrawCacheLookups, 1);
         ++drawEntryCounters.registerKeyLookups;
         if (profile) drawEntryCounters.keyUs += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - keyStart).count();
         const auto found = drawCache.find(drawKey);
@@ -471,6 +479,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
             decode = entry->decode;
         } else {
             ++drawEntryCounters.absent;
+            LabProfile::Add(LabProfile::DrawCacheAbsent, 1);
             if (relocation != nullptr && !aliasFirst) {
                 cacheLock.unlock();
                 drawRegisterKey(queue, *submission.shaders, localDevice->Serial(), nullptr, nullptr, relocation.get(), &drawAlias);

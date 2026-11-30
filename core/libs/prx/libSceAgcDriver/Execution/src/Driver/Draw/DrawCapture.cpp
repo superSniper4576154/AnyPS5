@@ -183,6 +183,7 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::materializeDraw
     };
     const auto waitedBefore = traceCapSync() || profile ? Graphics::Recorder::ThreadWaitedMs() : 0.0;
     auto invocation = [&] {
+        const LabProfile::ScopedElapsed invocationTimer(LabProfile::DrawStageInvocationNs);
         try {
             return InvocationFor(*program.snapshot, program.codeOffset, request, AsyncDrawCompile());
         } catch (const DrawCompilePending&) {
@@ -213,6 +214,7 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::materializeDraw
         return std::runtime_error(where.str() + error.what());
     };
     const auto capture = [&] {
+        const LabProfile::ScopedElapsed captureTimer(LabProfile::DrawStageCaptureNs);
         const SampledReadScope sampling(evidenceReads);
         try {
             return CaptureInvocation(shaderMemory, *program.snapshot, program.codeOffset, request, invocation);
@@ -222,6 +224,8 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::materializeDraw
     }();
 
     stageCapture.regions = shaderMemory.TakeRecentRegions();
+    LabProfile::Add(LabProfile::DrawStageCaptureRegions, stageCapture.regions.size());
+    for (const auto& region : stageCapture.regions) LabProfile::Add(LabProfile::DrawStageCaptureBytes, region.bytes.size());
     stageCapture.supplied = shaderMemory.SuppliedBlocks();
     stageCapture.userDataUse = capture->userDataUse;
     stageCapture.registeredViews = std::make_shared<const std::vector<ShaderRecompiler::RegisteredImageView>>(capture->snapshot.registeredImages);
@@ -266,7 +270,13 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::materializeDraw
 
     timing.Mark("capture_resources");
     try {
-        stageCapture.compiled = MaterializeInBackground(invocation, capture, request.context.memory, program.binary.codeAddress);
+        {
+            const LabProfile::ScopedElapsed materializeTimer(LabProfile::DrawStageMaterializeNs);
+            stageCapture.compiled = MaterializeInBackground(invocation, capture, request.context.memory, program.binary.codeAddress);
+        }
+        LabProfile::Add(LabProfile::DrawStageMaterializes, 1);
+        if (stageCapture.compiled->cacheHit) LabProfile::Add(LabProfile::DrawStageMaterializeCacheHits, 1);
+        LabProfile::Add(LabProfile::DrawStageSpirvWords, stageCapture.compiled->spirv.size());
         stageCapture.capture = capture;
     } catch (const DrawCompilePending&) {
         throw;
@@ -340,6 +350,7 @@ void Driver::cacheDrawStages(bool useDrawEntries, bool drawHit, const Pm4::DrawP
     const bool admitted = cacheable && (verifyHit || admitDrawKey(drawKey, registerKey && drawDataHits() ? shapeKey : 0));
     const bool replaceShape = cacheable && !admitted && shapeNeedsEntry;
     if (admitted || replaceShape) {
+        const LabProfile::ScopedElapsed insertTimer(LabProfile::DrawInsertNs);
         phaseTiming.Phase(DrawRowVectors);
         std::uint64_t unstable = 0, mismatches = 0, differingSameRuns = 0, differingWords = 0, differingRunsChanged = 0;
         for (std::size_t i = 0; i < programs.size(); ++i) {
@@ -361,13 +372,22 @@ void Driver::cacheDrawStages(bool useDrawEntries, bool drawHit, const Pm4::DrawP
             variant->userDataMask = stageCapture.userDataMask;
             if (vertexInfos[i]) variant->vertexInfo = std::make_shared<const ShaderRecompiler::ShaderVertexStageInfo>(*vertexInfos[i]);
 
+            std::optional<LabProfile::ScopedElapsed> stageTimer;
+            stageTimer.emplace(LabProfile::DrawInsertTagNs);
             std::vector<ShaderRecompiler::MemoryRegion> regions(stageCapture.regions.begin(), stageCapture.regions.end());
             for (const auto& read : decodeReads[i]) regions.push_back({read.address, read.Bytes()});
             std::stable_sort(regions.begin(), regions.end(), [](const ShaderRecompiler::MemoryRegion& a, const ShaderRecompiler::MemoryRegion& b) { return a.guestAddress < b.guestAddress; });
             const bool relocatable = decodeReads[i].empty() && (!vertexInfos[i] || vertexInfos[i]->resourcesNum == 0);
             tagVariantRuns(*variant, regions, stageCapture.userDataUse, relocatable, programs[i].hiddenUserWords, stageCapture.supplied);
             if (relocatable) tagUserValueWords(*variant, programs[i]);
-            if (drawStageDataHits() && stageCapture.capture != nullptr && !stageCapture.capture->readTrace.leaves.empty()) recordStageDataPositions(*variant, *stageCapture.capture, decodeReads[i]);
+            stageTimer.reset();
+            LabProfile::Add(LabProfile::DrawInsertVariants, 1);
+            LabProfile::Add(LabProfile::DrawInsertRegions, regions.size());
+            LabProfile::Add(LabProfile::DrawInsertWordBytes, variant->words.size() * sizeof(std::uint32_t));
+            if (drawStageDataHits() && stageCapture.capture != nullptr && !stageCapture.capture->readTrace.leaves.empty()) {
+                const LabProfile::ScopedElapsed positionsTimer(LabProfile::DrawInsertPositionsNs);
+                recordStageDataPositions(*variant, *stageCapture.capture, decodeReads[i]);
+            }
             if (traceDrawCache() && entry != nullptr && matched[i] == nullptr && i < entry->stages.size()) {
                 const auto& variants = entry->stages[i];
                 const auto front = std::find_if(variants.begin(), variants.end(), [&](const std::shared_ptr<DispatchVariant>& kept) { return kept->pushOffset == variant->pushOffset; });
@@ -407,6 +427,7 @@ void Driver::cacheDrawStages(bool useDrawEntries, bool drawHit, const Pm4::DrawP
                 }
             }
             if (insertCompare()) {
+                const LabProfile::ScopedElapsed compareTimer(LabProfile::DrawInsertCompareNs);
                 const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::DrawCache);
                 if (!captureStable(stageCapture.regions)) {
                     ++unstable;
@@ -415,7 +436,10 @@ void Driver::cacheDrawStages(bool useDrawEntries, bool drawHit, const Pm4::DrawP
             }
             fresh[i] = std::move(variant);
         }
-        insertDrawEntry(drawKey, fresh, registerKey ? decode : nullptr, registerKey && drawDataHits() ? shapeKey : 0, replaceShape);
+        {
+            const LabProfile::ScopedElapsed entryTimer(LabProfile::DrawInsertEntryNs);
+            insertDrawEntry(drawKey, fresh, registerKey ? decode : nullptr, registerKey && drawDataHits() ? shapeKey : 0, replaceShape);
+        }
         std::uint64_t dataInserts = 0, dataPositions = 0;
         for (std::size_t i = 0; i < programs.size(); ++i) {
             if (fresh[i] == nullptr || reused[i] || fresh[i]->dataPositions.empty()) continue;
