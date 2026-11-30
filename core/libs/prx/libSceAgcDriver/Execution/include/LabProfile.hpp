@@ -19,11 +19,11 @@ struct Sink {
     void operator()(const std::string& name, double value) const { emit(context, name.c_str(), value); }
 };
 
-enum Counter : std::size_t { AheadStepNs, AheadSteps, WorkerDispatchNs, WorkerDrawNs, WorkerWaitNs, CounterCount };
+enum Counter : std::size_t { AheadStepNs, AheadSteps, WorkerDispatchNs, WorkerDrawNs, WorkerWaitNs, SkippedWhileBuilding, CounterCount };
 
-inline constexpr const char* CounterNames[CounterCount] = {"ahead.step.ms", "ahead.steps", "workers.dispatch.ms", "workers.draw.ms", "workers.wait.ms"};
+inline constexpr const char* CounterNames[CounterCount] = {"ahead.step.ms", "ahead.steps", "workers.dispatch.ms", "workers.draw.ms", "workers.wait.ms", "dispatch.skipped_while_building"};
 
-inline constexpr bool CounterIsTime[CounterCount] = {true, false, true, true, true};
+inline constexpr bool CounterIsTime[CounterCount] = {true, false, true, true, true, false};
 
 inline std::array<std::atomic<std::uint64_t>, CounterCount> counters{};
 
@@ -54,5 +54,6 @@ void EmitAddressProfile(const LabProfile::Sink& sink);
 
 extern "C" void AgcDriverLabProfileSnapshot_nid_no_patch(AgcDriver::LabProfile::Emit emit, void* context);
 extern "C" const char* AgcDriverLabIdentity_nid_no_patch();
+extern "C" std::uint64_t AgcDriverLabPipelinesPending_nid_no_patch();
 
 #endif

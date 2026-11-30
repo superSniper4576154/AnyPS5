@@ -3121,6 +3121,11 @@ void VulkanDevice::WaitForPipelineJournalReplay() {
     if (state->journalReplay != nullptr) state->journalReplay->Wait();
 }
 
+std::uint64_t VulkanDevice::ComputePipelinesInFlight() const {
+    std::lock_guard pipelines(state->computePipelinesMutex);
+    return state->computePipelinesBuilding.size() + state->computePipelinesQueued.size();
+}
+
 void VulkanDevice::WaitForComputeAheadReplay() {
     startJournalReplay();
     if (state->computeAhead != nullptr) state->computeAhead->Wait();
