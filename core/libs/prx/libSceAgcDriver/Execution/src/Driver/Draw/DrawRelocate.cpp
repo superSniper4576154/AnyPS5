@@ -174,6 +174,28 @@ void Driver::tagUserValueWords(DispatchVariant& variant, const DrawProgram& prog
             if (rejected) continue;
             if (slots.empty()) {
                 LabProfile::Add(LabProfile::ProvenanceNoSource, 1);
+                bool found = false, onlyFlattened = true;
+                for (const auto& target : compiled.bindings) {
+                    for (std::size_t word = 0; word < target.guestDescriptor.size(); ++word) {
+                        const auto held = target.guestDescriptor[word];
+                        if (held != value && !(value > 16u && held == (value & ~0xfu) && target.role == ShaderRecompiler::DescriptorRole::GuestBuffers)) continue;
+                        found = true;
+                        if (held != value) LabProfile::Add(LabProfile::NoSourceMasked, 1);
+                        else if (target.role == ShaderRecompiler::DescriptorRole::GuestBuffers) LabProfile::Add(word % 4u == 0 ? LabProfile::NoSourceBufferBase : LabProfile::NoSourceBufferOther, 1);
+                        else if (target.role == ShaderRecompiler::DescriptorRole::GuestImages) LabProfile::Add(LabProfile::NoSourceImages, 1);
+                        else if (target.role == ShaderRecompiler::DescriptorRole::ShaderData) LabProfile::Add(LabProfile::NoSourceShaderData, 1);
+                        else if (target.role == ShaderRecompiler::DescriptorRole::FlattenedSrt) LabProfile::Add(LabProfile::NoSourceFlattened, 1);
+                        else LabProfile::Add(LabProfile::NoSourceOtherRole, 1);
+                        if (target.role != ShaderRecompiler::DescriptorRole::FlattenedSrt) onlyFlattened = false;
+                    }
+                }
+                if (pushedElsewhere(index, value)) {
+                    found = true;
+                    LabProfile::Add(LabProfile::NoSourcePush, 1);
+                }
+                if (!found) LabProfile::Add(LabProfile::NoSourceNowhere, 1);
+                if (found && onlyFlattened && !pushedElsewhere(index, value)) LabProfile::Add(LabProfile::NoSourceDrawsAllFlattened, 1);
+                if (index + 1 < users && (variant.walkedAsValue >> (index + 1) & 1u) != 0 && program.userData[index + 1] < 0x10000u) LabProfile::Add(LabProfile::NoSourceHighWord, 1);
                 continue;
             }
             if (specialized(value) || pushedElsewhere(index, value)) {
