@@ -170,6 +170,78 @@ CaptureProfile& CaptureTotals() {
     return profile;
 }
 
+ShaderMemory::PendingWrite TracedQuery(ShaderMemory::PendingWriteQuery query, std::uint64_t address, std::size_t bytes, std::span<std::byte> known) {
+    if (!CaptureProfiled()) return query(address, bytes, known);
+    auto& trace = ShaderMemory::ThreadTrace();
+    ++trace.queries;
+    const auto started = std::chrono::steady_clock::now();
+    const auto result = query(address, bytes, known);
+    trace.queryNs += NanosecondsSince(started);
+    return result;
+}
+
+class TraceReadScope {
+public:
+    explicit TraceReadScope(bool wordsCall) {
+        if (!CaptureProfiled()) return;
+        tracing = true;
+        auto& trace = ShaderMemory::ThreadTrace();
+        ++(wordsCall ? trace.readWordsCalls : trace.readCalls);
+        if (trace.depth++ != 0u) return;
+        outermost = true;
+        begin = std::chrono::steady_clock::now();
+        if (trace.firstRead == std::chrono::steady_clock::time_point{}) trace.firstRead = begin;
+    }
+    TraceReadScope(const TraceReadScope&) = delete;
+    TraceReadScope& operator=(const TraceReadScope&) = delete;
+    ~TraceReadScope() {
+        if (!tracing) return;
+        auto& trace = ShaderMemory::ThreadTrace();
+        --trace.depth;
+        if (!outermost) return;
+        trace.lastReadEnd = std::chrono::steady_clock::now();
+        trace.readNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(trace.lastReadEnd - begin).count());
+    }
+
+private:
+    bool tracing = false;
+    bool outermost = false;
+    std::chrono::steady_clock::time_point begin{};
+};
+
+class CaptureTraceScope {
+public:
+    CaptureTraceScope() {
+        if (!CaptureProfiled()) return;
+        tracing = true;
+        auto& trace = ShaderMemory::ThreadTrace();
+        trace.begin = std::chrono::steady_clock::now();
+        trace.firstRead = {};
+        trace.lastReadEnd = {};
+    }
+    CaptureTraceScope(const CaptureTraceScope&) = delete;
+    CaptureTraceScope& operator=(const CaptureTraceScope&) = delete;
+    ~CaptureTraceScope() {
+        if (!tracing) return;
+        auto& trace = ShaderMemory::ThreadTrace();
+        const auto end = std::chrono::steady_clock::now();
+        const auto since = [](std::chrono::steady_clock::time_point from, std::chrono::steady_clock::time_point to) {
+            return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count());
+        };
+        ++trace.captures;
+        trace.captureNs += since(trace.begin, end);
+        if (trace.firstRead == std::chrono::steady_clock::time_point{}) {
+            trace.leadInNs += since(trace.begin, end);
+            return;
+        }
+        trace.leadInNs += since(trace.begin, trace.firstRead);
+        trace.tailNs += since(trace.lastReadEnd, end);
+    }
+
+private:
+    bool tracing = false;
+};
+
 bool BranchesSkipPendingWords() {
     static const bool skip = std::getenv("APS5_WAIT_PENDING_BRANCHES") == nullptr;
     return skip;
@@ -230,6 +302,15 @@ SharedPagePool<TPage>& sharedPagePool() {
     return *pool;
 }
 
+}
+
+ShaderMemory::CaptureTrace& ShaderMemory::ThreadTrace() {
+    static thread_local CaptureTrace trace;
+    return trace;
+}
+
+bool ShaderMemory::TraceEnabled() {
+    return CaptureProfiled();
 }
 
 void ShaderMemory::SetWaitedMsProvider(WaitedMsProvider provider) {
@@ -342,7 +423,10 @@ ShaderMemory::Page& ShaderMemory::page(std::uint64_t base) {
         return *lastPage;
     }
     auto& page = addPage(position, base);
-    if (CaptureProfiled()) ++CaptureTotals().pages;
+    if (CaptureProfiled()) {
+        ++CaptureTotals().pages;
+        ++ThreadTrace().pagesAdded;
+    }
     preparePage(page, base);
     return page;
 }
@@ -351,26 +435,37 @@ void ShaderMemory::preparePage(Page& page, std::uint64_t base) {
     // A page is either mapped whole or read word by word where the guest mapped less than a page,
     // or where recorded GPU work writes into it (a whole-page read would wait for that work).
     if (GuestMemory::Accessible(reinterpret_cast<const void*>(base), PageBytes)) {
+        const auto recordStarted = CaptureProfiled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (WordwisePages() && pendingSpan != nullptr && !Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoCaptureKnownLabels) && GuestMemory::RecordQueuedWrites(base, PageBytes)) queuedWritesRecorded = true;
-        if (WordwisePages() && pendingSpan != nullptr && pendingSpan(base, PageBytes, {}) != PendingWrite::None) {
+        if (CaptureProfiled()) ThreadTrace().queuedWriteNs += NanosecondsSince(recordStarted);
+        if (WordwisePages() && pendingSpan != nullptr && TracedQuery(pendingSpan, base, PageBytes, {}) != PendingWrite::None) {
             page.wordwise = true;
             ++CaptureTotals().pagesWordwise;
+            if (CaptureProfiled()) ++ThreadTrace().pagesWordwise;
             return;
         }
         const auto started = CaptureProfiled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         GuestMemory::GuardRead(base, PageBytes);
         GuestMemory::FlushGpuWrites(base, PageBytes);
-        if (CaptureProfiled()) CaptureTotals().pageReadNanoseconds += NanosecondsSince(started);
+        if (CaptureProfiled()) {
+            const auto fetched = NanosecondsSince(started);
+            CaptureTotals().pageReadNanoseconds += fetched;
+            ThreadTrace().pageFetchNs += fetched;
+        }
         page.lazy = true;
     }
 }
 
 bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* value) {
+    const TraceReadScope traceScope(false);
     auto& self = *static_cast<ShaderMemory*>(context);
     if (address % sizeof(*value) != 0 || address > std::numeric_limits<std::uint64_t>::max() - sizeof(*value)) {
         throw std::runtime_error("AGC driver: invalid shader memory read address");
     }
-    if (CaptureProfiled()) ++CaptureTotals().reads;
+    if (CaptureProfiled()) {
+        ++CaptureTotals().reads;
+        ++ThreadTrace().words;
+    }
     if (!self.initial.empty() && address + sizeof(*value) > self.initial.begin()->first && address < InitialEnd(self.initial)) {
         const auto next = std::upper_bound(self.initial.begin(), self.initial.end(), address, [](std::uint64_t value, const auto& entry) { return value < entry.first; });
         if (next != self.initial.begin()) {
@@ -400,9 +495,9 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
     };
     const auto checkSpanBytes = std::max<std::size_t>(self.descriptorSpanBytes, sizeof(*value));
     if (page.wordwise && page.valid.Test(index) && !page.kept.Test(index) &&
-        (self.forceSync != 0u ? self.pendingSpan(address, checkSpanBytes, {}) != PendingWrite::None
-                              : (spanInvalidatesCache(self.pendingSpan(address, checkSpanBytes, {})) ||
-                                 (checkSpanBytes > sizeof(*value) && spanInvalidatesCache(self.pendingSpan(address, sizeof(*value), {})))))) {
+        (self.forceSync != 0u ? TracedQuery(self.pendingSpan, address, checkSpanBytes, {}) != PendingWrite::None
+                              : (spanInvalidatesCache(TracedQuery(self.pendingSpan, address, checkSpanBytes, {})) ||
+                                 (checkSpanBytes > sizeof(*value) && spanInvalidatesCache(TracedQuery(self.pendingSpan, address, sizeof(*value), {})))))) {
         page.valid.Clear(index);
         page.raw.Clear(index);
     }
@@ -412,19 +507,19 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
         bool forcedRaw = false;
         if (page.wordwise) {
             if (self.descriptorSpanBytes > sizeof(word) &&
-                (self.forceSync != 0u ? self.pendingSpan(address, self.descriptorSpanBytes, {}) != PendingWrite::None
-                                      : spanNeedsSync(self.pendingSpan(address, self.descriptorSpanBytes, {})))) {
+                (self.forceSync != 0u ? TracedQuery(self.pendingSpan, address, self.descriptorSpanBytes, {}) != PendingWrite::None
+                                      : spanNeedsSync(TracedQuery(self.pendingSpan, address, self.descriptorSpanBytes, {})))) {
                 std::vector<std::byte> span(self.descriptorSpanBytes);
-                const auto spanPolicy = self.forceSync == 0u && self.pendingWrite != nullptr ? self.pendingWrite(address, span.size(), span) : PendingWrite::Sync;
+                const auto spanPolicy = self.forceSync == 0u && self.pendingWrite != nullptr ? TracedQuery(self.pendingWrite, address, span.size(), span) : PendingWrite::Sync;
                 if ((spanPolicy == PendingWrite::KnownValue || spanPolicy == PendingWrite::VerifyKnownValue) && GuestMemory::Accessible(reinterpret_cast<const void*>(address), sizeof(word))) {
                     policy = spanPolicy;
                     std::memcpy(&word, span.data(), sizeof(word));
                 } else {
                     policy = PendingWrite::Sync;
-                    forcedRaw = self.forceSync != 0u && !spanNeedsSync(self.pendingSpan(address, self.descriptorSpanBytes, {}));
+                    forcedRaw = self.forceSync != 0u && !spanNeedsSync(TracedQuery(self.pendingSpan, address, self.descriptorSpanBytes, {}));
                 }
             } else {
-                policy = self.pendingWrite(address, sizeof(word), std::as_writable_bytes(std::span(&word, 1)));
+                policy = TracedQuery(self.pendingWrite, address, sizeof(word), std::as_writable_bytes(std::span(&word, 1)));
                 if (self.forceSync != 0u && policy != PendingWrite::None) {
                     forcedRaw = !spanNeedsSync(policy);
                     policy = PendingWrite::Sync;
@@ -443,6 +538,7 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
         if (policy == PendingWrite::KnownValue || policy == PendingWrite::VerifyKnownValue) {
             // The query stored the known dword in `word`.
             ++CaptureTotals().wordsKnown;
+            if (CaptureProfiled()) ++ThreadTrace().wordsKnown;
             if (policy == PendingWrite::VerifyKnownValue) {
                 std::uint32_t verifiedWord = 0;
                 const auto waitsBefore = hookWaits();
@@ -457,6 +553,7 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
             GuestMemory::GuardRead(address, sizeof(word));
             std::memcpy(&word, reinterpret_cast<const void*>(address), sizeof(word));
             ++CaptureTotals().wordsRaw;
+            if (CaptureProfiled()) ++ThreadTrace().wordsRaw;
             if (policy == PendingWrite::VerifyRaw) {
                 std::uint32_t verifiedWord = 0;
                 const auto waitsBefore = hookWaits();
@@ -484,6 +581,10 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
             GuestMemory::Read(address, std::as_writable_bytes(std::span(&word, 1)), alignof(std::uint32_t));
             if (page.wordwise) {
                 const auto nanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
+                if (CaptureProfiled()) {
+                    ++ThreadTrace().wordSyncs;
+                    ThreadTrace().wordSyncNs += nanoseconds;
+                }
                 if (nanoseconds >= WordWaitNanoseconds) {
                     ++CaptureTotals().wordWaits;
                     CaptureTotals().wordWaitNanoseconds += nanoseconds;
@@ -538,7 +639,7 @@ bool ShaderMemory::KeepTable(std::uint64_t address) {
     if (std::any_of(keptRanges.begin(), keptRanges.end(), [&](const auto& range) { return range.first < end && address < range.second; })) return false;
     if (std::any_of(supplied.begin(), supplied.end(), [&](const Supplied& entry) { return entry.begin < end && address < entry.end; })) return false;
     if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), KeepBytes)) return false;
-    const auto quiet = [&] { return pendingSpan != nullptr && pendingSpan(address, KeepBytes, {}) == PendingWrite::None; };
+    const auto quiet = [&] { return pendingSpan != nullptr && TracedQuery(pendingSpan, address, KeepBytes, {}) == PendingWrite::None; };
     if (!quiet()) return false;
     std::array<std::uint32_t, Words> copy;
     GuestMemory::CopyGuestBytes(copy.data(), reinterpret_cast<const void*>(address), KeepBytes);
@@ -608,6 +709,7 @@ bool ShaderMemory::overlapsInitial(std::uint64_t begin, std::uint64_t end) const
 }
 
 bool ShaderMemory::readWords(void* context, std::uint64_t address, std::uint32_t* values, std::uint64_t count) {
+    const TraceReadScope traceScope(true);
     auto& self = *static_cast<ShaderMemory*>(context);
     if (!self.supplied.empty() && count != 0) self.spillTouching(address, count > (std::numeric_limits<std::uint64_t>::max() - address) / sizeof(std::uint32_t) ? std::numeric_limits<std::uint64_t>::max() : address + count * sizeof(std::uint32_t));
     const auto startAddress = address;
@@ -657,7 +759,10 @@ bool ShaderMemory::readWords(void* context, std::uint64_t address, std::uint32_t
                 std::memcpy(values, page->words.data() + index, bytes);
                 page->read.SetRun(index, words);
                 page->recent.SetRun(index, words);
-                if (CaptureProfiled()) CaptureTotals().reads += words;
+                if (CaptureProfiled()) {
+                    CaptureTotals().reads += words;
+                    ThreadTrace().words += words;
+                }
             } else {
                 const auto offsetWords = static_cast<std::uint64_t>(values - startValues);
                 for (std::size_t word = 0; word < words; ++word) {
@@ -729,7 +834,7 @@ bool ShaderMemory::accessible(void* context, std::uint64_t address, std::uint64_
 bool ShaderMemory::pending(void* context, std::uint64_t address, std::uint64_t bytes) {
     const auto& self = *static_cast<const ShaderMemory*>(context);
     if (self.pendingSpan == nullptr || bytes == 0) return false;
-    const auto policy = self.pendingSpan(address, static_cast<std::size_t>(bytes), {});
+    const auto policy = TracedQuery(self.pendingSpan, address, static_cast<std::size_t>(bytes), {});
     return policy == PendingWrite::Sync || policy == PendingWrite::VerifyRaw || policy == PendingWrite::VerifyKnownValue;
 }
 
@@ -743,7 +848,7 @@ ShaderRecompiler::SrtWriteStamp ShaderMemory::stampWrites(void* context, std::ui
     const auto layout = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     const auto generation = GuestMemory::CollectWrites(address, static_cast<std::size_t>(bytes));
     if (generation == 0) return {};
-    if (self.pendingSpan != nullptr && self.pendingSpan(address, static_cast<std::size_t>(bytes), {}) != PendingWrite::None) return {};
+    if (self.pendingSpan != nullptr && TracedQuery(self.pendingSpan, address, static_cast<std::size_t>(bytes), {}) != PendingWrite::None) return {};
     if (anyFetched) {
         std::array<std::uint32_t, PageWords> current{};
         for (auto index = fetched; index < self.pages.size() && self.pages[index].first < address + bytes; ++index) {
@@ -965,8 +1070,13 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::capture(c
     runtime.normalizeImageView = &normalizeImageView;
     runtime.imageViewGeneration = &imageViewGeneration;
     runtime.snapshotCurrent = &snapshotCurrent;
+    const CaptureTraceScope traceScope;
     auto capture = invocation != nullptr ? invocation->Capture(runtime) : handle != nullptr ? ShaderRecompiler::CaptureResources(request, runtime, *handle) : ShaderRecompiler::CaptureResources(request, runtime);
-    if (std::exchange(queuedWritesRecorded, false)) GuestMemory::SubmitQueuedWrites();
+    if (std::exchange(queuedWritesRecorded, false)) {
+        const auto submitStarted = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        GuestMemory::SubmitQueuedWrites();
+        if (profile) ThreadTrace().queuedWriteNs += NanosecondsSince(submitStarted);
+    }
     if (profile) {
         totals.captureNanoseconds += NanosecondsSince(started);
         totals.resolveNanoseconds += capture->sourceNanoseconds;
