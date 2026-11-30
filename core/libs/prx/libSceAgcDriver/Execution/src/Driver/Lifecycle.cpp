@@ -540,6 +540,11 @@ void Driver::WaitForPipelineJournal() {
     localDevice->WaitForPipelineJournalReplay();
 }
 
+std::uint64_t Driver::ComputePipelinesInFlight() {
+    const auto localDevice = device.Load();
+    return localDevice != nullptr ? localDevice->ComputePipelinesInFlight() : 0;
+}
+
 std::pair<std::uint64_t, std::uint64_t> Driver::SerialProgress() {
     std::lock_guard lock(mutex);
     return {accepted, completed};

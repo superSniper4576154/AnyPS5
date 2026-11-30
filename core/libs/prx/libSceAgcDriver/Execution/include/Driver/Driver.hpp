@@ -90,6 +90,7 @@ public:
     void TrackRewindTails();
     bool RewindTailsUnread();
     void WaitForPipelineJournal();
+    std::uint64_t ComputePipelinesInFlight();
     bool WaitIdleFor(std::chrono::milliseconds timeout);
     bool WaitIdleUnlessTitleWaitsFor(std::chrono::milliseconds timeout);
     void DrainDevice();

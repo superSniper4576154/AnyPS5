@@ -22,10 +22,12 @@ namespace {
 using Emit = void (*)(void* context, const char* name, double value);
 using SnapshotFunction = void (*)(Emit, void*);
 using IdentityFunction = const char* (*)();
+using PendingFunction = std::uint64_t (*)();
 
 struct DriverSymbols {
     SnapshotFunction snapshot = nullptr;
     IdentityFunction identity = nullptr;
+    PendingFunction pending = nullptr;
     std::string module;
 };
 
@@ -47,6 +49,7 @@ DriverSymbols findDriver() {
         if (GetProcAddress(module, "AgcDriverWaitIdle_nid_postfix") == nullptr) continue;
         symbols.snapshot = reinterpret_cast<SnapshotFunction>(reinterpret_cast<void*>(GetProcAddress(module, "AgcDriverLabProfileSnapshot_nid_no_patch")));
         symbols.identity = reinterpret_cast<IdentityFunction>(reinterpret_cast<void*>(GetProcAddress(module, "AgcDriverLabIdentity_nid_no_patch")));
+        symbols.pending = reinterpret_cast<PendingFunction>(reinterpret_cast<void*>(GetProcAddress(module, "AgcDriverLabPipelinesPending_nid_no_patch")));
         symbols.module = narrow(entry.szExePath);
         break;
     }
@@ -60,6 +63,7 @@ DriverSymbols findDriver() {
     if (anchor == nullptr) return symbols;
     symbols.snapshot = reinterpret_cast<SnapshotFunction>(dlsym(RTLD_DEFAULT, "AgcDriverLabProfileSnapshot_nid_no_patch"));
     symbols.identity = reinterpret_cast<IdentityFunction>(dlsym(RTLD_DEFAULT, "AgcDriverLabIdentity_nid_no_patch"));
+    symbols.pending = reinterpret_cast<PendingFunction>(dlsym(RTLD_DEFAULT, "AgcDriverLabPipelinesPending_nid_no_patch"));
     Dl_info info{};
     if (dladdr(anchor, &info) != 0 && info.dli_fname != nullptr) symbols.module = info.dli_fname;
     return symbols;
@@ -270,6 +274,11 @@ Counters Snapshot() {
     counters.names.emplace_back("process.cpu.ms");
     counters.values.push_back(ProcessCpuMs());
     return counters;
+}
+
+long long PipelinesPending() {
+    const auto function = driver().pending;
+    return function == nullptr ? -1 : static_cast<long long>(function());
 }
 
 Counters Difference(const Counters& later, const Counters& earlier) {

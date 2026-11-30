@@ -238,6 +238,10 @@ extern "C" void AgcDriverLabProfileSnapshot_nid_no_patch(AgcDriver::LabProfile::
     AgcDriver::DriverDetail::Driver::Get().LabProfileSnapshot({emit, context});
 }
 
+extern "C" std::uint64_t AgcDriverLabPipelinesPending_nid_no_patch() {
+    return AgcDriver::DriverDetail::Driver::Get().ComputePipelinesInFlight();
+}
+
 extern "C" const char* AgcDriverLabIdentity_nid_no_patch() {
     return APS5_TRACE_DIRTY != 0 ? APS5_TRACE_COMMIT "+dirty" : APS5_TRACE_COMMIT;
 }
