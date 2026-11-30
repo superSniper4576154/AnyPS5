@@ -141,6 +141,16 @@ bool DrawKeySightings::SeenBefore(std::uint64_t key) {
     return false;
 }
 
+bool DrawInsertGuardEnabled() {
+    static const bool enabled = std::getenv("APS5_DRAW_INSERT_GUARD") != nullptr;
+    return enabled;
+}
+
+DrawInsertGuard& GlobalDrawInsertGuard() {
+    static DrawInsertGuard guard;
+    return guard;
+}
+
 std::atomic<std::uint64_t>& Driver::drawCacheUseful() {
     static std::atomic<std::uint64_t> useful{0};
     return useful;
@@ -238,6 +248,7 @@ void Driver::insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<Disp
     } else {
         ++counters.inserts;
         LabProfile::Add(LabProfile::DrawCacheInserts, 1);
+        if (DrawInsertGuardEnabled()) GlobalDrawInsertGuard().NoteInsert();
     }
     const auto found = drawCache.find(key);
     auto replacement = std::make_shared<DrawEntry>();
@@ -296,6 +307,7 @@ void Driver::insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<Disp
         ++drawCacheEvictions;
         ++counters.evictions;
         LabProfile::Add(LabProfile::DrawCacheEvictions, 1);
+        if (DrawInsertGuardEnabled()) GlobalDrawInsertGuard().NoteEviction();
         if (overBytes) {
             ++drawCacheByteEvictions;
             ++counters.byteEvictions;
