@@ -7,7 +7,13 @@
 #include <cstddef>
 #include <cstdint>
 
+namespace ShaderRecompiler {
+struct IrResourcePlan;
+}
+
 namespace AgcDriver::DriverDetail {
+
+void NoteResourcePlanSize(const ShaderRecompiler::IrResourcePlan& plan);
 
 enum DriverPhase { PhasePrologue, PhaseKey, PhaseLookup, PhaseValidate, PhaseValidateWait, PhaseRelock, PhaseCapture, PhaseRecompile, PhaseInsert, PhaseQueuedLabels, PhaseSnapshots, PhasePrepareKey, PhasePrepareFind, PhasePreparePrecollect, PhasePreparePresync, PhasePrepareStageA, PhasePrepareOther, PhaseRecipePrecheck, PhaseLockWait, PhaseLabels, PhaseNoteWriters, PhaseDevice, PhaseTail, PhaseEpilogue, DriverPhaseCount };
 

@@ -777,6 +777,8 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             if (profile) {
                 const auto accounted = captureBreakdown.ms[CaptureStepInvocation] + captureBreakdown.ms[CaptureStepMemorySetup] + captureBreakdown.ms[CaptureStepMemoryCapture] + captureBreakdown.ms[CaptureStepRegions];
                 captureBreakdown.ms[CaptureStepOther] = phaseMs[PhaseCapture] > accounted ? phaseMs[PhaseCapture] - accounted : 0.0;
+                static std::atomic<std::uint64_t> sampled{0};
+                if (capture != nullptr && capture->plan != nullptr && sampled.fetch_add(1, std::memory_order_relaxed) % 16 == 0) NoteResourcePlanSize(*capture->plan);
             }
             if (dumpShaders) static_cast<void>(dumpRequest(address, request));
             const auto started = std::chrono::steady_clock::now();
