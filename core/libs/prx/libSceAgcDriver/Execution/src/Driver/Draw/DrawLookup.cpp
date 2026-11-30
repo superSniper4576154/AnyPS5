@@ -8,6 +8,7 @@
 namespace AgcDriver::DriverDetail {
 
 void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<VulkanDevice>& localDevice, const Graphics::State& graphics, const ShaderRecompiler::ShaderPixelStageInfo& pixel, const std::vector<DrawProgram>& programs, const std::vector<ShaderRecompiler::ProgramRole>& roles, const std::vector<std::optional<ShaderRecompiler::ShaderVertexStageInfo>>& vertexInfos, bool useDrawEntries, bool registerKey, bool profile, std::uint64_t& drawKey, std::shared_ptr<DrawEntry>& entry, std::vector<std::shared_ptr<DispatchVariant>>& matched, std::vector<std::vector<ShaderRecompiler::MemoryRegion>>& matchedRegions, bool& drawHit, bool& verifyHit, DrawPhaseTiming& phaseTiming, std::array<double, DrawDriverPhaseCount>& phaseMs, const std::shared_ptr<DrawEntry>& dataEntry, DrawDataCandidates& dataCandidates, std::vector<StageDataHit>& stageData) {
+    const LabProfile::ScopedElapsed lookupTimer(LabProfile::DrawLookupNs);
     using Role = ShaderRecompiler::ProgramRole;
     const bool fixedSlots = localDevice->GraphicsPipelineLibraries();
     const bool hasFragment = std::ranges::any_of(programs, [](const DrawProgram& program) { return program.binary.stage == ShaderRecompiler::ShaderStage::Fragment; });
@@ -165,8 +166,14 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
                         regions.clear();
                         appendEntryRegions(*variant, regions);
                         ++compared;
+                        const auto validateStart = std::chrono::steady_clock::now();
                         auto result = validateVariant(programs[i].binary.codeAddress, submission.queue, *variant, regions, imagesFlushed, runsSynced, sampling, live);
                         if (gateRetry() && (result == EntryOutcome::PublishMoved || result == EntryOutcome::PendingMoved)) result = validateVariant(programs[i].binary.codeAddress, submission.queue, *variant, regions, imagesFlushed, runsSynced, sampling, live);
+                        LabProfile::AddElapsed(LabProfile::DrawValidateNs, validateStart, std::chrono::steady_clock::now());
+                        LabProfile::Add(LabProfile::DrawValidateVariants, 1);
+                        LabProfile::Add(LabProfile::DrawValidateRegions, regions.size());
+                        for (const auto& region : regions) LabProfile::Add(LabProfile::DrawValidateBytes, region.bytes.size());
+                        LabProfile::Add(result == EntryOutcome::Equal || result == EntryOutcome::EqualData ? LabProfile::DrawValidateEqual : result == EntryOutcome::Differing ? LabProfile::DrawValidateDiffering : LabProfile::DrawValidateOther, 1);
                         if (!anyLayout) outcome = result;
                         anyLayout = true;
                         if (result != EntryOutcome::Equal && result != EntryOutcome::EqualData) continue;
@@ -194,6 +201,7 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
                 }
             }
             drawHit = !miss;
+            if (drawHit) LabProfile::Add(LabProfile::DrawCacheHits, 1);
             std::lock_guard cacheLock(drawCacheMutex);
             auto& counters = drawEntryCounters;
             counters.stageValidations += stageValidations;
