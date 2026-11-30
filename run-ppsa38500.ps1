@@ -107,6 +107,12 @@ $env:APS5_ASYNC_DRAW_COMPILE = "1"
 # (4.1 M pixels differ, 11.3 s). Waiting for the compile instead drew all 5,240 (3 waits, 140 ms) in 7.19 s against a
 # 7.0-7.5 s baseline, picture unchanged. Set APS5_ASYNC_DRAW_WAIT=0 in -Env to undo.
 if (-not $env:APS5_ASYNC_DRAW_WAIT) { $env:APS5_ASYNC_DRAW_WAIT = "1" }
+# Lab 2026-11-30 (capture-world1, quick/ab1): world draws never hit the draw cache across frames (0 of 14,976 over the
+# capture's 3 frames), so building entries is pure cost. Stamp validation skips the draw cache and proves dispatch hits by
+# write stamps: world frame 7.97 s -> 6.00 s, all 5,240 draws and 7,237 dispatches run, picture unchanged. Menus lose their
+# draw-cache hits. -Env APS5_DISPATCH_STAMP_VALIDATE= (empty) undoes it: -Env runs after these defaults and an empty value
+# removes the variable, and the driver only checks that it is present.
+if ($null -eq $env:APS5_DISPATCH_STAMP_VALIDATE) { $env:APS5_DISPATCH_STAMP_VALIDATE = "1" }
 $env:APS5_ASYNC_PIPELINE_WORDS = "32768"
 # The shared background compile budget defaults to 8 MiB of SPIR-V in flight, and this title's giant
 # compute modules are 4.4-6.8 MB each, so at most one giant compiled at a time no matter how many
