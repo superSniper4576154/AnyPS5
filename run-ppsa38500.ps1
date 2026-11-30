@@ -98,6 +98,10 @@ $env:APS5_NO_CARRIED_SHADOWS = "1"
 $env:APS5_LOOP_GUARD = "0x10000"
 # Keeps the ring of recent APR and AMM operations so a crash report lists the reads and remaps of the failing resource.
 $env:APS5_APR_JOURNAL = "1"
+# Lab A/B 2026-11-29 (capture-world1, 3 back-to-back pairs): group capture and lookahead on worker threads cut queue 0
+# direct dispatch time from 4.4-5.7 s to 1.6-1.9 s per world frame with an unchanged picture. Clear both in -Env to undo.
+$env:APS5_ASYNC_GROUP_AHEAD = "2"
+$env:APS5_ASYNC_LOOKAHEAD = "2"
 $env:APS5_ASYNC_DRAW_COMPILE = "1"
 $env:APS5_ASYNC_PIPELINE_WORDS = "32768"
 # The shared background compile budget defaults to 8 MiB of SPIR-V in flight, and this title's giant
