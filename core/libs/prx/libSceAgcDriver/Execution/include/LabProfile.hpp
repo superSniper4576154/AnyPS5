@@ -19,11 +19,33 @@ struct Sink {
     void operator()(const std::string& name, double value) const { emit(context, name.c_str(), value); }
 };
 
-enum Counter : std::size_t { AheadStepNs, AheadSteps, WorkerDispatchNs, WorkerDrawNs, WorkerWaitNs, SkippedWhileBuilding, PlansPinned, CounterCount };
+enum Counter : std::size_t {
+    AheadStepNs, AheadSteps, WorkerDispatchNs, WorkerDrawNs, WorkerWaitNs, SkippedWhileBuilding,
+    DispatchBeforeCheckNs, DispatchPipelineGateNs, DispatchPipelineGateRuns, DispatchPipelineGateStarts,
+    DispatchLabelCheckNs, DispatchLabelChecks, DispatchLabelChecksPending, DispatchLabelsPending, DispatchLabelRegionsScanned, DispatchLabelPairsCompared,
+    DispatchLabelOverlaps, DispatchLabelTryFailed, DispatchLabelTryRecorded, DispatchLabelRecordNs, DispatchLabelsRecorded,
+    DrawLabelChecks, DrawLabelChecksPending, DrawLabelOverlaps, DrawLabelTryFailed, DrawLabelTryRecorded, DrawLabelRecordNs,
+    PlansPinned,
+    CounterCount
+};
 
-inline constexpr const char* CounterNames[CounterCount] = {"ahead.step.ms", "ahead.steps", "workers.dispatch.ms", "workers.draw.ms", "workers.wait.ms", "dispatch.skipped_while_building", "dispatch.plans_pinned"};
+inline constexpr const char* CounterNames[CounterCount] = {
+    "ahead.step.ms", "ahead.steps", "workers.dispatch.ms", "workers.draw.ms", "workers.wait.ms", "dispatch.skipped_while_building",
+    "dispatch.before_check.ms", "dispatch.pipeline_gate.ms", "dispatch.pipeline_gate.runs", "dispatch.pipeline_gate.starts",
+    "dispatch.label_check.ms", "dispatch.label_check.calls", "dispatch.label_check.calls_with_labels", "dispatch.label_check.labels_pending", "dispatch.label_check.regions_scanned", "dispatch.label_check.pairs_compared",
+    "dispatch.label_check.overlaps", "dispatch.label_check.try_failed", "dispatch.label_check.try_recorded", "dispatch.label_check.record.ms", "dispatch.label_check.labels_recorded",
+    "draw.label_check.calls", "draw.label_check.calls_with_labels", "draw.label_check.overlaps", "draw.label_check.try_failed", "draw.label_check.try_recorded", "draw.label_check.record.ms",
+    "dispatch.plans_pinned"
+};
 
-inline constexpr bool CounterIsTime[CounterCount] = {true, false, true, true, true, false, false};
+inline constexpr bool CounterIsTime[CounterCount] = {
+    true, false, true, true, true, false,
+    true, true, false, false,
+    true, false, false, false, false, false,
+    false, false, false, true, false,
+    false, false, false, false, false, true,
+    false
+};
 
 inline std::array<std::atomic<std::uint64_t>, CounterCount> counters{};
 
@@ -34,6 +56,18 @@ inline void Add(Counter which, std::uint64_t amount) {
 inline void AddElapsed(Counter which, std::chrono::steady_clock::time_point begin, std::chrono::steady_clock::time_point end) {
     Add(which, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(end - begin).count()));
 }
+
+class ScopedElapsed {
+public:
+    explicit ScopedElapsed(Counter which) : which(which), begin(std::chrono::steady_clock::now()) {}
+    ScopedElapsed(const ScopedElapsed&) = delete;
+    ScopedElapsed& operator=(const ScopedElapsed&) = delete;
+    ~ScopedElapsed() { AddElapsed(which, begin, std::chrono::steady_clock::now()); }
+
+private:
+    Counter which;
+    std::chrono::steady_clock::time_point begin;
+};
 
 inline void EmitCounters(const Sink& sink) {
     for (std::size_t which = 0; which < CounterCount; ++which) {
