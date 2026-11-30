@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <filesystem>
 #include <map>
@@ -38,6 +39,92 @@ bool ReadableStackRegion(std::uint64_t address, std::uint64_t& low, std::uint64_
 }
 
 namespace {
+
+struct Rotation {
+    std::mutex serial;
+    std::mutex mutex;
+    std::string current;
+    std::string ended;
+    std::atomic<std::uint64_t> generation{0};
+    std::atomic<unsigned> registered{0};
+    std::atomic<unsigned> acknowledged{0};
+};
+
+Rotation& RotationState() {
+    static Rotation* const state = new Rotation;
+    return *state;
+}
+
+std::string SegmentPath(const std::string& path, const std::string& name) {
+    if (name.empty()) return path;
+    const auto dot = path.rfind('.');
+    const auto slash = path.find_last_of("\\/");
+    if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) return path + "." + name;
+    return path.substr(0, dot) + "." + name + path.substr(dot);
+}
+
+std::string CurrentSegment() {
+    auto& state = RotationState();
+    std::lock_guard lock(state.mutex);
+    return state.current;
+}
+
+std::chrono::microseconds SampleInterval(std::chrono::microseconds fallback) {
+    static const auto configured = [] {
+        const char* value = std::getenv("APS5_SAMPLE_INTERVAL_US");
+        return value != nullptr ? std::strtoull(value, nullptr, 0) : 0ull;
+    }();
+    return configured != 0 ? std::chrono::microseconds(configured) : fallback;
+}
+
+constexpr DWORD HighResolutionTimer = 0x2;
+
+class SampleTimer {
+public:
+    SampleTimer() : handle(CreateWaitableTimerExW(nullptr, nullptr, HighResolutionTimer, TIMER_ALL_ACCESS)) {}
+    ~SampleTimer() {
+        if (handle != nullptr) CloseHandle(handle);
+    }
+    SampleTimer(const SampleTimer&) = delete;
+    SampleTimer& operator=(const SampleTimer&) = delete;
+
+    void Wait(std::chrono::microseconds duration) const {
+        LARGE_INTEGER due{};
+        due.QuadPart = -static_cast<LONGLONG>(duration.count()) * 10;
+        if (handle != nullptr && SetWaitableTimer(handle, &due, 0, nullptr, nullptr, FALSE) != 0 && WaitForSingleObject(handle, INFINITE) == WAIT_OBJECT_0) return;
+        std::this_thread::sleep_for(duration);
+    }
+
+private:
+    HANDLE handle;
+};
+
+template<typename TFlush>
+void RotateIfMarked(std::uint64_t& seen, TFlush&& flush) {
+    auto& state = RotationState();
+    const auto generation = state.generation.load(std::memory_order_acquire);
+    if (generation == seen) return;
+    seen = generation;
+    std::string name;
+    {
+        std::lock_guard lock(state.mutex);
+        name = state.ended;
+    }
+    flush(name.empty() ? std::string("init") : name);
+    state.acknowledged.fetch_add(1, std::memory_order_release);
+}
+
+struct Registration {
+    Registration() : seen(RotationState().generation.load(std::memory_order_acquire)) {
+        RotationState().registered.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ~Registration() {
+        RotationState().registered.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    Registration(const Registration&) = delete;
+    Registration& operator=(const Registration&) = delete;
+    std::uint64_t seen;
+};
 
 std::jthread processSamplerThread;
 std::jthread workerSamplerThread;
@@ -203,9 +290,19 @@ struct Sampler {
         }
     }
 
-    void write() {
+    void reset() {
         std::lock_guard lock(mutex);
-        std::FILE* file = OpenForWriting(path);
+        counts.clear();
+        stacks = CollapsedStacks{};
+        samples = 0;
+        suspendedTicks = 0;
+        longestSuspendedTicks = 0;
+    }
+
+    void write(const std::string& segment = {}) {
+        std::lock_guard lock(mutex);
+        const auto target = SegmentPath(path, segment);
+        std::FILE* file = OpenForWriting(target);
         if (file == nullptr) return;
         std::fprintf(file, "# %llu samples\n", static_cast<unsigned long long>(samples));
         std::map<std::uint64_t, std::string> loaded;
@@ -219,13 +316,13 @@ struct Sampler {
         }
         writeModules(file, loaded);
         std::fclose(file);
-        if (keepStacks) writeStacks();
+        if (keepStacks) writeStacks(target);
     }
 
-    void writeStacks() {
-        const auto dot = path.rfind('.');
-        const auto slash = path.find_last_of("\\/");
-        const auto stem = dot != std::string::npos && (slash == std::string::npos || dot > slash) ? path.substr(0, dot) : path;
+    void writeStacks(const std::string& target) {
+        const auto dot = target.rfind('.');
+        const auto slash = target.find_last_of("\\/");
+        const auto stem = dot != std::string::npos && (slash == std::string::npos || dot > slash) ? target.substr(0, dot) : target;
         const auto collapsed = stem + ".collapsed.txt";
         const auto temporary = collapsed + ".tmp";
         std::map<std::uint64_t, std::string> names;
@@ -267,6 +364,8 @@ struct ProcessSampler {
         for (BOOL more = Thread32First(snapshot, &entry); more; more = Thread32Next(snapshot, &entry)) {
             if (entry.th32OwnerProcessID != process || entry.th32ThreadID == self) continue;
             auto& thread = threads[entry.th32ThreadID];
+            thread.depth = Sampler::WorkerDepth;
+            thread.keepStacks = true;
             if (thread.target == nullptr) thread.target = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, entry.th32ThreadID);
         }
         CloseHandle(snapshot);
@@ -281,8 +380,34 @@ struct ProcessSampler {
         ++rounds;
     }
 
-    void write() {
-        std::FILE* file = OpenForWriting(path);
+    static std::string threadLabel(HANDLE target, DWORD id) {
+        using GetThreadDescriptionFunction = HRESULT(WINAPI*)(HANDLE, PWSTR*);
+        static const auto getDescription = [] {
+            GetThreadDescriptionFunction function = nullptr;
+            if (const auto kernel = GetModuleHandleW(L"kernelbase.dll")) {
+                const FARPROC address = GetProcAddress(kernel, "GetThreadDescription");
+                static_assert(sizeof(function) == sizeof(address));
+                std::memcpy(&function, &address, sizeof(function));
+            }
+            return function;
+        }();
+        std::string label;
+        PWSTR description = nullptr;
+        if (getDescription != nullptr && SUCCEEDED(getDescription(target, &description)) && description != nullptr) {
+            for (const wchar_t* unit = description; *unit != 0; ++unit) {
+                const auto character = static_cast<unsigned>(*unit);
+                if (character < 0x80 && character > 0x20 && character != ';') label.push_back(static_cast<char>(character));
+                else if (character == 0x20) label.push_back('_');
+            }
+        }
+        if (description != nullptr) LocalFree(description);
+        if (label.empty()) label = "thread";
+        return label + "-" + std::to_string(static_cast<unsigned long>(id));
+    }
+
+    void write(const std::string& segment = {}) {
+        const auto target = SegmentPath(path, segment);
+        std::FILE* file = OpenForWriting(target);
         if (file == nullptr) return;
         std::fprintf(file, "# %llu rounds\n", static_cast<unsigned long long>(rounds));
         std::map<std::uint64_t, std::string> loaded;
@@ -306,6 +431,51 @@ struct ProcessSampler {
         }
         Sampler::writeModules(file, loaded);
         std::fclose(file);
+        writeStacks(target);
+    }
+
+    void writeStacks(const std::string& target) {
+        const auto dot = target.rfind('.');
+        const auto slash = target.find_last_of("\\/");
+        const auto stem = dot != std::string::npos && (slash == std::string::npos || dot > slash) ? target.substr(0, dot) : target;
+        const auto collapsed = stem + ".collapsed.txt";
+        const auto temporary = collapsed + ".tmp";
+        std::map<std::uint64_t, std::string> names;
+        std::map<std::uint64_t, std::string> loaded;
+        std::string text;
+        std::string header;
+        LARGE_INTEGER frequency{};
+        QueryPerformanceFrequency(&frequency);
+        const double tickUs = 1e6 / static_cast<double>(frequency.QuadPart);
+        for (auto& [id, thread] : threads) {
+            std::lock_guard lock(thread.mutex);
+            if (thread.samples == 0) continue;
+            for (const auto& [address, count] : thread.counts) names.emplace(address, Sampler::frameName(address, loaded));
+            const auto label = threadLabel(thread.target, id);
+            char line[256];
+            std::snprintf(line, sizeof(line), "# thread %s samples=%llu truncated=%llu suspended_us_mean=%.1f suspended_us_max=%.1f\n", label.c_str(), static_cast<unsigned long long>(thread.samples), static_cast<unsigned long long>(thread.stacks.Truncated()),
+                static_cast<double>(thread.suspendedTicks) * tickUs / static_cast<double>(thread.samples), static_cast<double>(thread.longestSuspendedTicks) * tickUs);
+            header += line;
+            const auto body = thread.stacks.Format([&](std::uint64_t address) { return names.at(address); });
+            for (std::size_t begin = 0; begin < body.size();) {
+                const auto end = body.find('\n', begin);
+                text += label + ";" + body.substr(begin, end - begin) + "\n";
+                begin = end == std::string::npos ? body.size() : end + 1;
+            }
+        }
+        std::FILE* file = OpenForWriting(temporary);
+        if (file == nullptr) return;
+        std::fprintf(file, "# rounds=%llu\n", static_cast<unsigned long long>(rounds));
+        std::fputs(header.c_str(), file);
+        Sampler::writeModules(file, loaded);
+        const bool written = std::fwrite(text.data(), 1, text.size(), file) == text.size();
+        if (std::fclose(file) != 0 || !written) return;
+        MoveFileExW(NativePath(temporary).c_str(), NativePath(collapsed).c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+
+    void reset() {
+        for (auto& [id, thread] : threads) thread.reset();
+        rounds = 0;
     }
 };
 
@@ -316,16 +486,22 @@ void StartProcessSampler() {
         auto sampler = std::make_unique<ProcessSampler>();
         sampler->path = path;
         sampler->self = GetCurrentThreadId();
+        Registration registration;
+        const SampleTimer timer;
         auto flushed = std::chrono::steady_clock::now();
         while (!token.stop_requested()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            timer.Wait(SampleInterval(std::chrono::milliseconds(2)));
             sampler->sample();
+            RotateIfMarked(registration.seen, [&](const std::string& name) {
+                sampler->write(name);
+                sampler->reset();
+            });
             if (std::chrono::steady_clock::now() - flushed > std::chrono::seconds(20)) {
-                sampler->write();
+                sampler->write(CurrentSegment());
                 flushed = std::chrono::steady_clock::now();
             }
         }
-        sampler->write();
+        sampler->write(CurrentSegment());
     });
 }
 
@@ -343,16 +519,22 @@ void StartCallingThreadSampler(const std::optional<std::string>& path, std::jthr
     }
     if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &sampler->target, THREAD_ALL_ACCESS, FALSE, 0)) throw std::system_error(GetLastError(), std::system_category(), "Duplicating sampler thread handle");
     slot = Libc::StartHostJThread([sampler = std::move(sampler)](std::stop_token token) {
+        Registration registration;
+        const SampleTimer timer;
         auto flushed = std::chrono::steady_clock::now();
         while (!token.stop_requested()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            timer.Wait(SampleInterval(std::chrono::milliseconds(1)));
             sampler->sample();
+            RotateIfMarked(registration.seen, [&](const std::string& name) {
+                sampler->write(name);
+                sampler->reset();
+            });
             if (std::chrono::steady_clock::now() - flushed > std::chrono::seconds(20)) {
-                sampler->write();
+                sampler->write(CurrentSegment());
                 flushed = std::chrono::steady_clock::now();
             }
         }
-        sampler->write();
+        sampler->write(CurrentSegment());
     });
 }
 
@@ -371,6 +553,26 @@ void StartCommitterSampler() {
     StartCallingThreadSampler(ConfiguredPath(_wgetenv(L"APS5_SAMPLE_COMMITTER")), committerSamplerThread);
 }
 
+void MarkSamplerSegment(const char* name) {
+    auto& state = RotationState();
+    std::lock_guard serial(state.serial);
+    std::string next;
+    for (const char* character = name != nullptr ? name : ""; *character != '\0'; ++character) next.push_back(std::isalnum(static_cast<unsigned char>(*character)) != 0 || *character == '-' || *character == '_' ? *character : '_');
+    const auto expected = state.registered.load(std::memory_order_acquire);
+    if (expected != 0) {
+        {
+            std::lock_guard lock(state.mutex);
+            state.ended = state.current;
+        }
+        state.acknowledged.store(0, std::memory_order_release);
+        state.generation.fetch_add(1, std::memory_order_acq_rel);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (state.acknowledged.load(std::memory_order_acquire) < expected && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::lock_guard lock(state.mutex);
+    state.current = next;
+}
+
 void StopWorkerSampler() {
     processSamplerThread.request_stop();
     workerSamplerThread.request_stop();
@@ -383,6 +585,7 @@ void StopWorkerSampler() {
 bool ReadableStackRegion(std::uint64_t, std::uint64_t&, std::uint64_t&) { return false; }
 void StartWorkerSampler(std::uint32_t) {}
 void StartCommitterSampler() {}
+void MarkSamplerSegment(const char*) {}
 void StopWorkerSampler() {}
 #endif
 

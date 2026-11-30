@@ -98,5 +98,6 @@ void EmitAddressProfile(const LabProfile::Sink& sink);
 extern "C" void AgcDriverLabProfileSnapshot_nid_no_patch(AgcDriver::LabProfile::Emit emit, void* context);
 extern "C" const char* AgcDriverLabIdentity_nid_no_patch();
 extern "C" std::uint64_t AgcDriverLabPipelinesPending_nid_no_patch();
+extern "C" void AgcDriverLabSampleMark_nid_no_patch(const char* name);
 
 #endif

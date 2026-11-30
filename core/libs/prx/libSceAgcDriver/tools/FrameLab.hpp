@@ -32,6 +32,7 @@ bool IsDeterministic(const std::string& name);
 double ProcessCpuMs();
 Counters Snapshot();
 long long PipelinesPending();
+void SampleMark(const char* name);
 Counters Difference(const Counters& later, const Counters& earlier);
 
 struct Sample {

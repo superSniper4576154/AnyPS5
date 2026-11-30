@@ -1991,10 +1991,12 @@ int run(const Options& options) {
         }
         FrameLab::Counters labBefore;
         if (options.profile && !imagesNow) labBefore = FrameLab::Snapshot();
+        if (options.profile && !imagesNow) FrameLab::SampleMark(("pass" + std::to_string(pass + 1)).c_str());
         replay.startedAt = Clock::now();
         if (frameStart != calls.end()) replay.runWindow(std::span(calls).subspan(static_cast<std::size_t>(frameStart - calls.begin()) + 1, windowCalls));
         else AgcDriverWaitIdle_nid_postfix();
         replay.endedAt = Clock::now();
+        if (options.profile && !imagesNow) FrameLab::SampleMark(("after" + std::to_string(pass + 1)).c_str());
         replay.frames.Images(nullptr);
         if (const auto failure = replay.frames.Failure()) std::rethrow_exception(failure);
         if (options.profile && !imagesNow) {

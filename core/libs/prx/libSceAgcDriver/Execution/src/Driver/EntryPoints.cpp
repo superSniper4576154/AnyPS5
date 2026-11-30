@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Screenshot.hpp"
+#include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
 #include "prx/libSceAgcDriver/TraceRevision.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
@@ -240,6 +241,10 @@ extern "C" void AgcDriverLabProfileSnapshot_nid_no_patch(AgcDriver::LabProfile::
 
 extern "C" std::uint64_t AgcDriverLabPipelinesPending_nid_no_patch() {
     return AgcDriver::DriverDetail::Driver::Get().ComputePipelinesInFlight();
+}
+
+extern "C" void AgcDriverLabSampleMark_nid_no_patch(const char* name) {
+    AgcDriver::MarkSamplerSegment(name);
 }
 
 extern "C" const char* AgcDriverLabIdentity_nid_no_patch() {
