@@ -2,6 +2,8 @@
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/PlanPins.hpp"
+#include "prx/libSceAgcDriver/Execution/include/LabProfile.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
@@ -21,6 +23,14 @@
 namespace AgcDriver::DriverDetail {
 
 namespace {
+
+PlanPins& drawPlanPins() {
+    static PlanPins pins([] {
+        const char* text = std::getenv("APS5_PIN_DRAW_PLANS");
+        return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::size_t{0};
+    }());
+    return pins;
+}
 
 void TraceMaterializationFailure(std::uint64_t token, const Submission& submission, std::size_t packetOffset, std::size_t stage, const char* phase, const std::exception_ptr& failure) {
     if (token == 0) return;
@@ -225,6 +235,7 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::materializeDraw
         }
     }();
 
+    if (drawPlanPins().Note(capture->plan)) LabProfile::Add(LabProfile::PlansPinned, 1);
     stageCapture.regions = shaderMemory.TakeRecentRegions();
     LabProfile::Add(LabProfile::DrawStageCaptureRegions, stageCapture.regions.size());
     for (const auto& region : stageCapture.regions) LabProfile::Add(LabProfile::DrawStageCaptureBytes, region.bytes.size());
