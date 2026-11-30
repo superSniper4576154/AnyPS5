@@ -124,7 +124,10 @@ $env:APS5_COMPUTE_AHEAD_SAME_VERSION = "1"
 # Measured 2026-11-27: the recompiler kept every resource plan it built, 8.6 GiB by 5 minutes into the
 # story load (13,898 plans). Plans not in use reload from the shader disk cache, so 512 MiB keeps the
 # hot set; APS5_RESOURCE_PLAN_MB=0 restores the unbounded cache.
-if (-not $env:APS5_RESOURCE_PLAN_MB) { $env:APS5_RESOURCE_PLAN_MB = "512" }
+# Measured 2026-11-29 in the frame lab (capture-world1, back-to-back pairs): at 512 MiB the giant indirect programs'
+# plans thrash, about 1,000 reloads from disk per 10 s and 9 ms per indirect capture; world frame 19.5 / 18.8 s.
+# 8 GiB holds the scene's 14,366 plans (8,060 MiB) with no reloads; world frame 8.1 s, picture unchanged.
+if (-not $env:APS5_RESOURCE_PLAN_MB) { $env:APS5_RESOURCE_PLAN_MB = "8192" }
 # One [memory] line every 10 s: working set, private bytes (on NVIDIA/Windows these include every
 # device-local allocation, so they track VRAM too) and the driver's largest host-side holders.
 $env:APS5_TRACE_MEMORY = "1"
