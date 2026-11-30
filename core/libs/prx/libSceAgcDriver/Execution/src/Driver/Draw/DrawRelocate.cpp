@@ -129,6 +129,14 @@ void Driver::tagUserValueWords(DispatchVariant& variant, const DrawProgram& prog
             }
             return false;
         };
+        for (const auto& target : compiled.bindings) {
+            if (target.role != ShaderRecompiler::DescriptorRole::GuestBuffers && target.role != ShaderRecompiler::DescriptorRole::GuestImages && target.role != ShaderRecompiler::DescriptorRole::FlattenedSrt) continue;
+            LabProfile::Add(LabProfile::ProvBindingsTotal, 1);
+            if (target.guestUserWords.empty()) continue;
+            LabProfile::Add(LabProfile::ProvBindingsRecorded, 1);
+            LabProfile::Add(LabProfile::ProvWordsRecorded, target.guestUserWords.size());
+            LabProfile::Add(LabProfile::ProvWordsCopied, static_cast<std::uint64_t>(std::count_if(target.guestUserWords.begin(), target.guestUserWords.end(), [](std::int8_t word) { return word >= 0; })));
+        }
         for (std::uint32_t index = program.hiddenUserWords; index < users; ++index) {
             if (taken(index)) continue;
             const auto value = program.userData[index];
@@ -157,13 +165,15 @@ void Driver::tagUserValueWords(DispatchVariant& variant, const DrawProgram& prog
                 const auto& target = compiled.bindings[b];
                 for (std::size_t word = 0; word < target.guestUserWords.size() && word < target.guestDescriptor.size(); ++word) {
                     if (target.guestUserWords[word] != static_cast<std::int8_t>(index)) continue;
-                    const auto element = word / 4u;
-                    if (target.role != ShaderRecompiler::DescriptorRole::GuestBuffers || word % 4u != 0 || target.guestDescriptor[word] != value) {
+                    const bool buffer = target.role == ShaderRecompiler::DescriptorRole::GuestBuffers && word % 4u == 0;
+                    const bool image = target.role == ShaderRecompiler::DescriptorRole::GuestImages && word % 8u == 0;
+                    const bool flat = target.role == ShaderRecompiler::DescriptorRole::FlattenedSrt;
+                    if ((!buffer && !image && !flat) || target.guestDescriptor[word] != value) {
                         LabProfile::Add(LabProfile::ProvenanceMismatch, 1);
                         rejected = true;
                         break;
                     }
-                    if (element >= target.bufferWritten.size() || target.bufferWritten[element] || (element < target.bufferAtomic.size() && target.bufferAtomic[element]) || readThrough(target.guestDescriptor.data() + word)) {
+                    if (buffer && word + 2 < target.guestDescriptor.size() && readThrough(target.guestDescriptor.data() + word)) {
                         LabProfile::Add(LabProfile::ProvenanceWritten, 1);
                         rejected = true;
                         break;
@@ -379,6 +389,7 @@ void Driver::learnPendingRelocation() {
                 auto use = UserWordUse::Other;
                 const bool forwarded = variant.compiled != nullptr && std::find(variant.compiled->shaderDataUserWords.begin(), variant.compiled->shaderDataUserWords.end(), index) != variant.compiled->shaderDataUserWords.end();
                 if ((variant.relocatableWords >> index & 1u) != 0) use = UserWordUse::WalkedRelocatable;
+                else if (index > 0 && (variant.walkedAsValue >> index & 1u) != 0 && (variant.walkedAsBase >> (index - 1) & 1u) != 0) use = UserWordUse::HighOfBase;
                 else if ((variant.userWordsWalked >> index & 1u) != 0) use = !variant.relocationEligible ? UserWordUse::WalkedIneligible : (variant.walkedAsValue >> index & 1u) != 0 ? UserWordUse::WalkedAsValue : (variant.relocationDropped >> index & 1u) != 0 ? UserWordUse::WalkedDropped : index < program.hiddenUserWords ? UserWordUse::WalkedHidden : UserWordUse::Walked;
                 else if (forwarded) use = UserWordUse::Forwarded;
                 else if ((variant.userDataMask >> index & 1u) == 0) use = UserWordUse::Unused;

@@ -801,6 +801,12 @@ void DescriptorBindingBuilder::Populate(BindingAllocationResult& allocation, con
             for (std::size_t element = 0; element < entry.resources.size(); ++element) {
                 const auto& descriptor = snapshot.images.at(entry.resources[element]);
                 if (descriptor.dwordCount != 8u) fail("invalid runtime image descriptor width");
+                if (!snapshot.imageUserWords.empty()) {
+                    physical.guestUserWords.resize(element * 8u, std::int8_t{-1});
+                    const auto resource = entry.resources[element];
+                    const bool active = entry.inactive.empty() || !entry.inactive[element];
+                    for (std::uint32_t dword = 0; dword < 8u; ++dword) physical.guestUserWords.push_back(active && resource < snapshot.imageUserWords.size() ? snapshot.imageUserWords[resource][dword] : std::int8_t{-1});
+                }
                 if (!entry.inactive.empty() && entry.inactive[element]) {
                     physical.guestDescriptor.insert(physical.guestDescriptor.end(), 8u, 0u);
                     continue;
@@ -867,6 +873,7 @@ void DescriptorBindingBuilder::Populate(BindingAllocationResult& allocation, con
                 fail("DescriptorBindingBuilder::Populate flattened SRT snapshot is empty");
             }
             physical.guestDescriptor = snapshot.flattenedSrt;
+            physical.guestUserWords = snapshot.flattenedUserWords;
             break;
         case DescriptorRole::ShaderData:
             physical.guestDescriptor = std::move(shaderData);

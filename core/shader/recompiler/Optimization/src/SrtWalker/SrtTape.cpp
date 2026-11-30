@@ -9,10 +9,13 @@
 #include <bit>
 #include <cmath>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <map>
+#include <string>
 #include <mutex>
 #include <utility>
+#include <vector>
 
 namespace ShaderRecompiler::Detail {
 
@@ -287,11 +290,97 @@ private:
     bool malformed = false;
 };
 
+std::int32_t SrtTape::copiedUserWord(std::uint32_t node) const {
+    for (std::uint32_t depth = 0; depth < 8u && node != NoNode && node < nodes.size(); ++depth) {
+        const auto& current = nodes[node];
+        if (current.op == Op::UserData) {
+            if (current.immediate >= transformedUserWords.size()) return -1;
+            const auto word = static_cast<std::size_t>(current.immediate);
+            return transformedUserWords[word] ? -1 : static_cast<std::int32_t>(word);
+        }
+        if (current.op != Op::ExtractHalf || current.argumentCount != 1 || current.arguments[0] >= nodes.size()) return -1;
+        const auto& pair = nodes[current.arguments[0]];
+        if (pair.op != Op::ConstructU64 || pair.argumentCount != 2 || current.component >= 2u) return -1;
+        node = pair.arguments[current.component];
+    }
+    return -1;
+}
+
+void SrtTape::findTransformedUserWords() {
+    transformedUserWords.fill(false);
+    std::vector<std::vector<std::uint32_t>> parents(nodes.size());
+    for (std::uint32_t index = 0; index < nodes.size(); ++index) {
+        const auto& node = nodes[index];
+        for (std::uint8_t argument = 0; argument < node.argumentCount && argument < node.arguments.size(); ++argument) {
+            if (node.arguments[argument] < nodes.size()) parents[node.arguments[argument]].push_back(index);
+        }
+    }
+    const auto userWordOf = [&](std::uint32_t node) -> std::int32_t {
+        for (std::uint32_t depth = 0; depth < 8u && node < nodes.size(); ++depth) {
+            const auto& current = nodes[node];
+            if (current.op == Op::UserData) return current.immediate < transformedUserWords.size() ? static_cast<std::int32_t>(current.immediate) : -1;
+            if (current.op != Op::ExtractHalf || current.argumentCount != 1 || current.arguments[0] >= nodes.size()) return -1;
+            const auto& pair = nodes[current.arguments[0]];
+            if (pair.op != Op::ConstructU64 || pair.argumentCount != 2 || current.component >= 2u) return -1;
+            node = pair.arguments[current.component];
+        }
+        return -1;
+    };
+    static const bool trace = std::getenv("APS5_TRACE_TAPE_COPIES") != nullptr;
+    struct OpCounts {
+        std::mutex mutex;
+        std::map<int, std::uint64_t> counts;
+        std::uint64_t tapes = 0;
+    };
+    static OpCounts opCounts;
+    std::vector<int> seen;
+    for (std::uint32_t index = 0; index < nodes.size(); ++index) {
+        const auto word = userWordOf(index);
+        if (word < 0) continue;
+        for (const auto parent : parents[index]) {
+            const auto& user = nodes[parent];
+            if (user.op == Op::ExtractHalf) continue;
+            if ((user.op == Op::Read || user.op == Op::ReadConstBuffer) && user.baseWord == word && user.arguments[0] == index) continue;
+            if (user.op == Op::ConstructU64 && !parents[parent].empty() && std::all_of(parents[parent].begin(), parents[parent].end(), [&](std::uint32_t grand) { return nodes[grand].op == Op::ExtractHalf; })) continue;
+            transformedUserWords[static_cast<std::size_t>(word)] = true;
+            if (trace) {
+                int slot = 9;
+                for (std::uint8_t argument = 0; argument < user.argumentCount && argument < user.arguments.size(); ++argument) {
+                    if (user.arguments[argument] == index) {
+                        slot = argument;
+                        break;
+                    }
+                }
+                seen.push_back(static_cast<int>(user.op) * 10 + slot);
+            }
+        }
+    }
+    for (const auto& node : nodes) {
+        if (node.baseWord >= 0 && static_cast<std::size_t>(node.baseWord) < transformedUserWords.size()) transformedUserWords[static_cast<std::size_t>(node.baseWord)] = true;
+    }
+    for (const auto root : conditionRoots) {
+        const auto word = root < nodes.size() ? userWordOf(root) : -1;
+        if (word >= 0) transformedUserWords[static_cast<std::size_t>(word)] = true;
+        if (trace && word >= 0) seen.push_back(-1);
+    }
+    if (trace) {
+        std::lock_guard lock(opCounts.mutex);
+        for (const auto op : seen) ++opCounts.counts[op];
+        if (++opCounts.tapes % 512u == 0) {
+            std::string line = "[srt-tape] user words transformed after " + std::to_string(opCounts.tapes) + " tapes, by consuming op:";
+            for (const auto& [op, count] : opCounts.counts) line += " " + std::to_string(op) + "=" + std::to_string(count);
+            std::fprintf(stderr, "%s\n", line.c_str());
+        }
+    }
+}
+
 std::int32_t SrtTape::SourceUserWord(std::uint32_t source, std::uint32_t dword) const {
     if (source >= sourceDwords.size() || dword >= sourceDwords[source].size()) return -1;
-    const auto node = sourceDwords[source][dword];
-    if (node == NoNode || node >= nodes.size() || nodes[node].op != Op::UserData || nodes[node].immediate > 127u) return -1;
-    return static_cast<std::int32_t>(nodes[node].immediate);
+    return copiedUserWord(sourceDwords[source][dword]);
+}
+
+std::int32_t SrtTape::FlatUserWord(std::size_t slot) const {
+    return slot < flatRoots.size() ? copiedUserWord(flatRoots[slot]) : -1;
 }
 
 bool SrtTape::Enabled() {
@@ -309,6 +398,7 @@ std::shared_ptr<const SrtTape> SrtTape::Compile(const IrResourcePlan& plan) {
     auto tape = std::make_shared<SrtTape>();
     SrtTapeCompiler compiler(plan, *tape);
     if (!compiler.Build()) return nullptr;
+    tape->findTransformedUserWords();
     return tape;
 }
 

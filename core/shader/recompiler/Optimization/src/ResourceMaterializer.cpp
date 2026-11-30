@@ -1720,7 +1720,18 @@ void materializeSnapshot(const IrResourcePlan& plan, const SrtRuntime& runtime, 
     }
     snapshot.buffers.assign(values.begin(), values.begin() + plan.info.buffers.size());
     snapshot.bufferUserWords.clear();
-    if (const auto* tape = Detail::SrtTape::For(plan); tape != nullptr && plan.materializationSources.size() >= plan.info.buffers.size()) {
+    snapshot.imageUserWords.clear();
+    snapshot.flattenedUserWords.clear();
+    const auto* provenanceTape = Detail::SrtTape::For(plan);
+    if (provenanceTape != nullptr) {
+        snapshot.flattenedUserWords.assign(snapshot.flattenedSrt.size(), std::int8_t{-1});
+        for (std::size_t slot = 0; slot < plan.srtReads.size(); ++slot) {
+            const auto offset = plan.srtReads[slot].flatOffset;
+            if (offset < snapshot.flattenedUserWords.size()) snapshot.flattenedUserWords[offset] = static_cast<std::int8_t>(provenanceTape->FlatUserWord(slot));
+        }
+        snapshot.imageUserWords.assign(plan.info.images.size(), {-1, -1, -1, -1, -1, -1, -1, -1});
+    }
+    if (const auto* tape = provenanceTape; tape != nullptr && plan.materializationSources.size() >= plan.info.buffers.size()) {
         snapshot.bufferUserWords.resize(plan.info.buffers.size());
         for (std::size_t i = 0; i < plan.info.buffers.size(); ++i) {
             for (std::uint32_t dword = 0; dword < 4u; ++dword) snapshot.bufferUserWords[i][dword] = static_cast<std::int8_t>(tape->SourceUserWord(plan.materializationSources[i], dword));
@@ -1748,6 +1759,9 @@ void materializeSnapshot(const IrResourcePlan& plan, const SrtRuntime& runtime, 
             throw std::runtime_error("materialization sources are missing image descriptors");
         }
         auto descriptor = values[cursor];
+        if (provenanceTape != nullptr && cursor < plan.materializationSources.size() && i < snapshot.imageUserWords.size()) {
+            for (std::uint32_t dword = 0; dword < 8u; ++dword) snapshot.imageUserWords[i][dword] = static_cast<std::int8_t>(provenanceTape->SourceUserWord(plan.materializationSources[cursor], dword));
+        }
         cursor++;
         if (descriptor.dwordCount != 8u) {
             throw std::runtime_error("image descriptor has an invalid width");

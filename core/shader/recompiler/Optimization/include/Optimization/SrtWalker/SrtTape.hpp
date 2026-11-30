@@ -21,6 +21,7 @@ public:
 
     std::size_t Nodes() const { return nodes.size(); }
     std::int32_t SourceUserWord(std::uint32_t source, std::uint32_t dword) const;
+    std::int32_t FlatUserWord(std::size_t slot) const;
 
 private:
     friend class SrtTapeCompiler;
@@ -48,11 +49,14 @@ private:
     struct Frame;
     bool evaluate(Frame& frame, std::uint32_t index, std::uint64_t& result) const;
     bool compute(Frame& frame, const Node& node, std::uint64_t& result) const;
+    std::int32_t copiedUserWord(std::uint32_t node) const;
+    void findTransformedUserWords();
 
     std::vector<Node> nodes;
     std::vector<std::array<std::uint32_t, 8>> sourceDwords;
     std::vector<std::uint32_t> flatRoots;
     std::vector<std::uint32_t> conditionRoots;
+    std::array<bool, 128> transformedUserWords{};
 };
 
 }

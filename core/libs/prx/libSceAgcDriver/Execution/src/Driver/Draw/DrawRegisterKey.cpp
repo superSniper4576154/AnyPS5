@@ -184,6 +184,9 @@ std::uint64_t Driver::drawRegisterKey(const QueueState& queue, const ShaderRegis
                         if (raw++ == 0) firstRaw = now.offset;
                         const auto use = std::find_if(relocation->uses.begin(), relocation->uses.end(), [&](const auto& pair) { return pair.first == now.offset; });
                         const auto kind = use == relocation->uses.end() ? UserWordUse::Other : use->second;
+                        if (kind == UserWordUse::HighOfBase) LabProfile::Add(LabProfile::DrawAliasRawHighOfBase, 1);
+                        const auto delta = static_cast<std::int64_t>(now.value) - static_cast<std::int64_t>(was.value);
+                        if (delta > -65536 && delta < 65536) LabProfile::Add(LabProfile::DrawAliasRawHighDelta, 1);
                         if (kind != UserWordUse::Forwarded && kind != UserWordUse::Unused) hard = true;
                         const auto counter = use == relocation->uses.end() ? LabProfile::DrawAliasRawUnknown
                             : kind == UserWordUse::Walked ? LabProfile::DrawAliasRawWalked
