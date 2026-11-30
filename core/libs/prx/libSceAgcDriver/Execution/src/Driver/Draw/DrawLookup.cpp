@@ -214,6 +214,7 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
                 if (registerKey) ++counters.registerKeyHits;
                 ++drawCacheHits;
                 drawCacheUseful().fetch_add(1, std::memory_order_relaxed);
+                if (DrawInsertGuardEnabled()) GlobalDrawInsertGuard().NoteHit();
                 bool rotate = false;
                 for (std::size_t i = 0; i < programs.size(); ++i) {
                     if (matched[i] == nullptr) continue;

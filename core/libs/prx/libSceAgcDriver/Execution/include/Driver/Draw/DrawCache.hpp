@@ -3,6 +3,7 @@
 
 #include "UserDataUse.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawInsertGuard.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include <array>
@@ -168,6 +169,9 @@ struct DrawRelocationCounters {
 };
 
 bool DecodeProgramsCurrent(const DrawDecode& decode, const ShaderRegistry& registry);
+
+bool DrawInsertGuardEnabled();
+DrawInsertGuard& GlobalDrawInsertGuard();
 
 }
 
