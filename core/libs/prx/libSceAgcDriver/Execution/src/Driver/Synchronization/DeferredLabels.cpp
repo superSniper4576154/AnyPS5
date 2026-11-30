@@ -176,26 +176,58 @@ void Driver::recordQueuedLabelsBeforeRead(std::uint32_t queue) {
     recordDeferredLabels(localDevice.get(), queue);
 }
 
-bool Driver::recordQueuedLabelsAfterCapture(std::uint32_t queue, std::span<const ShaderRecompiler::MemoryRegion> regions) {
+bool Driver::recordQueuedLabelsAfterCapture(std::uint32_t queue, std::span<const ShaderRecompiler::MemoryRegion> regions, LabelCheckSite site) {
     const auto& labels = deferredLabels().labels;
+    const bool direct = site == LabelCheckSite::Queue0Direct;
+    const bool draw = site == LabelCheckSite::Draw;
+    const auto count = [&](LabProfile::Counter forDirect, LabProfile::Counter forDraw, std::uint64_t amount) {
+        if (direct) LabProfile::Add(forDirect, amount);
+        else if (draw) LabProfile::Add(forDraw, amount);
+    };
+    count(LabProfile::DispatchLabelChecks, LabProfile::DrawLabelChecks, 1);
     if (labels.empty()) return false;
+    count(LabProfile::DispatchLabelChecksPending, LabProfile::DrawLabelChecksPending, 1);
+    if (direct) {
+        LabProfile::Add(LabProfile::DispatchLabelsPending, labels.size());
+        LabProfile::Add(LabProfile::DispatchLabelRegionsScanned, regions.size());
+    }
+    std::uint64_t pairs = 0;
     for (const auto& label : labels) {
         for (const auto& region : regions) {
+            ++pairs;
             if (label.address < region.guestAddress + region.bytes.size() && region.guestAddress < label.address + label.size) {
-                recordQueuedLabelsBeforeRead(queue);
+                if (direct) LabProfile::Add(LabProfile::DispatchLabelPairsCompared, pairs);
+                count(LabProfile::DispatchLabelOverlaps, LabProfile::DrawLabelOverlaps, 1);
+                {
+                    const auto recordStart = std::chrono::steady_clock::now();
+                    recordQueuedLabelsBeforeRead(queue);
+                    if (direct) LabProfile::AddElapsed(LabProfile::DispatchLabelRecordNs, recordStart, std::chrono::steady_clock::now());
+                    else if (draw) LabProfile::AddElapsed(LabProfile::DrawLabelRecordNs, recordStart, std::chrono::steady_clock::now());
+                }
                 ++captureRetries;
                 return true;
             }
         }
     }
+    if (direct) LabProfile::Add(LabProfile::DispatchLabelPairsCompared, pairs);
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Label);
     std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
     if (!gpuLock.try_lock()) {
         ++triesFailed[TryCapture];
+        count(LabProfile::DispatchLabelTryFailed, LabProfile::DrawLabelTryFailed, 1);
         return false;
     }
     const auto localDevice = device.Load();
+    const auto recordStart = std::chrono::steady_clock::now();
+    const auto recorded = labels.size();
     recordDeferredLabels(localDevice.get(), queue);
+    if (direct) {
+        LabProfile::AddElapsed(LabProfile::DispatchLabelRecordNs, recordStart, std::chrono::steady_clock::now());
+        LabProfile::Add(LabProfile::DispatchLabelsRecorded, recorded);
+    } else if (draw) {
+        LabProfile::AddElapsed(LabProfile::DrawLabelRecordNs, recordStart, std::chrono::steady_clock::now());
+    }
+    count(LabProfile::DispatchLabelTryRecorded, LabProfile::DrawLabelTryRecorded, 1);
     ++captureTryRecords;
     return false;
 }
