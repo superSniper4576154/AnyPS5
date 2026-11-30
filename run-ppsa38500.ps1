@@ -103,10 +103,9 @@ $env:APS5_APR_JOURNAL = "1"
 $env:APS5_ASYNC_GROUP_AHEAD = "2"
 $env:APS5_ASYNC_LOOKAHEAD = "2"
 $env:APS5_ASYNC_DRAW_COMPILE = "1"
-# Lab 2026-11-30 (capture-world1, dw1): with background draw compiles alone the world frame dropped 1,105 of 5,240 draws
-# (4.1 M pixels differ, 11.3 s). Waiting for the compile instead drew all 5,240 (3 waits, 140 ms) in 7.19 s against a
-# 7.0-7.5 s baseline, picture unchanged. Set APS5_ASYNC_DRAW_WAIT=0 in -Env to undo.
-if (-not $env:APS5_ASYNC_DRAW_WAIT) { $env:APS5_ASYNC_DRAW_WAIT = "1" }
+# APS5_ASYNC_DRAW_WAIT stays off. In the lab it drew all draws at the same frame time, but in the game (2026-11-30) every
+# frame waits for freshly specialized giant compute pipelines: world frames 70-148 s with it against 24-30 s without.
+# Pass APS5_ASYNC_DRAW_WAIT=1 in -Env for a complete picture at that cost.
 # Lab 2026-11-30 (capture-world1, quick/ab1): world draws never hit the draw cache across frames (0 of 14,976 over the
 # capture's 3 frames), so building entries is pure cost. Stamp validation skips the draw cache and proves dispatch hits by
 # write stamps: world frame 7.97 s -> 6.00 s, all 5,240 draws and 7,237 dispatches run, picture unchanged. Menus lose their
