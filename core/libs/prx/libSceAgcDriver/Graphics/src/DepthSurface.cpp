@@ -24,6 +24,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Graphics/shaders/DepthToStorage_spv.h"
+#include "prx/libSceAgcDriver/Graphics/shaders/Depth16Convert_spv.h"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "RdnaDecoder/include/RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include <algorithm>
@@ -211,6 +212,112 @@ DepthToStoragePass& depthToStoragePassFor(const Context& context) {
     list.push_back(std::make_unique<DepthToStoragePass>(context));
     return *list.back();
 }
+
+bool depth16Converted(const Context& context, VkFormat format, VkFormat hostFormat) {
+    return context.pushDescriptors && format == VK_FORMAT_D16_UNORM_S8_UINT && (hostFormat == VK_FORMAT_D24_UNORM_S8_UINT || hostFormat == VK_FORMAT_D32_SFLOAT_S8_UINT);
+}
+
+struct Depth16ConvertPush {
+    std::uint32_t texels;
+    std::uint32_t toNarrow;
+    std::uint32_t floatHost;
+};
+
+class Depth16ConvertPass {
+public:
+    explicit Depth16ConvertPass(const Context& context) : context(context) {
+        this->context.bufferPool.reset();
+        try {
+            pushSet = context.Function<PFN_vkCmdPushDescriptorSetKHR>("vkCmdPushDescriptorSetKHR");
+            const std::array<VkDescriptorSetLayoutBinding, 2> bindings{{{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}, {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}}};
+            VkDescriptorSetLayoutCreateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            setInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+            setInfo.bindingCount = static_cast<std::uint32_t>(bindings.size());
+            setInfo.pBindings = bindings.data();
+            Check(context.Function<PFN_vkCreateDescriptorSetLayout>("vkCreateDescriptorSetLayout")(context.device, &setInfo, nullptr, &setLayout), "vkCreateDescriptorSetLayout 16-bit depth conversion");
+            const VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Depth16ConvertPush)};
+            VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+            layoutInfo.setLayoutCount = 1;
+            layoutInfo.pSetLayouts = &setLayout;
+            layoutInfo.pushConstantRangeCount = 1;
+            layoutInfo.pPushConstantRanges = &range;
+            Check(context.Function<PFN_vkCreatePipelineLayout>("vkCreatePipelineLayout")(context.device, &layoutInfo, nullptr, &layout), "vkCreatePipelineLayout 16-bit depth conversion");
+            const auto compute = CreateShaderModule(context, DEPTH16_CONVERT_SPV, sizeof(DEPTH16_CONVERT_SPV), "vkCreateShaderModule 16-bit depth conversion");
+            VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, compute, "main", nullptr};
+            info.layout = layout;
+            VkResult created;
+            {
+                auto pipelineCacheLock = context.LockPipelineCacheForUse();
+                created = context.Function<PFN_vkCreateComputePipelines>("vkCreateComputePipelines")(context.device, context.pipelineCache, 1, &info, nullptr, &pipeline);
+            }
+            context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, compute, nullptr);
+            Check(created, "vkCreateComputePipelines 16-bit depth conversion");
+        } catch (...) {
+            release();
+            throw;
+        }
+    }
+    ~Depth16ConvertPass() { release(); }
+    Depth16ConvertPass(const Depth16ConvertPass&) = delete;
+    Depth16ConvertPass& operator=(const Depth16ConvertPass&) = delete;
+
+    VkDevice Device() const { return context.device; }
+
+    void Record(VkCommandBuffer commands, VkBuffer wide, VkBuffer narrow, std::uint32_t texels, bool toNarrow, bool floatHost) const {
+        const VkDescriptorBufferInfo wideInfo{wide, 0, VK_WHOLE_SIZE};
+        const VkDescriptorBufferInfo narrowInfo{narrow, 0, VK_WHOLE_SIZE};
+        const std::array<VkWriteDescriptorSet, 2> writes{bufferWrite(0, wideInfo), bufferWrite(1, narrowInfo)};
+        context.BindComputePipeline(commands, pipeline);
+        pushSet(commands, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, static_cast<std::uint32_t>(writes.size()), writes.data());
+        const Depth16ConvertPush push{texels, toNarrow ? 1u : 0u, floatHost ? 1u : 0u};
+        context.Resolved(&DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+        const auto pairs = (texels + 1u) / 2u;
+        context.Resolved(&DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, (pairs + 63u) / 64u, 1, 1);
+    }
+
+private:
+    static VkWriteDescriptorSet bufferWrite(std::uint32_t binding, const VkDescriptorBufferInfo& info) {
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstBinding = binding;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        write.pBufferInfo = &info;
+        return write;
+    }
+
+    void release() noexcept {
+        context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, pipeline, nullptr);
+        context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(context.device, layout, nullptr);
+        context.Function<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout")(context.device, setLayout, nullptr);
+        pipeline = VK_NULL_HANDLE;
+        layout = VK_NULL_HANDLE;
+        setLayout = VK_NULL_HANDLE;
+    }
+
+    Context context;
+    PFN_vkCmdPushDescriptorSetKHR pushSet = nullptr;
+    VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+};
+
+std::mutex& depth16ConvertPassesMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+Depth16ConvertPass& depth16ConvertPassFor(const Context& context) {
+    std::lock_guard lock(depth16ConvertPassesMutex());
+    static auto* list = new std::vector<std::unique_ptr<Depth16ConvertPass>>();
+    for (const auto& pass : *list) {
+        if (pass->Device() == context.device) return *pass;
+    }
+    list->push_back(std::make_unique<Depth16ConvertPass>(context));
+    return *list->back();
+}
+
+std::atomic<std::uint64_t> depth16Conversions{0};
 
 struct DepthGuard {
     VkDevice device;
@@ -1563,7 +1670,7 @@ public:
     void RequireStorable(const GuestTextureResource& resource) const {
         const bool stencil = target.stencilAddress != 0 && resource.baseAddress == target.stencilAddress;
         Require(target.samples == 1, "storage image access to a multisampled depth surface is not implemented");
-        if (!stencil && hostFormat != target.format) {
+        if (!stencil && hostFormat != target.format && !depth16Converted(context, target.format, hostFormat)) {
             char text[224];
             std::snprintf(text, sizeof(text), "AGC graphics: storage image access to the depth plane of depth surface 0x%llx (vk format %d) stored as vk format %d is not implemented", static_cast<unsigned long long>(target.address), static_cast<int>(target.format), static_cast<int>(hostFormat));
             throw std::runtime_error(text);
@@ -1706,13 +1813,17 @@ public:
     }
 
     void TakeStorage() {
-        if (target.samples != 1 || hostFormat != target.format) return;
+        if (target.samples != 1 || (hostFormat != target.format && !depth16Converted(context, target.format, hostFormat))) return;
         const bool d16 = target.format == VK_FORMAT_D16_UNORM || target.format == VK_FORMAT_D16_UNORM_S8_UINT;
         const auto bytes = DepthSliceBytes(target.extent, d16 ? 2u : 4u);
         auto storage = StorageTexture::FindPending(target.address, bytes);
         if (storage == nullptr) storage = StorageTexture::FindLive(target.address, bytes);
         if (storage == nullptr || !storageFits(target, storage->Descriptor())) return;
         storage->Refresh();
+        if (hostFormat != target.format) {
+            copyPlane(depthPlane, storage, false, false, RecorderFor(context) == nullptr);
+            return;
+        }
         const bool direct = DirectDepthCopy(context, hostFormat, VK_IMAGE_ASPECT_DEPTH_BIT, storage->ImageFormat());
         if (!direct && depthPlane.staging == nullptr) depthPlane.staging = std::make_unique<DeviceBuffer>(context, static_cast<std::size_t>(target.extent.width) * target.extent.height * (d16 ? 2u : 4u), VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         auto* recorder = RecorderFor(context);
@@ -2225,6 +2336,8 @@ private:
         std::shared_ptr<StorageTexture> storage;
         std::vector<std::weak_ptr<StorageTexture>> replaced;
         std::unique_ptr<DeviceBuffer> staging;
+        std::unique_ptr<DeviceBuffer> narrow;
+        std::unique_ptr<DeviceBuffer> wide;
     };
     struct StencilCopy {
         VkImage image = VK_NULL_HANDLE;
@@ -2523,7 +2636,7 @@ private:
         const auto address = stencil ? target.stencilAddress : target.address;
         if (address == 0 || resource.baseAddress != address || resource.width != target.extent.width || resource.height != target.extent.height || resource.baseLevel != 0 || resource.mipCount != 1) return false;
         if (resource.dimension != TextureDimension::k2D && (resource.dimension != TextureDimension::k2DArray || resource.baseArray != 0 || resource.depthOrLastArray != 0)) return false;
-        if (target.samples != 1 || (!stencil && hostFormat != target.format)) return false;
+        if (target.samples != 1 || (!stencil && hostFormat != target.format && !depth16Converted(context, target.format, hostFormat))) return false;
         const bool d16 = target.format == VK_FORMAT_D16_UNORM || target.format == VK_FORMAT_D16_UNORM_S8_UINT;
         return ResolveTextureFormat(resource.format) == (stencil ? VK_FORMAT_R8_UINT : d16 ? VK_FORMAT_R16_UNORM : VK_FORMAT_R32_SFLOAT);
     }
@@ -2540,7 +2653,8 @@ private:
         const auto aspect = stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
         const bool direct = !stencil && DirectDepthCopy(context, hostFormat, aspect, storage->ImageFormat());
         const bool passes = toStorage && !stencil && target.samples == 1 && depthToStoragePass(context, hostFormat, storage->ImageFormat());
-        if (!direct && !passes && plane.staging == nullptr) plane.staging = std::make_unique<DeviceBuffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        const bool converted = !stencil && hostFormat != target.format;
+        if (!direct && !passes && !converted && plane.staging == nullptr) plane.staging = std::make_unique<DeviceBuffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         const auto commands = recorder != nullptr ? recorder->Commands() : batch->Handle();
         if (recorder != nullptr) recorder->Keep(storage);
         const std::uint32_t timing = recorder != nullptr ? recorder->BeginGpuTiming(Recorder::CommandClass::Copy) : 0u;
@@ -2560,6 +2674,16 @@ private:
                 planeRegions.push_back(region);
                 moved += static_cast<std::size_t>(rect.extent.width) * rect.extent.height * texelBytes;
             }
+        }
+        if (converted) {
+            copyConvertedPlane(plane, storage, toStorage, commands, planeRegions);
+            if (batch) {
+                batch->SubmitAndWait();
+                return;
+            }
+            Recorder::CountBarriers(Recorder::CommandClass::Copy, 4);
+            recorder->EndGpuTiming(timing, moved);
+            return;
         }
         if (passes) {
             const std::vector<VkRect2D> whole{{{0, 0}, target.extent}};
@@ -2640,6 +2764,62 @@ private:
         }
         Recorder::CountBarriers(Recorder::CommandClass::Copy, throughUpload ? 5 : 3);
         recorder->EndGpuTiming(timing, moved);
+    }
+
+    void copyConvertedPlane(PlaneStorage& plane, const std::shared_ptr<StorageTexture>& storage, bool toStorage, VkCommandBuffer commands, const std::vector<VkBufferImageCopy>& narrowRegions) {
+        Require(depth16Converted(context, target.format, hostFormat), "AGC graphics: storage image access to the depth plane of a depth surface stored in another depth format needs VK_KHR_push_descriptor and a 16-bit depth plane with stencil stored as D24_UNORM_S8_UINT or D32_SFLOAT_S8_UINT");
+        const auto texels = target.extent.width * target.extent.height;
+        constexpr VkBufferUsageFlags usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        if (plane.narrow == nullptr) plane.narrow = std::make_unique<DeviceBuffer>(context, (static_cast<std::size_t>(texels) * 2u + 3u) & ~std::size_t{3u}, usage);
+        if (plane.wide == nullptr) plane.wide = std::make_unique<DeviceBuffer>(context, static_cast<std::size_t>(texels) * 4u, usage);
+        auto colorRegions = narrowRegions;
+        for (auto& region : colorRegions) region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        auto wideRegions = narrowRegions;
+        for (auto& region : wideRegions) region.bufferOffset *= 2u;
+        const auto count = static_cast<std::uint32_t>(narrowRegions.size());
+        const bool floatHost = hostFormat == VK_FORMAT_D32_SFLOAT_S8_UINT;
+        const auto& pass = depth16ConvertPassFor(context);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        if (toStorage) {
+            context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, image, VK_IMAGE_LAYOUT_GENERAL, plane.wide->Handle(), count, wideRegions.data());
+        } else {
+            context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, storage->Image(), VK_IMAGE_LAYOUT_GENERAL, plane.narrow->Handle(), count, colorRegions.data());
+        }
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        pass.Record(commands, plane.wide->Handle(), plane.narrow->Handle(), texels, toStorage, floatHost);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        if (toStorage) {
+            context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, plane.narrow->Handle(), storage->Image(), VK_IMAGE_LAYOUT_GENERAL, count, colorRegions.data());
+        } else if (DepthUploadImage(context)) {
+            const auto& upload = depthUploadImage();
+            if (auto* recorder = Recorder::Active(); recorder != nullptr) recorder->Keep(upload);
+            const auto barrier = context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier");
+            VkImageMemoryBarrier toTransfer{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            toTransfer.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            toTransfer.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            toTransfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            toTransfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            toTransfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            toTransfer.image = upload->image;
+            toTransfer.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
+            barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toTransfer);
+            context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, plane.wide->Handle(), upload->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, wideRegions.data());
+            VkImageMemoryBarrier toSource = toTransfer;
+            toSource.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            toSource.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            toSource.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            toSource.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toSource);
+            std::vector<VkImageCopy> copies;
+            copies.reserve(wideRegions.size());
+            for (const auto& region : wideRegions) copies.push_back({region.imageSubresource, region.imageOffset, region.imageSubresource, region.imageOffset, region.imageExtent});
+            context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage")(commands, upload->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image, VK_IMAGE_LAYOUT_GENERAL, count, copies.data());
+            depthUploads.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, plane.wide->Handle(), image, VK_IMAGE_LAYOUT_GENERAL, count, wideRegions.data());
+        }
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        depth16Conversions.fetch_add(1, std::memory_order_relaxed);
     }
 
     VkImageView depthTransferView() {
@@ -5697,6 +5877,10 @@ void SetDepthTransferPasses(bool enabled) {
 
 std::uint64_t DepthTransferPassCount() {
     return depthTransferPassCount.load(std::memory_order_relaxed);
+}
+
+std::uint64_t Depth16ConversionCount() {
+    return depth16Conversions.load(std::memory_order_relaxed);
 }
 
 std::uint64_t ArmedHtileDepthClearCount() {
