@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchTiming.hpp"
 #include "Optimization/ResourceProgram.hpp"
@@ -131,6 +132,15 @@ void Driver::LabProfileSnapshot(const LabProfile::Sink& sink) {
         sink("plans.bytes.compact", static_cast<double>(totals.compactBytes));
         sink("plans.bytes.tables", static_cast<double>(totals.tableBytes));
         sink("plans.bytes.fixed", static_cast<double>(totals.fixedBytes));
+    }
+    {
+        const auto waits = BackgroundWaitTotals();
+        sink("wait.draws_waited", static_cast<double>(waits.drawsWaited));
+        sink("wait.draw_wait.ms", waits.drawWaitMs);
+        sink("wait.draws_dropped", static_cast<double>(waits.drawsDropped));
+        sink("wait.dispatches_waited", static_cast<double>(waits.dispatchesWaited));
+        sink("wait.dispatch_wait.ms", waits.dispatchWaitMs);
+        sink("wait.dispatches_dropped", static_cast<double>(waits.dispatchesDropped));
     }
     sink("ahead.adopted", static_cast<double>(DispatchesAdoptedAhead()));
     sink("ahead.rejected", static_cast<double>(DispatchesRejectedAhead()));

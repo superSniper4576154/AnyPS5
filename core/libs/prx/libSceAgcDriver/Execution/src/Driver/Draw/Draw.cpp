@@ -814,10 +814,12 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
             PerformanceTimer finishTiming("Driver.DrawFinish");
             bool finished = false;
             try {
+                const BackgroundWaitScope drawWait(BackgroundWaitKind::Draw);
                 const auto verdict = finishDraw(job, finishTiming);
                 if (verdict == DrawVerdict::Rejected) throw std::runtime_error(job.ownRejected);
                 finished = verdict == DrawVerdict::Drawn;
             } catch (const DrawCompilePending&) {
+                NoteDrawDropped();
                 CaptureTrace::Log("draw-pending submission=%llu offset=%zu finisher=1", static_cast<unsigned long long>(job.submissionSerial), job.packetOffset);
             } catch (const RefusedDraw& refused) {
                 CaptureTrace::Log("draw-refused submission=%llu offset=%zu finisher=1 reason=%.256s", static_cast<unsigned long long>(job.submissionSerial), job.packetOffset, refused.what());

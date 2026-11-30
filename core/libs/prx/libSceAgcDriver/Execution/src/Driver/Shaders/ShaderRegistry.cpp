@@ -1678,7 +1678,7 @@ namespace {
 struct PendingPreparation {
     std::mutex mutex;
     bool finished = false;
-    bool waited = false;
+    BackgroundWaitState wait;
     std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
     std::exception_ptr failure;
 };
@@ -1710,6 +1710,7 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareInBackground(const 
         job = slot;
     }
     if (started) {
+        const bool demanded = BackgroundWaitDemanded();
         const auto owned = OwnRecompileRequest(source, source.context.memory);
         SubmitLibraryPrebuild([job, owned] {
             std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
@@ -1719,13 +1720,16 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareInBackground(const 
             } catch (...) {
                 failure = std::current_exception();
             }
-            std::lock_guard lock(job->mutex);
-            job->handle = std::move(handle);
-            job->failure = failure;
-            job->finished = true;
-        });
+            {
+                std::lock_guard lock(job->mutex);
+                job->handle = std::move(handle);
+                job->failure = failure;
+                job->finished = true;
+            }
+            NoteBackgroundJobFinished();
+        }, 0, demanded);
     }
-    AwaitBackgroundJob(job->mutex, job->finished, job->waited);
+    AwaitBackgroundJob(job->mutex, job->finished, job->wait);
     {
         std::lock_guard lock(job->mutex);
         if (!job->finished) throw DrawCompilePending("the draw's shader is still being prepared in the background");
@@ -2313,12 +2317,12 @@ private:
 
 public:
 
-    void Submit(std::function<void()> task, const PreparedShaders* prepared = nullptr, bool budgeted = false, std::uint64_t program = 0) {
+    void Submit(std::function<void()> task, const PreparedShaders* prepared = nullptr, bool budgeted = false, std::uint64_t program = 0, bool demanded = false) {
         {
             std::unique_lock lock(mutex);
             if (threads != 0 && !closed) {
                 const auto sequence = ++submitted;
-                if (prepared != nullptr && prepared->demanded.load()) tasks.push_front({std::move(task), prepared, sequence, budgeted, program});
+                if (demanded || (prepared != nullptr && prepared->demanded.load())) tasks.push_front({std::move(task), prepared, sequence, budgeted, program});
                 else tasks.push_back({std::move(task), prepared, sequence, budgeted, program});
                 if (program != 0) waitingPrograms.fetch_add(1, std::memory_order_relaxed);
                 unfinished.insert(sequence);
@@ -2694,8 +2698,8 @@ void AwaitReferencedPreparations(const ShaderRegistry& registry, std::span<const
     }
 }
 
-void SubmitLibraryPrebuild(std::function<void()> task, std::uint64_t program) {
-    RegistrationPreparePool::Prebuild().Submit(std::move(task), nullptr, false, program);
+void SubmitLibraryPrebuild(std::function<void()> task, std::uint64_t program, bool demanded) {
+    RegistrationPreparePool::Prebuild().Submit(std::move(task), nullptr, false, program, demanded);
 }
 
 bool LibraryPrebuildsWaiting() {
