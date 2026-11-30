@@ -64,7 +64,7 @@ void TraceShaderRequestFailure(std::uint64_t token, const Submission& submission
 struct PendingMaterialize {
     std::mutex mutex;
     bool finished = false;
-    bool waited = false;
+    BackgroundWaitState wait;
     std::shared_ptr<const ShaderRecompiler::RecompileResult> result;
     std::exception_ptr failure;
 };
@@ -126,6 +126,7 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> MaterializeInBackground
         job = slot;
     }
     if (started) {
+        const bool demanded = BackgroundWaitDemanded();
         const auto owned = OwnRecompileRequest(invocation.Request(), memory);
         const auto rebound = std::make_shared<const ShaderRecompiler::PreparedShaderInvocation>(invocation.Rebound(owned->request));
         SubmitLibraryPrebuild([job, owned, rebound, capture, address] {
@@ -149,9 +150,10 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> MaterializeInBackground
                 job->failure = failure;
                 job->finished = true;
             }
-        });
+            NoteBackgroundJobFinished();
+        }, 0, demanded);
     }
-    AwaitBackgroundJob(job->mutex, job->finished, job->waited);
+    AwaitBackgroundJob(job->mutex, job->finished, job->wait);
     {
         std::lock_guard lock(job->mutex);
         if (!job->finished) throw DrawCompilePending("the draw's shader is still being specialized in the background");
