@@ -1,10 +1,12 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -123,9 +125,49 @@ std::chrono::milliseconds AsyncDispatchWait() {
     return wait;
 }
 
+bool AsyncDrawWait() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_ASYNC_DRAW_WAIT");
+        return text != nullptr && std::strcmp(text, "0") != 0;
+    }();
+    return enabled;
+}
+
+std::chrono::milliseconds AsyncDrawWaitLimit() {
+    static const std::chrono::milliseconds limit = [] {
+        const char* text = std::getenv("APS5_ASYNC_DRAW_WAIT_MS");
+        return std::chrono::milliseconds(text != nullptr ? std::strtoll(text, nullptr, 10) : 5000);
+    }();
+    return limit;
+}
+
 namespace {
 
 struct BackgroundWaitTag;
+
+struct BackgroundWaitTotalsStorage {
+    std::atomic<std::uint64_t> drawsWaited{0};
+    std::atomic<std::uint64_t> drawWaitMicroseconds{0};
+    std::atomic<std::uint64_t> drawsDropped{0};
+    std::atomic<std::uint64_t> dispatchesWaited{0};
+    std::atomic<std::uint64_t> dispatchWaitMicroseconds{0};
+    std::atomic<std::uint64_t> dispatchesDropped{0};
+};
+
+BackgroundWaitTotalsStorage& backgroundWaitTotals() {
+    static auto* totals = new BackgroundWaitTotalsStorage();
+    return *totals;
+}
+
+struct BackgroundJobSignal {
+    std::mutex mutex;
+    std::condition_variable changed;
+};
+
+BackgroundJobSignal& backgroundJobSignal() {
+    static auto* signal = new BackgroundJobSignal();
+    return *signal;
+}
 
 struct BackgroundWaitBudget {
     std::mutex mutex;
@@ -170,39 +212,107 @@ DroppedDispatches& droppedDispatches() {
 
 }
 
-BackgroundWaitScope::BackgroundWaitScope() : previous(HostThreadSlot<bool, BackgroundWaitTag>::Get()) {
-    HostThreadSlot<bool, BackgroundWaitTag>::Set(true);
+BackgroundWaitScope::BackgroundWaitScope(BackgroundWaitKind kind) : kind(kind) {
+    if (kind == BackgroundWaitKind::Draw && !AsyncDrawWait()) return;
+    previous = HostThreadSlot<BackgroundWaitScope*, BackgroundWaitTag>::Get();
+    HostThreadSlot<BackgroundWaitScope*, BackgroundWaitTag>::Set(this);
+    installed = true;
 }
 
 BackgroundWaitScope::~BackgroundWaitScope() {
-    HostThreadSlot<bool, BackgroundWaitTag>::Set(previous);
+    if (!installed) return;
+    HostThreadSlot<BackgroundWaitScope*, BackgroundWaitTag>::Set(previous);
+    if (!blocked) return;
+    const auto microseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(blockedFor).count());
+    auto& totals = backgroundWaitTotals();
+    if (kind == BackgroundWaitKind::Draw) {
+        totals.drawsWaited.fetch_add(1, std::memory_order_relaxed);
+        totals.drawWaitMicroseconds.fetch_add(microseconds, std::memory_order_relaxed);
+    } else {
+        totals.dispatchesWaited.fetch_add(1, std::memory_order_relaxed);
+        totals.dispatchWaitMicroseconds.fetch_add(microseconds, std::memory_order_relaxed);
+    }
 }
 
-bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, bool& waited) {
+bool BackgroundWaitDemanded() {
+    return AsyncDrawWait() && HostThreadSlot<BackgroundWaitScope*, BackgroundWaitTag>::Get() != nullptr;
+}
+
+void NoteBackgroundJobFinished() {
+    auto& signal = backgroundJobSignal();
+    {
+        std::lock_guard lock(signal.mutex);
+    }
+    signal.changed.notify_all();
+}
+
+bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, BackgroundWaitState& state) {
+    auto* const scope = HostThreadSlot<BackgroundWaitScope*, BackgroundWaitTag>::Get();
+    const bool limited = AsyncDrawWait();
+    std::chrono::steady_clock::time_point deadline;
+    bool budgeted = false;
     {
         std::lock_guard lock(mutex);
         if (finished) return true;
-        if (waited || !HostThreadSlot<bool, BackgroundWaitTag>::Get() || AsyncDispatchWait().count() <= 0) return false;
-        waited = true;
+        if (scope == nullptr) return false;
+        if (limited) {
+            const auto limit = AsyncDrawWaitLimit();
+            if (limit.count() <= 0) return false;
+            if (!state.waited) {
+                state.waited = true;
+                state.deadline = std::chrono::steady_clock::now() + limit;
+            }
+            deadline = state.deadline;
+        } else {
+            if (state.waited || AsyncDispatchWait().count() <= 0) return false;
+            state.waited = true;
+            budgeted = true;
+        }
     }
-    const auto allowed = takeBackgroundWait();
-    if (allowed <= std::chrono::steady_clock::duration{}) return false;
     const auto start = std::chrono::steady_clock::now();
-    const auto deadline = start + allowed;
+    if (budgeted) {
+        const auto allowed = takeBackgroundWait();
+        if (allowed <= std::chrono::steady_clock::duration{}) return false;
+        deadline = start + allowed;
+    }
+    if (start >= deadline) return false;
+    auto& signal = backgroundJobSignal();
     bool done = false;
     while (true) {
         {
             std::lock_guard lock(mutex);
             done = finished;
         }
-        if (done || std::chrono::steady_clock::now() >= deadline) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const auto now = std::chrono::steady_clock::now();
+        if (done || now >= deadline) break;
+        std::unique_lock lock(signal.mutex);
+        signal.changed.wait_for(lock, std::min<std::chrono::steady_clock::duration>(deadline - now, std::chrono::milliseconds(2)));
     }
-    spendBackgroundWait(std::chrono::steady_clock::now() - start);
+    const auto waited = std::chrono::steady_clock::now() - start;
+    if (budgeted) spendBackgroundWait(waited);
+    scope->blocked = true;
+    scope->blockedFor += waited;
     return done;
 }
 
+BackgroundWaitCounts BackgroundWaitTotals() {
+    const auto& totals = backgroundWaitTotals();
+    BackgroundWaitCounts counts;
+    counts.drawsWaited = totals.drawsWaited.load(std::memory_order_relaxed);
+    counts.drawWaitMs = static_cast<double>(totals.drawWaitMicroseconds.load(std::memory_order_relaxed)) / 1000.0;
+    counts.drawsDropped = totals.drawsDropped.load(std::memory_order_relaxed);
+    counts.dispatchesWaited = totals.dispatchesWaited.load(std::memory_order_relaxed);
+    counts.dispatchWaitMs = static_cast<double>(totals.dispatchWaitMicroseconds.load(std::memory_order_relaxed)) / 1000.0;
+    counts.dispatchesDropped = totals.dispatchesDropped.load(std::memory_order_relaxed);
+    return counts;
+}
+
+void NoteDrawDropped() {
+    backgroundWaitTotals().drawsDropped.fetch_add(1, std::memory_order_relaxed);
+}
+
 void NoteDispatchDropped(std::uint64_t address) {
+    backgroundWaitTotals().dispatchesDropped.fetch_add(1, std::memory_order_relaxed);
     auto& dropped = droppedDispatches();
     std::lock_guard lock(dropped.mutex);
     if (dropped.dropped[address]++ == 0) std::fprintf(stderr, "[dispatch] dropping the dispatches of compute shader 0x%llx while its shader is prepared in the background (APS5_ASYNC_DRAW_COMPILE)\n", static_cast<unsigned long long>(address));

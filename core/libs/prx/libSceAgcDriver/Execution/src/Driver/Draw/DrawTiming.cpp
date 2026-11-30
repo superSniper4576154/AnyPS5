@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawTiming.hpp"
 #include <atomic>
@@ -64,6 +65,10 @@ void Driver::addDrawPhases(const std::array<double, DrawDriverPhaseCount>& ms, b
         finisher += text;
     }
     AgcDriver::ProfilePrint_nid_no_patch( "[draw] driver phases (10 s, %llu draw packets, %llu drawn, %llu captures), us per packet:%s, total %.1f (%.1f ms; Graphics::Draw %.1f ms, skipped %.1f ms)%s\n", static_cast<unsigned long long>(totals.packets), static_cast<unsigned long long>(totals.drawn), static_cast<unsigned long long>(totals.captures), report.c_str(), total * 1000 / static_cast<double>(totals.packets), total, totals.ms[DrawRowGraphics], totals.ms[DrawRowSkipped], finisher.c_str());
+    if (AsyncDrawCompile()) {
+        const auto waits = BackgroundWaitTotals();
+        AgcDriver::ProfilePrint_nid_no_patch("[draw] background waits (cumulative, APS5_ASYNC_DRAW_WAIT %s, limit %lld ms): draws waited %llu (%.1f ms), draws dropped %llu, dispatches waited %llu (%.1f ms), dispatches dropped %llu\n", AsyncDrawWait() ? "on" : "off", static_cast<long long>(AsyncDrawWaitLimit().count()), static_cast<unsigned long long>(waits.drawsWaited), waits.drawWaitMs, static_cast<unsigned long long>(waits.drawsDropped), static_cast<unsigned long long>(waits.dispatchesWaited), waits.dispatchWaitMs, static_cast<unsigned long long>(waits.dispatchesDropped));
+    }
     totals.ms = {};
     totals.packets = totals.drawn = totals.captures = 0;
     totals.finisherMs = {};
