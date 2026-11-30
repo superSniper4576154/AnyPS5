@@ -1,10 +1,49 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchTiming.hpp"
+#include "Optimization/ResourceProgram.hpp"
 #include <mutex>
 #include <string>
 
 namespace AgcDriver::DriverDetail {
+
+namespace {
+
+struct PlanSizeTotals {
+    std::mutex mutex;
+    std::uint64_t plans = 0, values = 0, valueBytes = 0, operandBytes = 0, blockBytes = 0, compactBytes = 0, tableBytes = 0, fixedBytes = 0;
+};
+
+PlanSizeTotals& planSizeTotals() {
+    static PlanSizeTotals totals;
+    return totals;
+}
+
+}
+
+void NoteResourcePlanSize(const ShaderRecompiler::IrResourcePlan& plan) {
+    const auto bytes = [](const auto& values) { return static_cast<std::uint64_t>(values.capacity()) * sizeof(values[0]); };
+    std::uint64_t operands = 0;
+    for (const auto& value : plan.valueStorage) {
+        if (value.Arguments().capacity() > ShaderRecompiler::IrOperands::InlineCapacity) operands += static_cast<std::uint64_t>(value.Arguments().capacity()) * sizeof(ShaderRecompiler::IrValue*);
+        operands += bytes(value.OperandUses());
+    }
+    const auto values = static_cast<std::uint64_t>(plan.valueStorage.Size()) * sizeof(ShaderRecompiler::IrValue);
+    const auto blocks = static_cast<std::uint64_t>(plan.blockStorage.size()) * sizeof(ShaderRecompiler::IrBlock) + bytes(plan.blockStorage);
+    const auto compact = bytes(plan.compact.values) + bytes(plan.compact.arguments) + bytes(plan.compact.sourceDwords) + bytes(plan.compact.srtReads) + bytes(plan.compact.conditions);
+    const auto tables = bytes(plan.memoryInfo) + bytes(plan.descriptorSources) + bytes(plan.controlFlow) + bytes(plan.materializationSources) + bytes(plan.srtReads) + bytes(plan.guardedSrtSlots) + bytes(plan.cleanFlatSlots) + bytes(plan.pureFlatSlots);
+    const auto fixed = static_cast<std::uint64_t>(sizeof(ShaderRecompiler::IrResourcePlan));
+    auto& totals = planSizeTotals();
+    std::lock_guard lock(totals.mutex);
+    ++totals.plans;
+    totals.values += plan.valueStorage.Size();
+    totals.valueBytes += values;
+    totals.operandBytes += operands;
+    totals.blockBytes += blocks;
+    totals.compactBytes += compact;
+    totals.tableBytes += tables;
+    totals.fixedBytes += fixed;
+}
 
 void Driver::addDriverPhases(DispatchClass which, const std::array<double, DriverPhaseCount>& ms, bool hit, bool validated, const CaptureBreakdown& capture) {
     std::lock_guard lock(driverPhasesMutex);
@@ -80,6 +119,18 @@ void Driver::LabProfileSnapshot(const LabProfile::Sink& sink) {
         sink("draw.finisher.captures", static_cast<double>(line.handedCaptures));
         sink("draw.finisher.queue_wait.ms", line.queueMs);
         sink("draw.finisher.phases_total.ms", handedTotal);
+    }
+    {
+        auto& totals = planSizeTotals();
+        std::lock_guard lock(totals.mutex);
+        sink("plans.captured", static_cast<double>(totals.plans));
+        sink("plans.values", static_cast<double>(totals.values));
+        sink("plans.bytes.values", static_cast<double>(totals.valueBytes));
+        sink("plans.bytes.operands", static_cast<double>(totals.operandBytes));
+        sink("plans.bytes.blocks", static_cast<double>(totals.blockBytes));
+        sink("plans.bytes.compact", static_cast<double>(totals.compactBytes));
+        sink("plans.bytes.tables", static_cast<double>(totals.tableBytes));
+        sink("plans.bytes.fixed", static_cast<double>(totals.fixedBytes));
     }
     sink("ahead.adopted", static_cast<double>(DispatchesAdoptedAhead()));
     sink("ahead.rejected", static_cast<double>(DispatchesRejectedAhead()));
