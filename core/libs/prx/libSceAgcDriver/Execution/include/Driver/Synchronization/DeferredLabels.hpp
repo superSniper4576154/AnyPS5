@@ -11,6 +11,8 @@ namespace AgcDriver::DriverDetail {
 
 inline constexpr std::chrono::microseconds ReapInterval{250};
 
+enum class LabelCheckSite { Queue0Direct, Draw, Other };
+
 struct DeferredLabel {
     static constexpr std::size_t Capacity = 32;
     std::uint64_t address;

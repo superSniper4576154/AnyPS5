@@ -877,9 +877,17 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     }
     if (!cached && compiledResult != nullptr && compiledResult->spirv.size() >= ComputeLookahead::MinimumWords()) ComputeLookahead::NoteDispatched(compiledResult->spirv.ContentHash(), address, compiledResult->spirv.size(), localDevice->HasComputePipeline(*compiledResult));
     if (verifyDataHits() && dataHit) verifyDataHit(snapshot, codeOffset, request, memory, address, *keepVariant, liveWords, *compiledResult);
+    const bool countDirect = submission.queue == 0 && indirectArguments == 0;
+    if (profile && countDirect) LabProfile::AddElapsed(LabProfile::DispatchBeforeCheckNs, phaseLap, std::chrono::steady_clock::now());
     if (AsyncDrawCompile() && compiledResult != nullptr && localDevice != nullptr && compiledResult->spirv.size() >= AsyncComputePipelineWords()) {
+        std::optional<LabProfile::ScopedElapsed> gateTimer;
+        if (countDirect) {
+            gateTimer.emplace(LabProfile::DispatchPipelineGateNs);
+            LabProfile::Add(LabProfile::DispatchPipelineGateRuns, 1);
+        }
         const auto ahead = localDevice->ComputePipelineAhead(*compiledResult);
         if (ahead == VulkanDevice::PipelineAhead::Start) {
+            if (countDirect) LabProfile::Add(LabProfile::DispatchPipelineGateStarts, 1);
             try {
                 SubmitComputePrebuild([localDevice, compiledResult, address] {
                     try { localDevice->PrebuildComputePipeline(*compiledResult, address); } catch (...) {}
@@ -933,7 +941,11 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         if (profile) NotePipelineReady(address);
     }
 
-    if (recordQueuedLabelsAfterCapture(submission.queue, captured)) {
+    std::optional<LabProfile::ScopedElapsed> checkTimer;
+    if (countDirect) checkTimer.emplace(LabProfile::DispatchLabelCheckNs);
+    const bool labelRetry = recordQueuedLabelsAfterCapture(submission.queue, captured, countDirect ? LabelCheckSite::Queue0Direct : LabelCheckSite::Other);
+    checkTimer.reset();
+    if (labelRetry) {
         dispatch(queue, packet, submission, indirectArguments);
         return;
     }
