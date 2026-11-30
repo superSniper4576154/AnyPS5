@@ -19,11 +19,11 @@ struct Sink {
     void operator()(const std::string& name, double value) const { emit(context, name.c_str(), value); }
 };
 
-enum Counter : std::size_t { AheadStepNs, AheadSteps, WorkerDispatchNs, WorkerDrawNs, WorkerWaitNs, SkippedWhileBuilding, CounterCount };
+enum Counter : std::size_t { AheadStepNs, AheadSteps, WorkerDispatchNs, WorkerDrawNs, WorkerWaitNs, SkippedWhileBuilding, PlansPinned, CounterCount };
 
-inline constexpr const char* CounterNames[CounterCount] = {"ahead.step.ms", "ahead.steps", "workers.dispatch.ms", "workers.draw.ms", "workers.wait.ms", "dispatch.skipped_while_building"};
+inline constexpr const char* CounterNames[CounterCount] = {"ahead.step.ms", "ahead.steps", "workers.dispatch.ms", "workers.draw.ms", "workers.wait.ms", "dispatch.skipped_while_building", "dispatch.plans_pinned"};
 
-inline constexpr bool CounterIsTime[CounterCount] = {true, false, true, true, true, false};
+inline constexpr bool CounterIsTime[CounterCount] = {true, false, true, true, true, false, false};
 
 inline std::array<std::atomic<std::uint64_t>, CounterCount> counters{};
 
