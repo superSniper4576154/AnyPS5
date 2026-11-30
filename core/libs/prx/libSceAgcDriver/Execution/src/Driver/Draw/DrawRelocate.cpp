@@ -2,6 +2,7 @@
 #include "ControlFlow/GraphBuilder.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/RelocationRuns.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Memory/AppendWords.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
@@ -160,12 +161,17 @@ void Driver::tagVariantRuns(DispatchVariant& variant, std::span<const ShaderReco
         }
     }
     variant.relocatableWords = relocatable;
+    const bool unzeroed = AppendWordsUnzeroed();
+    if (unzeroed) {
+        std::size_t total = variant.words.size();
+        for (const auto& region : regions) total += WordCount(region.bytes);
+        variant.words.reserve(total);
+    }
     for (std::size_t index = 0; index < regions.size(); ++index) {
         const auto& region = regions[index];
         const auto count = region.bytes.size() / sizeof(std::uint32_t);
         const auto offset = variant.words.size();
-        variant.words.resize(offset + count);
-        std::memcpy(variant.words.data() + offset, region.bytes.data(), count * sizeof(std::uint32_t));
+        AppendWords(variant.words, region.bytes, unzeroed);
         if (relocatable == 0) {
             AppendSharedWords(variant.shared, variant.runs.size(), offset, region.bytes, supplied);
             variant.runs.emplace_back(region.guestAddress, region.guestAddress + region.bytes.size());
