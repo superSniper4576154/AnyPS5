@@ -754,6 +754,7 @@ struct DescriptorBinding {
     std::vector<std::uint32_t> bufferExtent;
     std::vector<std::uint32_t> bufferReadBound;
     std::vector<ImageOverwrite> imageOverwrites;
+    std::vector<std::int8_t> guestUserWords;
 };
 
 struct ImageTableEntryPoison {

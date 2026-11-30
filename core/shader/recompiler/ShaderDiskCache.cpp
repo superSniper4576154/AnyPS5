@@ -505,6 +505,7 @@ void encodeBinding(Writer& writer, const DescriptorBinding& binding) {
     writer.Value(binding.binding);
     writer.Value(binding.count);
     writer.Values(std::span<const std::uint32_t>(binding.guestDescriptor));
+    writer.Values(std::span<const std::int8_t>(binding.guestUserWords));
     writer.Value(binding.readOnly);
     writer.Value(binding.imageShape.has_value());
     writer.Value(binding.imageShape.value_or(DescriptorImageShape::Image1D));
@@ -536,6 +537,7 @@ void decodeBinding(Reader& reader, DescriptorBinding& binding) {
     reader.Value(binding.binding);
     reader.Value(binding.count);
     reader.Values(binding.guestDescriptor);
+    reader.Values(binding.guestUserWords);
     reader.Value(binding.readOnly);
     const bool hasShape = reader.Get<bool>();
     const auto shape = reader.Get<DescriptorImageShape>();

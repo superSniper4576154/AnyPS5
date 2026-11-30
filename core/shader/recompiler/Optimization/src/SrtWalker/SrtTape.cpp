@@ -287,6 +287,13 @@ private:
     bool malformed = false;
 };
 
+std::int32_t SrtTape::SourceUserWord(std::uint32_t source, std::uint32_t dword) const {
+    if (source >= sourceDwords.size() || dword >= sourceDwords[source].size()) return -1;
+    const auto node = sourceDwords[source][dword];
+    if (node == NoNode || node >= nodes.size() || nodes[node].op != Op::UserData || nodes[node].immediate > 127u) return -1;
+    return static_cast<std::int32_t>(nodes[node].immediate);
+}
+
 bool SrtTape::Enabled() {
     static const bool enabled = std::getenv("APS5_NO_SRT_TAPE") == nullptr && std::getenv("APS5_SRT_DEBUG") == nullptr;
     return enabled;

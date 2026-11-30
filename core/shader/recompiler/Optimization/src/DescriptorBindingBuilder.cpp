@@ -786,6 +786,13 @@ void DescriptorBindingBuilder::Populate(BindingAllocationResult& allocation, con
         switch (physical.role) {
         case DescriptorRole::GuestBuffers:
             physical.guestDescriptor = GuestBuffersDescriptor(entry.resources, snapshot);
+            physical.guestUserWords.clear();
+            if (!snapshot.bufferUserWords.empty()) {
+                physical.guestUserWords.reserve(entry.resources.size() * 4u);
+                for (const auto resource : entry.resources) {
+                    for (std::uint32_t dword = 0; dword < 4u; ++dword) physical.guestUserWords.push_back(resource < snapshot.bufferUserWords.size() ? snapshot.bufferUserWords[resource][dword] : std::int8_t{-1});
+                }
+            }
             writtenHere += entry.writtenBuffers;
             readOnlyHere += entry.readOnlyBuffers;
             break;

@@ -168,6 +168,7 @@ struct ImageTableSnapshot {
 
 struct ResourceSnapshot {
     std::vector<DescriptorValue> buffers;
+    std::vector<std::array<std::int8_t, 4>> bufferUserWords;
     std::vector<DescriptorValue> images;
     std::vector<DescriptorValue> samplers;
     std::vector<std::uint32_t> flattenedSrt;

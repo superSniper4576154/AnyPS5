@@ -20,6 +20,7 @@ public:
     bool Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::vector<DescriptorValue>& results, std::vector<std::uint32_t>& flat, std::vector<std::uint8_t>& activeSources) const;
 
     std::size_t Nodes() const { return nodes.size(); }
+    std::int32_t SourceUserWord(std::uint32_t source, std::uint32_t dword) const;
 
 private:
     friend class SrtTapeCompiler;

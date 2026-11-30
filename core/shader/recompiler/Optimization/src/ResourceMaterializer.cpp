@@ -2,6 +2,7 @@
 #include "Optimization/SrtWalker/SrtFlatSlotClasses.hpp"
 #include "Optimization/SrtWalker/SrtEvaluator.hpp"
 #include "Optimization/SrtWalker/SrtInstructionPredicates.hpp"
+#include "Optimization/SrtWalker/SrtTape.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "RdnaDecoder/RdnaImageOpDecoder.hpp"
@@ -1718,6 +1719,13 @@ void materializeSnapshot(const IrResourcePlan& plan, const SrtRuntime& runtime, 
         throw std::runtime_error("materialization sources are missing buffer descriptors");
     }
     snapshot.buffers.assign(values.begin(), values.begin() + plan.info.buffers.size());
+    snapshot.bufferUserWords.clear();
+    if (const auto* tape = Detail::SrtTape::For(plan); tape != nullptr && plan.materializationSources.size() >= plan.info.buffers.size()) {
+        snapshot.bufferUserWords.resize(plan.info.buffers.size());
+        for (std::size_t i = 0; i < plan.info.buffers.size(); ++i) {
+            for (std::uint32_t dword = 0; dword < 4u; ++dword) snapshot.bufferUserWords[i][dword] = static_cast<std::int8_t>(tape->SourceUserWord(plan.materializationSources[i], dword));
+        }
+    }
     if (GcnGuestShaders()) {
         for (auto& buffer : snapshot.buffers) {
             buffer.dwords[1] &= GcnBufferWord1Mask;

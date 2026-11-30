@@ -67,6 +67,7 @@ struct DispatchVariant {
     std::uint64_t relocatableWords = 0;
     std::uint64_t userWordsWalked = 0;
     std::uint64_t walkedAsValue = 0;
+    std::uint64_t walkedAsBase = 0;
     std::uint64_t relocationDropped = 0;
     bool relocationEligible = false;
     std::uint64_t valueWords = 0;

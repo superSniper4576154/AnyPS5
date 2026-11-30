@@ -15,6 +15,8 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <tuple>
+#include <vector>
 
 namespace AgcDriver::DriverDetail {
 
@@ -113,6 +115,76 @@ void Driver::tagUserValueWords(DispatchVariant& variant, const DrawProgram& prog
             variant.calleeReads.emplace_back(index, *length);
         }
     }
+    static const bool provenance = [] {
+        const char* text = std::getenv("APS5_DRAW_VALUE_PROVENANCE");
+        return text != nullptr && std::strcmp(text, "0") != 0;
+    }();
+    if (provenance) {
+        const auto specialized = [&](std::uint32_t value) { return std::any_of(compiled.specialization.begin(), compiled.specialization.end(), [&](const auto& constant) { return constant.value == value; }); };
+        const auto pushedElsewhere = [&](std::uint32_t index, std::uint32_t value) {
+            for (std::size_t slot = 0; (slot + 1) * sizeof(std::uint32_t) <= compiled.pushConstants.size(); ++slot) {
+                std::uint32_t word = 0;
+                std::memcpy(&word, compiled.pushConstants.data() + slot * sizeof(std::uint32_t), sizeof(word));
+                if (word == value && (slot >= forwarded.size() || forwarded[slot] != index)) return true;
+            }
+            return false;
+        };
+        for (std::uint32_t index = program.hiddenUserWords; index < users; ++index) {
+            if (taken(index)) continue;
+            const auto value = program.userData[index];
+            const auto bit = std::uint64_t {1} << index;
+            const bool walked = (variant.userWordsWalked & bit) != 0;
+            const bool isForwarded = std::find(forwarded.begin(), forwarded.end(), index) != forwarded.end();
+            if (!walked) {
+                if (isForwarded) {
+                    if (specialized(value)) continue;
+                    variant.valueWords |= bit;
+                    LabProfile::Add(LabProfile::ProvenanceForwarded, 1);
+                } else if ((variant.userDataMask & bit) == 0) {
+                    variant.valueWords |= bit;
+                    LabProfile::Add(LabProfile::ProvenanceUnused, 1);
+                }
+                continue;
+            }
+            if ((variant.walkedAsValue & bit) == 0) continue;
+            if ((variant.walkedAsBase & bit) != 0) {
+                LabProfile::Add(LabProfile::ProvenanceBase, 1);
+                continue;
+            }
+            std::vector<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>> slots;
+            bool rejected = false;
+            for (std::size_t b = 0; b < compiled.bindings.size() && !rejected; ++b) {
+                const auto& target = compiled.bindings[b];
+                for (std::size_t word = 0; word < target.guestUserWords.size() && word < target.guestDescriptor.size(); ++word) {
+                    if (target.guestUserWords[word] != static_cast<std::int8_t>(index)) continue;
+                    const auto element = word / 4u;
+                    if (target.role != ShaderRecompiler::DescriptorRole::GuestBuffers || word % 4u != 0 || target.guestDescriptor[word] != value) {
+                        LabProfile::Add(LabProfile::ProvenanceMismatch, 1);
+                        rejected = true;
+                        break;
+                    }
+                    if (element >= target.bufferWritten.size() || target.bufferWritten[element] || (element < target.bufferAtomic.size() && target.bufferAtomic[element]) || readThrough(target.guestDescriptor.data() + word)) {
+                        LabProfile::Add(LabProfile::ProvenanceWritten, 1);
+                        rejected = true;
+                        break;
+                    }
+                    slots.emplace_back(index, static_cast<std::uint32_t>(b), static_cast<std::uint32_t>(word));
+                }
+            }
+            if (rejected) continue;
+            if (slots.empty()) {
+                LabProfile::Add(LabProfile::ProvenanceNoSource, 1);
+                continue;
+            }
+            if (specialized(value) || pushedElsewhere(index, value)) {
+                LabProfile::Add(LabProfile::ProvenanceElsewhere, 1);
+                continue;
+            }
+            variant.valueWords |= bit;
+            for (const auto& [slotIndex, binding, word] : slots) variant.valueSlots.push_back({slotIndex, binding, word});
+            LabProfile::Add(LabProfile::ProvenanceTagged, 1);
+        }
+    }
     for (std::uint32_t index = program.hiddenUserWords; index + 2 < users; ++index) {
         const auto base = program.userData[index];
         if ((variant.walkedAsValue >> index & 1u) != 0) {
@@ -152,6 +224,7 @@ void Driver::tagUserValueWords(DispatchVariant& variant, const DrawProgram& prog
 void Driver::tagVariantRuns(DispatchVariant& variant, std::span<const ShaderRecompiler::MemoryRegion> regions, const ShaderRecompiler::SrtUserDataUse& use, bool eligible, std::uint32_t hiddenWords, std::span<const std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> supplied) {
     variant.userWordsWalked = use.asBase | use.asValue;
     variant.walkedAsValue = use.asValue;
+    variant.walkedAsBase = use.asBase;
     variant.relocationEligible = eligible;
     std::uint64_t relocatable = eligible && drawRelocationEnabled() ? use.asBase & ~use.asValue : 0;
     if (hiddenWords != 0) relocatable &= hiddenWords >= 64 ? 0 : ~((std::uint64_t {1} << hiddenWords) - 1);
