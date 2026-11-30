@@ -362,6 +362,9 @@ void Driver::cacheDrawStages(bool useDrawEntries, bool drawHit, const Pm4::DrawP
     const bool cacheable = useDrawEntries && !drawHit && (drawCacheIndirect() || !(drawParameters.indirect && indirectCpu));
     const bool admitted = cacheable && (verifyHit || admitDrawKey(drawKey, registerKey && drawDataHits() ? shapeKey : 0));
     const bool replaceShape = cacheable && !admitted && shapeNeedsEntry;
+    if (!cacheable) LabProfile::Add(LabProfile::DrawAdmitNotCacheable, 1);
+    else if (replaceShape) LabProfile::Add(LabProfile::DrawAdmitShapeReplace, 1);
+    else if (!admitted) LabProfile::Add(LabProfile::DrawAdmitRefused, 1);
     if ((admitted || replaceShape) && (!DrawInsertGuardEnabled() || GlobalDrawInsertGuard().AllowInsert())) {
         const LabProfile::ScopedElapsed insertTimer(LabProfile::DrawInsertNs);
         phaseTiming.Phase(DrawRowVectors);

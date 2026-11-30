@@ -444,8 +444,12 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
             learnPendingRelocation();
             const auto known = drawRelocations.find(drawIdentity);
             if (known != drawRelocations.end()) {
+                LabProfile::Add(LabProfile::DrawRelocKnown, 1);
                 auto& trial = drawRelocationTrials[drawIdentity];
-                if (trial.idle != 0) --trial.idle;
+                if (trial.idle != 0) {
+                    --trial.idle;
+                    LabProfile::Add(LabProfile::DrawRelocIdle, 1);
+                }
                 else relocation = known->second;
                 aliasFirst = relocation != nullptr && trial.productive;
             }
@@ -716,6 +720,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         std::lock_guard cacheLock(drawCacheMutex);
         if (drawHit || verifyHit) {
             ++drawRelocationCounters.hits;
+            LabProfile::Add(LabProfile::DrawRelocHits, 1);
             ++drawRelocationTrials[drawIdentity].hits;
             if (const auto alias = drawAliases.find(drawAlias); alias != drawAliases.end()) {
                 const auto donor = drawCache.find(alias->second);

@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/WriteEvidence.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 
 namespace AgcDriver::DriverDetail {
@@ -201,7 +202,10 @@ bool Driver::admitDrawKey(std::uint64_t key, std::uint64_t shape) {
     if (pending.key == key && pending.identity != 0) {
         if (pending.alias != 0) {
             const auto trial = drawRelocationTrials.find(pending.identity);
-            if (drawKeySightings->SeenBefore(pending.alias ^ 0x9e3779b97f4a7c15ull) && trial != drawRelocationTrials.end()) {
+            static const bool admitRelocatable = std::getenv("APS5_DRAW_ADMIT_RELOCATABLE") != nullptr && std::strcmp(std::getenv("APS5_DRAW_ADMIT_RELOCATABLE"), "0") != 0;
+            if (admitRelocatable && trial != drawRelocationTrials.end()) {
+                seen = true;
+            } else if (drawKeySightings->SeenBefore(pending.alias ^ 0x9e3779b97f4a7c15ull) && trial != drawRelocationTrials.end()) {
                 auto& state = trial->second;
                 if (state.productive || state.hits != 0 || state.admissions < DrawRelocationTrial::ProbationAdmissions) {
                     if (!state.productive && state.hits == 0) ++state.admissions;

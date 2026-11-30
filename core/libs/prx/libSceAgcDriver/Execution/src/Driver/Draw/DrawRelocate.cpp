@@ -64,6 +64,7 @@ std::uint64_t Driver::relocatedContentKey(const RelocatableUserWord& word, std::
 }
 
 void Driver::tagUserValueWords(DispatchVariant& variant, const DrawProgram& program) {
+    if (drawRelocationEnabled() && variant.compiled == nullptr) LabProfile::Add(LabProfile::ValueWordNoCompiled, 1);
     if (!drawRelocationEnabled() || variant.compiled == nullptr) return;
     const auto& compiled = *variant.compiled;
     const auto& forwarded = compiled.shaderDataUserWords;
@@ -114,6 +115,11 @@ void Driver::tagUserValueWords(DispatchVariant& variant, const DrawProgram& prog
     }
     for (std::uint32_t index = program.hiddenUserWords; index + 2 < users; ++index) {
         const auto base = program.userData[index];
+        if ((variant.walkedAsValue >> index & 1u) != 0) {
+            LabProfile::Add(LabProfile::ValueWordTried, 1);
+            const auto count = base == 0 ? 0 : bound(base);
+            LabProfile::Add(base == 0 ? LabProfile::ValueWordZero : taken(index) ? LabProfile::ValueWordTaken : count == 0 ? LabProfile::ValueWordUnbound : count > 1 ? LabProfile::ValueWordBoundMany : elsewhere(index, base) ? LabProfile::ValueWordElsewhere : LabProfile::ValueWordTagged, 1);
+        }
         if (base == 0 || taken(index) || bound(base) != 1 || elsewhere(index, base)) continue;
         std::uint32_t binding = 0, word = 0;
         for (std::size_t b = 0; b < compiled.bindings.size(); ++b) {
@@ -126,7 +132,13 @@ void Driver::tagUserValueWords(DispatchVariant& variant, const DrawProgram& prog
         const auto& target = compiled.bindings[binding];
         const auto element = word / 4u;
         const bool readOnly = target.role == ShaderRecompiler::DescriptorRole::GuestBuffers && target.guestDescriptor.size() == static_cast<std::size_t>(target.count) * 4u && word % 4u == 0 && element < target.bufferWritten.size() && !target.bufferWritten[element] && (element >= target.bufferAtomic.size() || !target.bufferAtomic[element]);
-        if (!readOnly || target.guestDescriptor[word + 1] != program.userData[index + 1] || target.guestDescriptor[word + 2] != program.userData[index + 2] || readThrough(target.guestDescriptor.data() + word)) continue;
+        const bool rejected = !readOnly || target.guestDescriptor[word + 1] != program.userData[index + 1] || target.guestDescriptor[word + 2] != program.userData[index + 2] || readThrough(target.guestDescriptor.data() + word);
+        if ((variant.walkedAsValue >> index & 1u) != 0 && rejected) {
+            LabProfile::Add(LabProfile::ValueWordTagged, std::uint64_t(0) - 1);
+            const bool guestBuffer = target.role == ShaderRecompiler::DescriptorRole::GuestBuffers && target.guestDescriptor.size() == static_cast<std::size_t>(target.count) * 4u && word % 4u == 0;
+            LabProfile::Add(!guestBuffer ? LabProfile::ValueWordNotBuffer : !readOnly ? LabProfile::ValueWordWritten : (target.guestDescriptor[word + 1] != program.userData[index + 1] || target.guestDescriptor[word + 2] != program.userData[index + 2]) ? LabProfile::ValueWordFieldMismatch : LabProfile::ValueWordReadThrough, 1);
+        }
+        if (rejected) continue;
         variant.valueWords |= std::uint64_t {1} << index;
         variant.valueSlots.push_back({index, binding, word});
         const auto records = program.userData[index + 2];
@@ -139,6 +151,8 @@ void Driver::tagUserValueWords(DispatchVariant& variant, const DrawProgram& prog
 
 void Driver::tagVariantRuns(DispatchVariant& variant, std::span<const ShaderRecompiler::MemoryRegion> regions, const ShaderRecompiler::SrtUserDataUse& use, bool eligible, std::uint32_t hiddenWords, std::span<const std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> supplied) {
     variant.userWordsWalked = use.asBase | use.asValue;
+    variant.walkedAsValue = use.asValue;
+    variant.relocationEligible = eligible;
     std::uint64_t relocatable = eligible && drawRelocationEnabled() ? use.asBase & ~use.asValue : 0;
     if (hiddenWords != 0) relocatable &= hiddenWords >= 64 ? 0 : ~((std::uint64_t {1} << hiddenWords) - 1);
     std::vector<std::pair<std::uint64_t, std::int32_t>> reads;
@@ -161,6 +175,7 @@ void Driver::tagVariantRuns(DispatchVariant& variant, std::span<const ShaderReco
         }
     }
     variant.relocatableWords = relocatable;
+    variant.relocationDropped = eligible ? (use.asBase & ~use.asValue) & ~relocatable : 0;
     const bool unzeroed = AppendWordsUnzeroed();
     if (unzeroed) {
         std::size_t total = variant.words.size();
@@ -213,7 +228,12 @@ void Driver::learnPendingRelocation() {
     std::shared_ptr<const DrawEntry> learned;
     if (inserted != drawCache.end() && inserted->second->decode != nullptr) learned = inserted->second;
     else if (const auto donor = pending.donor.lock(); donor != nullptr && donor->decode != nullptr) learned = donor;
-    if (learned == nullptr) return;
+    if (learned == nullptr) {
+        LabProfile::Add(LabProfile::DrawRelocUnlearned, 1);
+        LabProfile::Add(inserted == drawCache.end() ? LabProfile::DrawRelocUnlearnedNoEntry : LabProfile::DrawRelocUnlearnedNoDecode, 1);
+        return;
+    }
+    LabProfile::Add(LabProfile::DrawRelocLearned, 1);
     const auto& entry = *learned;
     const auto& programs = entry.decode->programs;
     if (entry.stages.size() != programs.size()) return;
@@ -253,6 +273,27 @@ void Driver::learnPendingRelocation() {
             changed = true;
         }
     }
+    static const bool traceAlias = std::getenv("APS5_TRACE_DRAW_ALIAS") != nullptr;
+    if (traceAlias) {
+        for (std::size_t i = 0; i < programs.size(); ++i) {
+            if (entry.stages[i].empty()) continue;
+            const auto& variant = *entry.stages[i].front();
+            const auto& program = programs[i];
+            for (std::uint32_t index = program.hiddenUserWords; index < program.userData.size() && index < 64; ++index) {
+                const auto reg = program.userDataBase + index - program.hiddenUserWords;
+                auto use = UserWordUse::Other;
+                const bool forwarded = variant.compiled != nullptr && std::find(variant.compiled->shaderDataUserWords.begin(), variant.compiled->shaderDataUserWords.end(), index) != variant.compiled->shaderDataUserWords.end();
+                if ((variant.relocatableWords >> index & 1u) != 0) use = UserWordUse::WalkedRelocatable;
+                else if ((variant.userWordsWalked >> index & 1u) != 0) use = !variant.relocationEligible ? UserWordUse::WalkedIneligible : (variant.walkedAsValue >> index & 1u) != 0 ? UserWordUse::WalkedAsValue : (variant.relocationDropped >> index & 1u) != 0 ? UserWordUse::WalkedDropped : index < program.hiddenUserWords ? UserWordUse::WalkedHidden : UserWordUse::Walked;
+                else if (forwarded) use = UserWordUse::Forwarded;
+                else if ((variant.userDataMask >> index & 1u) == 0) use = UserWordUse::Unused;
+                const auto held = std::find_if(shape->uses.begin(), shape->uses.end(), [&](const auto& pair) { return pair.first == reg; });
+                if (held == shape->uses.end()) shape->uses.emplace_back(reg, use);
+                else held->second = use;
+            }
+        }
+        changed = true;
+    }
     if (changed) {
         std::sort(shape->words.begin(), shape->words.end(), [](const RelocatableUserWord& a, const RelocatableUserWord& b) { return a.reg < b.reg; });
         drawRelocations[pending.identity] = std::move(shape);
@@ -266,9 +307,13 @@ void Driver::relocateDrawEntry(const QueueState& queue, std::uint64_t alias, std
     auto& counters = drawRelocationCounters;
     ++counters.lookups;
     const auto found = drawAliases.find(alias);
-    if (found == drawAliases.end()) return;
+    if (found == drawAliases.end()) {
+        LabProfile::Add(LabProfile::DrawRelocAliasAbsent, 1);
+        return;
+    }
     const auto cached = drawCache.find(found->second);
     if (cached == drawCache.end()) {
+        LabProfile::Add(LabProfile::DrawRelocDonorGone, 1);
         drawAliases.erase(found);
         return;
     }
@@ -288,8 +333,12 @@ void Driver::relocateDrawEntry(const QueueState& queue, std::uint64_t alias, std
             if (current != program.userData[index]) moves.push_back({i, index, program.userData[index], current});
         }
     }
-    if (moves.empty()) return;
+    if (moves.empty()) {
+        LabProfile::Add(LabProfile::DrawRelocNoMoves, 1);
+        return;
+    }
     ++counters.donors;
+    LabProfile::Add(LabProfile::DrawRelocDonors, 1);
     auto relocated = std::make_shared<DrawEntry>();
     relocated->decode = donor->decode;
     relocated->donor = donor->donor != nullptr ? donor->donor : donor;
@@ -305,6 +354,7 @@ void Driver::relocateDrawEntry(const QueueState& queue, std::uint64_t alias, std
             const bool allowed = std::all_of(moves.begin(), moves.end(), [&](const Move& move) { return move.program != i || (move.index < 64 && move.from != 0 && move.to != 0 && ((((variant->relocatableWords | variant->calleeWords) >> move.index & 1u) != 0 && ((move.from ^ move.to) & 3u) == 0) || (variant->valueWords >> move.index & 1u) != 0)); });
             if (!allowed) {
                 ++counters.refused;
+                LabProfile::Add(LabProfile::DrawRelocRefused, 1);
                 continue;
             }
             auto copy = std::make_shared<DispatchVariant>();
@@ -346,6 +396,7 @@ void Driver::relocateDrawEntry(const QueueState& queue, std::uint64_t alias, std
             relocated->stages[i].push_back(std::move(copy));
         }
     }
+    LabProfile::Add(LabProfile::DrawRelocEntries, 1);
     patches.clear();
     for (const auto& move : moves) patches.push_back({move.program, move.index, move.to});
     entry = std::move(relocated);

@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <unordered_map>
+#include <vector>
 
 namespace AgcDriver::DriverDetail {
 
@@ -147,12 +148,69 @@ std::uint64_t Driver::drawRegisterKey(const QueueState& queue, const ShaderRegis
     if (verify && key != RegisterStateKey(queue, allUserWords, false)) throw std::runtime_error("incremental register fingerprint disagrees with full state");
     if (aliased) {
         mixOther(shapeKey);
+        static const bool traceAlias = std::getenv("APS5_TRACE_DRAW_ALIAS") != nullptr;
+        struct AliasInput {
+            std::uint32_t offset, value;
+            bool relocated;
+            std::uint64_t content;
+        };
+        std::vector<AliasInput> inputs;
         forEachKeyedUserWord(queue, allUserWords, [&](std::uint32_t offset, std::uint32_t value) {
             mixOther(offset);
             const auto word = std::find_if(relocation->words.begin(), relocation->words.end(), [&](const RelocatableUserWord& candidate) { return candidate.reg == offset; });
-            mixOther(word != relocation->words.end() ? relocatedContentKey(*word, value, readable) : value);
+            const bool relocated = word != relocation->words.end();
+            const auto mixed = relocated ? relocatedContentKey(*word, value, readable) : value;
+            mixOther(mixed);
+            if (traceAlias) inputs.push_back({offset, value, relocated, mixed});
         });
         mixOther(deviceSerial);
+        if (traceAlias) {
+            struct AliasStorage {};
+            auto& previous = HostThreadLocal<std::unordered_map<std::uint64_t, std::vector<AliasInput>>, AliasStorage>();
+            if (previous.size() >= 65536) previous.clear();
+            auto [it, inserted] = previous.try_emplace(shapeKey);
+            if (!readable) LabProfile::Add(LabProfile::DrawAliasUnreadable, 1);
+            if (inserted) LabProfile::Add(LabProfile::DrawAliasFirst, 1);
+            else if (it->second.size() != inputs.size()) LabProfile::Add(LabProfile::DrawAliasLayout, 1);
+            else {
+                std::uint64_t raw = 0, content = 0;
+                std::uint32_t firstRaw = 0;
+                bool layout = false, hard = false;
+                for (std::size_t i = 0; i < inputs.size(); ++i) {
+                    const auto& was = it->second[i];
+                    const auto& now = inputs[i];
+                    if (was.offset != now.offset || was.relocated != now.relocated) layout = true;
+                    else if (!now.relocated && was.value != now.value) {
+                        if (raw++ == 0) firstRaw = now.offset;
+                        const auto use = std::find_if(relocation->uses.begin(), relocation->uses.end(), [&](const auto& pair) { return pair.first == now.offset; });
+                        const auto kind = use == relocation->uses.end() ? UserWordUse::Other : use->second;
+                        if (kind != UserWordUse::Forwarded && kind != UserWordUse::Unused) hard = true;
+                        const auto counter = use == relocation->uses.end() ? LabProfile::DrawAliasRawUnknown
+                            : kind == UserWordUse::Walked ? LabProfile::DrawAliasRawWalked
+                            : kind == UserWordUse::Forwarded ? LabProfile::DrawAliasRawForwarded
+                            : kind == UserWordUse::Unused ? LabProfile::DrawAliasRawUnused
+                            : kind == UserWordUse::WalkedIneligible ? LabProfile::DrawAliasRawIneligible
+                            : kind == UserWordUse::WalkedAsValue ? LabProfile::DrawAliasRawAsValue
+                            : kind == UserWordUse::WalkedHidden ? LabProfile::DrawAliasRawHidden
+                            : kind == UserWordUse::WalkedDropped ? LabProfile::DrawAliasRawDropped
+                            : kind == UserWordUse::WalkedRelocatable ? LabProfile::DrawAliasRawRelocatable
+                            : LabProfile::DrawAliasRawUseOther;
+                        LabProfile::Add(counter, 1);
+                    } else if (now.relocated && was.content != now.content) ++content;
+                }
+                if (layout) LabProfile::Add(LabProfile::DrawAliasLayout, 1);
+                else if (raw != 0) {
+                    LabProfile::Add(LabProfile::DrawAliasRaw, 1);
+                    LabProfile::Add(hard ? LabProfile::DrawAliasDrawsWalked : LabProfile::DrawAliasDrawsEasy, 1);
+                    LabProfile::Add(LabProfile::DrawAliasRawWords, raw);
+                    LabProfile::Add(firstRaw >= 0x00cu && firstRaw < 0x02cu ? LabProfile::DrawAliasRawBank0 : firstRaw >= 0x08cu && firstRaw < 0x0acu ? LabProfile::DrawAliasRawBank1 : firstRaw >= 0x10cu && firstRaw < 0x12cu ? LabProfile::DrawAliasRawBank2 : LabProfile::DrawAliasRawOther, 1);
+                } else if (content != 0) {
+                    LabProfile::Add(LabProfile::DrawAliasContent, 1);
+                    LabProfile::Add(LabProfile::DrawAliasContentWords, content);
+                } else LabProfile::Add(LabProfile::DrawAliasSame, 1);
+            }
+            it->second = std::move(inputs);
+        }
     }
     const auto mix = [&](std::uint64_t value) {
         key ^= value;
@@ -190,6 +248,7 @@ std::uint64_t Driver::drawRegisterKey(const QueueState& queue, const ShaderRegis
         }
     }
     if (shape != nullptr) *shape = shapeKey;
+    if (aliased) LabProfile::Add(readable ? LabProfile::DrawRelocAliased : LabProfile::DrawRelocUnreadable, 1);
     if (aliased && readable) *alias = other == 0 ? 1 : other;
     return key;
 }

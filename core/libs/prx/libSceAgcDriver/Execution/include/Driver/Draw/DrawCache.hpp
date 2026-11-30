@@ -143,9 +143,12 @@ struct RelocatableUserWord {
     std::uint32_t high = 0;
 };
 
+enum class UserWordUse : std::uint8_t { Walked, Forwarded, Unused, Other, WalkedIneligible, WalkedAsValue, WalkedHidden, WalkedDropped, WalkedRelocatable };
+
 struct DrawRelocation {
     std::vector<RelocatableUserWord> words;
     std::vector<std::uint32_t> banned;
+    std::vector<std::pair<std::uint32_t, UserWordUse>> uses;
 };
 
 struct DrawUserPatch {
