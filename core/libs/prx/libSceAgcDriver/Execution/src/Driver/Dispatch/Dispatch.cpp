@@ -47,6 +47,7 @@ PipelineSkips& pipelineSkips() {
 
 void NotePipelineSkip(std::uint64_t address, std::size_t words) {
     auto& skips = pipelineSkips();
+    LabProfile::Add(LabProfile::SkippedWhileBuilding, 1);
     std::lock_guard lock(skips.mutex);
     if (skips.skipped[address]++ == 0) std::fprintf(stderr, "[dispatch] skipping the dispatches of compute shader 0x%llx while its pipeline builds (%zu SPIR-V words)\n", static_cast<unsigned long long>(address), words);
 }

@@ -12,6 +12,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/RunReport.hpp"
+#include "FrameLab.hpp"
 #include "SceTypes.hpp"
 #include <algorithm>
 #include <array>
@@ -91,6 +92,101 @@ struct Options {
     std::size_t submits = 0;
     bool traceSerials = false;
     bool coldPipelines = false;
+    bool profile = false;
+    std::filesystem::path profileJson;
+    std::filesystem::path png;
+    std::filesystem::path compare;
+    double compareTolerance = 0.0;
+    bool requireStable = false;
+    bool captureEnvironment = true;
+    bool ranges = false;
+    std::size_t settleSeconds = 900;
+    std::size_t limitFrames = 0;
+    std::uint64_t rangesAddress = 0;
+    std::uint64_t rangesBytes = 0;
+};
+
+class ImageCapture {
+public:
+    ImageCapture(std::vector<AgcDriver::DisplayBuffer> displayBuffers, FrameLab::ImageSink& output) : buffers(std::move(displayBuffers)), sink(output), digests(buffers.size(), 0), readable(buffers.size(), true) {}
+
+    void Arm() {
+        std::lock_guard lock(mutex);
+        frame = 0;
+        for (std::size_t index = 0; index < buffers.size(); ++index) {
+            try {
+                const auto pixels = AgcDriver::ReadDisplayBuffer(buffers[index]);
+                digests[index] = FrameLab::HashBytes(pixels.data(), pixels.size());
+            } catch (const std::exception& error) {
+                readable[index] = false;
+                Fail(std::string("display buffer at ") + std::to_string(buffers[index].address) + " is unreadable: " + error.what());
+            }
+        }
+    }
+
+    void OnFlip() noexcept {
+        try {
+            std::lock_guard lock(mutex);
+            const auto current = frame++;
+            std::vector<std::pair<std::size_t, std::vector<std::byte>>> changed;
+            for (std::size_t index = 0; index < buffers.size(); ++index) {
+                if (!readable[index]) continue;
+                auto pixels = AgcDriver::ReadDisplayBuffer(buffers[index]);
+                const auto digest = FrameLab::HashBytes(pixels.data(), pixels.size());
+                if (digest == digests[index]) continue;
+                digests[index] = digest;
+                changed.emplace_back(index, std::move(pixels));
+            }
+            if (changed.empty()) {
+                unchanged.push_back(current);
+                return;
+            }
+            for (auto& [index, pixels] : changed) {
+                char name[64];
+                if (changed.size() == 1) std::snprintf(name, sizeof(name), "frame-%04zu.png", current);
+                else std::snprintf(name, sizeof(name), "frame-%04zu-%zu.png", current, index);
+                sink.Submit(name, buffers[index].width, buffers[index].height, std::move(pixels));
+            }
+        } catch (const std::exception& error) {
+            Fail(std::string("reading the display buffers at a flip failed: ") + error.what());
+        } catch (...) {
+            Fail("reading the display buffers at a flip failed");
+        }
+    }
+
+    std::size_t FlipCount() const {
+        std::lock_guard lock(mutex);
+        return frame;
+    }
+
+    std::vector<std::size_t> Unchanged() const {
+        std::lock_guard lock(mutex);
+        return unchanged;
+    }
+
+    std::vector<std::string> Failures() const {
+        std::lock_guard lock(failureMutex);
+        return failures;
+    }
+
+private:
+    void Fail(std::string text) noexcept {
+        try {
+            std::lock_guard lock(failureMutex);
+            failures.push_back(std::move(text));
+        } catch (...) {
+        }
+    }
+
+    std::vector<AgcDriver::DisplayBuffer> buffers;
+    FrameLab::ImageSink& sink;
+    std::vector<std::uint64_t> digests;
+    std::vector<bool> readable;
+    mutable std::mutex mutex;
+    mutable std::mutex failureMutex;
+    std::size_t frame = 0;
+    std::vector<std::size_t> unchanged;
+    std::vector<std::string> failures;
 };
 
 class Frames {
@@ -100,10 +196,20 @@ public:
         height = displayHeight;
     }
 
+    void Profile(bool enabled) { profile = enabled; }
+
+    void Images(ImageCapture* capture) { images.store(capture); }
+
     void MarkReady() {
         AgcDriverTracePresent_nid_postfix(width, height);
-        std::lock_guard lock(mutex);
-        ready.push_back(Clock::now());
+        FrameLab::Counters counters;
+        if (profile) counters = FrameLab::Snapshot();
+        {
+            std::lock_guard lock(mutex);
+            ready.push_back(Clock::now());
+            marks.push_back(std::move(counters));
+        }
+        if (auto* const capture = images.load()) capture->OnFlip();
     }
 
     void Failed(std::exception_ptr error) {
@@ -116,6 +222,11 @@ public:
         return ready;
     }
 
+    std::vector<FrameLab::Counters> Marks() const {
+        std::lock_guard lock(mutex);
+        return marks;
+    }
+
     std::exception_ptr Failure() const {
         std::lock_guard lock(mutex);
         return failure;
@@ -124,6 +235,9 @@ public:
 private:
     mutable std::mutex mutex;
     std::vector<Clock::time_point> ready;
+    std::vector<FrameLab::Counters> marks;
+    bool profile = false;
+    std::atomic<ImageCapture*> images{nullptr};
     std::exception_ptr failure;
     std::uint32_t width = 0;
     std::uint32_t height = 0;
@@ -230,10 +344,22 @@ struct Skipped {
     }
 };
 
+bool inMapperWindow(const FrameMemoryChunk& chunk) {
+    std::uintptr_t base = 0;
+    std::size_t bytes = 0;
+    int error = 0;
+    GuestArena::GuestArenaMapperWindow_nid_no_patch(&base, &bytes, &error);
+    return error == 0 && bytes != 0 && chunk.address >= base && chunk.bytes <= bytes && chunk.address - base <= bytes - chunk.bytes;
+}
+
+bool placedByHost(const FrameMemoryChunk& chunk) {
+    return chunk.rangeKind == FrameRangeKind::Host && !inMapperWindow(chunk);
+}
+
 void mapHostRanges(const FrameCaptureReader& reader, Skipped& skipped) {
     std::vector<const FrameMemoryChunk*> host;
     for (const auto& chunk : reader.Chunks()) {
-        if (chunk.kind == FrameMemoryKind::Range && chunk.rangeKind == FrameRangeKind::Host) host.push_back(&chunk);
+        if (chunk.kind == FrameMemoryKind::Range && placedByHost(chunk)) host.push_back(&chunk);
     }
 #ifdef _WIN32
     constexpr std::uint64_t Granularity = 64u * 1024u;
@@ -320,13 +446,14 @@ Skipped restoreMemory(const FrameCaptureReader& reader) {
     progress();
     Skipped skipped;
     mapHostRanges(reader, skipped);
+    const bool recordsGpuWritable = std::any_of(reader.Chunks().begin(), reader.Chunks().end(), [](const FrameMemoryChunk& chunk) { return chunk.kind == FrameMemoryKind::Range && (chunk.access & FrameRangeAccess::GpuWritable) != 0; });
     std::vector<bool> owned;
-    for (const auto& chunk : reader.Chunks()) owned.push_back(chunk.kind == FrameMemoryKind::Range && chunk.rangeKind != FrameRangeKind::Host && committedWritable(chunk.address, chunk.bytes));
+    for (const auto& chunk : reader.Chunks()) owned.push_back(chunk.kind == FrameMemoryKind::Range && !placedByHost(chunk) && committedWritable(chunk.address, chunk.bytes));
     {
         GuestAllocations::Mutation mutation;
         for (std::size_t index = 0; index < reader.Chunks().size(); ++index) {
             const auto& chunk = reader.Chunks()[index];
-            if (chunk.kind != FrameMemoryKind::Range || chunk.rangeKind == FrameRangeKind::Host) continue;
+            if (chunk.kind != FrameMemoryKind::Range || placedByHost(chunk)) continue;
             const bool gpu = (chunk.access & FrameRangeAccess::Gpu) != 0;
             if (owned[index]) {
                 if (!gpu) {
@@ -352,7 +479,9 @@ Skipped restoreMemory(const FrameCaptureReader& reader) {
 #ifdef __linux__
             if (chunk.rangeKind == FrameRangeKind::Watched) requireWatch(chunk);
 #endif
-            mutation.Add(pointer, bytes, (chunk.access & FrameRangeAccess::Readable) != 0, (chunk.access & FrameRangeAccess::Writable) != 0, gpu);
+            const bool cpuWritable = (chunk.access & FrameRangeAccess::Writable) != 0;
+            const bool gpuWritable = recordsGpuWritable ? (chunk.access & FrameRangeAccess::GpuWritable) != 0 : gpu && !cpuWritable;
+            mutation.Add(pointer, bytes, (chunk.access & FrameRangeAccess::Readable) != 0, cpuWritable, gpu, gpuWritable);
         }
     }
     restoreSnapshot(reader, skipped);
@@ -1271,6 +1400,8 @@ struct Replay {
 int usage() {
     std::fprintf(stderr, "usage: agc_frame_replay <capture directory> [--no-pace] [--pace-timeout-ms <n>] [--no-release] [--release-after-ms <n>] [--strict]\n"
                          "                        [--repeat <n>] [--cold-pipelines] [--dump <address>:<bytes>:<file>]...\n"
+                         "                        [--profile] [--profile-json <file>] [--require-stable] [--no-capture-env]\n"
+                         "                        [--png <dir>] [--compare <dir>] [--compare-tolerance <n>]\n"
                          "  replays the driver calls and guest memory that APS5_FRAME_CAPTURE=<directory> recorded, through this\n"
                          "  build's AGC driver with no title running, and prints one JSON line with the frame times\n"
                          "  --no-pace           issues calls without waiting for the in-flight depth the title had\n"
@@ -1295,7 +1426,36 @@ int usage() {
                          "  --submits <n>       replays nothing; lists the first n submissions and flips of the captured frames with\n"
                          "                      their queue and serials, the packets of each and the fields of its waits and releases\n"
                          "  --dump              writes guest memory to a file after the replay (hexadecimal or decimal)\n"
-                         "  --frames <dir>      writes each recorded and replayed display buffer as reference-<n>.bmp and replay-<n>.bmp\n");
+                         "  --frames <dir>      writes each recorded and replayed display buffer as reference-<n>.bmp and replay-<n>.bmp\n"
+                         "  --ranges <a>:<n>    replays nothing; lists the captured ranges that overlap the n bytes at address a with their placement,\n"
+                         "                      protection and the title's access flags\n"
+                         "  --limit-frames <n>  replays only the calls up to the n-th suspend point of the captured frames (a frame ends at one), for a quick check\n"
+                         "  --settle-s <n>      with --profile, before each pass waits up to n seconds (900) for the compute pipelines whose dispatches the\n"
+                         "                      driver skipped while they built to finish, so a pass does not skip work; 0 does not wait\n"
+                         "  --no-capture-env    does not copy the environment variables the capture recorded (its header's env) into this process; by\n"
+                         "                      default each is set unless already set, except the capture, frame dump, trace and profile switches, and\n"
+                         "                      APS5_ASYNC_DRAW_COMPILE, which is set to 0 so that no pass skips work while a pipeline builds\n"
+                         "  --profile           turns on the driver's APS5_PROFILE_DRAW accounting and reports, on stderr with a [lab] prefix, for\n"
+                         "                      every frame and pass the driver's own phase totals (dispatch queue 0 direct, indirect and other\n"
+                         "                      queues, draw packets and draw finisher, device call, ahead step), dispatch, draw and cache hit\n"
+                         "                      counts, wall time and process CPU time; with --repeat n it then prints the median, minimum and\n"
+                         "                      maximum of every counter over passes 2 to n and reports any dispatch, draw or cache count that\n"
+                         "                      differs between those passes; with --repeat 1 the one cold pass is the measured pass.\n"
+                         "                      A frame's wall time runs from the previous flip (the start of the pass for the first) to the\n"
+                         "                      moment the driver reaches its flip; the time from the last flip until every submission has\n"
+                         "                      completed is reported apart as the tail. Process CPU time counts every thread and ticks about\n"
+                         "                      every 15 ms on Windows\n"
+                         "  --profile-json <f>  as --profile, and writes every pass, frame and summary value as JSON to <f>\n"
+                         "  --require-stable    with --profile, exits 5 when a dispatch, draw or cache count differs between measured passes\n"
+                         "  --png <dir>         after the measured passes, replays once more and writes the display buffer that changed at each\n"
+                         "                      flip as <dir>/frame-<flip>.png (frame-<flip>-<buffer>.png when several changed); the extra pass is\n"
+                         "                      not part of the timings\n"
+                         "  --compare <dir>     runs that extra pass too and compares each of its images with <dir>/frame-*.png, printing the\n"
+                         "                      maximum and mean channel difference, and exits 4 when an image differs, is missing or is extra\n"
+                         "  --compare-tolerance <n>  largest channel difference (0 to 255) that still counts as unchanged (0)\n"
+                         "  the driver is the libSceAgcDriver library this executable loads, taken from its own directory first: run a\n"
+                         "  baseline and a candidate by starting the executable from two directories that each hold their own build of\n"
+                         "  libSceAgcDriver, libc and libkernel; the first [lab] line names the driver file it ran\n");
     return 2;
 }
 
@@ -1612,6 +1772,29 @@ void describeSubmission(const FrameCall& call, CapturedMemory& memory) {
     std::printf("\n");
 }
 
+int listRanges(const Options& options) {
+    const FrameCaptureReader reader(options.directory);
+    std::size_t listed = 0;
+    for (const auto& chunk : reader.Chunks()) {
+        if (chunk.kind != FrameMemoryKind::Range || chunk.address >= options.rangesAddress + options.rangesBytes || options.rangesAddress >= chunk.address + chunk.bytes) continue;
+        ++listed;
+        const char* const kind = chunk.rangeKind == FrameRangeKind::Host ? "host" : chunk.rangeKind == FrameRangeKind::Watched ? "watched" : chunk.rangeKind == FrameRangeKind::Unwatched ? "unwatched" : "section";
+        std::printf("{\"address\":%llu,\"hex\":\"0x%llx\",\"bytes\":%llu,\"kind\":\"%s\",\"protection\":\"0x%x\",\"readable\":%s,\"writable\":%s,\"gpu\":%s,\"gpu_writable\":%s,\"mapper_window\":%s}\n", static_cast<unsigned long long>(chunk.address), static_cast<unsigned long long>(chunk.address),
+                    static_cast<unsigned long long>(chunk.bytes), kind, chunk.protection, (chunk.access & FrameRangeAccess::Readable) != 0 ? "true" : "false", (chunk.access & FrameRangeAccess::Writable) != 0 ? "true" : "false", (chunk.access & FrameRangeAccess::Gpu) != 0 ? "true" : "false", (chunk.access & FrameRangeAccess::GpuWritable) != 0 ? "true" : "false", inMapperWindow(chunk) ? "true" : "false");
+    }
+    std::printf("{\"ranges\":%zu}\n", listed);
+    std::map<std::string, std::size_t> kinds;
+    const auto start = std::find_if(reader.Calls().begin(), reader.Calls().end(), [](const FrameCall& call) { return call.kind == FrameCallKind::FrameStart; });
+    for (auto call = start; call != reader.Calls().end(); ++call) ++kinds[std::string(AgcDriver::FrameCallName(call->kind))];
+    std::string text;
+    for (const auto& [name, count] : kinds) text += (text.empty() ? "" : ",") + std::string("\"") + name + "\":" + std::to_string(count);
+    std::string sequence;
+    for (auto call = start; call != reader.Calls().end(); ++call) sequence += AgcDriver::FrameCallName(call->kind).substr(0, 1);
+    std::printf("{\"window_calls\":{%s},\"prologue_calls\":%zu,\"sequence\":\"%s\"}\n", text.c_str(), static_cast<std::size_t>(start - reader.Calls().begin()), sequence.c_str());
+    std::fflush(stdout);
+    return 0;
+}
+
 int listSubmits(const Options& options) {
     const FrameCaptureReader reader(options.directory);
     CapturedMemory memory(reader);
@@ -1656,6 +1839,47 @@ struct Pass {
     AgcDriver::RetiredOwners retired;
 };
 
+std::vector<AgcDriver::DisplayBuffer> capturedDisplayBuffers(const FrameCaptureReader& reader) {
+    std::vector<AgcDriver::DisplayBuffer> buffers;
+    for (const auto& call : reader.Calls()) {
+        if (call.kind != FrameCallKind::DisplayBuffer || call.values.size() < 9) continue;
+        AgcDriver::DisplayBuffer buffer{};
+        buffer.address = call.address;
+        buffer.pixelFormat = call.values[1];
+        buffer.width = static_cast<std::uint32_t>(call.values[2]);
+        buffer.height = static_cast<std::uint32_t>(call.values[3]);
+        buffer.tilingMode = static_cast<std::uint32_t>(call.values[4]);
+        buffer.pitchInPixel = static_cast<std::uint32_t>(call.values[5]);
+        buffer.dccAddress = call.values[6];
+        buffer.dccClearColor = call.values[7];
+        buffer.alignment = static_cast<std::uint32_t>(call.values[8]);
+        buffers.push_back(buffer);
+    }
+    return buffers;
+}
+
+FrameLab::PassProfile profileOf(std::size_t number, bool measured, const FrameLab::Counters& before, const FrameLab::Counters& after, Clock::time_point started, Clock::time_point ended, std::span<const Clock::time_point> ready, std::span<const FrameLab::Counters> marks) {
+    FrameLab::PassProfile profile;
+    profile.pass = number;
+    profile.measured = measured;
+    const auto milliseconds = [](Clock::time_point from, Clock::time_point to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
+    const FrameLab::Counters* previous = &before;
+    auto previousAt = started;
+    for (std::size_t index = 0; index < ready.size() && index < marks.size(); ++index) {
+        FrameLab::Sample sample;
+        sample.wallMs = milliseconds(previousAt, ready[index]);
+        sample.counters = FrameLab::Difference(marks[index], *previous);
+        profile.frames.push_back(std::move(sample));
+        previous = &marks[index];
+        previousAt = ready[index];
+    }
+    profile.tail.wallMs = milliseconds(previousAt, ended);
+    profile.tail.counters = FrameLab::Difference(after, *previous);
+    profile.total.wallMs = milliseconds(started, ended);
+    profile.total.counters = FrameLab::Difference(after, before);
+    return profile;
+}
+
 double percentile(std::vector<double> values, double fraction) {
     if (values.empty()) return 0.0;
     std::sort(values.begin(), values.end());
@@ -1671,7 +1895,7 @@ int run(const Options& options) {
     if (reader.Truncated()) std::fprintf(stderr, "[frame-replay] the capture is truncated; replaying the complete records\n");
     AgcDriverTrackRewindTails_nid_postfix();
     auto skipped = restoreMemory(reader);
-    auto resetSince = options.repeat > 1 ? watchBaseline(reader, skipped) : 0;
+    auto resetSince = options.repeat > 1 || !options.png.empty() || !options.compare.empty() ? watchBaseline(reader, skipped) : 0;
     const auto loaded = Clock::now();
     Replay replay{options, reader};
     replay.skipped = std::move(skipped);
@@ -1682,14 +1906,57 @@ int run(const Options& options) {
     const auto display = std::find_if(calls.begin(), calls.end(), [](const FrameCall& call) { return call.kind == FrameCallKind::DisplayBuffer && call.values.size() >= 4; });
     if (display != calls.end()) replay.frames.SetSize(static_cast<std::uint32_t>(display->values[2]), static_cast<std::uint32_t>(display->values[3]));
     const auto frameStart = std::find_if(calls.begin(), calls.end(), [](const FrameCall& call) { return call.kind == FrameCallKind::FrameStart; });
-    for (auto call = calls.begin(); call != frameStart; ++call) replay.execute(*call);
+    std::size_t windowCalls = frameStart == calls.end() ? 0 : static_cast<std::size_t>(calls.end() - frameStart) - 1;
+    if (options.limitFrames != 0 && frameStart != calls.end()) {
+        std::size_t suspends = 0;
+        for (auto call = frameStart + 1; call != calls.end(); ++call) {
+            if (call->kind == FrameCallKind::Suspend && ++suspends == options.limitFrames) {
+                windowCalls = static_cast<std::size_t>(call - frameStart);
+                break;
+            }
+        }
+    }
+    const auto prologueStart = Clock::now();
+    auto prologueReport = prologueStart;
+    if (options.profile) std::fprintf(stderr, "[lab] memory restored in %.1f s, %llu skipped MiB; replaying %llu prologue calls\n", std::chrono::duration<double>(loaded - loadStart).count(), static_cast<unsigned long long>(replay.skipped.bytes >> 20u), static_cast<unsigned long long>(frameStart - calls.begin()));
+    for (auto call = calls.begin(); call != frameStart; ++call) {
+        replay.execute(*call);
+        if (options.profile && Clock::now() - prologueReport >= std::chrono::seconds(30)) {
+            prologueReport = Clock::now();
+            std::fprintf(stderr, "[lab] prologue call %llu of %llu after %.0f s\n", static_cast<unsigned long long>(call - calls.begin()), static_cast<unsigned long long>(frameStart - calls.begin()), std::chrono::duration<double>(prologueReport - prologueStart).count());
+        }
+    }
     const auto journalStart = Clock::now();
     AgcDriverWaitForPipelineJournal_nid_postfix();
     const auto journalSeconds = std::chrono::duration<double>(Clock::now() - journalStart).count();
+    if (options.profile) std::fprintf(stderr, "[lab] prologue replayed in %.1f s, pipeline journal wait %.1f s\n", std::chrono::duration<double>(journalStart - prologueStart).count(), journalSeconds);
     std::set<std::uint32_t> initialOutputs;
     for (const auto& [handle, output] : replay.outputs) initialOutputs.insert(handle);
     std::vector<Pass> passes;
-    for (std::size_t pass = 0; pass < options.repeat && (pass == 0 || replay.unfinished == 0); ++pass) {
+    std::vector<FrameLab::PassProfile> labPasses;
+    const auto driverIdentity = FrameLab::DriverIdentity();
+    replay.frames.Profile(options.profile);
+    if (options.profile && !driverIdentity.counters) std::fprintf(stderr, "[lab] this driver build does not export its profile counters; only wall time, process CPU time and the driver's own APS5_PROFILE_DRAW lines are available\n");
+    const bool imagePass = !options.png.empty() || !options.compare.empty();
+    std::vector<AgcDriver::DisplayBuffer> displayBuffers;
+    if (imagePass) displayBuffers = capturedDisplayBuffers(reader);
+    if (imagePass && displayBuffers.empty()) std::fprintf(stderr, "[lab] the capture records no display buffer, so there are no images to write or compare\n");
+    std::optional<FrameLab::ImageSink> sink;
+    std::optional<ImageCapture> imageCapture;
+    if (imagePass) {
+        sink.emplace(FrameLab::ImageRequest{options.png, options.compare, options.compareTolerance});
+        imageCapture.emplace(displayBuffers, *sink);
+    }
+    const std::size_t totalPasses = options.repeat + (imagePass ? 1 : 0);
+    for (std::size_t pass = 0; pass < totalPasses && (pass == 0 || replay.unfinished == 0); ++pass) {
+        const bool imagesNow = imagePass && pass == options.repeat;
+        if (options.profile && options.settleSeconds != 0) {
+            const auto settleStart = Clock::now();
+            const auto before = FrameLab::PipelinesPending();
+            while (FrameLab::PipelinesPending() > 0 && Clock::now() - settleStart < std::chrono::seconds(options.settleSeconds)) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            if (before > 0) std::fprintf(stderr, "[lab] waited %.1f s for %lld pipelines that skipped dispatches to finish building (%lld left)\n", std::chrono::duration<double>(Clock::now() - settleStart).count(), static_cast<long long>(before), static_cast<long long>(FrameLab::PipelinesPending()));
+        }
+        if (options.profile) std::fprintf(stderr, "[lab] %s %zu of %zu starting\n", imagesNow ? "image pass" : "pass", pass + 1, totalPasses);
         ResetResult reset;
         double resetSeconds = 0.0;
         if (pass > 0) {
@@ -1718,16 +1985,42 @@ int run(const Options& options) {
         }
         Pass measured{replay.frames.Times().size(), 0, 0.0, replay.paceTimeouts.load(), replay.syntheticReleases.load(), reset.rewritten, reset.rewrittenOwned, reset.compared, reset.flushed, reset.rangeBytes, resetSeconds, reset.verifySeconds, reset.workers, reset.retired};
         replay.recording = true;
+        if (imagesNow && !displayBuffers.empty()) {
+            imageCapture->Arm();
+            replay.frames.Images(&*imageCapture);
+        }
+        FrameLab::Counters labBefore;
+        if (options.profile && !imagesNow) labBefore = FrameLab::Snapshot();
         replay.startedAt = Clock::now();
-        if (frameStart != calls.end()) replay.runWindow(std::span(calls).subspan(static_cast<std::size_t>(frameStart - calls.begin()) + 1));
+        if (frameStart != calls.end()) replay.runWindow(std::span(calls).subspan(static_cast<std::size_t>(frameStart - calls.begin()) + 1, windowCalls));
         else AgcDriverWaitIdle_nid_postfix();
         replay.endedAt = Clock::now();
+        replay.frames.Images(nullptr);
         if (const auto failure = replay.frames.Failure()) std::rethrow_exception(failure);
+        if (options.profile && !imagesNow) {
+            const auto labAfter = FrameLab::Snapshot();
+            const auto times = replay.frames.Times();
+            const auto marks = replay.frames.Marks();
+            labPasses.push_back(profileOf(pass + 1, options.repeat == 1 || pass > 0, labBefore, labAfter, replay.startedAt, replay.endedAt, std::span(times).subspan(measured.firstFrame), std::span(marks).subspan(measured.firstFrame)));
+        }
+        if (imagesNow) continue;
         measured.frames = replay.frames.Times().size() - measured.firstFrame;
         measured.seconds = std::chrono::duration<double>(replay.endedAt - replay.startedAt).count();
         measured.paceTimeouts = replay.paceTimeouts.load() - measured.paceTimeouts;
         measured.synthesized = replay.syntheticReleases.load() - measured.synthesized;
         passes.push_back(measured);
+    }
+    int labCode = 0;
+    std::string imagesJson;
+    std::vector<FrameLab::ImageResult> imageResults;
+    std::vector<std::string> imageMissing;
+    FrameLab::ImageSummary imageSummary;
+    if (imagePass) {
+        imageResults = sink->Finish();
+        imageSummary = FrameLab::SummarizeImages(imageResults, sink->Request(), imageMissing);
+        imagesJson = FrameLab::ImagesJson(imageResults, imageSummary, imageMissing);
+        if (!options.compare.empty() && !imageSummary.pass) labCode = 4;
+        else if (imageSummary.errors != 0) labCode = 4;
     }
     FrameCheck check;
     if (replay.unfinished == 0) {
@@ -1769,17 +2062,106 @@ int run(const Options& options) {
                 static_cast<unsigned long long>(replay.unfinished), check.compared, check.identical, check.maxDifference, std::chrono::duration<double>(loaded - loadStart).count(), journalSeconds);
     std::fflush(stdout);
     AgcDriver::ReportNanSpeculationCounters("replay");
-    return replay.unfinished == 0 ? 0 : 3;
+    if (options.profile) {
+        const auto summary = FrameLab::Summarize(labPasses);
+        FrameLab::PrintFrames(stderr, labPasses);
+        FrameLab::PrintSummary(stderr, summary, driverIdentity);
+        if (!options.profileJson.empty()) {
+            auto json = FrameLab::ProfileJson(labPasses, summary, driverIdentity, options.directory);
+            if (!imagesJson.empty()) json.insert(json.size() - 1, ",\"images\":" + imagesJson);
+            std::ofstream file(options.profileJson, std::ios::binary | std::ios::trunc);
+            file << json << "\n";
+            file.flush();
+            if (!file) {
+                std::fprintf(stderr, "agc_frame_replay: cannot write %s\n", options.profileJson.string().c_str());
+                labCode = 2;
+            }
+        }
+        if (options.requireStable && !summary.unstable.empty() && labCode == 0) labCode = 5;
+    }
+    if (imagePass) {
+        if (!displayBuffers.empty() && imageCapture) {
+            for (const auto& failure : imageCapture->Failures()) std::fprintf(stderr, "[lab] %s\n", failure.c_str());
+            for (const auto frame : imageCapture->Unchanged()) std::fprintf(stderr, "[lab] flip %zu changed none of the %zu display buffers, so it has no image\n", frame, displayBuffers.size());
+            std::fprintf(stderr, "[lab] image pass: %zu flips, %zu display buffers\n", imageCapture->FlipCount(), displayBuffers.size());
+        }
+        FrameLab::PrintImages(stderr, imageResults, imageSummary, sink->Request(), imageMissing);
+    }
+    if (replay.unfinished != 0) return 3;
+    return labCode;
+}
+
+std::vector<std::pair<std::string, std::string>> capturedEnvironment(const std::filesystem::path& directory) {
+    std::ifstream file(directory / "capture.json", std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    std::vector<std::pair<std::string, std::string>> variables;
+    const auto start = text.find("\"env\":{");
+    if (start == std::string::npos) return variables;
+    const auto string = [&](std::size_t& at) {
+        std::string value;
+        for (++at; at < text.size() && text[at] != '"'; ++at) {
+            if (text[at] == '\\' && at + 1 < text.size()) ++at;
+            value.push_back(text[at]);
+        }
+        ++at;
+        return value;
+    };
+    for (auto at = start + 7; at < text.size() && text[at] != '}';) {
+        if (text[at] != '"') {
+            ++at;
+            continue;
+        }
+        auto name = string(at);
+        while (at < text.size() && text[at] != '"') ++at;
+        if (at >= text.size()) break;
+        variables.emplace_back(std::move(name), string(at));
+    }
+    return variables;
+}
+
+bool replayKeeps(const std::string& name) {
+    for (const std::string_view prefix : {"APS5_FRAME_CAPTURE", "APS5_DUMP_FRAMES", "APS5_PAD_INPUT_FILE", "APS5_TRACE_", "APS5_PROFILE_DRAW", "APS5_SAVEDATA_"}) {
+        if (name.starts_with(prefix)) return false;
+    }
+    return true;
+}
+
+const char* replayValue(const std::string& name, const char* captured) {
+    return name == "APS5_ASYNC_DRAW_COMPILE" ? "0" : captured;
+}
+
+void applyCapturedEnvironment(const Options& options) {
+    if (!options.captureEnvironment) return;
+    std::size_t applied = 0;
+    std::vector<std::string> kept;
+    for (const auto& [name, value] : capturedEnvironment(options.directory)) {
+        if (!replayKeeps(name)) continue;
+        if (std::getenv(name.c_str()) != nullptr) {
+            kept.push_back(name);
+            continue;
+        }
+#ifdef _WIN32
+        _putenv_s(name.c_str(), replayValue(name, value.c_str()));
+#else
+        setenv(name.c_str(), replayValue(name, value.c_str()), 0);
+#endif
+        ++applied;
+    }
+    std::string list;
+    for (const auto& name : kept) list += (list.empty() ? " " : ", ") + name;
+    std::fprintf(stderr, "[frame-replay] %zu environment variables of the capture applied; %zu already set in this process and kept:%s\n", applied, kept.size(), list.empty() ? " none" : list.c_str());
 }
 
 void configureEnvironment(const Options& options) {
 #ifdef _WIN32
     _putenv_s("APS5_FRAME_CAPTURE", "");
     _putenv_s("APS5_HEADLESS_PIPELINE_CACHE", options.coldPipelines ? "" : "1");
+    if (options.profile && std::getenv("APS5_PROFILE_DRAW") == nullptr) _putenv_s("APS5_PROFILE_DRAW", "1");
 #else
     unsetenv("APS5_FRAME_CAPTURE");
     if (options.coldPipelines) unsetenv("APS5_HEADLESS_PIPELINE_CACHE");
     else setenv("APS5_HEADLESS_PIPELINE_CACHE", "1", 1);
+    if (options.profile) setenv("APS5_PROFILE_DRAW", "1", 0);
 #endif
 }
 
@@ -1825,17 +2207,45 @@ int main(int argc, char** argv) {
             if (error != std::errc{} || end != value.data() + value.size() || options.submits == 0) return usage();
         } else if (argument == "--trace-serials") options.traceSerials = true;
         else if (argument == "--cold-pipelines") options.coldPipelines = true;
+        else if (argument == "--profile") options.profile = true;
+        else if (argument == "--profile-json" && index + 1 < count) {
+            options.profile = true;
+            options.profileJson = paths[++index];
+        }
+        else if (argument == "--require-stable") options.requireStable = true;
+        else if (argument == "--no-capture-env") options.captureEnvironment = false;
+        else if (argument == "--limit-frames" && index + 1 < count) options.limitFrames = std::strtoull(arguments[++index].c_str(), nullptr, 10);
+        else if (argument == "--settle-s" && index + 1 < count) options.settleSeconds = std::strtoull(arguments[++index].c_str(), nullptr, 10);
+        else if (argument == "--ranges" && index + 1 < count) {
+            const auto& text = arguments[++index];
+            const auto colon = text.find(':');
+            char* end = nullptr;
+            options.rangesAddress = std::strtoull(text.c_str(), &end, 0);
+            if (colon == std::string::npos || end != text.c_str() + colon) return usage();
+            options.rangesBytes = std::strtoull(text.c_str() + colon + 1, &end, 0);
+            if (end != text.c_str() + text.size() || options.rangesBytes == 0) return usage();
+            options.ranges = true;
+        }
+        else if (argument == "--png" && index + 1 < count) options.png = paths[++index];
+        else if (argument == "--compare" && index + 1 < count) options.compare = paths[++index];
+        else if (argument == "--compare-tolerance" && index + 1 < count) {
+            char* end = nullptr;
+            const auto& text = arguments[++index];
+            options.compareTolerance = std::strtod(text.c_str(), &end);
+            if (text.empty() || end != text.c_str() + text.size() || !(options.compareTolerance >= 0.0 && options.compareTolerance <= 255.0)) return usage();
+        }
         else if (argument == "--dump" && index + 1 < count) options.dumps.push_back(parseDump(paths[++index]));
         else if (argument == "--frames" && index + 1 < count) options.frames = paths[++index];
         else if (!argument.starts_with("-") && options.directory.empty()) options.directory = paths[index];
         else return usage();
     }
     if (options.directory.empty()) return usage();
+    applyCapturedEnvironment(options);
     configureEnvironment(options);
     int code = 2;
-    const bool listing = options.shaders || options.submits != 0;
+    const bool listing = options.shaders || options.submits != 0 || options.ranges;
     try {
-        code = options.shaders ? listShaders(options) : options.submits != 0 ? listSubmits(options) : run(options);
+        code = options.shaders ? listShaders(options) : options.submits != 0 ? listSubmits(options) : options.ranges ? listRanges(options) : run(options);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "agc_frame_replay: %s\n", error.what());
     }
@@ -1848,8 +2258,10 @@ int main(int argc, char** argv) {
         }
     }
     LibcRunReportFinishExit_nid_no_patch(code);
-    if (!listing && code == 0) return 0;
     std::fflush(stdout);
     std::fflush(stderr);
+#ifdef _WIN32
+    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+#endif
     std::_Exit(code);
 }

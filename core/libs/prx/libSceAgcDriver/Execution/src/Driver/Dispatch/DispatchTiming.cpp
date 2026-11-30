@@ -1,6 +1,8 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchTiming.hpp"
+#include <mutex>
+#include <string>
 
 namespace AgcDriver::DriverDetail {
 
@@ -11,6 +13,11 @@ void Driver::addDriverPhases(DispatchClass which, const std::array<double, Drive
     ++totals.dispatches;
     if (hit) ++totals.hits;
     if (validated) ++totals.validations;
+    auto& lifetime = driverPhaseLifetime[which];
+    for (std::size_t i = 0; i < DriverPhaseCount; ++i) lifetime.ms[i] += ms[i];
+    ++lifetime.dispatches;
+    if (hit) ++lifetime.hits;
+    if (validated) ++lifetime.validations;
     const auto now = std::chrono::steady_clock::now();
     if (now - driverPhasesReport < std::chrono::seconds(10)) return;
     driverPhasesReport = now;
@@ -29,6 +36,52 @@ void Driver::addDriverPhases(DispatchClass which, const std::array<double, Drive
         AgcDriver::ProfilePrint_nid_no_patch("[dispatch] driver phases %s (10 s, %llu dispatches, %llu cache hits), us per dispatch:%s, total %.1f (%.1f ms); validate %.1f us per validation (%llu validations; GPU waits inside it %.1f us per validation apart)\n", DispatchClassNames[cls], static_cast<unsigned long long>(line.dispatches), static_cast<unsigned long long>(line.hits), report.c_str(), total * 1000 / static_cast<double>(line.dispatches), total, line.ms[PhaseValidate] * perValidation, static_cast<unsigned long long>(line.validations), line.ms[PhaseValidateWait] * perValidation);
         line = {};
     }
+}
+
+void Driver::LabProfileSnapshot(const LabProfile::Sink& sink) {
+    static constexpr const char* classKeys[DispatchClassCount] = {"dispatch.q0direct", "dispatch.q0indirect", "dispatch.other"};
+    {
+        std::lock_guard lock(driverPhasesMutex);
+        for (std::size_t cls = 0; cls < DispatchClassCount; ++cls) {
+            const auto& line = driverPhaseLifetime[cls];
+            const std::string key = classKeys[cls];
+            sink(key + ".dispatches", static_cast<double>(line.dispatches));
+            sink(key + ".cache_hits", static_cast<double>(line.hits));
+            sink(key + ".validations", static_cast<double>(line.validations));
+            double total = 0;
+            for (std::size_t i = 0; i < DriverPhaseCount; ++i) {
+                sink(key + ".phase." + DriverPhaseNames[i] + ".ms", line.ms[i]);
+                total += line.ms[i];
+            }
+            sink(key + ".phases_total.ms", total);
+        }
+    }
+    {
+        std::lock_guard lock(drawPhasesMutex);
+        const auto& line = drawPhaseLifetime;
+        sink("draw.packets", static_cast<double>(line.packets));
+        sink("draw.drawn", static_cast<double>(line.drawn));
+        sink("draw.captures", static_cast<double>(line.captures));
+        double total = 0;
+        double handedTotal = 0;
+        for (std::size_t i = 0; i < DrawDriverPhaseCount; ++i) {
+            sink(std::string("draw.phase.") + DrawDriverPhaseNames[i] + ".ms", line.ms[i]);
+            sink(std::string("draw.finisher.phase.") + DrawDriverPhaseNames[i] + ".ms", line.finisherMs[i]);
+            total += line.ms[i];
+            handedTotal += line.finisherMs[i];
+        }
+        sink("draw.phases_total.ms", total);
+        sink("draw.finisher.handed", static_cast<double>(line.handed));
+        sink("draw.finisher.drawn", static_cast<double>(line.handedDrawn));
+        sink("draw.finisher.captures", static_cast<double>(line.handedCaptures));
+        sink("draw.finisher.queue_wait.ms", line.queueMs);
+        sink("draw.finisher.phases_total.ms", handedTotal);
+    }
+    sink("ahead.adopted", static_cast<double>(DispatchesAdoptedAhead()));
+    sink("ahead.rejected", static_cast<double>(DispatchesRejectedAhead()));
+    LabProfile::EmitCounters(sink);
+    LabProfile::EmitDeviceDispatchPhases(sink);
+    Graphics::EmitAddressProfile(sink);
 }
 
 PendingDispatchPhases& Driver::pendingDispatchPhases() {

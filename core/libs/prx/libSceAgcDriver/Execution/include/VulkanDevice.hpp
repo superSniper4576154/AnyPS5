@@ -84,6 +84,7 @@ public:
     // Starts the journal replay if the device has not (a headless device starts it at its first
     // draw or dispatch) and joins it (tests; the teardown joins it anyway).
     void WaitForPipelineJournalReplay();
+    std::uint64_t ComputePipelinesInFlight() const;
     void WaitForComputeAheadReplay();
     ComputeAhead::ReplayCounters ComputeAheadCounters() const;
     void SavePipelineCache();

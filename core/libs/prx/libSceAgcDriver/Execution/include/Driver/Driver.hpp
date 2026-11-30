@@ -18,6 +18,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelTakes.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/WaitMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/LabProfile.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
@@ -71,6 +72,7 @@ public:
     void WaitIdle();
     std::uint64_t DispatchesAdoptedAhead() const;
     std::uint64_t DispatchesRejectedAhead() const;
+    void LabProfileSnapshot(const LabProfile::Sink& sink);
     void SetAheadAdoptHook(void (*hook)());
     void CheckFailure();
     void ReportFailure(std::exception_ptr error);
@@ -88,8 +90,13 @@ public:
     void TrackRewindTails();
     bool RewindTailsUnread();
     void WaitForPipelineJournal();
+    std::uint64_t ComputePipelinesInFlight();
     bool WaitIdleFor(std::chrono::milliseconds timeout);
     bool WaitIdleUnlessTitleWaitsFor(std::chrono::milliseconds timeout);
+    void DrainDevice();
+    bool WritesLanded();
+    bool ParkedOnTitle();
+    std::string DescribeUnfinished();
     bool WaitSettledFor(std::chrono::milliseconds timeout);
     void ReleaseSettled();
     bool SettledHeld();
@@ -546,10 +553,12 @@ private:
 
     AgcDriver::Mutex driverPhasesMutex;
     std::array<DriverPhaseTotals, DispatchClassCount> driverPhaseTotals{};
+    std::array<DriverPhaseTotals, DispatchClassCount> driverPhaseLifetime{};
     std::chrono::steady_clock::time_point driverPhasesReport = std::chrono::steady_clock::now();
 
     AgcDriver::Mutex drawPhasesMutex;
     DrawPhaseTotals drawPhaseTotals;
+    DrawPhaseTotals drawPhaseLifetime;
 
     std::map<std::uint32_t, QueueState> queues;
     std::map<std::uint32_t, std::shared_ptr<IVideoOutput>> outputs;
