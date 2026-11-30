@@ -237,6 +237,7 @@ void Driver::insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<Disp
         }
     } else {
         ++counters.inserts;
+        LabProfile::Add(LabProfile::DrawCacheInserts, 1);
     }
     const auto found = drawCache.find(key);
     auto replacement = std::make_shared<DrawEntry>();
@@ -294,6 +295,7 @@ void Driver::insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<Disp
         drawCache.erase(last);
         ++drawCacheEvictions;
         ++counters.evictions;
+        LabProfile::Add(LabProfile::DrawCacheEvictions, 1);
         if (overBytes) {
             ++drawCacheByteEvictions;
             ++counters.byteEvictions;

@@ -25,6 +25,11 @@ enum Counter : std::size_t {
     DispatchLabelCheckNs, DispatchLabelChecks, DispatchLabelChecksPending, DispatchLabelsPending, DispatchLabelRegionsScanned, DispatchLabelPairsCompared,
     DispatchLabelOverlaps, DispatchLabelTryFailed, DispatchLabelTryRecorded, DispatchLabelRecordNs, DispatchLabelsRecorded,
     DrawLabelChecks, DrawLabelChecksPending, DrawLabelOverlaps, DrawLabelTryFailed, DrawLabelTryRecorded, DrawLabelRecordNs,
+    DrawKeyBlockNs, DrawKeyBuildNs, DrawKeyFinisherNs, DrawKeyFinisherDrains, DrawKeyRelocationNs,
+    DrawCacheLookups, DrawCacheAbsent, DrawCacheHits, DrawCacheInserts, DrawCacheEvictions,
+    DrawLookupNs, DrawValidateNs, DrawValidateVariants, DrawValidateRegions, DrawValidateBytes, DrawValidateEqual, DrawValidateDiffering, DrawValidateOther,
+    DrawInsertNs, DrawInsertTagNs, DrawInsertPositionsNs, DrawInsertCompareNs, DrawInsertEntryNs, DrawInsertVariants, DrawInsertWordBytes, DrawInsertRegions,
+    DrawStageInvocationNs, DrawStageCaptureNs, DrawStageCaptureRegions, DrawStageCaptureBytes, DrawStageMaterializeNs, DrawStageMaterializes, DrawStageMaterializeCacheHits, DrawStageSpirvWords,
     PlansPinned,
     CounterCount
 };
@@ -35,17 +40,21 @@ inline constexpr const char* CounterNames[CounterCount] = {
     "dispatch.label_check.ms", "dispatch.label_check.calls", "dispatch.label_check.calls_with_labels", "dispatch.label_check.labels_pending", "dispatch.label_check.regions_scanned", "dispatch.label_check.pairs_compared",
     "dispatch.label_check.overlaps", "dispatch.label_check.try_failed", "dispatch.label_check.try_recorded", "dispatch.label_check.record.ms", "dispatch.label_check.labels_recorded",
     "draw.label_check.calls", "draw.label_check.calls_with_labels", "draw.label_check.overlaps", "draw.label_check.try_failed", "draw.label_check.try_recorded", "draw.label_check.record.ms",
+    "draw.key.block.ms", "draw.key.build.ms", "draw.key.finisher.ms", "draw.key.finisher_drains", "draw.key.relocation.ms",
+    "draw.cache.lookups", "draw.cache.absent", "draw.cache.hits", "draw.cache.inserts", "draw.cache.evictions",
+    "draw.lookup.ms", "draw.validate.ms", "draw.validate.variants", "draw.validate.regions", "draw.validate.bytes", "draw.validate.equal", "draw.validate.differing", "draw.validate.other",
+    "draw.insert.ms", "draw.insert.tag.ms", "draw.insert.positions.ms", "draw.insert.compare.ms", "draw.insert.entry.ms", "draw.insert.variants", "draw.insert.word_bytes", "draw.insert.regions",
+    "draw.stage.invocation.ms", "draw.stage.capture.ms", "draw.stage.capture.regions", "draw.stage.capture.bytes", "draw.stage.materialize.ms", "draw.stage.materializes", "draw.stage.materialize.cache_hits", "draw.stage.spirv_words",
     "dispatch.plans_pinned"
 };
 
-inline constexpr bool CounterIsTime[CounterCount] = {
-    true, false, true, true, true, false,
-    true, true, false, false,
-    true, false, false, false, false, false,
-    false, false, false, true, false,
-    false, false, false, false, false, true,
-    false
-};
+constexpr bool NameIsTime(const char* name) {
+    std::size_t length = 0;
+    while (name[length] != '\0') ++length;
+    return length > 3 && name[length - 3] == '.' && name[length - 2] == 'm' && name[length - 1] == 's';
+}
+
+static_assert(CounterNames[CounterCount - 1] != nullptr, "every lab counter needs a name");
 
 inline std::array<std::atomic<std::uint64_t>, CounterCount> counters{};
 
@@ -72,7 +81,7 @@ private:
 inline void EmitCounters(const Sink& sink) {
     for (std::size_t which = 0; which < CounterCount; ++which) {
         const auto value = static_cast<double>(counters[which].load(std::memory_order_relaxed));
-        sink(CounterNames[which], CounterIsTime[which] ? value / 1e6 : value);
+        sink(CounterNames[which], NameIsTime(CounterNames[which]) ? value / 1e6 : value);
     }
 }
 
