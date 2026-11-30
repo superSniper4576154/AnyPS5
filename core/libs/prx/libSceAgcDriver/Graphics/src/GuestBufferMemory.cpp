@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include "prx/libSceAgcDriver/Execution/include/LabProfile.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MapImportGate.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/AdaptiveStaging.hpp"
@@ -3293,6 +3294,9 @@ struct AddressBuildTotals {
     std::uint64_t builds = 0;
     AddressBuildTiming sums;
     double snapshotsUs = 0;
+    std::uint64_t lifetimeBuilds = 0;
+    AddressBuildTiming lifetimeSums;
+    double lifetimeSnapshotsUs = 0;
     BdaResources::TableCacheStats tableSeen;
     AddressSpaceStats spaceSeen;
     std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
@@ -5814,6 +5818,14 @@ void GuestBufferMemory::CountAddressBuild(double snapshotsUs) {
     totals.sums.blocksCompared += timing.blocksCompared;
     totals.sums.blocksCopied += timing.blocksCopied;
     totals.snapshotsUs += snapshotsUs;
+    ++totals.lifetimeBuilds;
+    totals.lifetimeSums.leaseUs += timing.leaseUs;
+    totals.lifetimeSums.importsUs += timing.importsUs;
+    totals.lifetimeSums.mirrorsUs += timing.mirrorsUs;
+    totals.lifetimeSums.compareUs += timing.compareUs;
+    totals.lifetimeSums.blocksCompared += timing.blocksCompared;
+    totals.lifetimeSums.blocksCopied += timing.blocksCopied;
+    totals.lifetimeSnapshotsUs += snapshotsUs;
     timing = {};
     const auto now = std::chrono::steady_clock::now();
     if (now - totals.lastReport < std::chrono::seconds(10)) return;
@@ -8681,7 +8693,11 @@ std::vector<ShaderRecompiler::BdaAbi::Range> GuestBufferMemory::AddressRanges() 
             part.deviceAddress += cursor - range.begin;
             if (written) {
                 const auto* region = owner(cursor, end);
-                Require(region != nullptr && region->writable && (region->mirror == nullptr || region->mirror->writable), "runtime buffer write has no writable GPU owner");
+                if (region == nullptr || !region->writable || (region->mirror != nullptr && !region->mirror->writable)) {
+                    char text[256];
+                    std::snprintf(text, sizeof(text), "AGC graphics: runtime buffer write at 0x%llx-0x%llx has no writable GPU owner (%s)", static_cast<unsigned long long>(cursor), static_cast<unsigned long long>(end), region == nullptr ? "no owner" : !region->writable ? "the owner is read-only" : "the owner's mirror is read-only");
+                    throw std::runtime_error(text);
+                }
                 part.permissions |= ShaderRecompiler::BdaAbi::Write;
                 if (addressStores && region->mirror != nullptr && region->mirror->heap && region->mirror->resident == nullptr) part.permissions |= ShaderRecompiler::BdaAbi::Masked;
                 if (addressStores && region->mirror != nullptr && region->mirror->heap && region->mirror->resident != nullptr) {
@@ -9535,6 +9551,20 @@ HostImportsProof HostImportsIdentity(const Context& context) {
     std::lock_guard lock(state.mutex);
     if (importsStale(context, state)) return {};
     return {state.device, state.epoch, state.refreshedGeneration, state.inserted};
+}
+
+
+void EmitAddressProfile(const LabProfile::Sink& sink) {
+    auto& totals = AddressBuilds();
+    std::lock_guard lock(totals.mutex);
+    sink("address.builds", static_cast<double>(totals.lifetimeBuilds));
+    sink("address.blocks_compared", static_cast<double>(totals.lifetimeSums.blocksCompared));
+    sink("address.blocks_copied", static_cast<double>(totals.lifetimeSums.blocksCopied));
+    sink("address.lease.ms", totals.lifetimeSums.leaseUs / 1000.0);
+    sink("address.imports.ms", totals.lifetimeSums.importsUs / 1000.0);
+    sink("address.mirrors.ms", totals.lifetimeSums.mirrorsUs / 1000.0);
+    sink("address.compare.ms", totals.lifetimeSums.compareUs / 1000.0);
+    sink("address.snapshots.ms", totals.lifetimeSnapshotsUs / 1000.0);
 }
 
 }

@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Screenshot.hpp"
+#include "prx/libSceAgcDriver/TraceRevision.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
@@ -231,6 +232,18 @@ extern "C" std::uint64_t AgcDriverDispatchesAdoptedAhead_nid_postfix() {
 
 extern "C" std::uint64_t AgcDriverDispatchesRejectedAhead_nid_postfix() {
     return AgcDriver::DriverDetail::Driver::Get().DispatchesRejectedAhead();
+}
+
+extern "C" void AgcDriverLabProfileSnapshot_nid_no_patch(AgcDriver::LabProfile::Emit emit, void* context) {
+    AgcDriver::DriverDetail::Driver::Get().LabProfileSnapshot({emit, context});
+}
+
+extern "C" std::uint64_t AgcDriverLabPipelinesPending_nid_no_patch() {
+    return AgcDriver::DriverDetail::Driver::Get().ComputePipelinesInFlight();
+}
+
+extern "C" const char* AgcDriverLabIdentity_nid_no_patch() {
+    return APS5_TRACE_DIRTY != 0 ? APS5_TRACE_COMMIT "+dirty" : APS5_TRACE_COMMIT;
 }
 
 extern "C" void AgcDriverSetAheadAdoptHook_nid_postfix(void (*hook)()) {
