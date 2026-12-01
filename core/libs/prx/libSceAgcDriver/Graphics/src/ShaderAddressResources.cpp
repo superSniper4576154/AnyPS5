@@ -261,6 +261,19 @@ bool SpirvFaultReportOnly(std::span<const std::uint32_t> words, std::uint32_t se
 }
 
 void ShaderResources::prepareAddressBindings(std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots) {
+    checkAddressBindings(shaders);
+    if (usesBda) {
+        Require(context.bufferDeviceAddress, "buffer device address is not enabled");
+        static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+        guestMemory.AcquireRegistered();
+        if (!bdaReadOnly) guestMemory.AllowAddressStores();
+        const auto snapshotsStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        for (const auto& snapshot : snapshots) guestMemory.AddSnapshot(snapshot);
+        if (profile) GuestBufferMemory::CountAddressBuild(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - snapshotsStart).count());
+    }
+}
+
+void ShaderResources::checkAddressBindings(std::span<const CompiledShader> shaders) {
     static const bool loopGuarded = std::getenv("APS5_LOOP_GUARD") != nullptr;
     for (const auto& shader : shaders) {
         Require(shader.program != nullptr, "missing compiled shader");
@@ -286,15 +299,38 @@ void ShaderResources::prepareAddressBindings(std::span<const CompiledShader> sha
         const bool tableFaultsOnly = std::any_of(shader.program->bindings.begin(), shader.program->bindings.end(), [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::ImageTableMap; });
         faultChecks = faultChecks || tables != 0 || (faults != 0 && (!tableFaultsOnly || shader.program->imageTableFaults != 0 || shader.program->poisonedSrtReads != 0 || shader.program->windowLaneGuards != 0 || shader.program->descriptorFaults != 0 || shader.program->splitStateLanes != 0 || loopGuarded));
     }
-    if (usesBda) {
-        Require(context.bufferDeviceAddress, "buffer device address is not enabled");
-        static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
-        guestMemory.AcquireRegistered();
+}
+
+void ShaderResources::prepareSplit(std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots) {
+    const auto start = std::chrono::steady_clock::now();
+    checkAddressBindings(shaders);
+    if (!usesBda) return;
+    Require(context.bufferDeviceAddress, "buffer device address is not enabled");
+    if (const auto refused = guestMemory.AcquireRegisteredUnordered(); refused.has_value()) {
+        NoteSplitFallback(*refused, 0);
+        return;
+    }
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    const auto elapsedUs = [&] { return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count(); };
+    try {
         if (!bdaReadOnly) guestMemory.AllowAddressStores();
         const auto snapshotsStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         for (const auto& snapshot : snapshots) guestMemory.AddSnapshot(snapshot);
         if (profile) GuestBufferMemory::CountAddressBuild(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - snapshotsStart).count());
+        buildPrepare(shaders, nullptr, 0, 0, 0);
+    } catch (...) {
+        splitState = SplitState::Abandoned;
+        NoteSplitFallback(SplitFallback::Threw, elapsedUs());
+        return;
     }
+    if (!guestMemory.UnorderedIntact()) {
+        splitState = SplitState::Abandoned;
+        NoteSplitFallback(SplitFallback::Dissolved, elapsedUs());
+        return;
+    }
+    unlockedPrepare = true;
+    splitState = SplitState::Prepared;
+    splitPrepareUs = elapsedUs();
 }
 
 VkDescriptorBufferInfo ShaderResources::descriptor(Allocation& allocation) {

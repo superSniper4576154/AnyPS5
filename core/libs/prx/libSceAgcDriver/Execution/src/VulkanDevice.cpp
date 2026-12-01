@@ -7225,9 +7225,17 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
         contentKey = std::move(prepared->key);
         // The build's own sub-phase totals before and after: the differences are stage B's parts
         // (an address-based build also runs its stage A here, under the mutex: 'A locked').
-        const auto before = profile ? resources->Timing() : Graphics::ShaderResources::BuildTiming{};
+        auto before = profile ? resources->Timing() : Graphics::ShaderResources::BuildTiming{};
         const auto completeStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        resources->Complete();
+        const auto* preparedObject = resources.get();
+        std::vector<std::uint32_t> preparedLayoutKey;
+        if (resources->Layout() != VK_NULL_HANDLE) {
+            const auto key = resources->SetLayouts().mainKey;
+            preparedLayoutKey.assign(key.begin(), key.end());
+        }
+        Graphics::ShaderResources::CompleteDeferred(resources);
+        if (resources.get() != preparedObject) before = Graphics::ShaderResources::BuildTiming{};
+        require(preparedLayoutKey.empty() || std::ranges::equal(resources->SetLayouts().mainKey, preparedLayoutKey), "the set layout the dispatch's pipeline was prepared with differs from its build");
         require(prepared->describedLayoutKey.empty() || std::ranges::equal(resources->SetLayouts().mainKey, prepared->describedLayoutKey), "the set layout described for the dispatch's pipeline differs from its build");
         if (profile) {
             const auto completeWall = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - completeStart).count();
