@@ -283,7 +283,8 @@ int main() {
     Require(status.dynamicRange == 2 && status.flags == 0, "HDR output is not reported with flags 0");
     Require(status.resolution != 0 && status.refreshRate == 3 && status.reserved[0] == 0 && status.reserved[1] == 0 && status.reserved[2] == 0, "the rest of the output status changed with HDR");
     luminance = ToneMap();
-    Require(luminance.max_tone_map_luminance == 1015.0f && luminance.max_full_frame_tone_map_luminance == 640.0f && luminance.min_tone_map_luminance == 0.005f, "the display's luminance is not the tone-map luminance");
+    Require(luminance.max_tone_map_luminance == 1015.0f && luminance.max_full_frame_tone_map_luminance == 640.0f && luminance.min_tone_map_luminance == 0.0f, "the display's peak is not the tone-map luminance, or its black level was given to the title");
+    Require(AgcDriver::CurrentHostHdr().display.minLuminance == 0.005f, "the display's black level is not kept for the HDR metadata");
     Require(AgcDriver::CurrentHostHdr().reportedToneMapPeak == 1015.0f, "the tone-map peak given to the title is not recorded for the SDR conversion");
 
     AgcDriverSetHostDisplayHdr_nid_postfix(AgcDriver::DisplayHdrFromOutput(true, 400.0f, 0.05f, 300.0f));

@@ -441,7 +441,7 @@ int APS5_VABI sceSystemServiceGetHdrToneMapLuminance(SystemServiceHdrToneMapLumi
  SystemServiceHdrToneMapLuminance localLuminance{};
  localLuminance.max_tone_map_luminance = AgcDriver::ToneMapPeakNits(hdr);
  localLuminance.max_full_frame_tone_map_luminance = hdr.available ? hdr.display.maxFullFrameLuminance : AgcDriver::SdrToneMapLuminanceNits;
- localLuminance.min_tone_map_luminance = hdr.available ? hdr.display.minLuminance : 0.0f;
+ localLuminance.min_tone_map_luminance = 0.0f;
  const bool copied = GuestCopyOut_nid_no_patch(luminance, &localLuminance, sizeof(localLuminance));
  if (!copied) {
   return SYSTEM_SERVICE_ERROR_PARAMETER;
