@@ -1321,8 +1321,8 @@ struct PlanValueRecord {
     bool hasImmediate = false;
     std::uint64_t immediate = 0;
     GuestRegister registerValue{};
-    std::vector<std::uint32_t> arguments;
-    std::vector<std::uint32_t> phiBlocks;
+    std::uint32_t firstOperand = 0;
+    std::uint32_t argumentCount = 0;
 };
 
 bool decodePlan(Reader& reader, IrResourcePlan& plan) {
@@ -1335,6 +1335,7 @@ bool decodePlan(Reader& reader, IrResourcePlan& plan) {
     std::vector<std::uint32_t> blockIds;
     reader.Values(blockIds);
     std::vector<PlanValueRecord> records;
+    std::vector<std::uint32_t> operands;
     std::uint32_t current = 0;
     reader.List(records, 6, [&](Reader& in, PlanValueRecord& record) {
         constexpr std::uint64_t Word = std::numeric_limits<std::uint32_t>::max();
@@ -1345,7 +1346,7 @@ bool decodePlan(Reader& reader, IrResourcePlan& plan) {
         const auto registerValue = in.Compact();
         const auto shape = in.Compact();
         const auto arguments = shape >> 1u;
-        if (opcode >= static_cast<std::uint64_t>(IrOpcode::Count) || type > Word || id > Word || (registerValue >> 4u) > Word || arguments > in.Remaining()) {
+        if (opcode >= static_cast<std::uint64_t>(IrOpcode::Count) || type > Word || id > Word || (registerValue >> 4u) > Word || arguments > in.Remaining() || operands.size() + 2u * arguments > Word) {
             in.Fail();
             return;
         }
@@ -1355,11 +1356,12 @@ bool decodePlan(Reader& reader, IrResourcePlan& plan) {
         record.registerValue = {static_cast<RegisterBank>(registerValue & 0xfu), static_cast<std::uint32_t>(registerValue >> 4u)};
         record.hasImmediate = (shape & 1u) != 0u;
         if (record.hasImmediate) record.immediate = in.Compact();
-        record.arguments.resize(static_cast<std::size_t>(arguments));
-        for (auto& argument : record.arguments) {
+        record.firstOperand = static_cast<std::uint32_t>(operands.size());
+        record.argumentCount = static_cast<std::uint32_t>(arguments);
+        for (std::uint64_t operand = 0; operand < arguments; ++operand) {
             const auto code = in.Compact();
             if (code == 0u) {
-                argument = NoPlanIndex;
+                operands.push_back(NoPlanIndex);
                 continue;
             }
             const auto zigzag = code - 1u;
@@ -1370,14 +1372,16 @@ bool decodePlan(Reader& reader, IrResourcePlan& plan) {
                 in.Fail();
                 return;
             }
-            argument = static_cast<std::uint32_t>(base + delta);
+            operands.push_back(static_cast<std::uint32_t>(base + delta));
         }
         if (record.opcode == IrOpcode::Phi) {
-            record.phiBlocks.resize(record.arguments.size());
-            for (auto& block : record.phiBlocks) {
+            for (std::uint64_t operand = 0; operand < arguments; ++operand) {
                 const auto index = in.Compact();
-                block = index < blockIds.size() ? static_cast<std::uint32_t>(index) : NoPlanIndex;
-                if (block == NoPlanIndex) in.Fail();
+                if (index >= blockIds.size()) {
+                    in.Fail();
+                    return;
+                }
+                operands.push_back(static_cast<std::uint32_t>(index));
             }
         }
         ++current;
@@ -1401,17 +1405,20 @@ bool decodePlan(Reader& reader, IrResourcePlan& plan) {
         }
         return &plan.valueStorage[index];
     };
+    std::vector<IrValue*> arguments;
     for (std::size_t index = 0; index < records.size(); ++index) {
         const auto& record = records[index];
         auto& value = plan.valueStorage[index];
-        std::vector<IrValue*> arguments;
-        std::vector<IrBlock*> phiBlocks;
-        arguments.reserve(record.arguments.size());
-        for (std::size_t operand = 0; operand < record.arguments.size(); ++operand) {
-            arguments.push_back(valueAt(record.arguments[operand]));
-            if (value.IsPhi()) phiBlocks.push_back(plan.blockStorage[record.phiBlocks[operand]].get());
+        arguments.clear();
+        for (std::uint32_t operand = 0; operand < record.argumentCount; ++operand) arguments.push_back(valueAt(operands[record.firstOperand + operand]));
+        if (!value.IsPhi()) {
+            value.SetDetachedOperands(std::span<IrValue* const>(arguments));
+            continue;
         }
-        value.SetDetachedOperands(std::move(arguments), std::move(phiBlocks));
+        std::vector<IrBlock*> phiBlocks;
+        phiBlocks.reserve(record.argumentCount);
+        for (std::uint32_t operand = 0; operand < record.argumentCount; ++operand) phiBlocks.push_back(plan.blockStorage[operands[record.firstOperand + record.argumentCount + operand]].get());
+        value.SetDetachedOperands(std::vector<IrValue*>(arguments.begin(), arguments.end()), std::move(phiBlocks));
     }
     reader.List(plan.memoryInfo, 79, decodeMemoryInfo);
     reader.List(plan.descriptorSources, 82, [&](Reader& in, DescriptorSource& source) {
@@ -1509,6 +1516,8 @@ bool decodePlan(Reader& reader, IrResourcePlan& plan) {
 
 constexpr std::string_view NeutralSwitches[] = {
     "APS5_PROFILE_DRAW",
+    "APS5_COMPACT_PLANS",
+    "APS5_COMPACT_PLAN_MB",
     "APS5_DUMP_IR",
     "APS5_DUMP_SPIRV",
     "APS5_NO_CODE_HASH_KEY",
@@ -2199,6 +2208,10 @@ bool LoadPlan(std::span<const std::byte> key, IrResourcePlan& plan) {
 std::shared_ptr<const IrResourcePlan> LoadSharedPlan(std::span<const std::byte> key, std::uint64_t shaderHash) {
     auto& instance = store();
     return instance.Enabled() ? instance.LoadSharedPlan(key, shaderHash) : nullptr;
+}
+
+std::shared_ptr<const IrResourcePlan> DecodeSharedPlan(std::span<const std::byte> payload, std::uint64_t shaderHash) {
+    return sharedPlans().Get(payload, shaderHash);
 }
 
 void StorePlan(std::vector<std::byte> key, std::shared_ptr<const IrResourcePlan> plan) {

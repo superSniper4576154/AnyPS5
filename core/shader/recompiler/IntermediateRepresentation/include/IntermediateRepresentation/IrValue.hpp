@@ -10,6 +10,7 @@
 #include <memory>
 #include <memory_resource>
 #include <ranges>
+#include <span>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -201,6 +202,7 @@ public:
     void SetRegister(const GuestRegister& reg);
     void AddPhiOperand(IrBlock* predecessor, IrValue* value);
     void SetDetachedOperands(std::vector<IrValue*> arguments, std::vector<IrBlock*> phiBlocks);
+    void SetDetachedOperands(std::span<IrValue* const> arguments);
     void ReplaceOpcode(IrOpcode opcode);
     void Invalidate();
     void ReplaceUsesWith(IrValue* replacement, bool preserve);

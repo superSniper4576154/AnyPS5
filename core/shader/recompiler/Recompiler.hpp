@@ -1082,12 +1082,16 @@ struct ResourcePlanCounters {
     std::uint64_t heldPlans = 0;
     std::uint64_t evictions = 0;
     std::uint64_t reloads = 0;
+    std::uint64_t compactImageBytes = 0;
+    std::uint64_t compactImages = 0;
+    std::uint64_t compactReloads = 0;
 };
 void SetResourcePlanBudget(std::uint64_t bytes);
 [[nodiscard]] ResourcePlanCounters ResourcePlanTotals();
 struct ResourcePlanInterval {
     std::uint64_t reloads = 0;
     std::uint64_t evictions = 0;
+    std::uint64_t compactReloads = 0;
 };
 [[nodiscard]] ResourcePlanInterval TakeResourcePlanInterval();
 void SetResourcePlanReportHook(std::function<void()> hook);

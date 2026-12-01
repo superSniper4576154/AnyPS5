@@ -490,6 +490,32 @@ constexpr std::size_t ResultMemoSets = 64;
 constexpr std::size_t ResultMemoWays = 16;
 using ResultMemoTable = std::array<ResultMemoEntry, ResultMemoSets * ResultMemoWays>;
 
+std::atomic<std::uint64_t>& compactPlanImageBytes() {
+    static std::atomic<std::uint64_t> bytes{0};
+    return bytes;
+}
+
+std::atomic<std::uint64_t>& compactPlanImages() {
+    static std::atomic<std::uint64_t> images{0};
+    return images;
+}
+
+struct CompactPlanImage {
+    explicit CompactPlanImage(std::vector<std::byte> encoded) : payload(std::move(encoded)), bytes(static_cast<std::uint64_t>(sizeof(CompactPlanImage)) + payload.capacity()) {
+        compactPlanImageBytes().fetch_add(bytes, std::memory_order_relaxed);
+        compactPlanImages().fetch_add(1, std::memory_order_relaxed);
+    }
+    CompactPlanImage(const CompactPlanImage&) = delete;
+    CompactPlanImage& operator=(const CompactPlanImage&) = delete;
+    ~CompactPlanImage() {
+        compactPlanImageBytes().fetch_sub(bytes, std::memory_order_relaxed);
+        compactPlanImages().fetch_sub(1, std::memory_order_relaxed);
+    }
+
+    std::vector<std::byte> payload;
+    std::uint64_t bytes = 0;
+};
+
 struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
     std::mutex mutex;
     // The code the entry was built for: the key carries only a hash of it, so a candidate entry is
@@ -503,6 +529,7 @@ struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
     std::uint64_t planShaderHash = 0;
     std::uint64_t planBytes = 0;
     std::uint64_t planUsed = 0;
+    std::shared_ptr<const CompactPlanImage> planImage;
     bool nanSpeculated = false;
     bool runtimeCaptured = false;
     // A plan build that threw (an unsupported resource chain or control flow) is remembered and
@@ -582,6 +609,8 @@ struct ResourcePlanState {
     std::atomic<std::uint64_t> heldPlans{0};
     std::atomic<std::uint64_t> evictions{0};
     std::atomic<std::uint64_t> reloads{0};
+    std::atomic<std::uint64_t> compactReloads{0};
+    std::atomic<std::uint64_t> compactDrops{0};
     std::atomic<std::uint64_t> clock{0};
     std::atomic<std::uint64_t> trimmedTo{0};
     std::mutex registryMutex;
@@ -590,6 +619,7 @@ struct ResourcePlanState {
     std::mutex reportMutex;
     std::uint64_t reportedReloads = 0;
     std::uint64_t reportedEvictions = 0;
+    std::uint64_t reportedCompactReloads = 0;
     std::function<void()> reportHook;
 };
 
@@ -604,6 +634,20 @@ std::atomic<std::uint64_t>& resourcePlanBudgetBytes() {
         if (value != nullptr && *value != '\0') return static_cast<std::uint64_t>(std::strtoull(value, nullptr, 10)) << 20u;
         return std::uint64_t{0};
     }()};
+    return budget;
+}
+
+bool compactPlans() {
+    static const bool enabled = std::getenv("APS5_COMPACT_PLANS") != nullptr;
+    return enabled;
+}
+
+std::uint64_t compactPlanBudgetBytes() {
+    static const std::uint64_t budget = [] {
+        const char* value = std::getenv("APS5_COMPACT_PLAN_MB");
+        if (value != nullptr && *value != '\0') return static_cast<std::uint64_t>(std::strtoull(value, nullptr, 10)) << 20u;
+        return std::uint64_t{0};
+    }();
     return budget;
 }
 
@@ -636,17 +680,75 @@ std::shared_ptr<const IrResourcePlan> takePlan(SourceEntry& source) {
     return std::exchange(source.plan, nullptr);
 }
 
+std::shared_ptr<const IrResourcePlan> loadCompactPlan(SourceEntry& source) {
+    if (source.planImage == nullptr) return nullptr;
+    auto plan = ShaderDiskCache::DecodeSharedPlan(source.planImage->payload, source.planShaderHash);
+    if (plan == nullptr) {
+        source.planImage = nullptr;
+        return nullptr;
+    }
+    resourcePlans().compactReloads.fetch_add(1, std::memory_order_relaxed);
+    return plan;
+}
+
 bool reloadPlan(SourceEntry& source) {
     if (source.planKey.empty() || !diskPlans()) return false;
-    source.plan = ShaderDiskCache::LoadSharedPlan(source.planKey, source.planShaderHash);
-    if (source.plan == nullptr) return false;
-    resourcePlans().reloads.fetch_add(1, std::memory_order_relaxed);
+    source.plan = loadCompactPlan(source);
+    if (source.plan == nullptr) {
+        source.plan = ShaderDiskCache::LoadSharedPlan(source.planKey, source.planShaderHash);
+        if (source.plan == nullptr) return false;
+        resourcePlans().reloads.fetch_add(1, std::memory_order_relaxed);
+    }
     holdPlan(source);
     return true;
 }
 
 bool evictablePlan(const SourceEntry& source) {
     return source.plan != nullptr && !source.planKey.empty();
+}
+
+void keepCompactPlan(const std::vector<SourceEntry*>& owners) {
+    std::shared_ptr<const CompactPlanImage> image;
+    for (const auto* owner : owners) {
+        if (owner->planImage != nullptr) {
+            image = owner->planImage;
+            break;
+        }
+    }
+    if (image == nullptr) {
+        std::vector<std::byte> payload;
+        if (!ShaderDiskCache::EncodePlan(*owners.front()->plan, payload)) return;
+        payload.shrink_to_fit();
+        image = std::make_shared<const CompactPlanImage>(std::move(payload));
+    }
+    for (auto* owner : owners) {
+        if (owner->planImage == nullptr) owner->planImage = image;
+    }
+}
+
+void trimCompactPlans(const std::vector<std::shared_ptr<SourceEntry>>& sources) {
+    const auto budget = compactPlanBudgetBytes();
+    if (budget == 0 || compactPlanImageBytes().load(std::memory_order_relaxed) <= budget) return;
+    struct Holder {
+        SourceEntry* source;
+        bool resident;
+        std::uint64_t used;
+    };
+    std::vector<Holder> holders;
+    for (const auto& source : sources) {
+        std::unique_lock lock(source->mutex, std::try_to_lock);
+        if (!lock.owns_lock() || source->planImage == nullptr) continue;
+        holders.push_back({source.get(), source->plan != nullptr, source->planUsed});
+    }
+    std::sort(holders.begin(), holders.end(), [](const Holder& left, const Holder& right) { return left.resident != right.resident ? left.resident : left.used < right.used; });
+    const auto target = budget / 4u * 3u;
+    for (const auto& holder : holders) {
+        if (compactPlanImageBytes().load(std::memory_order_relaxed) <= target) break;
+        std::unique_lock lock(holder.source->mutex, std::try_to_lock);
+        if (!lock.owns_lock() || holder.source->planImage == nullptr || holder.source->planUsed != holder.used) continue;
+        holder.source->planImage = nullptr;
+        resourcePlans().compactDrops.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 void trimResourcePlans(std::uint64_t budget) {
@@ -696,10 +798,17 @@ void trimResourcePlans(std::uint64_t budget) {
             locks.push_back(std::move(lock));
         }
         if (locks.size() != candidate.owners.size() || candidate.owners.front().source->plan.use_count() != static_cast<long>(candidate.owners.size())) continue;
+        if (compactPlans()) {
+            std::vector<SourceEntry*> owners;
+            owners.reserve(candidate.owners.size());
+            for (const auto& owner : candidate.owners) owners.push_back(owner.source);
+            keepCompactPlan(owners);
+        }
         for (const auto& owner : candidate.owners) released.push_back(takePlan(*owner.source));
         plans.evictions.fetch_add(candidate.owners.size(), std::memory_order_relaxed);
     }
     plans.trimmedTo.store(plans.heldBytes.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    if (compactPlans()) trimCompactPlans(sources);
 }
 
 void trimResourcePlansOverBudget() {
@@ -765,8 +874,11 @@ std::shared_ptr<SourceEntry> getSource(const RecompileRequest& request, ShaderPr
                 if (reload) planKey = source->planKey;
                 else ShaderDiskCache::BuildPlanKey(request, HostSubgroupSize(request), planKey);
                 const auto shaderHash = reload ? source->planShaderHash : request.shader.codeAddress;
-                source->plan = ShaderDiskCache::LoadSharedPlan(planKey, shaderHash);
-                if (source->plan != nullptr && reload) resourcePlans().reloads.fetch_add(1, std::memory_order_relaxed);
+                if (reload) source->plan = loadCompactPlan(*source);
+                if (source->plan == nullptr) {
+                    source->plan = ShaderDiskCache::LoadSharedPlan(planKey, shaderHash);
+                    if (source->plan != nullptr && reload) resourcePlans().reloads.fetch_add(1, std::memory_order_relaxed);
+                }
                 if (source->plan != nullptr && !reload) {
                     source->planKey = planKey;
                     source->planShaderHash = shaderHash;
@@ -2392,6 +2504,7 @@ void reportResultMemo() {
     auto& plans = resourcePlans();
     const auto interval = TakeResourcePlanInterval();
     ProfileLine("[recompile] resource plans (10 s): %llu reloaded, %llu evicted; %llu plans held, %.1f MiB of a %.1f MiB budget\n", static_cast<unsigned long long>(interval.reloads), static_cast<unsigned long long>(interval.evictions), static_cast<unsigned long long>(plans.heldPlans.load(std::memory_order_relaxed)), static_cast<double>(plans.heldBytes.load(std::memory_order_relaxed)) / 1048576.0, static_cast<double>(resourcePlanBudgetBytes().load(std::memory_order_relaxed)) / 1048576.0);
+    if (compactPlans()) ProfileLine("[recompile] compact resource plans (10 s): %llu decoded from memory; %llu images held, %.1f MiB of a %.1f MiB budget (0 is unbounded), %llu images dropped in total\n", static_cast<unsigned long long>(interval.compactReloads), static_cast<unsigned long long>(compactPlanImages().load(std::memory_order_relaxed)), static_cast<double>(compactPlanImageBytes().load(std::memory_order_relaxed)) / 1048576.0, static_cast<double>(compactPlanBudgetBytes()) / 1048576.0, static_cast<unsigned long long>(plans.compactDrops.load(std::memory_order_relaxed)));
 }
 
 // Everything materializeResult reads besides the variant: the snapshot (the descriptor words, the
@@ -3088,8 +3201,9 @@ ResourcePlanInterval TakeResourcePlanInterval() {
     std::lock_guard lock(plans.reportMutex);
     const auto reloads = plans.reloads.load(std::memory_order_relaxed);
     const auto evictions = plans.evictions.load(std::memory_order_relaxed);
+    const auto compactReloads = plans.compactReloads.load(std::memory_order_relaxed);
     if (auto hook = std::exchange(plans.reportHook, nullptr)) hook();
-    return {reloads - std::exchange(plans.reportedReloads, reloads), evictions - std::exchange(plans.reportedEvictions, evictions)};
+    return {reloads - std::exchange(plans.reportedReloads, reloads), evictions - std::exchange(plans.reportedEvictions, evictions), compactReloads - std::exchange(plans.reportedCompactReloads, compactReloads)};
 }
 
 void SetResourcePlanReportHook(std::function<void()> hook) {
@@ -3100,7 +3214,7 @@ void SetResourcePlanReportHook(std::function<void()> hook) {
 
 ResourcePlanCounters ResourcePlanTotals() {
     auto& plans = resourcePlans();
-    return {plans.heldBytes.load(std::memory_order_relaxed), plans.heldPlans.load(std::memory_order_relaxed), plans.evictions.load(std::memory_order_relaxed), plans.reloads.load(std::memory_order_relaxed)};
+    return {plans.heldBytes.load(std::memory_order_relaxed), plans.heldPlans.load(std::memory_order_relaxed), plans.evictions.load(std::memory_order_relaxed), plans.reloads.load(std::memory_order_relaxed), compactPlanImageBytes().load(std::memory_order_relaxed), compactPlanImages().load(std::memory_order_relaxed), plans.compactReloads.load(std::memory_order_relaxed)};
 }
 
 }
