@@ -3,11 +3,41 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include <algorithm>
+#include <atomic>
 #include <bit>
+#include <cstring>
 
 namespace AgcDriver::DriverDetail {
 
-void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<VulkanDevice>& localDevice, const Graphics::State& graphics, const ShaderRecompiler::ShaderPixelStageInfo& pixel, const std::vector<DrawProgram>& programs, const std::vector<ShaderRecompiler::ProgramRole>& roles, const std::vector<std::optional<ShaderRecompiler::ShaderVertexStageInfo>>& vertexInfos, bool useDrawEntries, bool registerKey, bool profile, std::uint64_t& drawKey, std::shared_ptr<DrawEntry>& entry, std::vector<std::shared_ptr<DispatchVariant>>& matched, std::vector<std::vector<ShaderRecompiler::MemoryRegion>>& matchedRegions, bool& drawHit, bool& verifyHit, DrawPhaseTiming& phaseTiming, std::array<double, DrawDriverPhaseCount>& phaseMs, const std::shared_ptr<DrawEntry>& dataEntry, DrawDataCandidates& dataCandidates, std::vector<StageDataHit>& stageData) {
+namespace {
+
+bool shapeUserWordsMatch(const DrawEntry& entry, std::size_t stage, const DispatchVariant& variant, const DrawProgram& program, std::uint64_t exempt, std::vector<std::pair<std::uint32_t, std::uint32_t>>& forwarded) {
+    forwarded.clear();
+    if (entry.decode == nullptr || stage >= entry.decode->programs.size() || variant.compiled == nullptr) return false;
+    const auto& was = entry.decode->programs[stage].userData;
+    const auto& now = program.userData;
+    if (was.size() != now.size()) return false;
+    const auto& compiled = *variant.compiled;
+    const auto pinned = UnpinRecordWords(PinnedUserWords(variant.userDataMask, variant.userWordsWalked, compiled, variant.vertexInfo.get(), program), exempt, variant.userWordsWalked);
+    const bool mesh = program.binary.stage == ShaderRecompiler::ShaderStage::Mesh;
+    for (std::size_t word = 0; word < now.size(); ++word) {
+        if (now[word] == was[word]) continue;
+        if (mesh && word >= ShaderRecompiler::MeshIndexBufferUserWord && word < ShaderRecompiler::MeshIndexBufferUserWord + 4u) continue;
+        if (word >= 64u || (pinned >> word & 1u) != 0) return false;
+    }
+    for (std::size_t slot = 0; slot < compiled.shaderDataUserWords.size() && (slot + 1) * sizeof(std::uint32_t) <= compiled.pushConstants.size(); ++slot) {
+        const auto index = compiled.shaderDataUserWords[slot];
+        if (index >= now.size() || index < program.hiddenUserWords || (index < 64u && (pinned >> index & 1u) != 0)) continue;
+        std::uint32_t kept = 0;
+        std::memcpy(&kept, compiled.pushConstants.data() + slot * sizeof(std::uint32_t), sizeof(kept));
+        if (kept != now[index]) forwarded.emplace_back(static_cast<std::uint32_t>(slot), now[index]);
+    }
+    return true;
+}
+
+}
+
+void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<VulkanDevice>& localDevice, const Graphics::State& graphics, const ShaderRecompiler::ShaderPixelStageInfo& pixel, const std::vector<DrawProgram>& programs, const std::vector<ShaderRecompiler::ProgramRole>& roles, const std::vector<std::optional<ShaderRecompiler::ShaderVertexStageInfo>>& vertexInfos, bool useDrawEntries, bool registerKey, bool profile, std::uint64_t& drawKey, std::shared_ptr<DrawEntry>& entry, std::vector<std::shared_ptr<DispatchVariant>>& matched, std::vector<std::vector<ShaderRecompiler::MemoryRegion>>& matchedRegions, bool& drawHit, bool& verifyHit, DrawPhaseTiming& phaseTiming, std::array<double, DrawDriverPhaseCount>& phaseMs, const std::shared_ptr<DrawEntry>& dataEntry, DrawDataCandidates& dataCandidates, std::vector<StageDataHit>& stageData, const std::vector<std::uint64_t>* shapeExempt) {
     const LabProfile::ScopedElapsed lookupTimer(LabProfile::DrawLookupNs);
     using Role = ShaderRecompiler::ProgramRole;
     const bool fixedSlots = localDevice->GraphicsPipelineLibraries();
@@ -137,6 +167,8 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
             std::uint64_t stageValidations = 0, stageEqual = 0, compared = 0, imagesFlushed = 0, runsSynced = 0, dataStages = 0, dataWords = 0;
             std::vector<std::pair<std::uint32_t, std::uint32_t>> liveData;
             auto* live = drawStageDataHits() ? &liveData : nullptr;
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> forwardedWords;
+            std::uint64_t userWordRefusals = 0, forwardedStages = 0, forwardedWordCount = 0;
             if (entry->stages.size() != programs.size()) miss = DrawMiss::Stages;
 
             std::uint32_t cursor = 0;
@@ -158,6 +190,12 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
                         if (variant->registeredViews != nullptr && !CaptureRegisteredViewsCurrent(*variant->registeredViews)) continue;
                         if (variant->pushOffset != cursor || variant->compiled->pushConstants.size() > pushBudget) continue;
                         if (programs[i].binary.stage == ShaderRecompiler::ShaderStage::Mesh && !std::equal(variant->meshIndexDescriptor.begin(), variant->meshIndexDescriptor.end(), programs[i].userData.begin() + ShaderRecompiler::MeshIndexBufferUserWord)) {
+                            if (!anyLayout) outcome = EntryOutcome::Differing;
+                            anyLayout = true;
+                            continue;
+                        }
+                        if (shapeExempt != nullptr && !shapeUserWordsMatch(*entry, i, *variant, programs[i], i < shapeExempt->size() ? (*shapeExempt)[i] : 0, forwardedWords)) {
+                            ++userWordRefusals;
                             if (!anyLayout) outcome = EntryOutcome::Differing;
                             anyLayout = true;
                             continue;
@@ -187,6 +225,15 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
                             ++dataStages;
                             dataWords += liveData.size();
                         }
+                        if (shapeExempt != nullptr && !forwardedWords.empty()) {
+                            auto& hit = stageData[i];
+                            auto patched = std::make_shared<ShaderRecompiler::RecompileResult>(hit.compiled != nullptr ? *hit.compiled : *variant->compiled);
+                            for (const auto& [slot, value] : forwardedWords) patchForwardedWord(*patched, slot, value);
+                            if (hit.compiled == nullptr) hit.words = variant->words;
+                            hit.compiled = std::move(patched);
+                            ++forwardedStages;
+                            forwardedWordCount += forwardedWords.size();
+                        }
                         matched[i] = variant;
                         ranks[i] = rank;
                         ++stageEqual;
@@ -207,8 +254,11 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
             counters.stageValidations += stageValidations;
             counters.stageEqual += stageEqual;
             counters.variantsCompared += compared;
+            counters.shapeUserWordRefusals += userWordRefusals;
             if (drawHit) {
                 ++counters.hits;
+                counters.shapeForwardedStages += forwardedStages;
+                counters.shapeForwardedWords += forwardedWordCount;
                 counters.stageDataHits += dataStages;
                 counters.stageDataWords += dataWords;
                 if (registerKey) ++counters.registerKeyHits;
@@ -246,7 +296,8 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
                         ++counters.touches;
                     }
                 }
-                if (verifyDrawEntries()) {
+                static std::atomic<std::uint64_t> hitsSeen{0};
+                if (verifyDrawEntries() || DrawHitVerifyDue(hitsSeen)) {
                     ++counters.verifyHits;
                     verifyHit = true;
                     drawHit = false;

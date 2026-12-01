@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawProgramTrace.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawRegisterKey.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -148,6 +149,10 @@ struct DrawTail {
     std::shared_ptr<const DrawDecode> relocatedDecode;
     std::shared_ptr<DrawEntry> dataEntry;
     std::uint64_t shapeKey = 0;
+    bool shapeKeys = false;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> shapeRegisters;
+    std::vector<std::uint32_t> recordRegisters;
+    std::vector<std::uint64_t> shapeExempt;
     ShaderRecompiler::ShaderPixelStageInfo pixel{};
     std::vector<DrawProgram> writablePrograms;
     const std::vector<DrawProgram>* programs = nullptr;
@@ -431,12 +436,24 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     auto& shapeKey = tail.shapeKey;
     std::uint64_t drawIdentity = 0, drawAlias = 0;
     auto& userPatches = tail.userPatches;
+    tail.shapeKeys = registerKey && DrawShapeKeys();
+    const bool shapeKeys = tail.shapeKeys;
+    if (shapeKeys) {
+        SnapshotDrawUserRegisters(queue, tail.shapeRegisters);
+        tail.recordRegisters.clear();
+        if (drawParameters.indirect) {
+            const auto& indirect = *drawParameters.indirect;
+            tail.recordRegisters.push_back(indirect.baseVertexLocation);
+            tail.recordRegisters.push_back(indirect.startInstanceLocation);
+            if (indirect.drawIndexEnabled) tail.recordRegisters.push_back(indirect.drawIndexLocation);
+        }
+    }
     if (registerKey) {
         const LabProfile::ScopedElapsed keyBlockTimer(LabProfile::DrawKeyBlockNs);
         const auto keyStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::shared_ptr<const DrawRelocation> relocation;
         bool aliasFirst = false;
-        if (drawRelocationEnabled()) {
+        if (drawRelocationEnabled() && !shapeKeys) {
             const LabProfile::ScopedElapsed relocationTimer(LabProfile::DrawKeyRelocationNs);
             if (DrawFinisher::Busy() && drawRelocationPending.key != 0) DrawFinisher::Get().Drain();
             drawIdentity = drawIdentityKey(queue, *submission.shaders);
@@ -453,6 +470,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         {
             const LabProfile::ScopedElapsed buildTimer(LabProfile::DrawKeyBuildNs);
             drawKey = drawRegisterKey(queue, *submission.shaders, localDevice->Serial(), &shapeKey, traceDrawCache() ? &drawKeyComponents : nullptr, aliasFirst ? relocation.get() : nullptr, aliasFirst ? &drawAlias : nullptr);
+            if (shapeKeys) drawKey = DrawShapeKey(shapeKey, drawParameters.indirect.has_value(), tail.shapeRegisters, tail.recordRegisters);
         }
         DrawPipeline::NoteDrawKey(drawKey, shapeKey);
         if (DrawFinisher::Busy()) {
@@ -478,6 +496,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         if (found != drawCache.end()) {
             entry = found->second;
             decode = entry->decode;
+            if (shapeKeys) ++drawEntryCounters.shapeEntries;
         } else {
             ++drawEntryCounters.absent;
             LabProfile::Add(LabProfile::DrawCacheAbsent, 1);
@@ -504,7 +523,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
                 else if (traceShapes.contains(shapeKey)) ++counters.absentUserWords;
                 else ++counters.absentNewRegisters;
             }
-            if (decode == nullptr && drawDataHits() && !drawParameters.indirect) {
+            if (decode == nullptr && drawDataHits() && !drawParameters.indirect && !shapeKeys) {
                 if (const auto shape = drawShapes.find(shapeKey); shape != drawShapes.end()) {
                     const auto kept = drawCache.find(shape->second);
                     if (kept != drawCache.end() && kept->second->decode != nullptr && kept->second->shape == shapeKey) dataEntry = kept->second;
@@ -533,19 +552,22 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     if (dataEntry != nullptr && !DecodeProgramsCurrent(*dataEntry->decode, *submission.shaders)) dataEntry = nullptr;
     phaseTiming.Phase(DrawRowKeyLookupValidate);
 
-    if (dataEntry != nullptr) {
-        auto refreshed = std::make_shared<DrawDecode>(*dataEntry->decode);
+    const bool shapeRefresh = shapeKeys && entry != nullptr && decode != nullptr;
+    if (dataEntry != nullptr || shapeRefresh) {
+        auto refreshed = std::make_shared<DrawDecode>(dataEntry != nullptr ? *dataEntry->decode : *decode);
         for (auto& program : refreshed->programs) {
             ReadUserWords(queue, program, false);
             if (program.merged) InitializeMerged(queue, program, program.mergedPointer, program.mergedPointerRequired, false);
         }
-        if (verifyDrawDataHits()) {
+        static std::atomic<std::uint64_t> shapeDecodes{0};
+        const bool verifyShape = shapeRefresh && DrawHitVerifyDue(shapeDecodes);
+        if (verifyDrawDataHits() || verifyShape) {
             const auto full = decodeDraw(queue, submission, localDevice->graphicsContext());
             if (!sameDecode(*refreshed, *full)) {
                 std::size_t differing = 0;
                 while (differing < full->programs.size() && differing < refreshed->programs.size() && full->programs[differing].userData == refreshed->programs[differing].userData) ++differing;
-                char message[320];
-                std::snprintf(message, sizeof(message), "APS5_VERIFY_DRAW_DATA_HITS: a data-only hit's decode differs from the full decode (key 0x%llx, shape 0x%llx, %zu / %zu programs, first with differing user words %zu, path %u / %u, target 0x%llx / 0x%llx)", static_cast<unsigned long long>(drawKey), static_cast<unsigned long long>(shapeKey), refreshed->programs.size(), full->programs.size(), differing, static_cast<unsigned>(refreshed->state.stages.path), static_cast<unsigned>(full->state.stages.path), static_cast<unsigned long long>(refreshed->state.color.address), static_cast<unsigned long long>(full->state.color.address));
+                char message[384];
+                std::snprintf(message, sizeof(message), "%s: a data-only hit's decode differs from the full decode (key 0x%llx, shape 0x%llx, %zu / %zu programs, first with differing user words %zu, path %u / %u, target 0x%llx / 0x%llx)", verifyShape && !verifyDrawDataHits() ? "APS5_VERIFY_DRAW_HITS" : "APS5_VERIFY_DRAW_DATA_HITS", static_cast<unsigned long long>(drawKey), static_cast<unsigned long long>(shapeKey), refreshed->programs.size(), full->programs.size(), differing, static_cast<unsigned>(refreshed->state.stages.path), static_cast<unsigned>(full->state.stages.path), static_cast<unsigned long long>(refreshed->state.color.address), static_cast<unsigned long long>(full->state.color.address));
                 throw std::runtime_error(message);
             }
         }
@@ -699,8 +721,16 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     auto& verifyHit = tail.verifyHit;
     tail.stageEntries = useDrawEntries && !(graphics.stages.tessellation && !drawParameters.indirect && drawParameters.instanceCount > 1u);
     const bool stageEntries = tail.stageEntries;
+    if (shapeKeys) {
+        tail.shapeExempt.assign(programs.size(), 0);
+        for (const auto location : tail.recordRegisters) {
+            for (const auto& [programIndex, word] : UserDataWords(programs, roles, location)) {
+                if (word < 64u) tail.shapeExempt[programIndex] |= std::uint64_t{1} << word;
+            }
+        }
+    }
     try {
-        lookupDraw(submission, localDevice, graphics, pixel, programs, roles, vertexInfos, stageEntries, registerKey, profile, drawKey, entry, matched, matchedRegions, drawHit, verifyHit, phaseTiming, phaseMs, dataEntry, dataCandidates, stageData);
+        lookupDraw(submission, localDevice, graphics, pixel, programs, roles, vertexInfos, stageEntries, registerKey, profile, drawKey, entry, matched, matchedRegions, drawHit, verifyHit, phaseTiming, phaseMs, dataEntry, dataCandidates, stageData, shapeKeys ? &tail.shapeExempt : nullptr);
     } catch (...) {
         TraceDrawAttemptException(traceToken, "lookup", submission.serial, submission.queue, packetOffset, std::current_exception());
         throw;
@@ -1111,6 +1141,31 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         return lastData[shapeKey % lastData.size()].exchange(data, std::memory_order_relaxed) == data;
     };
     const bool shapeNeedsEntry = shapeRefresh && registerKey && shapeKey != 0 && drawDataHits() && !drawParameters.indirect && dataEntry != nullptr && dataStagesCompiled != 0 && refreshSeenTwice();
+    if (tail.shapeKeys && stageEntries && !drawHit) {
+        std::vector<std::uint32_t> pinnedRegisters;
+        for (std::size_t i = 0; i < programs.size(); ++i) {
+            const auto& capture = stageCaptures[i];
+            const auto exempt = i < tail.shapeExempt.size() ? tail.shapeExempt[i] : std::uint64_t{0};
+            std::uint64_t pinned = ~std::uint64_t{0};
+            if (capture.compiled != nullptr) {
+                const auto walked = capture.userDataUse.asBase | capture.userDataUse.asValue;
+                if (capture.capture != nullptr) pinned = UnpinRecordWords(PinnedUserWords(capture.userDataMask, walked, *capture.compiled, vertexInfos[i] ? &*vertexInfos[i] : nullptr, programs[i]), exempt, walked);
+            } else if (matched[i] != nullptr && matched[i]->compiled != nullptr) {
+                const auto& variant = *matched[i];
+                pinned = UnpinRecordWords(PinnedUserWords(variant.userDataMask, variant.userWordsWalked, *variant.compiled, variant.vertexInfo.get(), programs[i]), exempt, variant.userWordsWalked);
+            } else {
+                continue;
+            }
+            AppendPinnedRegisters(programs[i], pinned, pinnedRegisters);
+        }
+        LearnDrawShapeRegisters(shapeKey, pinnedRegisters);
+        const auto moved = DrawShapeKey(shapeKey, drawParameters.indirect.has_value(), tail.shapeRegisters, tail.recordRegisters);
+        if (moved != drawKey) {
+            drawKey = moved;
+            std::lock_guard cacheLock(drawCacheMutex);
+            ++drawEntryCounters.shapeKeysMoved;
+        }
+    }
     cacheDrawStages(stageEntries, drawHit, drawParameters, indirectCpu, programs, stageCaptures, vertexInfos, decodeReads, verifyHit, matched, stageData, fresh, drawKey, registerKey, decode, phaseTiming, reused, entry, shapeKey, shapeNeedsEntry);
     timing.Mark("shader_compile_and_link");
 

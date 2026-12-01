@@ -106,6 +106,7 @@ struct DrawEntryCounters {
     std::uint64_t dataHits = 0, dataStagesReused = 0, dataStagesCompiled = 0, dataVerified = 0;
     std::uint64_t stageDataHits = 0, stageDataWords = 0, stageDataVerified = 0, stageDataInserts = 0, stageDataPositions = 0;
     std::uint64_t recordWordsForwarded = 0, recordStagesRecompiled = 0, recordWordsRefused = 0, recordWordsVerified = 0;
+    std::uint64_t shapeEntries = 0, shapeUserWordRefusals = 0, shapeForwardedStages = 0, shapeForwardedWords = 0, shapeKeysMoved = 0;
     std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
 };
 
@@ -172,6 +173,13 @@ bool DecodeProgramsCurrent(const DrawDecode& decode, const ShaderRegistry& regis
 
 bool DrawInsertGuardEnabled();
 DrawInsertGuard& GlobalDrawInsertGuard();
+
+bool DrawShapeKeys();
+std::uint64_t VerifyDrawHitsEvery();
+bool DrawHitVerifyDue(std::atomic<std::uint64_t>& counter);
+std::uint64_t PinnedUserWords(std::uint64_t used, std::uint64_t walked, const ShaderRecompiler::RecompileResult& compiled, const ShaderRecompiler::ShaderVertexStageInfo* vertexInfo, const DrawProgram& program);
+std::uint64_t UnpinRecordWords(std::uint64_t pinned, std::uint64_t exempt, std::uint64_t walked);
+void AppendPinnedRegisters(const DrawProgram& program, std::uint64_t pinned, std::vector<std::uint32_t>& registers);
 
 }
 
