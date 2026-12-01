@@ -5,6 +5,24 @@
 
 namespace AgcDriver::DriverDetail {
 
+namespace {
+
+thread_local const std::vector<std::uint32_t>* currentUserWords = nullptr;
+
+}
+
+DispatchUserWordsScope::DispatchUserWordsScope(const std::vector<std::uint32_t>* words) : previous(currentUserWords) {
+    currentUserWords = words;
+}
+
+DispatchUserWordsScope::~DispatchUserWordsScope() {
+    currentUserWords = previous;
+}
+
+const std::vector<std::uint32_t>* DispatchUserWordsScope::Current() {
+    return currentUserWords;
+}
+
 void Driver::lookupDispatch(std::uint64_t address, const Submission& submission, std::uint64_t key, bool noDispatchCache, bool traceCache, bool profile, std::span<const ShaderRecompiler::MemoryRegion> memory, DispatchPhaseTiming& phaseTiming, std::array<double, DriverPhaseCount>& phaseMs, std::shared_ptr<const ShaderRecompiler::RecompileResult>& compiledResult, std::shared_ptr<DispatchVariant>& keepVariant, std::vector<ShaderRecompiler::MemoryRegion>& captured, std::vector<std::uint32_t>& liveWords, bool& dataHit, bool& cached, bool& validated, std::shared_ptr<DispatchEntry>& missedEntry, bool& missedDiffering) {
     if (!noDispatchCache) {
 
@@ -31,6 +49,9 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
             std::vector<ShaderRecompiler::MemoryRegion> regions;
 
             std::vector<std::pair<std::uint32_t, std::uint32_t>> liveData;
+            const auto* userWords = DispatchUserWordsScope::Current();
+            auto userMatch = UserWordsMatch::Equal;
+            std::uint64_t userRejected = 0;
             const auto waitedBeforeValidate = profile ? Graphics::Recorder::ThreadWaitedMs() : 0.0;
             if (!stampValidate() || variants.front()->linking != nullptr) {
                 const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::DispatchCache);
@@ -39,6 +60,14 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
 
                 for (std::size_t i = 0; i < variants.size(); ++i) {
                     if (variants[i]->registeredViews != nullptr && !CaptureRegisteredViewsCurrent(*variants[i]->registeredViews)) continue;
+                    auto match = UserWordsMatch::Equal;
+                    if (userWords != nullptr) {
+                        match = MatchUserWords(*variants[i], *userWords);
+                        if (match == UserWordsMatch::Fixed) {
+                            ++userRejected;
+                            continue;
+                        }
+                    }
                     regions.clear();
                     appendEntryRegions(*variants[i], regions);
                     ++compared;
@@ -54,6 +83,7 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
                         variant = variants[i];
                         rank = i;
                         dataHit = result == EntryOutcome::EqualData;
+                        userMatch = match;
                         break;
                     }
                 }
@@ -109,7 +139,11 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
             counters.retriesEqual += retriesEqual;
             counters.retriesMoved += retriesMoved;
             counters.variantsCompared += compared;
-            switch (outcome) {
+            counters.shapeVariantsRejected += userRejected;
+            const bool userMiss = !current && compared == 0 && userRejected != 0;
+            if (userMiss) ++counters.shapeMissUserWords;
+            else if (!current && userWords != nullptr) ++counters.shapeMissMemory;
+            if (!userMiss) switch (outcome) {
                 case EntryOutcome::Equal: ++counters.equal; break;
                 case EntryOutcome::EqualData: ++counters.equal; break;
                 case EntryOutcome::Differing: ++counters.differing; break;
@@ -126,7 +160,7 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
                 compiledResult = variant->compiled;
                 if (dataHit) {
 
-                    liveWords = variant->words;
+                    liveWords = LogicalVariantWords(*variant);
                     for (const auto& [position, value] : liveData) liveWords[position] = value;
                     regions.clear();
                     appendEntryRegions(*variant, regions, &liveWords);
@@ -134,6 +168,16 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
                     ++counters.dataHits;
                     counters.dataWordsRefreshed += liveData.size();
                     ++counters.dataHitsByRank[rank];
+                }
+                if (userWords != nullptr && userMatch != UserWordsMatch::Equal) {
+                    ++counters.shapeHits;
+                    if (userMatch == UserWordsMatch::Patched) {
+                        compiledResult = PatchUserWords(*variant, *compiledResult, *userWords);
+                        dataHit = true;
+                        ++counters.shapeUserPatched;
+                    } else {
+                        ++counters.shapeUserIgnored;
+                    }
                 }
                 if (stampValidate() && variant->linking == nullptr) {
                     captured = variant->captured;
@@ -172,7 +216,7 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
                 if (traceCache) std::fprintf(stderr, "[dispatch-cache] 0x%llx %s\n", static_cast<unsigned long long>(address), outcome == EntryOutcome::QueuedStores ? "queued stores over the captured memory" : "captured memory changed");
 
                 missedEntry = entry;
-                missedDiffering = outcome == EntryOutcome::Differing;
+                missedDiffering = !userMiss && outcome == EntryOutcome::Differing;
                 if (!untouched) ++counters.replaced;
             }
             if (profile && std::chrono::steady_clock::now() - counters.lastReport > std::chrono::seconds(10)) {

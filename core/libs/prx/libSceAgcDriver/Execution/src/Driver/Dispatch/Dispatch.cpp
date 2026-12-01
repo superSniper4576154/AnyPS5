@@ -579,7 +579,12 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     mix(address);
     mix(packet[4] & 0x8000u);
     for (const auto threads : compute.partialThreads) mix(threads);
-    for (const auto word : userData) mix(word);
+    static const bool shapeKey = DispatchShapeKey() && !stampValidate();
+    if (shapeKey) {
+        mix(userData.size());
+    } else {
+        for (const auto word : userData) mix(word);
+    }
 
     static const bool keyHygiene = std::getenv("APS5_NO_DISPATCH_KEY_HYGIENE") == nullptr;
     if (keyHygiene) {
@@ -660,6 +665,17 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             ++groupStats.memoryMismatches;
         }
     }
+    if (fromAhead && shapeKey) {
+        bool sameWords = false;
+        if (ahead.cached && ahead.keepVariant != nullptr) sameWords = MatchUserWords(*ahead.keepVariant, userData) != UserWordsMatch::Fixed;
+        else if (ahead.capture != nullptr) sameWords = ahead.capture->snapshot.userData == userData;
+        if (!sameWords) {
+            fromAhead = false;
+            ++groupStats.keyMismatches;
+            std::lock_guard cacheLock(dispatchCacheMutex);
+            ++entryCounters.shapeAheadRejected;
+        }
+    }
     phaseTiming.Phase(PhaseKey);
     timing.Mark("decode_key_device_setup");
     bool readsClear = false;
@@ -704,6 +720,10 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         dataHit = ahead.dataHit;
         cached = ahead.cached;
         validated = ahead.validated;
+        if (shapeKey && cached && keepVariant != nullptr && compiledResult != nullptr && keepVariant->userWordsData != 0 && (compiledResult != keepVariant->compiled || MatchUserWords(*keepVariant, userData) == UserWordsMatch::Patched)) {
+            compiledResult = PatchUserWords(*keepVariant, *compiledResult, userData);
+            dataHit = true;
+        }
         ++groupStats.adopted;
         ++dispatchesAdoptedAhead;
         const auto age = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ahead.resolvedAt).count();
@@ -711,13 +731,15 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         groupStats.ageMaxMs = std::max(groupStats.ageMaxMs, age);
         phaseTiming.Phase(PhaseLookup);
     } else {
+        const DispatchUserWordsScope userWordsScope(shapeKey ? &userData : nullptr);
         lookupDispatch(address, submission, key, noDispatchCache, traceCache, profile, memory, phaseTiming, phaseMs, compiledResult, keepVariant, captured, liveWords, dataHit, cached, validated, missedEntry, missedDiffering);
     }
     timing.Mark("lookup_cache");
+    const bool pushedUserWords = cached && keepVariant != nullptr && keepVariant->compiled != nullptr && compiledResult != nullptr && compiledResult->pushConstants != keepVariant->compiled->pushConstants;
     std::vector<DrawPipeline::Range> itemWrites;
     bool pipelined = false;
     if (readsClear) {
-        if (cached && keepVariant != nullptr && keepVariant->recipe.load(std::memory_order_acquire) != nullptr) {
+        if (cached && keepVariant != nullptr && !pushedUserWords && keepVariant->recipe.load(std::memory_order_acquire) != nullptr) {
             bool bounded = false;
             itemWrites = DispatchWriteRanges(*compiledResult, bounded);
             pipelined = bounded;
@@ -876,7 +898,12 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         return;
     }
     if (!cached && compiledResult != nullptr && compiledResult->spirv.size() >= ComputeLookahead::MinimumWords()) ComputeLookahead::NoteDispatched(compiledResult->spirv.ContentHash(), address, compiledResult->spirv.size(), localDevice->HasComputePipeline(*compiledResult));
-    if (verifyDataHits() && dataHit) verifyDataHit(snapshot, codeOffset, request, memory, address, *keepVariant, liveWords, *compiledResult);
+    if (verifyDataHits() && dataHit) {
+        verifyDataHit(snapshot, codeOffset, request, memory, address, *keepVariant, liveWords, *compiledResult);
+    } else if (cached && keepVariant != nullptr && VerifyDispatchHitsEvery() != 0) {
+        static std::atomic<std::uint64_t> hitsSeen{0};
+        if (hitsSeen.fetch_add(1, std::memory_order_relaxed) % VerifyDispatchHitsEvery() == 0) verifyDataHit(snapshot, codeOffset, request, memory, address, *keepVariant, liveWords, *compiledResult);
+    }
     const bool countDirect = submission.queue == 0 && indirectArguments == 0;
     if (profile && countDirect) LabProfile::AddElapsed(LabProfile::DispatchBeforeCheckNs, phaseLap, std::chrono::steady_clock::now());
     if (AsyncDrawCompile() && compiledResult != nullptr && localDevice != nullptr && compiledResult->spirv.size() >= AsyncComputePipelineWords()) {
@@ -1042,8 +1069,8 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             dispatch(queue, packet, submission, indirectArguments);
             return;
         }
-        const auto recipe = keepVariant != nullptr ? keepVariant->recipe.load(std::memory_order_acquire) : nullptr;
-        const auto attach = stampValidate() ? nullptr : keepVariant != nullptr ? keepVariant : attachVariant;
+        const auto recipe = keepVariant != nullptr && !pushedUserWords ? keepVariant->recipe.load(std::memory_order_acquire) : nullptr;
+        const auto attach = stampValidate() || pushedUserWords ? nullptr : keepVariant != nullptr ? keepVariant : attachVariant;
         const std::uint64_t prepareThreads = lateItem || recipeLess ? dispatchThreads : 0;
         const auto epoch = DrawPipeline::EpochToken().load(std::memory_order_relaxed);
         const auto queueId = submission.queue;
@@ -1104,13 +1131,13 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     }
 
     std::shared_ptr<RecipeHit> recipeHit;
-    if (cached && keepVariant != nullptr && !stampValidate()) {
+    if (cached && keepVariant != nullptr && !stampValidate() && !pushedUserWords) {
         recipeHit = htileClearCompletion.has_value() ? nullptr : localDevice->PrepareRecipe(keepVariant->recipe.load(std::memory_order_acquire), indirectArguments != 0);
         phaseTiming.Phase(PhaseRecipePrecheck);
     }
 
     std::shared_ptr<const Recipe> builtRecipe;
-    auto* const attachTo = stampValidate() ? nullptr : keepVariant != nullptr ? keepVariant.get() : attachVariant.get();
+    auto* const attachTo = stampValidate() || pushedUserWords ? nullptr : keepVariant != nullptr ? keepVariant.get() : attachVariant.get();
     bool writersNoted = false;
     const bool noteWrites = writeEvidenceEnabled() || traceCapSync();
     const auto keysFill = indirectArguments == 0 && !partialLastGroup ? MatchSgprPatternFill(packet, std::span(snapshot.code).subspan(codeOffset), userData, compute) : std::nullopt;

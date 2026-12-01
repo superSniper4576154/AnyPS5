@@ -7,7 +7,9 @@ namespace AgcDriver::DriverDetail {
 void Driver::classifyDiffering(std::uint64_t program, std::uint64_t key, const DispatchVariant& old, const DispatchVariant& fresh, const ShaderRecompiler::ResourceCapture* capture, EntryCounters& counters) {
     ++counters.differingClassified;
     ++counters.differingByProgram[program];
-    const auto valueSet = [](const DispatchVariant& variant) {
+    const auto oldWords = LogicalVariantWords(old);
+    const auto freshWords = LogicalVariantWords(fresh);
+    const auto valueSet = [](const DispatchVariant& variant, const std::vector<std::uint32_t>& words) {
         std::uint64_t hash = 0xcbf29ce484222325ull;
         const auto mix = [&](std::uint64_t value) {
             hash ^= value;
@@ -18,16 +20,16 @@ void Driver::classifyDiffering(std::uint64_t program, std::uint64_t key, const D
             mix(begin);
             mix(end);
         }
-        mix(variant.words.size());
-        for (const auto word : variant.words) mix(word);
+        mix(words.size());
+        for (const auto word : words) mix(word);
         return hash;
     };
     auto& ring = priorValueSets[key];
-    if (std::find(ring.begin(), ring.end(), valueSet(fresh)) != ring.end()) ++counters.differingMatchedPrior;
-    ring.push_front(valueSet(old));
+    if (std::find(ring.begin(), ring.end(), valueSet(fresh, freshWords)) != ring.end()) ++counters.differingMatchedPrior;
+    ring.push_front(valueSet(old, oldWords));
     while (ring.size() > 3) ring.pop_back();
     if (priorValueSets.size() > dispatchCacheEntries()) priorValueSets.clear();
-    if (old.runs != fresh.runs || old.words.size() != fresh.words.size()) {
+    if (old.runs != fresh.runs || oldWords.size() != freshWords.size()) {
         ++counters.differingRunsChanged;
         ++counters.differingWalk;
         return;
@@ -36,13 +38,13 @@ void Driver::classifyDiffering(std::uint64_t program, std::uint64_t key, const D
         return std::any_of(values.begin(), values.end(), [&](const ShaderRecompiler::DescriptorValue& descriptor) { return descriptor.dwordCount >= 2 && (descriptor.dwords[0] == value || descriptor.dwords[1] == value); });
     };
     std::size_t words = 0, addressWords = 0, dataWords = 0;
-    for (std::size_t i = 0; i < fresh.words.size(); ++i) {
-        if (old.words[i] == fresh.words[i]) continue;
+    for (std::size_t i = 0; i < freshWords.size(); ++i) {
+        if (oldWords[i] == freshWords[i]) continue;
         ++words;
         counters.differingPositions.insert(i);
         counters.differingFirstPosition = std::min(counters.differingFirstPosition, i);
         counters.differingLastPosition = std::max(counters.differingLastPosition, i);
-        const auto value = fresh.words[i];
+        const auto value = freshWords[i];
         if (capture != nullptr && (baseWord(capture->snapshot.buffers, value) || baseWord(capture->snapshot.images, value))) ++addressWords;
         else if (capture != nullptr && std::find(capture->snapshot.flattenedSrt.begin(), capture->snapshot.flattenedSrt.end(), value) != capture->snapshot.flattenedSrt.end()) ++dataWords;
     }
@@ -58,7 +60,7 @@ void Driver::classifyDiffering(std::uint64_t program, std::uint64_t key, const D
 void Driver::reportDispatchCache(EntryCounters& counters) {
     const auto count = [](std::uint64_t value) { return static_cast<unsigned long long>(value); };
     const auto validated = counters.lookups - counters.absent;
-    AgcDriver::ProfilePrint_nid_no_patch("[dispatch-cache] %llu lookups (10 s): %llu no entry, %llu validated by value in %.1f us each: %llu equal, %llu differing, %llu recaptured over queued stores, %llu page not mapped, %llu queued label, %llu image being stored, %llu publish generation moved, %llu pending serial moved, %llu forget serial moved (%llu pending images stored first, %llu pending runs synced first, %llu equal entries inserted before a forget; gate retried %llu: %llu equal, %llu moved again); runs per entry %.1f validated / %.1f inserted; %llu misses found the entry replaced meanwhile; %llu inserts (%llu captures not kept: unstable), %llu evictions in total, %zu entries, %llu LRU moves\n", count(counters.lookups), count(counters.absent), count(validated), validated != 0 ? counters.validateUs / static_cast<double>(validated) : 0.0, count(counters.equal), count(counters.differing), count(counters.queuedStores), count(counters.inaccessible), count(counters.queuedLabel), count(counters.flushingImage), count(counters.publishMoved), count(counters.pendingMoved), count(counters.forgetMoved), count(counters.imagesFlushed), count(counters.runsSynced), count(counters.forgetSinceInsert), count(counters.retriesEqual + counters.retriesMoved), count(counters.retriesEqual), count(counters.retriesMoved), validated != 0 ? static_cast<double>(counters.runsValidated) / static_cast<double>(validated) : 0.0, counters.inserts != 0 ? static_cast<double>(counters.runsInserted) / static_cast<double>(counters.inserts) : 0.0, count(counters.replaced), count(counters.inserts), count(counters.unstable), count(dispatchCacheEvictions), dispatchCache.size(), count(counters.touches));
+    AgcDriver::ProfilePrint_nid_no_patch("[dispatch-cache] %llu lookups (10 s): %llu no entry, %llu validated by value in %.1f us each: %llu equal, %llu differing, %llu recaptured over queued stores, %llu page not mapped, %llu queued label, %llu image being stored, %llu publish generation moved, %llu pending serial moved, %llu forget serial moved (%llu pending images stored first, %llu pending runs synced first, %llu equal entries inserted before a forget; gate retried %llu: %llu equal, %llu moved again); runs per entry %.1f validated / %.1f inserted; %llu misses found the entry replaced meanwhile; %llu inserts (%llu captures not kept: unstable), %llu evictions in total, %zu entries, %llu LRU moves; shape key: %llu hits with other user words (%llu data-validated with forwarded words patched, %llu over unused words), %llu more verified the slow way; misses: %llu no entry, %llu user words (%llu variants passed over on a walked or unpatchable word), %llu memory, %llu ahead results refused; inserts %llu with patchable words, %llu without; %llu runs (%llu words) held shared, %llu words stored per variant\n", count(counters.lookups), count(counters.absent), count(validated), validated != 0 ? counters.validateUs / static_cast<double>(validated) : 0.0, count(counters.equal), count(counters.differing), count(counters.queuedStores), count(counters.inaccessible), count(counters.queuedLabel), count(counters.flushingImage), count(counters.publishMoved), count(counters.pendingMoved), count(counters.forgetMoved), count(counters.imagesFlushed), count(counters.runsSynced), count(counters.forgetSinceInsert), count(counters.retriesEqual + counters.retriesMoved), count(counters.retriesEqual), count(counters.retriesMoved), validated != 0 ? static_cast<double>(counters.runsValidated) / static_cast<double>(validated) : 0.0, counters.inserts != 0 ? static_cast<double>(counters.runsInserted) / static_cast<double>(counters.inserts) : 0.0, count(counters.replaced), count(counters.inserts), count(counters.unstable), count(dispatchCacheEvictions), dispatchCache.size(), count(counters.touches), count(counters.shapeHits), count(counters.shapeUserPatched), count(counters.shapeUserIgnored), count(counters.verifiedHits), count(counters.absent), count(counters.shapeMissUserWords), count(counters.shapeVariantsRejected), count(counters.shapeMissMemory), count(counters.shapeAheadRejected), count(counters.shapeInsertsPatchable), count(counters.shapeInsertsFixedAll), count(counters.heldRuns), count(counters.heldWords), count(counters.storedWords));
     std::vector<std::pair<std::uint64_t, std::uint64_t>> programs(counters.differingByProgram.begin(), counters.differingByProgram.end());
     std::sort(programs.begin(), programs.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
     std::string top;
