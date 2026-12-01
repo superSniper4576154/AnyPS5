@@ -326,6 +326,45 @@ void ClassifyUserWords(DispatchVariant& variant, std::span<const std::uint32_t> 
         variant.rebaseRefusal = static_cast<std::uint8_t>(RebaseRefusal::NullBase);
         return;
     }
+    const auto addressed = [&](std::uint64_t low, std::uint64_t high) {
+        std::uint64_t hit = 0;
+        for (std::size_t run = 0; run < runs.size(); ++run) {
+            if (origins[run] < 0) continue;
+            const auto [begin, end] = runs[run];
+            const bool wide = high > begin && low < end;
+            const bool narrow = (begin >> 32u) == ((end - 1u) >> 32u) && (low & 0xfffffffcu) >= (begin & 0xffffffffu) && (low & 0xfffffffcu) < (((end - 1u) & 0xffffffffu) + 1u);
+            if (wide || narrow) hit |= std::uint64_t{1} << origins[run];
+        }
+        return hit;
+    };
+    std::uint64_t inResult = 0;
+    const auto scanWords = [&](std::span<const std::uint32_t> words) {
+        for (std::size_t index = 0; index < words.size(); ++index) {
+            const std::uint64_t low = words[index];
+            inResult |= addressed(low, low + 1u);
+            if (index + 1u < words.size()) {
+                const auto wide = low | static_cast<std::uint64_t>(words[index + 1u]) << 32u;
+                const auto narrow = low | static_cast<std::uint64_t>(words[index + 1u] & 0xffffu) << 32u;
+                inResult |= addressed(wide, wide + 1u) | addressed(narrow, narrow + 1u);
+            }
+        }
+    };
+    for (const auto& resultBinding : compiled.bindings) scanWords(resultBinding.guestDescriptor);
+    std::vector<std::uint32_t> pushWords(compiled.pushConstants.size() / sizeof(std::uint32_t));
+    if (!pushWords.empty()) std::memcpy(pushWords.data(), compiled.pushConstants.data(), pushWords.size() * sizeof(std::uint32_t));
+    scanWords(pushWords);
+    for (const auto& [begin, bytes] : compiled.imageTableRanges) inResult |= addressed(begin, begin + std::max<std::uint64_t>(bytes, 1u));
+    for (const auto& ranges : compiled.imageTableReadRanges) {
+        for (const auto& [begin, bytes] : ranges) inResult |= addressed(begin, begin + std::max<std::uint64_t>(bytes, 1u));
+    }
+    if ((rebasable & ~inResult) == 0) {
+        variant.rebaseRefusal = static_cast<std::uint8_t>(RebaseRefusal::AddressInResult);
+        return;
+    }
+    rebasable &= ~inResult;
+    for (auto& origin : origins) {
+        if (origin >= 0 && ((rebasable >> origin) & 1u) == 0) origin = -1;
+    }
     variant.rebaseRefusal = static_cast<std::uint8_t>(RebaseRefusal::None);
     variant.userWordsRebasable = rebasable;
     variant.runOrigins = std::move(origins);
@@ -386,6 +425,7 @@ std::shared_ptr<DispatchVariant> RebaseVariant(const DispatchVariant& variant, s
     copy->userWordsRebasable = variant.userWordsRebasable;
     copy->userWordsForwarded = variant.userWordsForwarded;
     copy->runOrigins = variant.runOrigins;
+    copy->rebasedFrom = variant.rebasedFrom.empty() ? variant.userWords : variant.rebasedFrom;
     copy->rebased = true;
     return copy;
 }

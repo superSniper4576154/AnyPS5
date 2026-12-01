@@ -98,13 +98,14 @@ struct DispatchVariant {
     std::vector<std::uint32_t> userWordSlots;
     std::uint64_t userWordsRebasable = 0;
     std::uint64_t userWordsForwarded = 0;
+    std::vector<std::uint32_t> rebasedFrom;
     std::vector<std::int8_t> runOrigins;
     bool rebased = false;
     bool untrackedReads = false;
     std::uint8_t rebaseRefusal = 0;
 };
 
-enum class RebaseRefusal : std::uint8_t { None, Unclassified, NoBaseOnlyWord, ReadByProgram, RunsNotOwned, NullBase, Count };
+enum class RebaseRefusal : std::uint8_t { None, Unclassified, NoBaseOnlyWord, ReadByProgram, RunsNotOwned, NullBase, AddressInResult, Count };
 
 struct DispatchEntry {
     std::vector<std::shared_ptr<DispatchVariant>> variants;
@@ -129,7 +130,7 @@ struct EntryCounters {
     std::uint64_t dataHits = 0, dataWordsRefreshed = 0, dataVerified = 0, dataInserts = 0, dataPositionsInserted = 0, dataLeavesUnmapped = 0, dataLeavesMismatched = 0, dataLeavesAliased = 0;
     std::array<std::uint64_t, MaxDispatchVariants> dataHitsByRank{};
     std::uint64_t shapeHits = 0, shapeUserPatched = 0, shapeUserIgnored = 0, shapeVariantsRejected = 0, shapeMissUserWords = 0, shapeMissMemory = 0, shapeInsertsFixedAll = 0, shapeInsertsPatchable = 0, shapeAheadRejected = 0, verifiedHits = 0, verifiedRecaptured = 0, shapeRebasedHits = 0, shapeRebasedTried = 0, shapeRebaseRefused = 0, shapeInsertsRebasable = 0, shapeInsertsUntracked = 0;
-    std::array<std::uint64_t, 7> rebaseRefusals{};
+    std::array<std::uint64_t, 8> rebaseRefusals{};
     std::uint64_t heldRuns = 0, heldWords = 0, storedWords = 0;
     std::set<std::size_t> differingPositions;
     std::size_t differingFirstPosition = std::numeric_limits<std::size_t>::max(), differingLastPosition = 0;

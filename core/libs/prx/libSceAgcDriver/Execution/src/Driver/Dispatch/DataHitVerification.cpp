@@ -21,12 +21,13 @@ struct StoredWord {
 
 std::string DescribeUserWords(const DispatchVariant& variant, std::span<const std::uint32_t> userData) {
     std::string text;
-    for (std::size_t index = 0; index < userData.size() && index < variant.userWords.size(); ++index) {
-        if (userData[index] == variant.userWords[index]) continue;
+    const auto& stored = variant.rebasedFrom.size() == variant.userWords.size() ? variant.rebasedFrom : variant.userWords;
+    for (std::size_t index = 0; index < userData.size() && index < stored.size(); ++index) {
+        if (userData[index] == stored[index]) continue;
         const auto bit = index < 64u ? std::uint64_t{1} << index : 0u;
         const char* kind = bit == 0 || (variant.userWordsFixed & bit) != 0 ? ((variant.userWordsRebasable & bit) != 0 ? "rebased" : "fixed") : (variant.userWordsData & bit) != 0 ? "patched" : "unread";
         char item[64];
-        std::snprintf(item, sizeof(item), " user[%zu] %08x->%08x %s", index, variant.userWords[index], userData[index], kind);
+        std::snprintf(item, sizeof(item), " user[%zu] %08x->%08x %s", index, stored[index], userData[index], kind);
         text += item;
     }
     return text.empty() ? std::string(" no user word differs") : text;
