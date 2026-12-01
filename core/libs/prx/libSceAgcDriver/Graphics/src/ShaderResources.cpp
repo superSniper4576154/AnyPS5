@@ -6352,6 +6352,7 @@ std::size_t ShaderResources::addGuestBuffer(std::span<const std::uint32_t> words
     Require(descriptor.Type() == 0u, "buffer descriptor uses an unsupported type");
     const auto address = descriptor.Base48();
     const auto declaredBytes = guestBufferBytes(words);
+    const bool declaredWritten = written || atomic;
     written = written || StoredThroughAddresses(address, declaredBytes, target, indexAddress, indexBytes);
     const auto byteSize = ReadBoundBytes(declaredBytes, written, atomic, readBound);
     if (byteSize == 0 || address == 0) {
@@ -6370,7 +6371,7 @@ std::size_t ShaderResources::addGuestBuffer(std::span<const std::uint32_t> words
     written = written || allWritten;
     const std::uint64_t recordBytes = descriptor.Stride() != 0 ? descriptor.Stride() : extent;
     const bool swept = (read || (context.discreteGpu && descriptor.Stride() != 0)) && dispatchThreads != 0 && recordBytes != 0 && dispatchThreads * recordBytes * 2u >= byteSize;
-    if (written) guestMemory.AddWritable(address, size, atomic, swept);
+    if (written) guestMemory.AddWritable(address, size, atomic, swept, !declaredWritten && !allWritten);
     else {
         guestMemory.AddReadable(address, size);
         ++readOnlyBuffers;

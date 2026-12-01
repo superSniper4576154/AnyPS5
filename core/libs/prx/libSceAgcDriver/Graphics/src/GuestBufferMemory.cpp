@@ -247,6 +247,69 @@ void SetImportRetireCredit(bool enabled) {
 namespace {
 void clearCarriedShadows(VkDevice device);
 void clearPassShadows(VkDevice device);
+void clearResidentShadows(VkDevice device);
+void reportPersistent();
+
+bool persistentGuestMemoryEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_PERSISTENT_GUEST_MEMORY");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    return enabled;
+}
+
+std::uint64_t persistentVerifyEvery() {
+    static const std::uint64_t every = [] {
+        const char* value = std::getenv("APS5_VERIFY_PERSISTENT_GUEST_MEMORY");
+        return value != nullptr ? std::strtoull(value, nullptr, 10) : 0ull;
+    }();
+    return every;
+}
+
+enum class StageReason : std::uint8_t { Atomic, Overlay, Swept, Written, Misaligned, CpuCopy, Count };
+constexpr std::array<const char*, static_cast<std::size_t>(StageReason::Count)> StageReasonNames{"atomic", "address-overlay", "swept-window", "written-window", "misaligned", "cpu-copy"};
+
+enum class ResidentMiss : std::uint8_t { Absent, Device, Import, Tracker, Count };
+constexpr std::array<const char*, static_cast<std::size_t>(ResidentMiss::Count)> ResidentMissNames{"absent", "device", "import", "tracker-stamp"};
+
+struct PersistentTally {
+    std::atomic<std::uint64_t> count{0};
+    std::atomic<std::uint64_t> bytes{0};
+
+    void Add(std::uint64_t amount) {
+        count.fetch_add(1, std::memory_order_relaxed);
+        bytes.fetch_add(amount, std::memory_order_relaxed);
+    }
+};
+
+struct PersistentStats {
+    PersistentTally inPlace;
+    PersistentTally fromImport;
+    PersistentTally fromResident;
+    PersistentTally keptResident;
+    PersistentTally copiedBack;
+    PersistentTally impliedInPlace;
+    std::array<PersistentTally, static_cast<std::size_t>(StageReason::Count)> reasons;
+    std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(ResidentMiss::Count)> misses{};
+    std::atomic<std::uint64_t> captures{0};
+    std::atomic<std::uint64_t> captureRefusals{0};
+    std::atomic<std::uint64_t> gpuWriteDrops{0};
+    std::atomic<std::uint64_t> readDrops{0};
+    std::atomic<std::uint64_t> evictions{0};
+    std::atomic<std::uint64_t> verified{0};
+    std::atomic<std::uint64_t> mismatches{0};
+    std::atomic<std::int64_t> lastReport{0};
+};
+
+PersistentStats& Persistent() {
+    static PersistentStats stats;
+    return stats;
+}
+
+void countStageReason(StageReason reason, std::uint64_t bytes) {
+    Persistent().reasons[static_cast<std::size_t>(reason)].Add(bytes);
+}
+
 struct RefreshBlock;
 static thread_local GuestBufferMemory* buildingBufferMemory = nullptr;
 static thread_local std::vector<RefreshBlock>* buildingBlocks = nullptr;
@@ -4982,6 +5045,7 @@ void ClearImageMirrors(VkDevice device) {
 void ClearHostImports(VkDevice device) {
     clearCarriedShadows(device);
     clearPassShadows(device);
+    clearResidentShadows(device);
     auto& state = Imports();
     std::lock_guard lock(state.mutex);
     state.parked.erase(device);
@@ -7035,7 +7099,7 @@ bool mirrorOverlaps(const Regions& base, std::uint64_t begin, std::uint64_t end)
 
 }
 
-void GuestBufferMemory::addDescriptorRegion(std::uint64_t address, std::size_t bytes, bool atomic, bool swept, bool readOnly) {
+void GuestBufferMemory::addDescriptorRegion(std::uint64_t address, std::size_t bytes, bool atomic, bool swept, bool readOnly, bool implied) {
     validate(address, bytes);
     const auto begin = address & ~std::uint64_t{3};
     const auto end = begin == address ? address + bytes : (address + bytes + 3) & ~std::uint64_t{3};
@@ -7048,8 +7112,11 @@ void GuestBufferMemory::addDescriptorRegion(std::uint64_t address, std::size_t b
                 break;
             }
             if (overlayCandidate(*inside, readOnly) && GuestMemory::DescribeCommitted(begin, static_cast<std::size_t>(end - begin)).whole) {
-                overlay = true;
-                break;
+                if (!implied || !persistentGuestMemoryEnabled()) {
+                    overlay = true;
+                    break;
+                }
+                Persistent().impliedInPlace.Add(end - begin);
             }
             if (bdaStagingEnabled() && stagingAllowed) servedInsideBase.emplace_back(begin, end);
             return;
@@ -7148,12 +7215,12 @@ bool GuestBufferMemory::bindSparseMirror(Region& region, const GuestAllocations:
     return true;
 }
 
-void GuestBufferMemory::AddWritable(std::uint64_t address, std::size_t bytes, bool atomic, bool swept) {
+void GuestBufferMemory::AddWritable(std::uint64_t address, std::size_t bytes, bool atomic, bool swept, bool implied) {
     if (space != nullptr && std::any_of(readsOverBase.begin(), readsOverBase.end(), [&](const auto& range) { return address < range.second && range.first < address + bytes; })) {
         Spaces().dissolvedOverlap.fetch_add(1, std::memory_order_relaxed);
         dissolveSpace(false);
     }
-    addDescriptorRegion(address, bytes, atomic, swept, false);
+    addDescriptorRegion(address, bytes, atomic, swept, false, implied);
     writes.emplace_back(address, address + bytes);
 }
 
@@ -8011,6 +8078,7 @@ void GuestBufferMemory::UploadPrepare(bool addressable) {
             continue;
         }
         copyRegion(region, addressable);
+        countStageReason(StageReason::CpuCopy, region.end - region.begin);
     }
 }
 
@@ -8206,7 +8274,9 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
                 // region in place (Descriptor prefers `direct`), and a kept buffer would count as copied.
                 region.buffer.reset();
                 region.deviceLocal = false;
+                Persistent().inPlace.Add(bytes);
             } else if (entry != nullptr && recorder != nullptr && (staged || gpuCopyEligible(region) || copyBehindGpuWork(region, true))) {
+                countStageReason(!staged ? StageReason::Misaligned : region.atomic ? StageReason::Atomic : region.overlay ? StageReason::Overlay : region.swept ? StageReason::Swept : StageReason::Written, bytes);
                 // Misaligned in the import (or staged): the GPU copies the sub-range out of it. The
                 // handle and base are taken now, under the import lock: a reconcile by the flush
                 // below could retire the entry (the batch opened below keeps a retired import's
@@ -8259,6 +8329,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
         }
         const auto copyStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         copyRegion(region, addressable);
+        countStageReason(StageReason::CpuCopy, bytes);
         if (profile) copyUs += microsecondsSince(copyStart);
     }
     if (addressable) StoreDepthExpandWrites(context);
@@ -8269,6 +8340,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     takeHeapReferences();
     ResidentBuffer::FlushChanged(context);
     recordHeapReferences();
+    reportPersistent();
     if (!profile) return;
     const auto loopUs = microsecondsSince(loopStart);
     readUs.fetch_add(refreshUs, std::memory_order_relaxed);
@@ -8509,6 +8581,232 @@ std::shared_ptr<Buffer> takeCarriedShadow(const Context& context, const Recorder
     static_cast<void>(GuestMemory::CollectWrites(begin, bytes));
     if (!GuestMemory::UnchangedSince(begin, bytes, shadow.generation)) return nullptr;
     return shadow.buffer;
+}
+
+struct ResidentShadow {
+    std::shared_ptr<Buffer> buffer;
+    VkDevice device = VK_NULL_HANDLE;
+    std::uint64_t importSerial = 0;
+    std::uint64_t generation = 0;
+    std::uint64_t stamp = 0;
+};
+
+struct ResidentShadows {
+    static constexpr std::size_t MaxEntries = 256;
+    static constexpr std::uint64_t MaxBytes = std::uint64_t{512} << 20u;
+    AgcDriver::Mutex mutex;
+    std::map<std::pair<std::uint64_t, std::uint64_t>, ResidentShadow> entries;
+    std::vector<std::shared_ptr<Buffer>> released;
+    std::uint64_t bytes = 0;
+    std::uint64_t longest = 0;
+    std::uint64_t clock = 0;
+    std::atomic<std::size_t> live{0};
+    std::atomic<std::uint64_t> liveBytes{0};
+};
+
+ResidentShadows& Residents() {
+    static ResidentShadows shadows;
+    return shadows;
+}
+
+void publishResidentCounts(ResidentShadows& shadows) {
+    if (shadows.entries.empty()) shadows.longest = 0;
+    shadows.live.store(shadows.entries.size(), std::memory_order_release);
+    shadows.liveBytes.store(shadows.bytes, std::memory_order_relaxed);
+}
+
+std::size_t dropResidentLocked(ResidentShadows& shadows, std::uint64_t begin, std::uint64_t end) {
+    if (shadows.entries.empty() || begin >= end) return 0;
+    const auto from = begin > shadows.longest ? begin - shadows.longest : 0;
+    std::size_t dropped = 0;
+    for (auto entry = shadows.entries.lower_bound({from, 0}); entry != shadows.entries.end() && entry->first.first < end;) {
+        if (entry->first.second <= begin) {
+            ++entry;
+            continue;
+        }
+        shadows.bytes -= entry->first.second - entry->first.first;
+        shadows.released.push_back(std::move(entry->second.buffer));
+        entry = shadows.entries.erase(entry);
+        ++dropped;
+    }
+    publishResidentCounts(shadows);
+    return dropped;
+}
+
+void clearResidentShadows(VkDevice device) {
+    auto& shadows = Residents();
+    std::vector<std::shared_ptr<Buffer>> released;
+    {
+        std::lock_guard lock(shadows.mutex);
+        released.swap(shadows.released);
+        for (auto entry = shadows.entries.begin(); entry != shadows.entries.end();) {
+            if (entry->second.device != device) {
+                ++entry;
+                continue;
+            }
+            shadows.bytes -= entry->first.second - entry->first.first;
+            released.push_back(std::move(entry->second.buffer));
+            entry = shadows.entries.erase(entry);
+        }
+        publishResidentCounts(shadows);
+    }
+}
+
+std::shared_ptr<Buffer> takeResidentShadow(const Context& context, std::uint64_t begin, std::uint64_t end) {
+    auto& shadows = Residents();
+    auto& stats = Persistent();
+    std::vector<std::shared_ptr<Buffer>> released;
+    ResidentShadow shadow;
+    bool found = false;
+    {
+        std::lock_guard lock(shadows.mutex);
+        released.swap(shadows.released);
+        const auto entry = shadows.entries.find({begin, end});
+        if (entry != shadows.entries.end()) {
+            shadow = std::move(entry->second);
+            shadows.bytes -= end - begin;
+            shadows.entries.erase(entry);
+            publishResidentCounts(shadows);
+            found = true;
+        }
+    }
+    const auto miss = [&](ResidentMiss reason) -> std::shared_ptr<Buffer> {
+        stats.misses[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    };
+    if (!found) return miss(ResidentMiss::Absent);
+    const auto bytes = static_cast<std::size_t>(end - begin);
+    if (shadow.device != context.device || shadow.buffer == nullptr) return miss(ResidentMiss::Device);
+    if (shadow.importSerial == 0 || HostImportSerial(context, begin, bytes, false) != shadow.importSerial) return miss(ResidentMiss::Import);
+    static_cast<void>(GuestMemory::CollectWrites(begin, bytes));
+    if (!GuestMemory::UnchangedSince(begin, bytes, shadow.generation)) return miss(ResidentMiss::Tracker);
+    return std::move(shadow.buffer);
+}
+
+struct PersistentMismatch {
+    AgcDriver::Mutex mutex;
+    std::string text;
+    std::atomic<bool> pending{false};
+};
+
+PersistentMismatch& Mismatches() {
+    static PersistentMismatch mismatch;
+    return mismatch;
+}
+
+void throwPersistentMismatch() {
+    auto& mismatch = Mismatches();
+    if (!mismatch.pending.load(std::memory_order_acquire)) return;
+    std::string text;
+    {
+        std::lock_guard lock(mismatch.mutex);
+        if (!mismatch.pending.exchange(false, std::memory_order_acq_rel)) return;
+        text = std::move(mismatch.text);
+        mismatch.text.clear();
+    }
+    throw std::runtime_error(text);
+}
+
+void recordResidentVerify(const Context& context, Recorder& recorder, VkCommandBuffer commands, VkBuffer bound, VkBuffer source, std::uint64_t sourceOffset, std::uint64_t begin, std::uint64_t bytes) {
+    auto seen = std::make_shared<Buffer>(context, static_cast<std::size_t>(bytes), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    auto fresh = std::make_shared<Buffer>(context, static_cast<std::size_t>(bytes), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    CopyBuffer(context, commands, bound, 0, seen->Handle(), 0, bytes);
+    CopyBuffer(context, commands, source, sourceOffset, fresh->Handle(), 0, bytes);
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+    recorder.Keep(seen, seen->Bytes().size());
+    recorder.Keep(fresh, fresh->Bytes().size());
+    recorder.OnComplete([seen, fresh, begin] {
+        const auto left = seen->Bytes();
+        const auto right = fresh->Bytes();
+        Persistent().verified.fetch_add(1, std::memory_order_relaxed);
+        const auto first = std::mismatch(left.begin(), left.end(), right.begin(), right.end());
+        if (first.first == left.end()) return;
+        std::size_t differing = 0;
+        for (std::size_t index = 0; index < left.size(); ++index) differing += left[index] != right[index] ? 1u : 0u;
+        Persistent().mismatches.fetch_add(1, std::memory_order_relaxed);
+        char text[400];
+        std::snprintf(text, sizeof(text), "APS5_VERIFY_PERSISTENT_GUEST_MEMORY: the resident device shadow bound for 0x%llx+0x%llx differs from its host import at offset 0x%llx (%zu of %zu bytes): a write reached the import that no recorder write note and no write-tracker stamp reported, or a guest CPU store raced the GPU read", static_cast<unsigned long long>(begin), static_cast<unsigned long long>(left.size()), static_cast<unsigned long long>(first.first - left.begin()), differing, left.size());
+        std::fprintf(stderr, "[persistent] %s\n", text);
+        auto& mismatch = Mismatches();
+        std::lock_guard lock(mismatch.mutex);
+        if (mismatch.pending.load(std::memory_order_relaxed)) return;
+        mismatch.text = text;
+        mismatch.pending.store(true, std::memory_order_release);
+    });
+}
+
+void reportPersistent() {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    if (!profile && !persistentGuestMemoryEnabled()) return;
+    auto& stats = Persistent();
+    const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    auto last = stats.lastReport.load(std::memory_order_relaxed);
+    if (last == 0) {
+        stats.lastReport.compare_exchange_strong(last, nowMs);
+        return;
+    }
+    if (nowMs - last < 10000 || !stats.lastReport.compare_exchange_strong(last, nowMs)) return;
+    std::vector<std::uint64_t> current;
+    const auto take = [&](const PersistentTally& tally) {
+        current.push_back(tally.count.load(std::memory_order_relaxed));
+        current.push_back(tally.bytes.load(std::memory_order_relaxed));
+    };
+    take(stats.fromImport);
+    take(stats.fromResident);
+    take(stats.keptResident);
+    take(stats.copiedBack);
+    take(stats.inPlace);
+    take(stats.impliedInPlace);
+    for (const auto& reason : stats.reasons) take(reason);
+    for (const auto& miss : stats.misses) current.push_back(miss.load(std::memory_order_relaxed));
+    for (const auto* counter : {&stats.captures, &stats.captureRefusals, &stats.gpuWriteDrops, &stats.readDrops, &stats.evictions, &stats.verified, &stats.mismatches}) current.push_back(counter->load(std::memory_order_relaxed));
+    static std::vector<std::uint64_t> previous;
+    previous.resize(current.size(), 0);
+    std::vector<std::uint64_t> delta(current.size());
+    for (std::size_t index = 0; index < current.size(); ++index) delta[index] = current[index] - previous[index];
+    previous = current;
+    const auto mib = [](std::uint64_t bytes) { return bytes / 1048576.0; };
+    std::size_t at = 0;
+    const auto nextTally = [&] {
+        const auto count = delta[at];
+        const auto bytes = delta[at + 1];
+        at += 2;
+        return std::pair{static_cast<unsigned long long>(count), mib(bytes)};
+    };
+    const auto [importCount, importMiB] = nextTally();
+    const auto [residentCount, residentMiB] = nextTally();
+    const auto [keptCount, keptMiB] = nextTally();
+    const auto [backCount, backMiB] = nextTally();
+    const auto [placeCount, placeMiB] = nextTally();
+    const auto [impliedCount, impliedMiB] = nextTally();
+    char piece[256];
+    std::string text;
+    std::snprintf(piece, sizeof(piece), "[persistent] (10 s, APS5_PERSISTENT_GUEST_MEMORY=%d): staged in %llu regions %.1f MiB: from host imports %llu %.1f MiB, from resident shadows %llu %.1f MiB, resident in place %llu %.1f MiB; ", persistentGuestMemoryEnabled() ? 1 : 0, importCount + residentCount + keptCount, importMiB + residentMiB + keptMiB, importCount, importMiB, residentCount, residentMiB, keptCount, keptMiB);
+    text += piece;
+    std::snprintf(piece, sizeof(piece), "copied back %llu ranges %.1f MiB; descriptor regions bound in place %llu %.1f MiB; address-implied writes kept in place %llu %.1f MiB; GPU copies by reason:", backCount, backMiB, placeCount, placeMiB, impliedCount, impliedMiB);
+    text += piece;
+    for (const auto* name : StageReasonNames) {
+        const auto [count, bytes] = nextTally();
+        std::snprintf(piece, sizeof(piece), " %s %llu %.1f MiB", name, count, bytes);
+        text += piece;
+    }
+    text += "; resident misses:";
+    for (const auto* name : ResidentMissNames) {
+        std::snprintf(piece, sizeof(piece), " %s %llu", name, static_cast<unsigned long long>(delta[at++]));
+        text += piece;
+    }
+    const auto captures = delta[at++];
+    const auto refusals = delta[at++];
+    const auto gpuDrops = delta[at++];
+    const auto readDrops = delta[at++];
+    const auto evictions = delta[at++];
+    const auto verified = delta[at++];
+    const auto mismatches = delta[at++];
+    auto& shadows = Residents();
+    std::snprintf(piece, sizeof(piece), "; captured %llu, refused %llu, dropped by GPU write notes %llu, by read-only bindings %llu, evicted %llu, live %zu %.1f MiB; verified %llu, mismatches %llu", static_cast<unsigned long long>(captures), static_cast<unsigned long long>(refusals), static_cast<unsigned long long>(gpuDrops), static_cast<unsigned long long>(readDrops), static_cast<unsigned long long>(evictions), shadows.live.load(std::memory_order_relaxed), mib(shadows.liveBytes.load(std::memory_order_relaxed)), static_cast<unsigned long long>(verified), static_cast<unsigned long long>(mismatches));
+    text += piece;
+    AgcDriver::ProfilePrint_nid_no_patch("%s\n", text.c_str());
 }
 
 struct StagedCopyBack {
@@ -8839,8 +9137,33 @@ void GuestBufferMemory::NotePassShadows(const Recorder& recorder) {
     }
 }
 
+void GuestBufferMemory::NoteGpuStore(std::uint64_t begin, std::uint64_t end) {
+    if (!persistentGuestMemoryEnabled()) return;
+    auto& shadows = Residents();
+    if (shadows.live.load(std::memory_order_acquire) == 0) return;
+    std::size_t dropped = 0;
+    {
+        std::lock_guard lock(shadows.mutex);
+        dropped = dropResidentLocked(shadows, begin, end);
+    }
+    if (dropped != 0) Persistent().gpuWriteDrops.fetch_add(dropped, std::memory_order_relaxed);
+}
+
 void GuestBufferMemory::DropCarriedShadowsOver(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
     static const bool enabled = std::getenv("APS5_NO_CARRIED_SHADOW_READ_DROP") == nullptr;
+    if (persistentGuestMemoryEnabled()) {
+        auto& shadows = Residents();
+        if (!enabled || ranges.empty() || shadows.live.load(std::memory_order_acquire) == 0) return;
+        std::vector<std::shared_ptr<Buffer>> released;
+        std::size_t dropped = 0;
+        {
+            std::lock_guard lock(shadows.mutex);
+            for (const auto& [begin, end] : ranges) dropped += dropResidentLocked(shadows, begin, end);
+            released.swap(shadows.released);
+        }
+        if (dropped != 0) Persistent().readDrops.fetch_add(dropped, std::memory_order_relaxed);
+        return;
+    }
     if (!enabled || ranges.empty() || !carriedShadowsEnabled()) return;
     auto& shadows = Carried();
     std::lock_guard lock(shadows.mutex);
@@ -8857,6 +9180,47 @@ void GuestBufferMemory::DropCarriedShadowsOver(std::span<const std::pair<std::ui
 }
 
 void GuestBufferMemory::NoteCarriedShadows(const Recorder& recorder) const {
+    if (persistentGuestMemoryEnabled()) {
+        auto& shadows = Residents();
+        auto& stats = Persistent();
+        std::uint64_t generation = 0;
+        std::vector<std::shared_ptr<Buffer>> released;
+        for (const auto& region : regions) {
+            if (!region.gpuCopy || !region.deviceLocal) continue;
+            const auto bytes = region.end - region.begin;
+            const auto limit = std::min<std::uint64_t>(ResidentShadows::MaxBytes, liveShadowLimit.load(std::memory_order_relaxed) / 2u);
+            if (!region.copiedBack || region.buffer == nullptr || region.sparse || region.mirror != nullptr || region.bufferEnd != 0 || region.sharedShadow || addressStores || bytes > limit) {
+                stats.captureRefusals.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            const auto serial = HostImportSerial(context, region.begin, static_cast<std::size_t>(bytes), false);
+            if (serial == 0) {
+                stats.captureRefusals.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            if (generation == 0) generation = GuestMemory::TrackerGeneration();
+            std::lock_guard lock(shadows.mutex);
+            static_cast<void>(dropResidentLocked(shadows, region.begin, region.end));
+            shadows.entries[{region.begin, region.end}] = ResidentShadow{region.buffer, context.device, serial, generation, ++shadows.clock};
+            shadows.bytes += bytes;
+            shadows.longest = std::max(shadows.longest, bytes);
+            while (shadows.entries.size() > ResidentShadows::MaxEntries || shadows.bytes > limit) {
+                auto oldest = shadows.entries.begin();
+                for (auto entry = shadows.entries.begin(); entry != shadows.entries.end(); ++entry) {
+                    if (entry->second.stamp < oldest->second.stamp) oldest = entry;
+                }
+                shadows.bytes -= oldest->first.second - oldest->first.first;
+                released.push_back(std::move(oldest->second.buffer));
+                shadows.entries.erase(oldest);
+                stats.evictions.fetch_add(1, std::memory_order_relaxed);
+            }
+            for (auto& buffer : shadows.released) released.push_back(std::move(buffer));
+            shadows.released.clear();
+            publishResidentCounts(shadows);
+            stats.captures.fetch_add(1, std::memory_order_relaxed);
+        }
+        return;
+    }
     if (!carriedShadowsEnabled()) return;
     auto& shadows = Carried();
     std::uint64_t generation = 0;
@@ -8884,6 +9248,8 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
     Require(!capture || CaptureTrace::Enabled(), "GPU copy capture requires APS5_CAPTURE_TRACE");
     auto* recorder = Recorder::Active();
     Require(recorder != nullptr, "GPU buffer copies need an active recorder");
+    const bool persistent = persistentGuestMemoryEnabled();
+    if (persistent) throwPersistentMismatch();
     // A queued DCC key store or label store over a copied range lands before the copy reads it.
     for (const auto* region : copies) {
         recorder->FlushKeyStoresOverlapping(region->begin, static_cast<std::size_t>(region->end - region->begin));
@@ -8949,15 +9315,22 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
         }
         recorder->Keep(region->buffer);
         std::shared_ptr<Buffer> carried;
-        if (region->deviceLocal && inputSnapshot == nullptr && !region->sparse && region->mirror == nullptr && region->bufferEnd == 0) carried = takeCarriedShadow(context, *recorder, region->begin, region->end);
+        if (region->deviceLocal && inputSnapshot == nullptr && !region->sparse && region->mirror == nullptr && region->bufferEnd == 0) carried = persistent ? takeResidentShadow(context, region->begin, region->end) : takeCarriedShadow(context, *recorder, region->begin, region->end);
         if (carried != nullptr) {
             carriedShadowCopies.fetch_add(1, std::memory_order_relaxed);
             if (carried->Handle() != region->buffer->Handle()) {
                 CopyBuffer(context, commands, carried->Handle(), 0, region->buffer->Handle(), 0, bytes);
                 recorder->Keep(carried);
+                Persistent().fromResident.Add(bytes);
+            } else {
+                Persistent().keptResident.Add(bytes);
             }
+            static std::atomic<std::uint64_t> residentUses{0};
+            const auto every = persistentVerifyEvery();
+            if (persistent && every != 0 && (residentUses.fetch_add(1, std::memory_order_relaxed) + 1) % every == 0) recordResidentVerify(context, *recorder, commands, region->buffer->Handle(), copySource, copyOffset, region->begin, bytes);
         } else {
             CopyBuffer(context, commands, copySource, copyOffset, region->buffer->Handle(), 0, bytes);
+            if (region->deviceLocal) Persistent().fromImport.Add(bytes);
         }
         if (!expected.empty()) {
             auto readback = std::make_shared<Buffer>(context, expected.size(), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -9015,6 +9388,7 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
         }
     }
     if (stagedAny) reportStaging();
+    reportPersistent();
     // The copied bytes are visible to the shaders bound to the buffers, which may also store into
     // them. Every stage: dispatches and draws share this path, and draws run mesh, task and
     // tessellation shaders too (the batch's own barriers around dispatches are as wide).
@@ -9112,6 +9486,7 @@ void GuestBufferMemory::RecordCopyBacks(Recorder& recorder) {
                 Copies().gpuCopyBackBytes.fetch_add(to - from, std::memory_order_relaxed);
                 if (region.deviceLocal) Copies().stagedOutBytes.fetch_add(to - from, std::memory_order_relaxed);
             }
+            if (region.deviceLocal) Persistent().copiedBack.Add(to - from);
         }
         // Only once its copies are recorded: a throw above leaves the region counted by
         // HasCopiedWrites, so the caller still registers the CPU write-back that stores the
