@@ -6206,12 +6206,20 @@ static std::uint64_t ReadBoundBytes(const ShaderRecompiler::DescriptorBinding& b
     return ReadBoundBytes(declared, written, atomic, element < binding.bufferReadBound.size() ? binding.bufferReadBound[element] : 0u);
 }
 
+bool ShaderResources::StoredThroughAddresses(std::uint64_t address, std::uint64_t bytes, const ColorTarget* target, std::uint64_t indexAddress, std::size_t indexBytes) const {
+    static const bool enabled = std::getenv("APS5_NO_ADDRESS_STORE_WRITTEN") == nullptr;
+    if (!enabled || !usesBda || bdaReadOnly || address == 0 || bytes == 0) return false;
+    if (target != nullptr && overlap(address, static_cast<std::size_t>(bytes), target->MemoryAddress(), target->bytes)) return false;
+    return !overlap(address, static_cast<std::size_t>(bytes), indexAddress, indexBytes);
+}
+
 std::size_t ShaderResources::addGuestBuffer(std::span<const std::uint32_t> words, const ColorTarget* target, std::uint64_t indexAddress, std::size_t indexBytes, bool written, bool atomic, bool read, std::uint32_t extent, std::uint32_t readBound) {
     Require(words.size() == 4, "buffer descriptor must contain four DWORDs");
     const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1] & ~0x40000000u, words[2], words[3]}};
     Require(descriptor.Type() == 0u, "buffer descriptor uses an unsupported type");
     const auto address = descriptor.Base48();
     const auto declaredBytes = guestBufferBytes(words);
+    written = written || StoredThroughAddresses(address, declaredBytes, target, indexAddress, indexBytes);
     const auto byteSize = ReadBoundBytes(declaredBytes, written, atomic, readBound);
     if (byteSize == 0 || address == 0) {
         allocations.push_back({0, EmptyBufferBytes, false, nullptr, ShaderRecompiler::DescriptorRole::GuestBuffers, false});
