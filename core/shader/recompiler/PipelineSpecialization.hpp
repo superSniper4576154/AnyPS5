@@ -82,6 +82,10 @@ inline constexpr bool IsAtomicLockTable(std::uint32_t id) {
     return id >= AtomicLockTableBase && id < AtomicLockTableBase + AtomicLockTableWords;
 }
 
+inline constexpr bool IsBufferFormat(std::uint32_t id) {
+    return id - BufferBase < ImageBase - BufferBase && (id - BufferBase) % BufferWords < 2u;
+}
+
 }
 
 }
