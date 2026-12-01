@@ -3,11 +3,118 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "ImageTableAbi.hpp"
+#include "Optimization/SrtWalker.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
+#include <mutex>
+#include <stdexcept>
+#include <unordered_map>
 
 namespace AgcDriver::DriverDetail {
+
+namespace {
+
+struct InternedRun {
+    std::vector<std::uint32_t> words;
+};
+
+struct RunInterner {
+    std::mutex mutex;
+    std::unordered_map<std::uint64_t, std::vector<std::weak_ptr<const InternedRun>>> runs;
+    std::size_t entries = 0;
+    std::size_t sweepAt = 4096;
+};
+
+RunInterner& runInterner() {
+    static RunInterner interner;
+    return interner;
+}
+
+std::uint64_t RunHash(std::span<const std::uint32_t> words) {
+    std::uint64_t hash = 0xcbf29ce484222325ull ^ static_cast<std::uint64_t>(words.size());
+    for (const auto word : words) {
+        hash ^= word;
+        hash *= 0x100000001b3ull;
+    }
+    return hash;
+}
+
+std::shared_ptr<const InternedRun> InternRun(std::span<const std::uint32_t> words) {
+    const auto hash = RunHash(words);
+    auto& interner = runInterner();
+    std::lock_guard lock(interner.mutex);
+    auto& bucket = interner.runs[hash];
+    for (auto it = bucket.begin(); it != bucket.end();) {
+        auto kept = it->lock();
+        if (kept == nullptr) {
+            it = bucket.erase(it);
+            --interner.entries;
+            continue;
+        }
+        if (std::ranges::equal(kept->words, words)) return kept;
+        ++it;
+    }
+    auto made = std::make_shared<InternedRun>();
+    made->words.assign(words.begin(), words.end());
+    std::shared_ptr<const InternedRun> created = std::move(made);
+    bucket.push_back(created);
+    if (++interner.entries > interner.sweepAt) {
+        for (auto it = interner.runs.begin(); it != interner.runs.end();) {
+            auto& list = it->second;
+            const auto before = list.size();
+            std::erase_if(list, [](const std::weak_ptr<const InternedRun>& weak) { return weak.expired(); });
+            interner.entries -= before - list.size();
+            it = list.empty() ? interner.runs.erase(it) : std::next(it);
+        }
+        interner.sweepAt = std::max<std::size_t>(4096, interner.entries * 2);
+    }
+    return created;
+}
+
+HeldWords HoldRun(std::span<const SharedWords> shared, std::size_t first, std::span<const std::uint32_t> words) {
+    HeldWords held;
+    held.first = first;
+    held.count = words.size();
+    for (const auto& entry : shared) {
+        if (entry.first > first || first + words.size() > entry.first + entry.count) continue;
+        const auto block = entry.block.lock();
+        if (block == nullptr) break;
+        const auto at = entry.offset + (first - entry.first);
+        if (at + words.size() > block->words.size() || !std::equal(words.begin(), words.end(), block->words.begin() + static_cast<std::ptrdiff_t>(at))) break;
+        held.data = std::shared_ptr<const std::uint32_t>(block, block->words.data() + at);
+        held.owner = block.get();
+        held.ownerBytes = sizeof(ShaderRecompiler::SrtGuestWords) + block->words.capacity() * sizeof(std::uint32_t) + block->runs.capacity() * sizeof(block->runs[0]);
+        return held;
+    }
+    const auto interned = InternRun(words);
+    held.data = std::shared_ptr<const std::uint32_t>(interned, interned->words.data());
+    held.owner = interned.get();
+    held.ownerBytes = sizeof(InternedRun) + interned->words.capacity() * sizeof(std::uint32_t);
+    return held;
+}
+
+}
+
+void HoldVariantWords(DispatchVariant& variant) {
+    if (variant.linking != nullptr || !variant.held.empty()) return;
+    std::vector<std::uint32_t> kept;
+    std::vector<HeldWords> held;
+    std::size_t offset = 0;
+    for (const auto& [begin, end] : variant.runs) {
+        const auto count = static_cast<std::size_t>((end - begin) / sizeof(std::uint32_t));
+        if (offset + count > variant.words.size()) throw std::logic_error("dispatch cache: a variant's runs cover more words than it captured");
+        const auto words = std::span<const std::uint32_t>(variant.words).subspan(offset, count);
+        if (count >= MinHeldWords) held.push_back(HoldRun(variant.shared, offset, words));
+        else kept.insert(kept.end(), words.begin(), words.end());
+        offset += count;
+    }
+    if (held.empty()) return;
+    kept.shrink_to_fit();
+    variant.words = std::move(kept);
+    variant.held = std::move(held);
+}
 
 bool CacheableResult(const ShaderRecompiler::RecompileResult& compiled) {
     return compiled.poisonedSrtReads == 0u && std::none_of(compiled.imageTablePoison.begin(), compiled.imageTablePoison.end(), [](const ShaderRecompiler::ImageTableEntryPoison& poison) {
@@ -47,7 +154,7 @@ std::vector<ShaderRecompiler::MemoryRegion> Driver::dispatchRegions(std::span<co
 }
 
 void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDispatchCache, bool profile, const std::shared_ptr<const ShaderSnapshot>& registeredShader, std::uint64_t forgetAtCapture, std::span<const ShaderRecompiler::MemoryRegion> memory, const std::shared_ptr<ShaderMemory>& shaderMemory, const std::vector<ShaderRecompiler::MemoryRegion>& captured, const std::shared_ptr<const ShaderRecompiler::ResourceCapture>& capture, const std::shared_ptr<const ShaderRecompiler::RecompileResult>& compiledResult, const std::shared_ptr<DispatchEntry>& missedEntry, bool missedDiffering, std::shared_ptr<DispatchVariant>& attachVariant, DispatchPhaseTiming& phaseTiming, const std::shared_ptr<const PreparedShaderState::UserDataLink>& linking) {
-    if (!noDispatchCache) {
+    if (!noDispatchCache && !(DispatchShapeKey() && !stampValidate() && capture == nullptr)) {
         auto fresh = std::make_shared<DispatchVariant>();
         fresh->compiled = compiledResult;
         if (capture != nullptr && !capture->snapshot.registeredImages.empty()) fresh->registeredViews = std::make_shared<const std::vector<ShaderRecompiler::RegisteredImageView>>(capture->snapshot.registeredImages);
@@ -86,6 +193,11 @@ void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDis
                 break;
             }
         }
+        const bool shape = DispatchShapeKey() && !stampValidate();
+        if (shape) {
+            ClassifyUserWords(*fresh, capture->snapshot.userData, capture.get());
+            if (DispatchHeldWords()) HoldVariantWords(*fresh);
+        }
         bool stable = true;
         if (stampValidate() && linking == nullptr) {
 
@@ -116,6 +228,12 @@ void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDis
         std::lock_guard cacheLock(dispatchCacheMutex);
         if (profile && missedEntry != nullptr && missedDiffering) classifyDiffering(address, key, *missedEntry->variants.front(), *fresh, capture.get(), entryCounters);
         if (stable) {
+            if (shape) {
+                ++(fresh->userWordsData != 0 ? entryCounters.shapeInsertsPatchable : entryCounters.shapeInsertsFixedAll);
+                for (const auto& held : fresh->held) entryCounters.heldWords += held.count;
+                entryCounters.heldRuns += fresh->held.size();
+                entryCounters.storedWords += fresh->words.size();
+            }
             ++entryCounters.inserts;
             entryCounters.runsInserted += fresh->runs.size();
             if (!fresh->dataPositions.empty()) {
@@ -135,7 +253,7 @@ void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDis
                 dispatchOrder.push_front(key);
                 created->order = dispatchOrder.begin();
                 dispatchCache.emplace(key, std::move(created));
-            } else if (found->second != missedEntry && !found->second->variants.empty() && found->second->variants.front()->runs == fresh->runs && SameCapturedWords(found->second->variants.front()->words, found->second->variants.front()->shared, fresh->words, fresh->shared)) {
+            } else if (found->second != missedEntry && !found->second->variants.empty() && found->second->variants.front()->userWords == fresh->userWords && SameVariantWords(*found->second->variants.front(), *fresh)) {
 
                 attachVariant = found->second->variants.front();
             } else {
@@ -174,6 +292,7 @@ void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDis
                     dispatchOrder.clear();
                     dispatchCacheVariants = 0;
                     dispatchCacheVariantBytes = 0;
+                    ForgetHeldCharges(this);
                 }
             }
         } else {
