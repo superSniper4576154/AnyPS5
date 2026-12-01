@@ -321,6 +321,7 @@ function(add_shader_recompiler target runtimeTarget)
             ResourceMaterializer::FindBindlessInterface
             ResourceMaterializer::MaterializeNanoseconds
             ReleaseUndrawnResourcePlan
+            ResourcePlanTotals
             ResourceMaterializer::SpecializationNanoseconds
             RuntimeAbi::RequireVersion
             GcnGuestShaders

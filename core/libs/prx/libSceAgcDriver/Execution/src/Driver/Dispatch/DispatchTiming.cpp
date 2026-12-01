@@ -132,6 +132,13 @@ void Driver::LabProfileSnapshot(const LabProfile::Sink& sink) {
         sink("plans.bytes.compact", static_cast<double>(totals.compactBytes));
         sink("plans.bytes.tables", static_cast<double>(totals.tableBytes));
         sink("plans.bytes.fixed", static_cast<double>(totals.fixedBytes));
+        const auto held = ShaderRecompiler::ResourcePlanTotals();
+        sink("plans.held.bytes", static_cast<double>(held.heldBytes));
+        sink("plans.held.count", static_cast<double>(held.heldPlans));
+        sink("plans.disk_reloads", static_cast<double>(held.reloads));
+        sink("plans.compact_images.bytes", static_cast<double>(held.compactImageBytes));
+        sink("plans.compact_images.count", static_cast<double>(held.compactImages));
+        sink("plans.compact_reloads", static_cast<double>(held.compactReloads));
     }
     {
         const auto waits = BackgroundWaitTotals();
