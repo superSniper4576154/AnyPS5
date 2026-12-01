@@ -218,6 +218,19 @@ bool DriverBindlessResolver::RefreshGeneration(BindlessPrepared& prepared) {
     return true;
 }
 
+std::uint64_t DriverBindlessResolver::SourceGeneration(const BindlessResolution& resolution) {
+    GuestMemory::AssertGpuLockHeld("DriverBindlessResolver::SourceGeneration");
+    if (resolution.perUse || resolution.dcc || resolution.bytes == 0u) return 0u;
+    const auto texture = std::static_pointer_cast<Texture>(resolution.owner);
+    if (texture == nullptr || texture->Released() || !texture->ViewsStorageImage() || texture->CopyKind() != Texture::PerUseCopy::None) return 0u;
+    const auto& source = texture->SharedStorageSource();
+    if (!source->Cached()) return 0u;
+    const auto begin = source->Descriptor().baseAddress;
+    if (resolution.address < begin || resolution.address + resolution.bytes > begin + source->GuestBytes()) return 0u;
+    if (const auto pending = StorageTexture::FindPending(resolution.address, resolution.bytes); pending != nullptr && pending != source) return 0u;
+    return source->GenerationFor(resolution.address, resolution.bytes);
+}
+
 bool DriverBindlessResolver::Current(const BindlessResolution& resolution) {
     const auto texture = std::static_pointer_cast<Texture>(resolution.owner);
     return texture == nullptr || !texture->Released();

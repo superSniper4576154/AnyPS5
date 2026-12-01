@@ -544,6 +544,12 @@ public:
         return resolution;
     }
     bool Current(const BindlessResolution&) override { return true; }
+    std::uint64_t SourceGeneration(const BindlessResolution& resolution) override {
+        const auto owner = std::static_pointer_cast<std::uint32_t>(resolution.owner);
+        if (owner == nullptr) return 0u;
+        const auto found = sources.find(*owner);
+        return found == sources.end() ? 0u : found->second;
+    }
     bool RefreshGeneration(BindlessPrepared& prepared) override {
         ++refreshes;
         if (prepared.settled.has_value()) return true;
@@ -558,6 +564,7 @@ public:
     std::atomic<std::uint64_t> refreshes{0};
     std::set<std::uint32_t> reused;
     std::set<std::uint32_t> dcc;
+    std::map<std::uint32_t, std::uint64_t> sources;
 
 private:
     const Images& images;
@@ -1005,6 +1012,64 @@ void perUseTests(const Device& device) {
     std::cout << "per-use refresh: DCC entries re-resolved for the tables being served only (1, 2, 3 of 3), none after the record moved off its DCC surface\n";
 }
 
+void asyncTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    options.asyncRevalidation = true;
+    options.verifyEvery = 1u;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    constexpr std::uint32_t Served = 512u;
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, Served))};
+    service.Serve(served, recorder);
+    const auto usingImage = [&](std::uint32_t image) {
+        std::set<Table::Key> keys;
+        for (std::uint32_t record = 0; record < Served; ++record) {
+            const auto& item = fixture.records[record];
+            if (item.present && item.image == image && item.mode != RefusedMode && item.mode != PermanentMode) keys.insert(fixture.Key(record));
+        }
+        return static_cast<std::uint64_t>(keys.size());
+    };
+    const auto expected = usingImage(9u);
+    Require(expected != 0u, "the async test table names no entry over image 9");
+    fixture.memory->Touch(fixture.resolver->Surface(9u), TextureService::PageBytes);
+    fixture.resolver->sources[9u] = fixture.memory->Collect(0u, 0u);
+    const auto before = service.Totals();
+    service.Revalidate(recorder);
+    const auto proven = service.Totals();
+    Require(proven.stale == before.stale && proven.provenBySerial - before.provenBySerial == expected, "entries whose source kept up with the write were not proven by its serial: " + std::to_string(proven.provenBySerial - before.provenBySerial) + " proven, " + std::to_string(proven.stale - before.stale) + " stale, expected " + std::to_string(expected) + " proven");
+    Require(proven.replaceKept + proven.replaceRewritten == before.replaceKept + before.replaceRewritten, "an entry proven by its source's serial was resolved again");
+    Require(proven.verifyPasses - before.verifyPasses == 1u && proven.verifyChecked - before.verifyChecked == expected, "the verify pass did not re-check every entry the locked path found stale");
+    service.Revalidate(recorder);
+    Require(service.Totals().provenBySerial == proven.provenBySerial && service.Totals().stale == proven.stale, "an entry proven by its source's serial was found stale again without a new write");
+    fixture.memory->Touch(fixture.resolver->Surface(9u), TextureService::PageBytes);
+    const auto beforeBehind = service.Totals();
+    service.Revalidate(recorder);
+    const auto behind = service.Totals();
+    Require(behind.provenBySerial == beforeBehind.provenBySerial && behind.stale - beforeBehind.stale == expected && behind.replaceKept - beforeBehind.replaceKept == expected, "entries written after their source's serial were not resolved again under the lock (kept descriptors " + std::to_string(behind.replaceKept - beforeBehind.replaceKept) + ")");
+    service.Serve(served, recorder);
+    fixture.Dispatch(recorder, 0x900u);
+    recorder.Submit();
+    recorder.Sync();
+    Require(fixture.Check("async revalidation", [](std::uint32_t record) { return record < Served; }) == 0u, "entries kept by the asynchronous texture service read wrong texels");
+    fixture.memory->Touch(fixture.resolver->Surface(10u), TextureService::PageBytes);
+    fixture.resolver->sources[10u] = fixture.memory->Collect(0u, 0u);
+    fixture.resolver->reused.insert(10u);
+    bool refused = false;
+    try {
+        service.Revalidate(recorder);
+    } catch (const std::runtime_error& error) {
+        refused = std::string_view(error.what()).find("disagree on the descriptor") != std::string_view::npos;
+    }
+    Require(refused, "the verify pass did not throw when a serial proof kept a descriptor the locked re-check replaces");
+    fixture.resolver->reused.erase(10u);
+    recorder.Sync();
+    std::cout << "async texture service: " << expected << " entries proven by their source's serial without a resolve, re-resolved once written past it, verify pass throws on a wrong proof\n";
+}
+
 void budgetTests(const Device& device) {
     Fixture fixture(device);
     Recorder recorder(fixture.context, device.Timeline());
@@ -1381,6 +1446,7 @@ int main(int argc, char** argv) {
         stormTests(*device);
         fullTests(*device);
         perUseTests(*device);
+        asyncTests(*device);
         budgetTests(*device);
         liveBudgetTests(*device);
         rejectionCapTests(*device);
