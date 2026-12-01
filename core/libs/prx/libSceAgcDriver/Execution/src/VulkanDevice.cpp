@@ -716,6 +716,7 @@ struct VulkanDevice::State {
     bool sparseResidencyAliased = false;
     bool sparseResidencyImage2D = false;
     std::uint32_t queueFamily = 0;
+    std::uint32_t timestampValidBits = 0;
     std::uint32_t sparseFamily = VK_QUEUE_FAMILY_IGNORED;
     std::uint32_t sparseIndex = 0;
     VkQueue sparseQueue = VK_NULL_HANDLE;
@@ -2287,6 +2288,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         getFamilies(selected, &families, nullptr);
         queues.resize(families);
         getFamilies(selected, &families, queues.data());
+        state->timestampValidBits = family < queues.size() ? queues[family].timestampValidBits : 0u;
     }
     VkDeviceCreateInfo deviceInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     deviceInfo.queueCreateInfoCount = 1;
@@ -5392,6 +5394,7 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.sparseResidencyImage2D = state->sparseResidencyImage2D;
     context.sparseImageFormatProperties = state->sparseResidencyImage2D ? state->InstanceFunction<PFN_vkGetPhysicalDeviceSparseImageFormatProperties>("vkGetPhysicalDeviceSparseImageFormatProperties") : nullptr;
     context.queueFamily = state->queueFamily;
+    context.timestampValidBits = state->timestampValidBits;
     context.sparseFamily = state->sparseFamily;
     context.sparseQueue = state->sparseQueue;
     context.sparseQueueMutex = &state->sparseQueueMutex;
