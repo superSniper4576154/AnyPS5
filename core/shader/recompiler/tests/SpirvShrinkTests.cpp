@@ -443,6 +443,47 @@ void deadConstants() {
     require(ShaderRecompiler::EliminateDeadConstants(reducedFirst) == reducedFirst, "a second pass changed the module");
 }
 
+void arms() {
+    Module module;
+    module.begin();
+    const auto lane = module.lane();
+    std::uint32_t total = Zero;
+    for (std::uint32_t copy = 0; copy < 3u; ++copy) {
+        const auto value = module.binary(spv::OpIAdd, Uint, lane, copy == 0u ? One : Seven);
+        const auto condition = module.binary(spv::OpULessThan, Bool, value, Seven);
+        const auto then = module.id();
+        const auto otherwise = module.id();
+        const auto merge = module.id();
+        module.emit(spv::OpSelectionMerge, {merge, spv::SelectionControlMaskNone});
+        module.emit(spv::OpBranchConditional, {condition, then, otherwise});
+        module.emit(spv::OpLabel, {then});
+        const auto first = module.chain(value, 40u);
+        const auto second = module.binary(spv::OpIMul, Uint, first, Seven);
+        module.emit(spv::OpBranch, {merge});
+        module.emit(spv::OpLabel, {otherwise});
+        const auto other = module.chain(value, copy + 1u);
+        module.emit(spv::OpBranch, {merge});
+        module.emit(spv::OpLabel, {merge});
+        module.current = merge;
+        const auto left = module.id();
+        const auto right = module.id();
+        module.emit(spv::OpPhi, {Uint, left, first, then, other, otherwise});
+        module.emit(spv::OpPhi, {Uint, right, second, then, Zero, otherwise});
+        total = module.binary(spv::OpIAdd, Uint, total, module.binary(spv::OpIAdd, Uint, left, right));
+    }
+    module.store(Zero, total);
+    module.end();
+    validate("arms input", module.words);
+    require(count(ShaderRecompiler::OutlineRepeatedSpirvRegions(module.words), spv::OpFunctionCall) == 0u, "branch arms were outlined without shared callees");
+    ShaderRecompiler::SpirvOutlineStats stats;
+    const auto outlined = ShaderRecompiler::OutlineRepeatedSpirvRegions(module.words, &stats, true);
+    validate("arms output", outlined);
+    require(stats.armFunctions == 1u && stats.armCalls == 3u, "expected one arm function called three times, got " + std::to_string(stats.armFunctions) + " functions and " + std::to_string(stats.armCalls) + " calls");
+    require(count(outlined, spv::OpFunctionCall) == 3u && count(outlined, spv::OpFunction) == 2u, "the three repeated arms were not replaced by calls to one function");
+    require(count(outlined, spv::OpTypeStruct) == count(module.words, spv::OpTypeStruct) + 1u && count(outlined, spv::OpCompositeExtract) == 6u, "the two values each arm passes to its merge are not returned in one struct");
+    require(outlined.size() < module.words.size(), "outlining the arms did not shrink the module");
+}
+
 void combined() {
     const auto module = repeated(4u, false);
     const auto reduced = ShaderRecompiler::OutlineRepeatedSpirvRegions(ShaderRecompiler::EliminateRedundantSpirv(module.words));
@@ -456,6 +497,7 @@ int main() {
     redundancy();
     siblings();
     outline();
+    arms();
     inlineRequests();
     combined();
     deadConstants();
