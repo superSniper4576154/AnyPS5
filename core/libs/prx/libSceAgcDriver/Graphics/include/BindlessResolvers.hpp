@@ -30,6 +30,7 @@ public:
     BindlessResolution Commit(const BindlessPrepared& prepared) override;
     bool Current(const BindlessResolution& resolution) override;
     bool RefreshGeneration(BindlessPrepared& prepared) override;
+    std::uint64_t SourceGeneration(const BindlessResolution& resolution) override;
 
 private:
     Context context;

@@ -79,6 +79,10 @@ public:
         static_cast<void>(prepared);
         return false;
     }
+    virtual std::uint64_t SourceGeneration(const BindlessResolution& resolution) {
+        static_cast<void>(resolution);
+        return 0u;
+    }
 };
 
 class BindlessMemory {
@@ -103,6 +107,8 @@ public:
         std::uint64_t budgetBytes = 0;
         std::function<std::uint64_t()> budgetSource;
         std::uint64_t idleSubmits = 64u;
+        bool asyncRevalidation = false;
+        std::uint64_t verifyEvery = 0;
     };
 
     struct Counts {
@@ -157,6 +163,12 @@ public:
         std::uint64_t earlyPrepared = 0;
         std::uint64_t earlyUsed = 0;
         std::uint64_t earlyDropped = 0;
+        std::uint64_t provenBySerial = 0;
+        std::uint64_t replaceKept = 0;
+        std::uint64_t replaceRewritten = 0;
+        std::uint64_t verifyPasses = 0;
+        std::uint64_t verifyChecked = 0;
+        std::uint64_t verifyNanoseconds = 0;
     };
 
     TextureService(BindlessTable& table, std::shared_ptr<BindlessResolver> resolver, std::shared_ptr<BindlessMemory> memory, Options options);
@@ -248,6 +260,9 @@ private:
     void redecode(Tracked& table, Recorder& recorder, Lock& lock);
     void reverify(Tracked& table, Recorder& recorder, Lock& lock);
     void revalidateServed(Tracked& table, Recorder& recorder, Lock& lock);
+    bool provenBySerial(Entry& entry);
+    void verifyRevalidation(std::span<const DeviceImageKeys::Key> keys, Recorder& recorder, Lock& lock);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> surfaceRanges() const;
     void resolveMisses(Recorder& recorder, Lock& lock);
     std::vector<DeviceImageMiss> unresolved(std::span<const DeviceImageMiss> misses) const;
     void refreshPerUse(std::span<const std::uint64_t> served, Recorder& recorder, Lock& lock);
