@@ -768,6 +768,58 @@ DescriptorBindingPlan DescriptorBindingBuilder::Select(const DescriptorBindingPl
     return selected;
 }
 
+void DescriptorBindingBuilder::PopulateTableBinding(DescriptorBinding& physical, const PreparedDescriptorBinding& entry, const ResolvedImageTables* tables) {
+    switch (physical.role) {
+    case DescriptorRole::ImageTable:
+    case DescriptorRole::ImageStorageTable:
+        if (tables == nullptr) fail("DescriptorBindingBuilder::Populate image table elements were not resolved");
+        physical.guestDescriptor.reserve(tables->elements.size() * 8u);
+        physical.imageShapes.reserve(physical.imageShapes.size() + tables->elements.size());
+        physical.imageDepthCompare.reserve(physical.imageDepthCompare.size() + tables->elements.size());
+        physical.imageWritten.reserve(physical.imageWritten.size() + tables->elements.size());
+        physical.imageAtomic.reserve(physical.imageAtomic.size() + tables->elements.size());
+        physical.imageAtomic64.reserve(physical.imageAtomic64.size() + tables->elements.size());
+        physical.imageUintStorage.reserve(physical.imageUintStorage.size() + tables->elements.size());
+        physical.imageSamplers.reserve(physical.imageSamplers.size() + tables->elements.size());
+        for (const auto& element : tables->elements) {
+            physical.guestDescriptor.insert(physical.guestDescriptor.end(), element.words.begin(), element.words.end());
+            ImageResource shape;
+            shape.dimension = element.dimension;
+            physical.imageShapes.push_back(ImageShapeForResource(shape));
+            physical.imageDepthCompare.push_back(element.depthCompare);
+            physical.imageWritten.push_back(ImageBindingResourceClass(element.kind) == ImageResourceClass::Storage);
+            physical.imageAtomic.push_back(element.atomic);
+            physical.imageAtomic64.push_back(element.atomic64);
+            physical.imageUintStorage.push_back(ImageBindingResourceClass(element.kind) == ImageResourceClass::Storage && RuntimeAbi::UintStorageImageBinding(static_cast<std::uint32_t>(element.kind)));
+            std::uint64_t samplers = 0;
+            for (std::uint32_t sampler = 0; sampler < entry.tableSamplerMasks.size(); ++sampler) {
+                if (((element.samplers >> sampler) & 1u) != 0u) samplers |= entry.tableSamplerMasks[sampler];
+            }
+            physical.imageSamplers.push_back(samplers);
+        }
+        physical.count = static_cast<std::uint32_t>(tables->elements.size());
+        break;
+    case DescriptorRole::SamplerTable:
+        if (tables == nullptr) fail("DescriptorBindingBuilder::Populate sampler table elements were not resolved");
+        physical.guestDescriptor.reserve(tables->samplers.size() * 4u);
+        physical.samplerDepthCompare.reserve(physical.samplerDepthCompare.size() + tables->samplers.size());
+        for (const auto& element : tables->samplers) {
+            const auto first = physical.guestDescriptor.size();
+            physical.guestDescriptor.insert(physical.guestDescriptor.end(), element.words.begin(), element.words.end());
+            if (element.point) physical.guestDescriptor[first + 2u] = PointFilteredSamplerWord(physical.guestDescriptor[first], physical.guestDescriptor[first + 2u]);
+            physical.samplerDepthCompare.push_back(element.compare);
+        }
+        physical.count = static_cast<std::uint32_t>(tables->samplers.size());
+        break;
+    case DescriptorRole::ImageTableMap:
+        if (tables == nullptr || tables->map.empty()) fail("DescriptorBindingBuilder::Populate image table map was not resolved");
+        physical.guestDescriptor = tables->map;
+        break;
+    default:
+        fail("DescriptorBindingBuilder::PopulateTableBinding binding is not an image table binding");
+    }
+}
+
 void DescriptorBindingBuilder::Populate(BindingAllocationResult& allocation, const CompiledBindingLayout& compiled, const DescriptorBindingPlan& plan, std::uint32_t userDataBase, const ResourceSnapshot& snapshot, const std::array<std::uint32_t, 3>& partialThreads, const ResolvedImageTables* tables) const {
     const auto& layout = compiled.layout;
     const bool needsShaderData = layout.UsesPushData() || plan.storageData;
@@ -812,48 +864,9 @@ void DescriptorBindingBuilder::Populate(BindingAllocationResult& allocation, con
             break;
         case DescriptorRole::ImageTable:
         case DescriptorRole::ImageStorageTable:
-            if (tables == nullptr) fail("DescriptorBindingBuilder::Populate image table elements were not resolved");
-            physical.guestDescriptor.reserve(tables->elements.size() * 8u);
-            physical.imageShapes.reserve(physical.imageShapes.size() + tables->elements.size());
-            physical.imageDepthCompare.reserve(physical.imageDepthCompare.size() + tables->elements.size());
-            physical.imageWritten.reserve(physical.imageWritten.size() + tables->elements.size());
-            physical.imageAtomic.reserve(physical.imageAtomic.size() + tables->elements.size());
-            physical.imageAtomic64.reserve(physical.imageAtomic64.size() + tables->elements.size());
-            physical.imageUintStorage.reserve(physical.imageUintStorage.size() + tables->elements.size());
-            physical.imageSamplers.reserve(physical.imageSamplers.size() + tables->elements.size());
-            for (const auto& element : tables->elements) {
-                physical.guestDescriptor.insert(physical.guestDescriptor.end(), element.words.begin(), element.words.end());
-                ImageResource shape;
-                shape.dimension = element.dimension;
-                physical.imageShapes.push_back(ImageShapeForResource(shape));
-                physical.imageDepthCompare.push_back(element.depthCompare);
-                physical.imageWritten.push_back(ImageBindingResourceClass(element.kind) == ImageResourceClass::Storage);
-                physical.imageAtomic.push_back(element.atomic);
-                physical.imageAtomic64.push_back(element.atomic64);
-                physical.imageUintStorage.push_back(ImageBindingResourceClass(element.kind) == ImageResourceClass::Storage && RuntimeAbi::UintStorageImageBinding(static_cast<std::uint32_t>(element.kind)));
-                std::uint64_t samplers = 0;
-                for (std::uint32_t sampler = 0; sampler < entry.tableSamplerMasks.size(); ++sampler) {
-                    if (((element.samplers >> sampler) & 1u) != 0u) samplers |= entry.tableSamplerMasks[sampler];
-                }
-                physical.imageSamplers.push_back(samplers);
-            }
-            physical.count = static_cast<std::uint32_t>(tables->elements.size());
-            break;
         case DescriptorRole::SamplerTable:
-            if (tables == nullptr) fail("DescriptorBindingBuilder::Populate sampler table elements were not resolved");
-            physical.guestDescriptor.reserve(tables->samplers.size() * 4u);
-            physical.samplerDepthCompare.reserve(physical.samplerDepthCompare.size() + tables->samplers.size());
-            for (const auto& element : tables->samplers) {
-                const auto first = physical.guestDescriptor.size();
-                physical.guestDescriptor.insert(physical.guestDescriptor.end(), element.words.begin(), element.words.end());
-                if (element.point) physical.guestDescriptor[first + 2u] = PointFilteredSamplerWord(physical.guestDescriptor[first], physical.guestDescriptor[first + 2u]);
-                physical.samplerDepthCompare.push_back(element.compare);
-            }
-            physical.count = static_cast<std::uint32_t>(tables->samplers.size());
-            break;
         case DescriptorRole::ImageTableMap:
-            if (tables == nullptr || tables->map.empty()) fail("DescriptorBindingBuilder::Populate image table map was not resolved");
-            physical.guestDescriptor = tables->map;
+            PopulateTableBinding(physical, entry, tables);
             break;
         case DescriptorRole::FlattenedSrt:
             if (snapshot.flattenedSrt.empty()) {

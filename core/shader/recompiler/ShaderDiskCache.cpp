@@ -1518,6 +1518,8 @@ constexpr std::string_view NeutralSwitches[] = {
     "APS5_PROFILE_DRAW",
     "APS5_COMPACT_PLANS",
     "APS5_COMPACT_PLAN_MB",
+    "APS5_MEMO_TABLE_PATCH",
+    "APS5_VERIFY_MEMO_TABLE_PATCH",
     "APS5_DUMP_IR",
     "APS5_DUMP_SPIRV",
     "APS5_NO_CODE_HASH_KEY",
