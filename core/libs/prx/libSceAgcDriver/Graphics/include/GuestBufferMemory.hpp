@@ -387,6 +387,10 @@ struct AddressCopy {
 };
 std::string AddressCopyOverflow(std::vector<AddressCopy> copies, std::uint64_t limit);
 
+enum class SplitFallback : std::uint8_t { CacheOff, NoSpace, Device, Generation, Epoch, Growth, HeapRetry, Replaced, Missed, Sparse, Dissolved, Threw, Count };
+inline constexpr std::size_t SplitFallbackCount = static_cast<std::size_t>(SplitFallback::Count);
+const char* SplitFallbackName(SplitFallback reason);
+
 class AddressCopyCounters {
 public:
     struct Totals {
@@ -410,6 +414,10 @@ public:
     explicit GuestBufferMemory(const Context& context);
     ~GuestBufferMemory();
     void AcquireRegistered();
+    std::optional<SplitFallback> AcquireRegisteredUnordered();
+    bool UnorderedIntact() const;
+    std::optional<SplitFallback> CommitUnordered();
+    std::vector<std::uint64_t> SplitSignature() const;
     // APS5_PROFILE_DRAW: the parts of one address-based build ([address] line every 10 s): the
     // registry lease, the imports pass, the mirror preparation and the mirror compare (blocks and
     // copied blocks) are timed by AcquireRegistered on the calling thread; the caller adds the
@@ -638,6 +646,7 @@ private:
     // How [begin, end) lies against the space's base regions.
     enum class BaseOverlap { None, Inside, Partial };
     BaseOverlap baseOverlap(std::uint64_t begin, std::uint64_t end, const Region** owner) const;
+    std::shared_ptr<const AddressSpace> takeCachedSpace(std::uint64_t generation, std::uint64_t expectedSerial, std::optional<SplitFallback>& refused);
     // Copies the space's base regions into this build's own regions (today's per-build form) and
     // drops the space: for a region that partially overlaps a base region, and for a build whose
     // imports changed under the space (`resolve`: the direct regions are re-resolved by UploadFinish).
@@ -721,6 +730,8 @@ private:
     // no import was destroyed since.
     std::uint64_t importsEpoch = 0;
     std::uint64_t importFloor = 0;
+    bool unordered = false;
+    std::uint64_t unorderedSerial = 0;
     std::vector<Region> regions;
     // Whether `regions` is in ascending address order (true right after AcquireRegistered, whose
     // regions follow the registry's order), so AddSnapshot can search instead of scanning.

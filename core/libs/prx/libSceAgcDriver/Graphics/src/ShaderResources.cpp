@@ -2509,9 +2509,76 @@ bool UsesAddressTables(const CompiledShader& compute) {
     return std::any_of(compute.program->bindings.begin(), compute.program->bindings.end(), [](const auto& binding) { return binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable; });
 }
 
+bool SplitBufferCommit() {
+    static const bool enabled = std::getenv("APS5_SPLIT_BUFFER_COMMIT") != nullptr;
+    return enabled;
 }
 
-ShaderResources::ShaderResources(const Context& context, const CompiledShader& compute, std::span<const GuestMemorySnapshot> snapshots, bool deferred, std::uint64_t dispatchThreads, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear) : context(context), guestMemory(context), dispatchThreads(dispatchThreads), htileClear(htileClear), deferredCompute(compute), deferredSnapshots(snapshots) {
+std::uint64_t SplitVerifyEvery() {
+    static const std::uint64_t every = [] {
+        const char* value = std::getenv("APS5_VERIFY_SPLIT_BUFFER_COMMIT");
+        return value != nullptr ? static_cast<std::uint64_t>(std::strtoull(value, nullptr, 10)) : 0ull;
+    }();
+    return every;
+}
+
+struct SplitCounters {
+    std::atomic<std::uint64_t> commits{0};
+    std::array<std::atomic<std::uint64_t>, SplitFallbackCount> fallbacks{};
+    std::atomic<std::uint64_t> verified{0};
+    std::atomic<std::uint64_t> verifySkipped{0};
+    std::atomic<std::uint64_t> savedUs{0};
+    std::atomic<std::uint64_t> commitUs{0};
+    std::atomic<std::uint64_t> wastedUs{0};
+    std::atomic<std::uint64_t> seen{0};
+    std::atomic<std::int64_t> reported{0};
+};
+
+SplitCounters& Splits() {
+    static SplitCounters counters;
+    return counters;
+}
+
+void ReportSplits() {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    if (!profile) return;
+    auto& counters = Splits();
+    const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    auto last = counters.reported.load(std::memory_order_relaxed);
+    if (last == 0) {
+        counters.reported.compare_exchange_strong(last, nowMs);
+        return;
+    }
+    if (nowMs - last < 10000 || !counters.reported.compare_exchange_strong(last, nowMs)) return;
+    std::string reasons;
+    std::uint64_t fallbacks = 0;
+    for (std::size_t index = 0; index < SplitFallbackCount; ++index) {
+        const auto count = counters.fallbacks[index].exchange(0, std::memory_order_relaxed);
+        if (count == 0) continue;
+        fallbacks += count;
+        char text[96];
+        std::snprintf(text, sizeof(text), "%s%s %llu", reasons.empty() ? "" : ", ", SplitFallbackName(static_cast<SplitFallback>(index)), static_cast<unsigned long long>(count));
+        reasons += text;
+    }
+    const auto commits = counters.commits.exchange(0, std::memory_order_relaxed);
+    const auto saved = counters.savedUs.exchange(0, std::memory_order_relaxed);
+    const auto commitUs = counters.commitUs.exchange(0, std::memory_order_relaxed);
+    const auto wasted = counters.wastedUs.exchange(0, std::memory_order_relaxed);
+    const auto verified = counters.verified.exchange(0, std::memory_order_relaxed);
+    const auto skipped = counters.verifySkipped.exchange(0, std::memory_order_relaxed);
+    AgcDriver::ProfilePrint_nid_no_patch("[split-buffer] (10 s): %llu address-based builds committed after an unlocked stage A (%.1f ms of stage A moved out of the lock, %.1f ms of locked commits), %llu fell back to the locked build (%s; %.1f ms of unlocked work discarded); verified %llu, verify skipped %llu\n", static_cast<unsigned long long>(commits), static_cast<double>(saved) / 1000.0, static_cast<double>(commitUs) / 1000.0, static_cast<unsigned long long>(fallbacks), reasons.empty() ? "none" : reasons.c_str(), static_cast<double>(wasted) / 1000.0, static_cast<unsigned long long>(verified), static_cast<unsigned long long>(skipped));
+}
+
+}
+
+void NoteSplitFallback(SplitFallback reason, double wastedUs) {
+    auto& counters = Splits();
+    counters.fallbacks[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
+    if (wastedUs > 0) counters.wastedUs.fetch_add(static_cast<std::uint64_t>(wastedUs), std::memory_order_relaxed);
+    ReportSplits();
+}
+
+ShaderResources::ShaderResources(const Context& context, const CompiledShader& compute, std::span<const GuestMemorySnapshot> snapshots, bool deferred, std::uint64_t dispatchThreads, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear, bool splitCommit) : context(context), guestMemory(context), dispatchThreads(dispatchThreads), htileClear(htileClear), deferredCompute(compute), deferredSnapshots(snapshots) {
     Require(compute.stage == ShaderRecompiler::ShaderStage::Compute, "compute resources require a compute shader");
     // Every use of a compute build is a recorded dispatch that calls MarkGpuWrites, which staged
     // buffers need (a synchronous draw's use would not).
@@ -2533,6 +2600,7 @@ ShaderResources::ShaderResources(const Context& context, const CompiledShader& c
     // device-lock work, so their whole build waits for Complete(). Without tables the call only
     // checks the bindings.
     lockedBuild = UsesAddressTables(compute);
+    if (lockedBuild && splitCommit && SplitBufferCommit()) prepareSplit(shaders, snapshots);
     if (lockedBuild) return;
     unlockedPrepare = true;
     prepareAddressBindings(shaders, snapshots);
@@ -2541,13 +2609,78 @@ ShaderResources::ShaderResources(const Context& context, const CompiledShader& c
 
 void ShaderResources::Complete() {
     Require(!completed, "shader resources were already completed");
+    Require(splitState == SplitState::None || splitState == SplitState::Committed, "an address-based build prepared without the lock must be committed by CompleteDeferred");
     const std::span<const CompiledShader> shaders(&deferredCompute, 1);
-    if (lockedBuild) {
+    if (lockedBuild && splitState == SplitState::None) {
         prepareAddressBindings(shaders, deferredSnapshots);
         buildPrepare(shaders, nullptr, 0, 0, 0);
     }
     buildComplete();
     forgetDeferredInputs();
+}
+
+std::shared_ptr<ShaderResources> ShaderResources::lockedRebuild() const {
+    Require(deferredCompute.program != nullptr, "the deferred build's inputs were already released");
+    return std::make_shared<ShaderResources>(context, deferredCompute, deferredSnapshots, true, dispatchThreads, htileClear, false);
+}
+
+std::vector<std::uint64_t> ShaderResources::splitSignature() const {
+    auto signature = guestMemory.SplitSignature();
+    signature.push_back(static_cast<std::uint64_t>(allocations.size()));
+    for (const auto& allocation : allocations) {
+        const std::uint64_t flags = (allocation.guest ? 1u : 0u) | (allocation.written ? 2u : 0u) | (allocation.writeOnly ? 4u : 0u) | (static_cast<std::uint64_t>(allocation.role) << 8u);
+        signature.insert(signature.end(), {allocation.address, static_cast<std::uint64_t>(allocation.size), flags});
+    }
+    signature.push_back(static_cast<std::uint64_t>(bindings.size()));
+    for (const auto& binding : bindings) signature.insert(signature.end(), {static_cast<std::uint64_t>(binding.layout.binding), static_cast<std::uint64_t>(binding.layout.descriptorType), static_cast<std::uint64_t>(binding.layout.descriptorCount), static_cast<std::uint64_t>(binding.allocations.size())});
+    signature.push_back(static_cast<std::uint64_t>(layoutKey.size()));
+    for (const auto word : layoutKey) signature.push_back(word);
+    return signature;
+}
+
+void ShaderResources::CompleteDeferred(std::shared_ptr<ShaderResources>& resources) {
+    Require(resources != nullptr, "no deferred shader resources to complete");
+    if (resources->splitState == SplitState::None) {
+        resources->Complete();
+        return;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    std::optional<SplitFallback> refused;
+    if (resources->splitState == SplitState::Prepared) {
+        refused = resources->guestMemory.CommitUnordered();
+        if (refused.has_value()) NoteSplitFallback(*refused, resources->splitPrepareUs);
+    }
+    if (resources->splitState == SplitState::Abandoned || refused.has_value()) {
+        auto rebuilt = resources->lockedRebuild();
+        resources = std::move(rebuilt);
+        resources->Complete();
+        return;
+    }
+    resources->splitState = SplitState::Committed;
+    const auto commitUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+    auto& counters = Splits();
+    const auto every = SplitVerifyEvery();
+    std::shared_ptr<ShaderResources> check;
+    if (every != 0 && counters.seen.fetch_add(1, std::memory_order_relaxed) % every == 0) check = resources->lockedRebuild();
+    resources->Complete();
+    counters.commits.fetch_add(1, std::memory_order_relaxed);
+    counters.savedUs.fetch_add(static_cast<std::uint64_t>(resources->splitPrepareUs), std::memory_order_relaxed);
+    counters.commitUs.fetch_add(static_cast<std::uint64_t>(commitUs), std::memory_order_relaxed);
+    if (check != nullptr) {
+        check->Complete();
+        const auto split = resources->splitSignature();
+        const auto locked = check->splitSignature();
+        if (auto* recorder = Recorder::Active(); recorder != nullptr) recorder->Keep(check);
+        if (split.empty() || locked.empty() || split.front() == 0 || split.front() != locked.front()) {
+            counters.verifySkipped.fetch_add(1, std::memory_order_relaxed);
+        } else if (split != locked) {
+            const auto mismatch = std::mismatch(split.begin(), split.end(), locked.begin(), locked.end());
+            throw std::runtime_error("APS5_VERIFY_SPLIT_BUFFER_COMMIT: the address-based build committed after an unlocked stage A differs from the locked build at signature word " + std::to_string(mismatch.first - split.begin()) + " of " + std::to_string(split.size()) + " (locked " + std::to_string(locked.size()) + ")");
+        } else {
+            counters.verified.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    ReportSplits();
 }
 
 void ShaderResources::forgetDeferredInputs() {

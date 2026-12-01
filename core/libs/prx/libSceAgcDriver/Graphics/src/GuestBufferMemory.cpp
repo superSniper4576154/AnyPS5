@@ -177,6 +177,8 @@ struct GuestBufferMemory::AddressSpace {
     };
     mutable std::map<std::vector<std::uint64_t>, Table> tables;
     mutable std::list<const std::vector<std::uint64_t>*> tableRecency;
+    mutable AgcDriver::Mutex phantomMutex;
+    mutable std::shared_ptr<const AddressSpace> phantom;
 };
 
 std::atomic<std::uint64_t> testHeapMirrorBudget{0};
@@ -5916,6 +5918,146 @@ void stampSpaceUse(HostImports& state, const GuestBufferMemory::AddressSpace& sp
     }
 }
 
+std::shared_ptr<const GuestBufferMemory::AddressSpace> unorderedPhantom(const GuestBufferMemory::AddressSpace& source) {
+    std::lock_guard lock(source.phantomMutex);
+    if (source.phantom != nullptr) return source.phantom;
+    auto made = std::make_shared<GuestBufferMemory::AddressSpace>();
+    made->generation.store(source.generation.load(std::memory_order_acquire), std::memory_order_relaxed);
+    made->importsEpoch = source.importsEpoch;
+    made->device = source.device;
+    made->serial = source.serial;
+    made->base = source.base;
+    made->mirrored = source.mirrored;
+    made->copied = source.copied;
+    made->ranges = source.ranges;
+    made->directReads = source.directReads;
+    source.phantom = made;
+    return made;
+}
+
+}
+
+const char* SplitFallbackName(SplitFallback reason) {
+    switch (reason) {
+        case SplitFallback::CacheOff: return "space cache off";
+        case SplitFallback::NoSpace: return "no cached space";
+        case SplitFallback::Device: return "device";
+        case SplitFallback::Generation: return "registry generation";
+        case SplitFallback::Epoch: return "imports epoch";
+        case SplitFallback::Growth: return "import growth due";
+        case SplitFallback::HeapRetry: return "heap mirror retry or owed import";
+        case SplitFallback::Replaced: return "space replaced";
+        case SplitFallback::Missed: return "space refused at commit";
+        case SplitFallback::Sparse: return "sparse mirror refresh";
+        case SplitFallback::Dissolved: return "space dissolved in stage A";
+        case SplitFallback::Threw: return "stage A threw";
+        case SplitFallback::Count: break;
+    }
+    return "unknown";
+}
+
+std::shared_ptr<const GuestBufferMemory::AddressSpace> GuestBufferMemory::takeCachedSpace(std::uint64_t generation, std::uint64_t expectedSerial, std::optional<SplitFallback>& refused) {
+    auto& spaces = Spaces();
+    const bool importable = context.hostImportAlignment != 0;
+    auto current = spaces.current.load();
+    const auto published = current;
+    if (expectedSerial == 0 && current != nullptr && current->device == context.device && current->generation.load(std::memory_order_acquire) < generation && spaceGenerationBumpEnabled()) {
+        const auto fresh = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+        if (sameAddressRanges(current->lease, fresh)) {
+            auto seen = current->generation.load(std::memory_order_acquire);
+            while (seen < generation && !current->generation.compare_exchange_weak(seen, generation, std::memory_order_acq_rel, std::memory_order_acquire)) {}
+            spaces.bumpedGeneration.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            spaces.refusedBump.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    bool hit = false;
+    static const bool patchSpaces = std::getenv("APS5_NO_SPACE_PATCH") == nullptr;
+    const auto patchedSpace = [&](HostImports& state, std::shared_ptr<const AddressSpace> old) -> std::shared_ptr<const AddressSpace> {
+        if (!patchSpaces) return nullptr;
+        if (heapMirrorRetry.load(std::memory_order_relaxed) && !old->heapMirrors.empty()) return nullptr;
+        if (importable) refreshImports(context, state, old->lease);
+        if (old->generation.load(std::memory_order_acquire) != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) return nullptr;
+        auto built = std::make_shared<AddressSpace>();
+        built->base = old->base;
+        for (auto& region : built->base) {
+            if (region.direct == nullptr) continue;
+            const auto* entry = peekImport(state, region.begin, region.end);
+            if (entry == nullptr) return nullptr;
+            region.direct = entry;
+        }
+        built->generation.store(old->generation.load(std::memory_order_acquire), std::memory_order_relaxed);
+        built->importsEpoch = state.epoch;
+        built->device = old->device;
+        built->serial = spaces.serials.fetch_add(1, std::memory_order_relaxed) + 1;
+        built->lease = old->lease;
+        built->copied = old->copied;
+        built->directReads = old->directReads;
+        built->ranges.reserve(built->base.size());
+        for (const auto& region : built->base) built->ranges.push_back(addressRange(region));
+        planSpaceMirrors(*built);
+        const auto imported = [&](ImageMirror* mirror) { return importsNow(context, state, old->lease, mirror->base); };
+        if (std::any_of(built->heapMirrors.begin(), built->heapMirrors.end(), imported) || std::any_of(built->sparseMirrors.begin(), built->sparseMirrors.end(), imported)) return nullptr;
+        for (std::size_t index = 0; index < built->heapRuns.size() && index < old->heapRuns.size(); ++index) built->verified[index].store(old->verified[index].load(std::memory_order_relaxed), std::memory_order_relaxed);
+        return built;
+    };
+    auto& state = Imports();
+    std::lock_guard lock(state.mutex);
+    if (expectedSerial != 0) {
+        const auto refusal = current == nullptr || current->serial != expectedSerial ? SplitFallback::Replaced
+            : current->device != context.device ? SplitFallback::Device
+            : current->generation.load(std::memory_order_acquire) != generation ? SplitFallback::Generation
+            : current->importsEpoch != state.epoch ? SplitFallback::Epoch
+            : state.growthDue || (state.growthFloor != std::numeric_limits<std::uint64_t>::max() && retiredPinnedReleased.load(std::memory_order_acquire)) ? SplitFallback::Growth
+            : state.heapOwedBytes != 0 || heapMirrorRetry.load(std::memory_order_relaxed) ? SplitFallback::HeapRetry
+            : SplitFallback::Count;
+        if (refusal != SplitFallback::Count) {
+            refused = refusal;
+            return nullptr;
+        }
+    }
+    const bool retry = heapMirrorRetry.load(std::memory_order_relaxed);
+    if (retry) ++state.heapBuilds;
+    if (state.heapOwedBytes != 0 && (!retry || state.heapBuilds - state.heapOwedAt >= HeapRetryBuilds || peekImport(state, state.heapOwedBase, state.heapOwedBase + state.heapOwedBytes) != nullptr)) state.heapOwedBytes = 0;
+    const auto keeps = [&](ImageMirror* mirror) { return heapMirrorWatched(*mirror) || !importsNow(context, state, current->lease, mirror->base); };
+    if (current == nullptr) (spaces.droppedByWaiter.exchange(false, std::memory_order_relaxed) ? spaces.rebuiltWaiterDrop : spaces.rebuiltFirst).fetch_add(1, std::memory_order_relaxed);
+    else if (current->device != context.device) spaces.rebuiltDevice.fetch_add(1, std::memory_order_relaxed);
+    else if (current->generation != generation) spaces.rebuiltGeneration.fetch_add(1, std::memory_order_relaxed);
+    else if (current->importsEpoch != state.epoch && (current = patchedSpace(state, std::move(current))) == nullptr) spaces.rebuiltEpoch.fetch_add(1, std::memory_order_relaxed);
+    else if (state.growthDue || (state.growthFloor != std::numeric_limits<std::uint64_t>::max() && retiredPinnedReleased.load(std::memory_order_acquire))) spaces.rebuiltGrowth.fetch_add(1, std::memory_order_relaxed);
+    else if (state.heapOwedBytes != 0 && !state.heapOwedFired && pinnedTotal(state) + state.heapOwedBytes <= effectiveBudget(context, state)) {
+        state.heapOwedFired = true;
+        spaces.rebuiltGrowth.fetch_add(1, std::memory_order_relaxed);
+    } else hit = std::all_of(current->heapMirrors.begin(), current->heapMirrors.end(), keeps) && std::all_of(current->sparseMirrors.begin(), current->sparseMirrors.end(), keeps);
+    if (hit && retry && state.heapOwedBytes == 0 && state.heapBuilds - state.heapTriedAt >= HeapRetryBuilds) {
+        state.heapTriedAt = state.heapBuilds;
+        for (auto* mirror : current->heapMirrors) {
+            const auto refills = mirror->refills.load(std::memory_order_relaxed);
+            const bool hot = refills - mirror->refillsTried >= HeapRetryBuilds / 2;
+            mirror->refillsTried = refills;
+            if (!hot) continue;
+            spaces.heapRetries.fetch_add(1, std::memory_order_relaxed);
+            state.heapRetrying = true;
+            const bool imported = importsNow(context, state, current->lease, mirror->base);
+            state.heapRetrying = false;
+            if (imported) {
+                spaces.heapRetryImports.fetch_add(1, std::memory_order_relaxed);
+                hit = false;
+            } else if (state.heapOwedBytes != 0) spaces.heapRetryOwed.fetch_add(1, std::memory_order_relaxed);
+            if (!hit || state.heapOwedBytes != 0) break;
+        }
+        if (hit && current->importsEpoch != state.epoch) hit = false;
+        if (!hit) spaces.rebuiltEpoch.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (hit && current != published) {
+        spaces.patchedEpoch.fetch_add(1, std::memory_order_relaxed);
+        auto expected = published;
+        spaces.current.compare_exchange_strong(expected, current);
+    }
+    importFloor = state.useCounter + 1;
+    if (!hit) return nullptr;
+    stampSpaceUse(state, *current);
+    return current;
 }
 
 void GuestBufferMemory::AcquireRegistered() {
@@ -5967,99 +6109,9 @@ void GuestBufferMemory::AcquireRegistered() {
     // stale by its generation, never newer than it (see AddressSpace).
     const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     if (addressSpaceCacheEnabled()) {
-        auto current = spaces.current.load();
-        const auto published = current;
-        if (current != nullptr && current->device == context.device && current->generation.load(std::memory_order_acquire) < generation && spaceGenerationBumpEnabled()) {
-            // A bump of the registry generation is any mutation, GPU-visible or not. When the ranges
-            // a build maps are the very ranges (same Range objects, which are immutable) the space
-            // was built from, the space stands: it is the pure function of its lease, and this lease
-            // is taken after `generation` was read, as a rebuild's would be. The space then
-            // carries the newer generation, never newer than the one read above.
-            const auto fresh = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
-            if (sameAddressRanges(current->lease, fresh)) {
-                auto seen = current->generation.load(std::memory_order_acquire);
-                while (seen < generation && !current->generation.compare_exchange_weak(seen, generation, std::memory_order_acq_rel, std::memory_order_acquire)) {}
-                spaces.bumpedGeneration.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                spaces.refusedBump.fetch_add(1, std::memory_order_relaxed);
-            }
-        }
-        bool hit = false;
-        static const bool patchSpaces = std::getenv("APS5_NO_SPACE_PATCH") == nullptr;
-        const auto patchedSpace = [&](HostImports& state, std::shared_ptr<const AddressSpace> old) -> std::shared_ptr<const AddressSpace> {
-            if (!patchSpaces) return nullptr;
-            if (heapMirrorRetry.load(std::memory_order_relaxed) && !old->heapMirrors.empty()) return nullptr;
-            if (importable) refreshImports(context, state, old->lease);
-            if (old->generation.load(std::memory_order_acquire) != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) return nullptr;
-            auto built = std::make_shared<AddressSpace>();
-            built->base = old->base;
-            for (auto& region : built->base) {
-                if (region.direct == nullptr) continue;
-                const auto* entry = peekImport(state, region.begin, region.end);
-                if (entry == nullptr) return nullptr;
-                region.direct = entry;
-            }
-            built->generation.store(old->generation.load(std::memory_order_acquire), std::memory_order_relaxed);
-            built->importsEpoch = state.epoch;
-            built->device = old->device;
-            built->serial = spaces.serials.fetch_add(1, std::memory_order_relaxed) + 1;
-            built->lease = old->lease;
-            built->copied = old->copied;
-            built->directReads = old->directReads;
-            built->ranges.reserve(built->base.size());
-            for (const auto& region : built->base) built->ranges.push_back(addressRange(region));
-            planSpaceMirrors(*built);
-            const auto imported = [&](ImageMirror* mirror) { return importsNow(context, state, old->lease, mirror->base); };
-            if (std::any_of(built->heapMirrors.begin(), built->heapMirrors.end(), imported) || std::any_of(built->sparseMirrors.begin(), built->sparseMirrors.end(), imported)) return nullptr;
-            for (std::size_t index = 0; index < built->heapRuns.size() && index < old->heapRuns.size(); ++index) built->verified[index].store(old->verified[index].load(std::memory_order_relaxed), std::memory_order_relaxed);
-            return built;
-        };
-        {
-            auto& state = Imports();
-            std::lock_guard lock(state.mutex);
-            const bool retry = heapMirrorRetry.load(std::memory_order_relaxed);
-            if (retry) ++state.heapBuilds;
-            if (state.heapOwedBytes != 0 && (!retry || state.heapBuilds - state.heapOwedAt >= HeapRetryBuilds || peekImport(state, state.heapOwedBase, state.heapOwedBase + state.heapOwedBytes) != nullptr)) state.heapOwedBytes = 0;
-            const auto keeps = [&](ImageMirror* mirror) { return heapMirrorWatched(*mirror) || !importsNow(context, state, current->lease, mirror->base); };
-            if (current == nullptr) (spaces.droppedByWaiter.exchange(false, std::memory_order_relaxed) ? spaces.rebuiltWaiterDrop : spaces.rebuiltFirst).fetch_add(1, std::memory_order_relaxed);
-            else if (current->device != context.device) spaces.rebuiltDevice.fetch_add(1, std::memory_order_relaxed);
-            else if (current->generation != generation) spaces.rebuiltGeneration.fetch_add(1, std::memory_order_relaxed);
-            else if (current->importsEpoch != state.epoch && (current = patchedSpace(state, std::move(current))) == nullptr) spaces.rebuiltEpoch.fetch_add(1, std::memory_order_relaxed);
-            else if (state.growthDue || (state.growthFloor != std::numeric_limits<std::uint64_t>::max() && retiredPinnedReleased.load(std::memory_order_acquire))) spaces.rebuiltGrowth.fetch_add(1, std::memory_order_relaxed);
-            else if (state.heapOwedBytes != 0 && !state.heapOwedFired && pinnedTotal(state) + state.heapOwedBytes <= effectiveBudget(context, state)) {
-                state.heapOwedFired = true;
-                spaces.rebuiltGrowth.fetch_add(1, std::memory_order_relaxed);
-            } else hit = std::all_of(current->heapMirrors.begin(), current->heapMirrors.end(), keeps) && std::all_of(current->sparseMirrors.begin(), current->sparseMirrors.end(), keeps);
-            if (hit && retry && state.heapOwedBytes == 0 && state.heapBuilds - state.heapTriedAt >= HeapRetryBuilds) {
-                state.heapTriedAt = state.heapBuilds;
-                for (auto* mirror : current->heapMirrors) {
-                    const auto refills = mirror->refills.load(std::memory_order_relaxed);
-                    const bool hot = refills - mirror->refillsTried >= HeapRetryBuilds / 2;
-                    mirror->refillsTried = refills;
-                    if (!hot) continue;
-                    spaces.heapRetries.fetch_add(1, std::memory_order_relaxed);
-                    state.heapRetrying = true;
-                    const bool imported = importsNow(context, state, current->lease, mirror->base);
-                    state.heapRetrying = false;
-                    if (imported) {
-                        spaces.heapRetryImports.fetch_add(1, std::memory_order_relaxed);
-                        hit = false;
-                    } else if (state.heapOwedBytes != 0) spaces.heapRetryOwed.fetch_add(1, std::memory_order_relaxed);
-                    if (!hit || state.heapOwedBytes != 0) break;
-                }
-                if (hit && current->importsEpoch != state.epoch) hit = false;
-                if (!hit) spaces.rebuiltEpoch.fetch_add(1, std::memory_order_relaxed);
-            }
-            if (hit && current != published) {
-                spaces.patchedEpoch.fetch_add(1, std::memory_order_relaxed);
-                auto expected = published;
-                spaces.current.compare_exchange_strong(expected, current);
-            }
-            importFloor = state.useCounter + 1;
-            if (hit) {
-                stampSpaceUse(state, *current);
-            }
-        }
+        std::optional<SplitFallback> refused;
+        auto current = takeCachedSpace(generation, 0, refused);
+        bool hit = current != nullptr;
         if (hit) {
             for (auto* mirror : current->sparseMirrors) {
                 if (refreshSparseMirror(*mirror, blocks)) continue;
@@ -6337,6 +6389,138 @@ void GuestBufferMemory::AcquireRegistered() {
         sweepMirrors();
         reportMirrors();
     }
+}
+
+std::optional<SplitFallback> GuestBufferMemory::AcquireRegisteredUnordered() {
+    Require(!uploaded && regions.empty() && lease.empty() && space == nullptr, "guest allocation lease must precede resource registration");
+    if (!addressSpaceCacheEnabled()) return SplitFallback::CacheOff;
+    ensurePinWaiter();
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    static const bool sortedLookup = std::getenv("APS5_NO_SORTED_SNAPSHOT_LOOKUP") == nullptr;
+    auto& timing = ThreadAddressTiming();
+    const auto lap = [&](double& into, std::chrono::steady_clock::time_point& from) {
+        if (!profile) return;
+        const auto now = std::chrono::steady_clock::now();
+        into += std::chrono::duration<double, std::micro>(now - from).count();
+        from = now;
+    };
+    auto at = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    std::shared_ptr<const AddressSpace> phantom;
+    {
+        auto current = Spaces().current.load();
+        if (current == nullptr) return SplitFallback::NoSpace;
+        if (current->device != context.device) return SplitFallback::Device;
+        if (current->generation.load(std::memory_order_acquire) != generation) return SplitFallback::Generation;
+        {
+            auto& state = Imports();
+            std::lock_guard lock(state.mutex);
+            if (current->importsEpoch != state.epoch) return SplitFallback::Epoch;
+            if (state.growthDue || (state.growthFloor != std::numeric_limits<std::uint64_t>::max() && retiredPinnedReleased.load(std::memory_order_acquire))) return SplitFallback::Growth;
+            if (state.heapOwedBytes != 0 || heapMirrorRetry.load(std::memory_order_relaxed)) return SplitFallback::HeapRetry;
+        }
+        phantom = unorderedPhantom(*current);
+    }
+    ensureRetention();
+    unorderedSerial = phantom->serial;
+    space = std::move(phantom);
+    unordered = true;
+    lap(timing.leaseUs, at);
+    for (const auto& range : space->copied) addCopiedRange(range);
+    regionsSorted = sortedLookup;
+    lap(timing.importsUs, at);
+    return std::nullopt;
+}
+
+bool GuestBufferMemory::UnorderedIntact() const {
+    return unordered && space != nullptr && space->serial == unorderedSerial && lease.empty();
+}
+
+std::optional<SplitFallback> GuestBufferMemory::CommitUnordered() {
+    GuestMemory::AssertGpuLockHeld("GuestBufferMemory::CommitUnordered");
+    Require(unordered && prepared && !uploaded, "no unordered address-based build to commit");
+    if (!UnorderedIntact()) return SplitFallback::Dissolved;
+    struct BuildingScope {
+        explicit BuildingScope(GuestBufferMemory* self) {
+            buildingBufferMemory = self;
+            self->mirrorPublishes.clear();
+            publishing = &self->mirrorPublishes;
+        }
+        ~BuildingScope() {
+            buildingBufferMemory = nullptr;
+            buildingBlocks = nullptr;
+            publishing = nullptr;
+        }
+    };
+    const BuildingScope buildingScope(this);
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    auto& timing = ThreadAddressTiming();
+    const auto lap = [&](double& into, std::chrono::steady_clock::time_point& from) {
+        if (!profile) return;
+        const auto now = std::chrono::steady_clock::now();
+        into += std::chrono::duration<double, std::micro>(now - from).count();
+        from = now;
+    };
+    auto at = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    std::vector<RefreshBlock> blocks;
+    buildingBlocks = &blocks;
+    auto& spaces = Spaces();
+    const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    const auto preparedFloor = importFloor;
+    std::optional<SplitFallback> refused;
+    auto current = takeCachedSpace(generation, unorderedSerial, refused);
+    if (preparedFloor != 0 && preparedFloor < importFloor) importFloor = preparedFloor;
+    if (refused.has_value()) return refused;
+    if (current == nullptr) return SplitFallback::Missed;
+    if (current->serial != unorderedSerial) return SplitFallback::Replaced;
+    for (auto* mirror : current->sparseMirrors) {
+        if (refreshSparseMirror(*mirror, blocks)) continue;
+        spaces.current.compare_exchange_strong(current, std::shared_ptr<const AddressSpace>{});
+        return SplitFallback::Sparse;
+    }
+    spaces.hits.fetch_add(1, std::memory_order_relaxed);
+    space = std::move(current);
+    unordered = false;
+    lap(timing.leaseUs, at);
+    const bool mirrored = space->mirrored;
+    for (const auto index : space->writableMirrors) {
+        const auto& region = space->base[index];
+        if (prepareRefresh(*region.mirror, region.begin, region.end - region.begin)) appendBlocks(blocks, *region.mirror, region.begin, region.end - region.begin);
+    }
+    const auto checked = refreshHeapRuns(*space, blocks);
+    lap(timing.mirrorsUs, at);
+    const auto copiedBefore = Mirrors().blocksCopied;
+    compareBlocks(blocks);
+    for (const auto& [run, collected] : checked) space->verified[run].store(collected, std::memory_order_relaxed);
+    lap(timing.compareUs, at);
+    if (profile) {
+        timing.blocksCompared += blocks.size();
+        timing.blocksCopied += Mirrors().blocksCopied - copiedBefore;
+    }
+    if (mirrorsEnabled()) {
+        if (mirrored) ++Mirrors().builds;
+        sweepMirrors();
+        reportMirrors();
+    }
+    return std::nullopt;
+}
+
+std::vector<std::uint64_t> GuestBufferMemory::SplitSignature() const {
+    std::vector<std::uint64_t> signature;
+    signature.push_back(space != nullptr ? space->serial : 0u);
+    signature.push_back(static_cast<std::uint64_t>(regions.size()));
+    for (const auto& region : regions) {
+        const std::uint64_t flags = (region.writable ? 1u : 0u) | (region.sparse ? 2u : 0u) | (region.mirror != nullptr ? 4u : 0u) | (region.overlay ? 8u : 0u);
+        signature.insert(signature.end(), {region.begin, region.end, flags});
+    }
+    signature.push_back(static_cast<std::uint64_t>(writes.size()));
+    for (const auto& [begin, end] : writes) signature.insert(signature.end(), {begin, end});
+    if (uploaded && !committed) {
+        const auto ranges = AddressRanges();
+        signature.push_back(static_cast<std::uint64_t>(ranges.size()));
+        for (const auto& range : ranges) signature.insert(signature.end(), {range.begin, range.end, static_cast<std::uint64_t>(range.permissions)});
+    }
+    return signature;
 }
 
 void GuestBufferMemory::validate(std::uint64_t address, std::size_t bytes) const {
@@ -7414,7 +7598,7 @@ void GuestBufferMemory::UploadPrepare(bool addressable) {
     // GuestMemory::Read stores pending GPU results first (the flush hook locks for itself).
     for (auto& region : regions) {
         if (region.pending || region.mirror != nullptr || region.direct != nullptr) continue;
-        if (sparseHeapCandidate(region) || (region.writable && WritesOverlap(region.begin, static_cast<std::size_t>(region.end - region.begin)))) {
+        if (sparseHeapCandidate(region) || (unordered && (region.hostBacked || region.writable)) || (region.writable && WritesOverlap(region.begin, static_cast<std::size_t>(region.end - region.begin)))) {
             region.pending = true;
             continue;
         }
