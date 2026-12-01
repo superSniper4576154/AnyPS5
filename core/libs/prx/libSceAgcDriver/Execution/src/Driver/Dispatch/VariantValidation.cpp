@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 
 namespace AgcDriver::DriverDetail {
 
@@ -27,14 +28,20 @@ QueuedOverlap QueuedWritesOver(DrawPipeline& pipeline, std::span<const ShaderRec
 
 }
 
-void Driver::appendEntryRegions(const DispatchVariant& variant, std::vector<ShaderRecompiler::MemoryRegion>& regions, const std::vector<std::uint32_t>* words) {
+void AppendVariantRegions(const DispatchVariant& variant, std::vector<ShaderRecompiler::MemoryRegion>& regions, const std::vector<std::uint32_t>* words) {
     const auto& source = words != nullptr ? *words : variant.words;
     regions.reserve(regions.size() + variant.runs.size());
     std::size_t offset = 0;
+    std::size_t stored = 0;
+    std::size_t held = 0;
     std::size_t shared = 0;
     for (const auto& [begin, end] : variant.runs) {
         const auto count = static_cast<std::size_t>((end - begin) / sizeof(std::uint32_t));
-        auto bytes = std::as_bytes(std::span<const std::uint32_t>(source).subspan(offset, count));
+        const bool heldRun = held < variant.held.size() && variant.held[held].first == offset;
+        if (heldRun && variant.held[held].count != count) throw std::logic_error("dispatch cache: a held run does not match its captured range");
+        auto bytes = heldRun && words == nullptr ? std::as_bytes(std::span<const std::uint32_t>(variant.held[held].data.get(), count)) : std::as_bytes(std::span<const std::uint32_t>(source).subspan(words != nullptr ? offset : stored, count));
+        if (heldRun) ++held;
+        else stored += count;
         while (shared < variant.shared.size() && variant.shared[shared].first + variant.shared[shared].count <= offset) ++shared;
         if (variant.linking != nullptr && shared < variant.shared.size()) {
             const auto& entry = variant.shared[shared];
@@ -46,6 +53,50 @@ void Driver::appendEntryRegions(const DispatchVariant& variant, std::vector<Shad
         regions.push_back({begin, bytes});
         offset += count;
     }
+}
+
+std::vector<std::uint32_t> LogicalVariantWords(const DispatchVariant& variant) {
+    if (variant.held.empty()) return variant.words;
+    std::vector<std::uint32_t> words;
+    std::size_t total = variant.words.size();
+    for (const auto& held : variant.held) total += held.count;
+    words.reserve(total);
+    std::size_t offset = 0;
+    std::size_t stored = 0;
+    std::size_t held = 0;
+    for (const auto& [begin, end] : variant.runs) {
+        const auto count = static_cast<std::size_t>((end - begin) / sizeof(std::uint32_t));
+        if (held < variant.held.size() && variant.held[held].first == offset) {
+            words.insert(words.end(), variant.held[held].data.get(), variant.held[held].data.get() + count);
+            ++held;
+        } else {
+            words.insert(words.end(), variant.words.begin() + static_cast<std::ptrdiff_t>(stored), variant.words.begin() + static_cast<std::ptrdiff_t>(stored + count));
+            stored += count;
+        }
+        offset += count;
+    }
+    return words;
+}
+
+bool SameVariantWords(const DispatchVariant& left, const DispatchVariant& right) {
+    if (left.runs != right.runs) return false;
+    if (left.held.empty() && right.held.empty()) return SameCapturedWords(left.words, left.shared, right.words, right.shared);
+    std::vector<ShaderRecompiler::MemoryRegion> leftRegions;
+    std::vector<ShaderRecompiler::MemoryRegion> rightRegions;
+    AppendVariantRegions(left, leftRegions, nullptr);
+    AppendVariantRegions(right, rightRegions, nullptr);
+    if (leftRegions.size() != rightRegions.size()) return false;
+    for (std::size_t index = 0; index < leftRegions.size(); ++index) {
+        const auto& a = leftRegions[index].bytes;
+        const auto& b = rightRegions[index].bytes;
+        if (a.size() != b.size()) return false;
+        if (a.data() != b.data() && std::memcmp(a.data(), b.data(), a.size()) != 0) return false;
+    }
+    return true;
+}
+
+void Driver::appendEntryRegions(const DispatchVariant& variant, std::vector<ShaderRecompiler::MemoryRegion>& regions, const std::vector<std::uint32_t>* words) {
+    AppendVariantRegions(variant, regions, words);
 }
 
 std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::patchDataWords(const DispatchVariant& variant, const std::vector<std::uint32_t>& words) {

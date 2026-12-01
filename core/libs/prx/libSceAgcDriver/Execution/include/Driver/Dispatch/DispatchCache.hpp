@@ -17,7 +17,6 @@
 #include <memory>
 #include <set>
 #include <span>
-#include <span>
 #include <utility>
 #include <vector>
 #include "prx/libc/include/general/AtomicSharedPtr.hpp"
@@ -41,6 +40,15 @@ inline bool CaptureRegisteredViewsCurrent(std::span<const ShaderRecompiler::Regi
 }
 
 inline constexpr std::size_t MaxDispatchVariants = 8;
+inline constexpr std::size_t MinHeldWords = 64;
+
+struct HeldWords {
+    std::size_t first = 0;
+    std::size_t count = 0;
+    std::shared_ptr<const std::uint32_t> data;
+    const void* owner = nullptr;
+    std::uint64_t ownerBytes = 0;
+};
 
 struct DispatchVariant {
 
@@ -80,6 +88,14 @@ struct DispatchVariant {
     std::vector<ShaderRecompiler::MemoryRegion> captured;
     std::vector<std::pair<std::uint64_t, std::size_t>> spans;
     std::atomic<std::uint64_t> generation{0};
+
+    std::vector<HeldWords> held;
+    bool shapeKeyed = false;
+    std::vector<std::uint32_t> userWords;
+    std::uint64_t userWordsFixed = ~std::uint64_t{0};
+    std::uint64_t userWordsData = 0;
+    std::uint32_t userWordsBinding = NoFlatBinding;
+    std::vector<std::uint32_t> userWordSlots;
 };
 
 struct DispatchEntry {
@@ -104,6 +120,8 @@ struct EntryCounters {
 
     std::uint64_t dataHits = 0, dataWordsRefreshed = 0, dataVerified = 0, dataInserts = 0, dataPositionsInserted = 0, dataLeavesUnmapped = 0, dataLeavesMismatched = 0, dataLeavesAliased = 0;
     std::array<std::uint64_t, MaxDispatchVariants> dataHitsByRank{};
+    std::uint64_t shapeHits = 0, shapeUserPatched = 0, shapeUserIgnored = 0, shapeVariantsRejected = 0, shapeMissUserWords = 0, shapeMissMemory = 0, shapeInsertsFixedAll = 0, shapeInsertsPatchable = 0, shapeAheadRejected = 0, verifiedHits = 0;
+    std::uint64_t heldRuns = 0, heldWords = 0, storedWords = 0;
     std::set<std::size_t> differingPositions;
     std::size_t differingFirstPosition = std::numeric_limits<std::size_t>::max(), differingLastPosition = 0;
     std::map<std::uint64_t, std::uint64_t> differingByProgram;
@@ -118,6 +136,35 @@ struct DataMask {
 enum class EntryOutcome { Equal, EqualData, Differing, QueuedStores, Inaccessible, QueuedLabel, FlushingImage, PublishMoved, PendingMoved, ForgetMoved };
 
 bool CacheableResult(const ShaderRecompiler::RecompileResult& compiled);
+
+bool DispatchShapeKey();
+bool DispatchHeldWords();
+std::uint64_t VerifyDispatchHitsEvery();
+
+enum class UserWordsMatch { Equal, Ignored, Patched, Fixed };
+UserWordsMatch MatchUserWords(const DispatchVariant& variant, std::span<const std::uint32_t> userData);
+std::shared_ptr<const ShaderRecompiler::RecompileResult> PatchUserWords(const DispatchVariant& variant, const ShaderRecompiler::RecompileResult& compiled, std::span<const std::uint32_t> userData);
+void ClassifyUserWords(DispatchVariant& variant, std::span<const std::uint32_t> userData, const ShaderRecompiler::ResourceCapture* capture);
+
+void AppendVariantRegions(const DispatchVariant& variant, std::vector<ShaderRecompiler::MemoryRegion>& regions, const std::vector<std::uint32_t>* words);
+std::vector<std::uint32_t> LogicalVariantWords(const DispatchVariant& variant);
+bool SameVariantWords(const DispatchVariant& left, const DispatchVariant& right);
+void HoldVariantWords(DispatchVariant& variant);
+
+std::uint64_t ChargeHeldWords(const void* cache, const DispatchVariant& variant, bool added);
+void ForgetHeldCharges(const void* cache);
+
+class DispatchUserWordsScope {
+public:
+    explicit DispatchUserWordsScope(const std::vector<std::uint32_t>* words);
+    ~DispatchUserWordsScope();
+    DispatchUserWordsScope(const DispatchUserWordsScope&) = delete;
+    DispatchUserWordsScope& operator=(const DispatchUserWordsScope&) = delete;
+    static const std::vector<std::uint32_t>* Current();
+
+private:
+    const std::vector<std::uint32_t>* previous;
+};
 
 }
 
