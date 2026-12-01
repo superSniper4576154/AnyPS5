@@ -3,6 +3,8 @@
 #include "ControlFlow/GraphBuilder.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "Optimization/SrtWalker.hpp"
+#include "IntermediateRepresentation/GuestRegister.hpp"
+#include "IntermediateRepresentation/IrValue.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -13,6 +15,8 @@
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace AgcDriver::DriverDetail {
 
@@ -26,6 +30,103 @@ struct HeldCharges {
 HeldCharges& heldCharges() {
     static HeldCharges charges;
     return charges;
+}
+
+struct PlanUserWords {
+    std::uint64_t used = 0;
+    std::uint64_t baseOnly = 0;
+};
+
+PlanUserWords AnalyzePlanUserWords(const ShaderRecompiler::IrResourcePlan& plan) {
+    using ShaderRecompiler::IrOpcode;
+    using ShaderRecompiler::IrValue;
+    std::vector<IrValue*> roots;
+    for (const auto& source : plan.descriptorSources) {
+        for (auto* dword : source.dwords) roots.push_back(dword);
+    }
+    for (const auto& read : plan.srtReads) roots.push_back(read.value);
+    for (const auto& block : plan.controlFlow) roots.push_back(block.condition);
+    for (auto* value : plan.uniformFill.values) roots.push_back(value);
+    const auto resolved = [](IrValue* value) -> IrValue* {
+        if (value == nullptr) return nullptr;
+        value = value->Resolve();
+        return value == nullptr || value->HasImmediate() ? nullptr : value;
+    };
+    std::unordered_set<const IrValue*> seen;
+    std::vector<IrValue*> stack;
+    std::vector<IrValue*> nodes;
+    const auto push = [&](IrValue* value) {
+        value = resolved(value);
+        if (value != nullptr && seen.insert(value).second) stack.push_back(value);
+    };
+    for (auto* root : roots) push(root);
+    while (!stack.empty()) {
+        auto* value = stack.back();
+        stack.pop_back();
+        nodes.push_back(value);
+        if (value->Opcode() == IrOpcode::GetUserData) continue;
+        for (std::size_t index = 0; index < value->ArgumentCount(); ++index) push(value->Argument(index));
+    }
+    const auto mark = [&](std::uint64_t& mask, const IrValue& userData) {
+        const auto* registerValue = userData.ArgumentCount() >= 1 ? userData.Argument(0) : nullptr;
+        if (registerValue == nullptr) {
+            mask = ~std::uint64_t{0};
+            return;
+        }
+        const auto reg = ShaderRecompiler::RegIndex(static_cast<ShaderRecompiler::ScalarReg>(registerValue->Register().index));
+        if (reg < plan.userDataBase) return;
+        const auto word = reg - plan.userDataBase;
+        mask |= word < 64u ? std::uint64_t{1} << word : ~std::uint64_t{0};
+    };
+    const auto rawRead = [](const IrValue& value) { return value.Opcode() == IrOpcode::LoadAddressU32 || value.Opcode() == IrOpcode::ReadConstBuffer; };
+    std::unordered_map<const IrValue*, std::pair<std::size_t, std::size_t>> consumers;
+    for (auto* value : nodes) {
+        if (value->Opcode() == IrOpcode::GetUserData) continue;
+        const bool read = rawRead(*value);
+        for (std::size_t index = 0; index < value->ArgumentCount(); ++index) {
+            auto* argument = resolved(value->Argument(index));
+            if (argument == nullptr) continue;
+            auto& count = consumers[argument];
+            ++count.first;
+            if (read && index == 0) ++count.second;
+        }
+    }
+    std::uint64_t baseUse = 0;
+    std::uint64_t valueUse = 0;
+    for (auto* root : roots) {
+        auto* value = resolved(root);
+        if (value != nullptr && value->Opcode() == IrOpcode::GetUserData) mark(valueUse, *value);
+    }
+    for (auto* value : nodes) {
+        if (value->Opcode() == IrOpcode::GetUserData) continue;
+        const auto found = consumers.find(value);
+        const bool handle = found != consumers.end() && found->second.second != 0 && found->second.first == found->second.second;
+        for (std::size_t index = 0; index < value->ArgumentCount(); ++index) {
+            auto* argument = resolved(value->Argument(index));
+            if (argument == nullptr || argument->Opcode() != IrOpcode::GetUserData) continue;
+            mark(handle && index == 0 ? baseUse : valueUse, *argument);
+        }
+    }
+    return {baseUse | valueUse, baseUse & ~valueUse};
+}
+
+PlanUserWords UserWordsOfPlan(const std::shared_ptr<const ShaderRecompiler::IrResourcePlan>& plan) {
+    struct Memo {
+        std::mutex mutex;
+        std::unordered_map<const void*, std::pair<std::weak_ptr<const ShaderRecompiler::IrResourcePlan>, PlanUserWords>> plans;
+    };
+    static Memo memo;
+    {
+        std::lock_guard lock(memo.mutex);
+        const auto found = memo.plans.find(plan.get());
+        if (found != memo.plans.end() && found->second.first.lock() == plan) return found->second.second;
+    }
+    const auto words = AnalyzePlanUserWords(*plan);
+    std::lock_guard lock(memo.mutex);
+    if (memo.plans.size() >= 4096) std::erase_if(memo.plans, [](const auto& entry) { return entry.second.first.expired(); });
+    if (memo.plans.size() >= 4096) memo.plans.clear();
+    memo.plans[plan.get()] = {plan, words};
+    return words;
 }
 
 }
@@ -141,7 +242,8 @@ void ClassifyUserWords(DispatchVariant& variant, std::span<const std::uint32_t> 
     variant.untrackedReads = !tracked;
     if (!tracked) placed = false;
     if (!placed) forwarded = 0;
-    const auto fixed = capture->userDataUse.asBase | capture->userDataUse.asValue | (compiled.userDataRegisterReads & ~forwarded);
+    const auto planWords = UserWordsOfPlan(capture->plan);
+    const auto fixed = capture->userDataUse.asBase | capture->userDataUse.asValue | planWords.used | (compiled.userDataRegisterReads & ~forwarded);
     variant.userWordsFixed = fixed;
     variant.userWordsData = forwarded & ~fixed;
     variant.userWordsForwarded = forwarded;
@@ -163,7 +265,7 @@ void ClassifyUserWords(DispatchVariant& variant, std::span<const std::uint32_t> 
     }
     if (!DispatchRebase()) return;
     const auto baseOnly = capture->userDataUse.asBase & ~capture->userDataUse.asValue;
-    auto rebasable = baseOnly & ~(compiled.userDataRegisterReads & ~variant.userWordsForwarded);
+    auto rebasable = baseOnly & planWords.baseOnly & ~(compiled.userDataRegisterReads & ~variant.userWordsForwarded);
     if (rebasable == 0) {
         variant.rebaseRefusal = static_cast<std::uint8_t>(baseOnly == 0 ? RebaseRefusal::NoBaseOnlyWord : RebaseRefusal::ReadByProgram);
         return;
