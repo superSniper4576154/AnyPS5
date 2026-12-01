@@ -54,6 +54,11 @@ bool& Driver::gateOpened() {
     return opened;
 }
 
+std::size_t& Driver::preparesLeft() {
+    static thread_local std::size_t left = 0;
+    return left;
+}
+
 std::uint64_t Driver::DispatchesAdoptedAhead() const {
     return dispatchesAdoptedAhead.load(std::memory_order_relaxed);
 }
@@ -267,12 +272,16 @@ bool Driver::runGroupAhead(const Submission& submission, const QueueState& live,
     for (const auto& label : (labelSeed != nullptr ? *labelSeed : deferredLabels()).labels) NoteLabel(labels, label.address, std::span<const std::byte>(label.bytes).first(label.size));
     struct Resolving {
         std::size_t offset;
-        Resolving() : offset(currentPacketOffset()) { resolvingAhead() = true; }
+        explicit Resolving(std::size_t prepares) : offset(currentPacketOffset()) {
+            resolvingAhead() = true;
+            preparesLeft() = prepares;
+        }
         ~Resolving() {
             resolvingAhead() = false;
+            preparesLeft() = 0;
             currentPacketOffset() = offset;
         }
-    } resolving;
+    } resolving(mail != nullptr ? prepareAheadLimit() : 0);
     const auto& commands = submission.commands;
     std::size_t previewed = 0;
     if (mail != nullptr) {
