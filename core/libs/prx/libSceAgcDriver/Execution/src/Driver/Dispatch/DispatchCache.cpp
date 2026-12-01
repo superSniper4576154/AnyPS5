@@ -3,8 +3,13 @@
 #include "ControlFlow/GraphBuilder.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "Optimization/SrtWalker.hpp"
+#include <algorithm>
+#include <array>
+#include <bit>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -35,6 +40,11 @@ bool DispatchShapeKey() {
 
 bool DispatchHeldWords() {
     static const bool enabled = DispatchShapeKey() && std::getenv("APS5_NO_DISPATCH_HELD_WORDS") == nullptr;
+    return enabled;
+}
+
+bool DispatchRebase() {
+    static const bool enabled = DispatchShapeKey() && std::getenv("APS5_DISPATCH_REBASE") != nullptr;
     return enabled;
 }
 
@@ -126,6 +136,116 @@ void ClassifyUserWords(DispatchVariant& variant, std::span<const std::uint32_t> 
     } else {
         variant.userWordsData = 0;
     }
+    if (!DispatchRebase()) return;
+    auto rebasable = capture->userDataUse.asBase & ~capture->userDataUse.asValue & ~compiled.userDataRegisterReads;
+    if (rebasable == 0) return;
+    const auto& runs = variant.runs;
+    const auto runOf = [&](std::uint64_t address) {
+        const auto it = std::upper_bound(runs.begin(), runs.end(), address, [](std::uint64_t value, const std::pair<std::uint64_t, std::uint64_t>& run) { return value < run.first; });
+        if (it == runs.begin()) return runs.size();
+        const auto index = static_cast<std::size_t>(std::prev(it) - runs.begin());
+        return address >= runs[index].first && address + sizeof(std::uint32_t) <= runs[index].second ? index : runs.size();
+    };
+    std::vector<std::uint64_t> masks(runs.size(), 0);
+    std::vector<std::uint8_t> plain(runs.size(), 0);
+    std::vector<std::pair<std::size_t, std::uint64_t>> covered;
+    for (const auto& [address, origin] : capture->userDataUse.reads) {
+        const auto run = runOf(address);
+        const bool tracked = origin >= 0 && origin < 64 && ((rebasable >> origin) & 1u) != 0;
+        if (!tracked) {
+            if (run < runs.size()) plain[run] = 1;
+            continue;
+        }
+        const auto bit = std::uint64_t{1} << origin;
+        if (run == runs.size()) {
+            rebasable &= ~bit;
+            continue;
+        }
+        masks[run] |= bit;
+        covered.emplace_back(run, address);
+    }
+    std::sort(covered.begin(), covered.end());
+    covered.erase(std::unique(covered.begin(), covered.end()), covered.end());
+    std::vector<std::size_t> coveredWords(runs.size(), 0);
+    for (const auto& entry : covered) ++coveredWords[entry.first];
+    for (std::size_t run = 0; run < runs.size(); ++run) {
+        if (masks[run] == 0) continue;
+        const auto words = static_cast<std::size_t>((runs[run].second - runs[run].first) / sizeof(std::uint32_t));
+        if (std::popcount(masks[run]) != 1 || plain[run] != 0 || coveredWords[run] != words) rebasable &= ~masks[run];
+    }
+    std::vector<std::int8_t> origins(runs.size(), -1);
+    std::uint64_t present = 0;
+    for (std::size_t run = 0; run < runs.size(); ++run) {
+        if (masks[run] == 0 || (masks[run] & rebasable) != masks[run]) continue;
+        origins[run] = static_cast<std::int8_t>(std::countr_zero(masks[run]));
+        present |= masks[run];
+    }
+    rebasable &= present;
+    for (std::size_t index = 0; index < userData.size() && index < 64u; ++index) {
+        if (userData[index] == 0) rebasable &= ~(std::uint64_t{1} << index);
+    }
+    for (auto& origin : origins) {
+        if (origin >= 0 && ((rebasable >> origin) & 1u) == 0) origin = -1;
+    }
+    if (rebasable == 0) return;
+    variant.userWordsRebasable = rebasable;
+    variant.runOrigins = std::move(origins);
+}
+
+std::shared_ptr<DispatchVariant> RebaseVariant(const DispatchVariant& variant, std::span<const std::uint32_t> userData) {
+    if (!variant.shapeKeyed || variant.userWordsRebasable == 0 || variant.linking != nullptr || variant.userWords.size() != userData.size() || variant.runOrigins.size() != variant.runs.size()) return nullptr;
+    std::array<std::int64_t, 64> shift{};
+    bool moved = false;
+    for (std::size_t index = 0; index < userData.size(); ++index) {
+        if (variant.userWords[index] == userData[index]) continue;
+        if (index >= 64u) return nullptr;
+        const auto bit = std::uint64_t{1} << index;
+        if ((variant.userWordsRebasable & bit) == 0) {
+            if ((variant.userWordsFixed & bit) != 0) return nullptr;
+            continue;
+        }
+        if (userData[index] == 0) return nullptr;
+        shift[index] = static_cast<std::int64_t>(userData[index] & ~3u) - static_cast<std::int64_t>(variant.userWords[index] & ~3u);
+        moved = true;
+    }
+    if (!moved) return nullptr;
+    auto copy = std::make_shared<DispatchVariant>();
+    copy->runs = variant.runs;
+    for (std::size_t run = 0; run < copy->runs.size(); ++run) {
+        const auto origin = variant.runOrigins[run];
+        if (origin < 0) continue;
+        const auto delta = shift[static_cast<std::size_t>(origin)];
+        if (delta == 0) continue;
+        auto& range = copy->runs[run];
+        const auto magnitude = delta < 0 ? static_cast<std::uint64_t>(-delta) : static_cast<std::uint64_t>(delta);
+        if (delta < 0 ? range.first < magnitude : range.second > std::numeric_limits<std::uint64_t>::max() - magnitude) return nullptr;
+        range.first += static_cast<std::uint64_t>(delta);
+        range.second += static_cast<std::uint64_t>(delta);
+    }
+    copy->words = variant.words;
+    copy->held = variant.held;
+    copy->forgetSerial = variant.forgetSerial;
+    copy->compiled = variant.compiled;
+    copy->registeredViews = variant.registeredViews;
+    copy->meshIndexDescriptor = variant.meshIndexDescriptor;
+    copy->shader = variant.shader;
+    copy->recipe.store(variant.recipe.load(std::memory_order_acquire), std::memory_order_release);
+    copy->dataPositions = variant.dataPositions;
+    copy->dataSlots = variant.dataSlots;
+    copy->flatBinding = variant.flatBinding;
+    copy->shapeKeyed = true;
+    copy->userWords = variant.userWords;
+    for (std::size_t index = 0; index < userData.size() && index < 64u; ++index) {
+        if ((variant.userWordsRebasable >> index & 1u) != 0) copy->userWords[index] = userData[index];
+    }
+    copy->userWordsFixed = variant.userWordsFixed;
+    copy->userWordsData = variant.userWordsData;
+    copy->userWordsBinding = variant.userWordsBinding;
+    copy->userWordSlots = variant.userWordSlots;
+    copy->userWordsRebasable = variant.userWordsRebasable;
+    copy->runOrigins = variant.runOrigins;
+    copy->rebased = true;
+    return copy;
 }
 
 std::uint64_t ChargeHeldWords(const void* cache, const DispatchVariant& variant, bool added) {
@@ -218,7 +338,7 @@ Driver::DispatchCacheFootprint Driver::DispatchCacheSize() {
 
 std::uint64_t Driver::variantBytes(const DispatchVariant& variant) {
     const auto held = [](const auto& values) { return static_cast<std::uint64_t>(values.capacity() * sizeof(values[0])); };
-    auto bytes = sizeof(DispatchVariant) + held(variant.runs) + held(variant.words) + held(variant.shared) + held(variant.dataPositions) + held(variant.dataSlots) + held(variant.runBases) + held(variant.shaderDataPatches) + held(variant.held) + held(variant.userWords) + held(variant.userWordSlots) + held(variant.captured) + held(variant.spans) + (variant.registeredViews != nullptr ? held(*variant.registeredViews) : 0u) + (variant.vertexInfo != nullptr ? sizeof(ShaderRecompiler::ShaderVertexStageInfo) : 0) + (variant.memory != nullptr ? variant.memory->Bytes() : 0);
+    auto bytes = sizeof(DispatchVariant) + held(variant.runs) + held(variant.words) + held(variant.shared) + held(variant.dataPositions) + held(variant.dataSlots) + held(variant.runBases) + held(variant.shaderDataPatches) + held(variant.held) + held(variant.userWords) + held(variant.userWordSlots) + held(variant.runOrigins) + held(variant.captured) + held(variant.spans) + (variant.registeredViews != nullptr ? held(*variant.registeredViews) : 0u) + (variant.vertexInfo != nullptr ? sizeof(ShaderRecompiler::ShaderVertexStageInfo) : 0) + (variant.memory != nullptr ? variant.memory->Bytes() : 0);
     if (variant.linking != nullptr) {
         const auto& link = *variant.linking;
         bytes += sizeof(link) + held(link.callees) + held(link.code) + held(link.tableUserData) + held(link.dependencies);

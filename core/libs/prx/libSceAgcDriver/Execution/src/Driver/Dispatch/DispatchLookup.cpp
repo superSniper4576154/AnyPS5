@@ -51,7 +51,7 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
             std::vector<std::pair<std::uint32_t, std::uint32_t>> liveData;
             const auto* userWords = DispatchUserWordsScope::Current();
             auto userMatch = UserWordsMatch::Equal;
-            std::uint64_t userRejected = 0;
+            std::uint64_t userRejected = 0, rebaseTried = 0, rebaseRefused = 0;
             const auto waitedBeforeValidate = profile ? Graphics::Recorder::ThreadWaitedMs() : 0.0;
             if (!stampValidate() || variants.front()->linking != nullptr) {
                 const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::DispatchCache);
@@ -61,26 +61,37 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
                 for (std::size_t i = 0; i < variants.size(); ++i) {
                     if (variants[i]->registeredViews != nullptr && !CaptureRegisteredViewsCurrent(*variants[i]->registeredViews)) continue;
                     auto match = UserWordsMatch::Equal;
+                    auto candidate = variants[i];
                     if (userWords != nullptr) {
-                        match = MatchUserWords(*variants[i], *userWords);
+                        match = MatchUserWords(*candidate, *userWords);
+                        if (match == UserWordsMatch::Fixed && DispatchRebase() && candidate->userWordsRebasable != 0) {
+                            ++rebaseTried;
+                            auto rebasedVariant = RebaseVariant(*candidate, *userWords);
+                            if (rebasedVariant != nullptr) {
+                                candidate = std::move(rebasedVariant);
+                                match = MatchUserWords(*candidate, *userWords);
+                            } else {
+                                ++rebaseRefused;
+                            }
+                        }
                         if (match == UserWordsMatch::Fixed) {
                             ++userRejected;
                             continue;
                         }
                     }
                     regions.clear();
-                    appendEntryRegions(*variants[i], regions);
+                    appendEntryRegions(*candidate, regions);
                     ++compared;
-                    auto result = validateVariant(address, submission.queue, *variants[i], regions, imagesFlushed, runsSynced, sampling, &liveData);
+                    auto result = validateVariant(address, submission.queue, *candidate, regions, imagesFlushed, runsSynced, sampling, &liveData);
 
                     if (gateRetry() && (result == EntryOutcome::PublishMoved || result == EntryOutcome::PendingMoved)) {
-                        result = validateVariant(address, submission.queue, *variants[i], regions, imagesFlushed, runsSynced, sampling, &liveData);
+                        result = validateVariant(address, submission.queue, *candidate, regions, imagesFlushed, runsSynced, sampling, &liveData);
                         ++(result == EntryOutcome::Equal || result == EntryOutcome::EqualData ? retriesEqual : retriesMoved);
                     }
                     if (i == 0) outcome = result;
                     if (result == EntryOutcome::Equal || result == EntryOutcome::EqualData) {
                         outcome = result;
-                        variant = variants[i];
+                        variant = candidate;
                         rank = i;
                         dataHit = result == EntryOutcome::EqualData;
                         userMatch = match;
@@ -140,6 +151,9 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
             counters.retriesMoved += retriesMoved;
             counters.variantsCompared += compared;
             counters.shapeVariantsRejected += userRejected;
+            counters.shapeRebasedTried += rebaseTried;
+            counters.shapeRebaseRefused += rebaseRefused;
+            if (current && variant->rebased) ++counters.shapeRebasedHits;
             const bool userMiss = !current && compared == 0 && userRejected != 0;
             if (userMiss) ++counters.shapeMissUserWords;
             else if (!current && userWords != nullptr) ++counters.shapeMissMemory;
@@ -191,7 +205,7 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
                 keepVariant = variant;
                 cached = true;
                 ++dispatchCacheHits;
-                if (untouched) {
+                if (untouched && !variant->rebased) {
                     if (restamped != 0) variant->generation.store(restamped, std::memory_order_release);
 
                     if (rank != 0) {

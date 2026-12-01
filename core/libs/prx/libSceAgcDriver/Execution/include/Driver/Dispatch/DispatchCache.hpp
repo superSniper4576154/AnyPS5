@@ -96,6 +96,9 @@ struct DispatchVariant {
     std::uint64_t userWordsData = 0;
     std::uint32_t userWordsBinding = NoFlatBinding;
     std::vector<std::uint32_t> userWordSlots;
+    std::uint64_t userWordsRebasable = 0;
+    std::vector<std::int8_t> runOrigins;
+    bool rebased = false;
 };
 
 struct DispatchEntry {
@@ -120,7 +123,7 @@ struct EntryCounters {
 
     std::uint64_t dataHits = 0, dataWordsRefreshed = 0, dataVerified = 0, dataInserts = 0, dataPositionsInserted = 0, dataLeavesUnmapped = 0, dataLeavesMismatched = 0, dataLeavesAliased = 0;
     std::array<std::uint64_t, MaxDispatchVariants> dataHitsByRank{};
-    std::uint64_t shapeHits = 0, shapeUserPatched = 0, shapeUserIgnored = 0, shapeVariantsRejected = 0, shapeMissUserWords = 0, shapeMissMemory = 0, shapeInsertsFixedAll = 0, shapeInsertsPatchable = 0, shapeAheadRejected = 0, verifiedHits = 0;
+    std::uint64_t shapeHits = 0, shapeUserPatched = 0, shapeUserIgnored = 0, shapeVariantsRejected = 0, shapeMissUserWords = 0, shapeMissMemory = 0, shapeInsertsFixedAll = 0, shapeInsertsPatchable = 0, shapeAheadRejected = 0, verifiedHits = 0, shapeRebasedHits = 0, shapeRebasedTried = 0, shapeRebaseRefused = 0, shapeInsertsRebasable = 0;
     std::uint64_t heldRuns = 0, heldWords = 0, storedWords = 0;
     std::set<std::size_t> differingPositions;
     std::size_t differingFirstPosition = std::numeric_limits<std::size_t>::max(), differingLastPosition = 0;
@@ -140,11 +143,13 @@ bool CacheableResult(const ShaderRecompiler::RecompileResult& compiled);
 bool DispatchShapeKey();
 bool DispatchHeldWords();
 std::uint64_t VerifyDispatchHitsEvery();
+bool DispatchRebase();
 
 enum class UserWordsMatch { Equal, Ignored, Patched, Fixed };
 UserWordsMatch MatchUserWords(const DispatchVariant& variant, std::span<const std::uint32_t> userData);
 std::shared_ptr<const ShaderRecompiler::RecompileResult> PatchUserWords(const DispatchVariant& variant, const ShaderRecompiler::RecompileResult& compiled, std::span<const std::uint32_t> userData);
 void ClassifyUserWords(DispatchVariant& variant, std::span<const std::uint32_t> userData, const ShaderRecompiler::ResourceCapture* capture);
+std::shared_ptr<DispatchVariant> RebaseVariant(const DispatchVariant& variant, std::span<const std::uint32_t> userData);
 
 void AppendVariantRegions(const DispatchVariant& variant, std::vector<ShaderRecompiler::MemoryRegion>& regions, const std::vector<std::uint32_t>* words);
 std::vector<std::uint32_t> LogicalVariantWords(const DispatchVariant& variant);
