@@ -3174,6 +3174,14 @@ bool serveBindlessTables(const Context& context, Recorder& recorder, std::span<c
     return true;
 }
 
+std::uint64_t timingVariant(std::span<const CompiledShader> shaders) {
+    std::uint64_t key = 0;
+    for (const auto& shader : shaders) {
+        if (shader.program != nullptr && (key == 0 || shader.stage == ShaderRecompiler::ShaderStage::Fragment)) key = shader.program->variantId;
+    }
+    return key;
+}
+
 void recordDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, DrawInputs& inputs, BorrowedDraw& record, DrawOutcome& outcome, DrawTimer& timer, double& ownWaitedMs, const DrawTraceContext* trace = nullptr) {
     std::uint32_t subdraw = 0;
     auto* recorder = record.recorder;
@@ -3397,13 +3405,10 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
             }
             eachDrawTiming = recorder->BeginInPassGpuTiming(Recorder::DrawStageTimingKey(stages));
         } else {
-            std::uint64_t key = 0;
-            for (const auto& shader : shaders) {
-                if (shader.program != nullptr && (key == 0 || shader.stage == ShaderRecompiler::ShaderStage::Fragment)) key = shader.program->variantId;
-            }
-            eachDrawTiming = recorder->BeginInPassGpuTiming(Recorder::DrawTimingKey(key));
+            eachDrawTiming = recorder->BeginInPassGpuTiming(Recorder::DrawTimingKey(timingVariant(shaders)));
         }
     }
+    if (drawTiming != Recorder::NoTiming) recorder->TagGpuTiming(drawTiming, timingVariant(shaders));
     noteDrawFaultToken(context, *recorder, cb, shaders, draw, static_cast<std::uint32_t>(state.stages.mesh.has_value() ? AgcDriver::FaultStage::mesh : AgcDriver::FaultStage::graphics), record.indirect != nullptr ? record.indirect->args : nullptr);
     if (record.stencilReplay.empty()) recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw);
     else {
@@ -5036,6 +5041,7 @@ void recordPreparedDraw(const Context& context, const State& state, const Pm4::D
     APS5_LOG_CHARS_OUT_DEBUG("Resources bound");
     pushDrawConstants(*pipeline, commands, state, draw, shaders, *resources, nullptr, 0, meshArguments != nullptr ? meshArguments->DeviceAddress() : 0, !inputs.restartTable.empty(), inputs.meshLayerStride);
     APS5_LOG_CHARS_OUT_DEBUG("Push constants recorded");
+    if (drawTiming != Recorder::NoTiming) recorder->TagGpuTiming(drawTiming, timingVariant(shaders));
     std::uint32_t subdraw = 0;
     if (recorded) noteDrawFaultToken(context, *recorder, commands, shaders, draw, static_cast<std::uint32_t>(state.stages.mesh.has_value() ? AgcDriver::FaultStage::mesh : AgcDriver::FaultStage::graphics), args);
     if (stencilReplay.empty()) recordDrawCommands(context, commands, state, draw, inputs, args != nullptr ? &indirect : nullptr, argumentBuffer, argumentOffset, prepared.trace, subdraw);
