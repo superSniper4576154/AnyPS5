@@ -849,6 +849,80 @@ void spaceTrimLeaseTests(const Context& context) {
     SetSpaceTrimLease(trim);
 }
 
+void spacePatchScenario(const Context& context, bool verifying) {
+    SetSpaceGenerationBump(false);
+    SetSpaceTrimLease(true);
+    SetPatchAddressSpace(true);
+    SetVerifyPatchAddressSpace(verifying ? 1 : 0);
+    constexpr std::size_t piece = 65536;
+    void* block = ::operator new(8 * piece, std::align_val_t{piece});
+    std::memset(block, 0x5a, 8 * piece);
+    auto importing = context;
+    importing.hostImportAlignment = piece;
+    auto* guest = static_cast<std::uint8_t*>(block);
+    auto* other = guest + 6 * piece;
+    const auto change = [&](std::uint8_t* range, bool add) {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        if (add) GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, range, piece, true, true, true);
+        else GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, range);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    };
+    const auto build = [&]() {
+        GuestBufferMemory leased(importing);
+        leased.AcquireRegistered();
+        leased.Upload(true);
+        const auto split = leased.SplitInPlaceReads();
+        Require(split.has_value() && split->space != nullptr, "an address-based build has no space read list");
+        auto reads = split->space;
+        leased.WriteBack();
+        return reads;
+    };
+    const auto lists = [&](const std::shared_ptr<const Recorder::ReadList>& list, const std::uint8_t* range) {
+        const auto begin = reinterpret_cast<std::uintptr_t>(range);
+        return std::any_of(list->begin(), list->end(), [&](const auto& read) { return read.first <= begin && begin + piece <= read.second; });
+    };
+    change(guest, true);
+    change(guest + 3 * piece, true);
+    const auto first = build();
+    Require(lists(first, guest) && lists(first, guest + 3 * piece), "the first space does not map the registered GPU ranges");
+    Require(build() == first, "a build in an unchanged registry did not take the cached space");
+
+    change(other, true);
+    auto before = AddressSpaceCounters();
+    const auto added = build();
+    auto after = AddressSpaceCounters();
+    Require(added != first && lists(added, guest) && lists(added, guest + 3 * piece) && lists(added, other), "a space patched for an added GPU range does not map every GPU range");
+    if (verifying) Require(after.patchVerified == before.patchVerified + 1, "a patched space was not verified against its full rebuild");
+    else Require(after.patchedGeneration == before.patchedGeneration + 1 && after.patchKeptRegions > before.patchKeptRegions && after.patchRebuiltRanges - before.patchRebuiltRanges < after.patchMappedRanges - before.patchMappedRanges, "a registry change that adds a GPU range was not served by patching the space");
+    Require(build() == added, "the patched space did not stay cached");
+
+    before = AddressSpaceCounters();
+    change(other, false);
+    after = AddressSpaceCounters();
+    Require(after.waiterDrops == before.waiterDrops + 1, "unmapping a GPU range the space maps did not drop the cached space");
+    const auto removed = build();
+    const auto patched = AddressSpaceCounters();
+    Require(lists(removed, guest) && lists(removed, guest + 3 * piece) && !lists(removed, other), "a space patched after an unmapped GPU range still maps it or lost another");
+    if (verifying) Require(patched.patchVerified == after.patchVerified + 1, "a space patched after a pin-waiter drop was not verified");
+    else Require(patched.patchedWaiterDrop == after.patchedWaiterDrop + 1, "a pin-waiter drop was not served by patching the space");
+    change(guest, false);
+    change(guest + 3 * piece, false);
+    ::operator delete(block, std::align_val_t{piece});
+}
+
+void spacePatchTests(const Context& context) {
+    if (!AddressSpaceCounters().enabled) return;
+    const bool bump = SpaceGenerationBump();
+    const bool trim = SpaceTrimLease();
+    const bool patch = PatchAddressSpace();
+    spacePatchScenario(context, false);
+    spacePatchScenario(context, true);
+    SetPatchAddressSpace(patch);
+    SetVerifyPatchAddressSpace(0);
+    SetSpaceGenerationBump(bump);
+    SetSpaceTrimLease(trim);
+}
+
 void importWindowTests(const Context& context) {
     constexpr std::size_t piece = 65536;
     constexpr std::size_t window = 2 * piece;
@@ -6210,6 +6284,7 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     spaceReadListTests(context);
     spaceGenerationBumpTests(context);
     spaceTrimLeaseTests(context);
+    spacePatchTests(context);
     importWindowTests(context);
     spaceReadAcrossImportsTests(context, access);
     spaceReadAcrossImportsWrittenTests(context);
