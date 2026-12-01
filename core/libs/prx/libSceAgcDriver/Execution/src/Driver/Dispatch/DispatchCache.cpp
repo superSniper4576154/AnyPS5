@@ -95,6 +95,8 @@ void ClassifyUserWords(DispatchVariant& variant, std::span<const std::uint32_t> 
     variant.userWordsData = 0;
     variant.userWordsBinding = DispatchVariant::NoFlatBinding;
     variant.userWordSlots.clear();
+    variant.untrackedReads = true;
+    variant.rebaseRefusal = static_cast<std::uint8_t>(RebaseRefusal::Unclassified);
     if (capture == nullptr || capture->plan == nullptr || !capture->plan->srtPlanComplete || variant.linking != nullptr || variant.compiled == nullptr || userData.size() > 64u) return;
     const auto& compiled = *variant.compiled;
     const auto& slots = compiled.shaderDataUserWords;
@@ -126,6 +128,18 @@ void ClassifyUserWords(DispatchVariant& variant, std::span<const std::uint32_t> 
         }
         forwarded |= std::uint64_t{1} << index;
     }
+    std::vector<std::uint64_t> walked;
+    walked.reserve(capture->userDataUse.reads.size());
+    for (const auto& read : capture->userDataUse.reads) walked.push_back(read.first & ~std::uint64_t{3});
+    std::sort(walked.begin(), walked.end());
+    walked.erase(std::unique(walked.begin(), walked.end()), walked.end());
+    bool tracked = true;
+    for (const auto& [begin, end] : variant.runs) {
+        for (auto at = begin; tracked && at + sizeof(std::uint32_t) <= end; at += sizeof(std::uint32_t)) tracked = std::binary_search(walked.begin(), walked.end(), at);
+        if (!tracked) break;
+    }
+    variant.untrackedReads = !tracked;
+    if (!tracked) placed = false;
     if (!placed) forwarded = 0;
     const auto fixed = capture->userDataUse.asBase | capture->userDataUse.asValue | (compiled.userDataRegisterReads & ~forwarded);
     variant.userWordsFixed = fixed;
@@ -136,9 +150,21 @@ void ClassifyUserWords(DispatchVariant& variant, std::span<const std::uint32_t> 
     } else {
         variant.userWordsData = 0;
     }
+    if (!tracked) {
+        variant.userWordsFixed = ~std::uint64_t{0};
+        variant.userWordsData = 0;
+        variant.userWordSlots.clear();
+        variant.userWordsBinding = DispatchVariant::NoFlatBinding;
+        variant.rebaseRefusal = static_cast<std::uint8_t>(RebaseRefusal::RunsNotOwned);
+        return;
+    }
     if (!DispatchRebase()) return;
-    auto rebasable = capture->userDataUse.asBase & ~capture->userDataUse.asValue & ~compiled.userDataRegisterReads;
-    if (rebasable == 0) return;
+    const auto baseOnly = capture->userDataUse.asBase & ~capture->userDataUse.asValue;
+    auto rebasable = baseOnly & ~compiled.userDataRegisterReads;
+    if (rebasable == 0) {
+        variant.rebaseRefusal = static_cast<std::uint8_t>(baseOnly == 0 ? RebaseRefusal::NoBaseOnlyWord : RebaseRefusal::ReadByProgram);
+        return;
+    }
     const auto& runs = variant.runs;
     const auto runOf = [&](std::uint64_t address) {
         const auto it = std::upper_bound(runs.begin(), runs.end(), address, [](std::uint64_t value, const std::pair<std::uint64_t, std::uint64_t>& run) { return value < run.first; });
@@ -181,13 +207,21 @@ void ClassifyUserWords(DispatchVariant& variant, std::span<const std::uint32_t> 
         present |= masks[run];
     }
     rebasable &= present;
+    if (rebasable == 0) {
+        variant.rebaseRefusal = static_cast<std::uint8_t>(RebaseRefusal::RunsNotOwned);
+        return;
+    }
     for (std::size_t index = 0; index < userData.size() && index < 64u; ++index) {
         if (userData[index] == 0) rebasable &= ~(std::uint64_t{1} << index);
     }
     for (auto& origin : origins) {
         if (origin >= 0 && ((rebasable >> origin) & 1u) == 0) origin = -1;
     }
-    if (rebasable == 0) return;
+    if (rebasable == 0) {
+        variant.rebaseRefusal = static_cast<std::uint8_t>(RebaseRefusal::NullBase);
+        return;
+    }
+    variant.rebaseRefusal = static_cast<std::uint8_t>(RebaseRefusal::None);
     variant.userWordsRebasable = rebasable;
     variant.runOrigins = std::move(origins);
 }

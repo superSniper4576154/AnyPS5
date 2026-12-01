@@ -231,6 +231,8 @@ void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDis
             if (shape) {
                 ++(fresh->userWordsData != 0 ? entryCounters.shapeInsertsPatchable : entryCounters.shapeInsertsFixedAll);
                 if (fresh->userWordsRebasable != 0) ++entryCounters.shapeInsertsRebasable;
+                if (fresh->untrackedReads) ++entryCounters.shapeInsertsUntracked;
+                if (fresh->rebaseRefusal < entryCounters.rebaseRefusals.size()) ++entryCounters.rebaseRefusals[fresh->rebaseRefusal];
                 for (const auto& held : fresh->held) entryCounters.heldWords += held.count;
                 entryCounters.heldRuns += fresh->held.size();
                 entryCounters.storedWords += fresh->words.size();
