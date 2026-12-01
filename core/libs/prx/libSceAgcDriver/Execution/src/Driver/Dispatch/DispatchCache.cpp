@@ -144,15 +144,18 @@ void ClassifyUserWords(DispatchVariant& variant, std::span<const std::uint32_t> 
     const auto fixed = capture->userDataUse.asBase | capture->userDataUse.asValue | (compiled.userDataRegisterReads & ~forwarded);
     variant.userWordsFixed = fixed;
     variant.userWordsData = forwarded & ~fixed;
-    if (placed && variant.userWordsData != 0) {
+    variant.userWordsForwarded = forwarded;
+    if (placed && forwarded != 0) {
         variant.userWordSlots = slots;
         variant.userWordsBinding = binding;
     } else {
         variant.userWordsData = 0;
+        variant.userWordsForwarded = 0;
     }
     if (!tracked) {
         variant.userWordsFixed = ~std::uint64_t{0};
         variant.userWordsData = 0;
+        variant.userWordsForwarded = 0;
         variant.userWordSlots.clear();
         variant.userWordsBinding = DispatchVariant::NoFlatBinding;
         variant.rebaseRefusal = static_cast<std::uint8_t>(RebaseRefusal::RunsNotOwned);
@@ -160,7 +163,7 @@ void ClassifyUserWords(DispatchVariant& variant, std::span<const std::uint32_t> 
     }
     if (!DispatchRebase()) return;
     const auto baseOnly = capture->userDataUse.asBase & ~capture->userDataUse.asValue;
-    auto rebasable = baseOnly & ~compiled.userDataRegisterReads;
+    auto rebasable = baseOnly & ~(compiled.userDataRegisterReads & ~variant.userWordsForwarded);
     if (rebasable == 0) {
         variant.rebaseRefusal = static_cast<std::uint8_t>(baseOnly == 0 ? RebaseRefusal::NoBaseOnlyWord : RebaseRefusal::ReadByProgram);
         return;
@@ -230,6 +233,7 @@ std::shared_ptr<DispatchVariant> RebaseVariant(const DispatchVariant& variant, s
     if (!variant.shapeKeyed || variant.userWordsRebasable == 0 || variant.linking != nullptr || variant.userWords.size() != userData.size() || variant.runOrigins.size() != variant.runs.size()) return nullptr;
     std::array<std::int64_t, 64> shift{};
     bool moved = false;
+    bool forwardedMoved = false;
     for (std::size_t index = 0; index < userData.size(); ++index) {
         if (variant.userWords[index] == userData[index]) continue;
         if (index >= 64u) return nullptr;
@@ -241,6 +245,7 @@ std::shared_ptr<DispatchVariant> RebaseVariant(const DispatchVariant& variant, s
         if (userData[index] == 0) return nullptr;
         shift[index] = static_cast<std::int64_t>(userData[index] & ~3u) - static_cast<std::int64_t>(variant.userWords[index] & ~3u);
         moved = true;
+        if ((variant.userWordsForwarded & bit) != 0) forwardedMoved = true;
     }
     if (!moved) return nullptr;
     auto copy = std::make_shared<DispatchVariant>();
@@ -259,11 +264,11 @@ std::shared_ptr<DispatchVariant> RebaseVariant(const DispatchVariant& variant, s
     copy->words = variant.words;
     copy->held = variant.held;
     copy->forgetSerial = variant.forgetSerial;
-    copy->compiled = variant.compiled;
+    copy->compiled = forwardedMoved ? PatchUserWords(variant, *variant.compiled, userData) : variant.compiled;
     copy->registeredViews = variant.registeredViews;
     copy->meshIndexDescriptor = variant.meshIndexDescriptor;
     copy->shader = variant.shader;
-    copy->recipe.store(variant.recipe.load(std::memory_order_acquire), std::memory_order_release);
+    if (!forwardedMoved) copy->recipe.store(variant.recipe.load(std::memory_order_acquire), std::memory_order_release);
     copy->dataPositions = variant.dataPositions;
     copy->dataSlots = variant.dataSlots;
     copy->flatBinding = variant.flatBinding;
@@ -277,6 +282,7 @@ std::shared_ptr<DispatchVariant> RebaseVariant(const DispatchVariant& variant, s
     copy->userWordsBinding = variant.userWordsBinding;
     copy->userWordSlots = variant.userWordSlots;
     copy->userWordsRebasable = variant.userWordsRebasable;
+    copy->userWordsForwarded = variant.userWordsForwarded;
     copy->runOrigins = variant.runOrigins;
     copy->rebased = true;
     return copy;
