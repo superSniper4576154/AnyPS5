@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Functional
+
+- [Resident staging shadows](../../../core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp) (libSceAgcDriver) - with `APS5_PERSISTENT_GUEST_MEMORY`, a staged region is copied in from the device shadow of its previous use unless a recorder write note overlapped the range since, the write tracker stamped it, a build bound it read-only or its import was replaced. A store into imported memory that is neither noted nor stamped (the class the carried shadow ordering race entry suspects) leaves the shadow stale, and the next use reads old bytes; `APS5_VERIFY_PERSISTENT_GUEST_MEMORY` compares a sample of uses with the import and throws, also when a guest CPU store races the GPU read. The tracker generation is read when the use is recorded, so a CPU store after a submit between the use's copy-in and its recording (a pin waiter draining the recorder) is missed. Not measured: the hit rate, and whether the PPSA38500 list walker reads a stale list with it.
