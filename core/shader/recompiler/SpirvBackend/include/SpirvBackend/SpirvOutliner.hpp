@@ -10,11 +10,15 @@ namespace ShaderRecompiler {
 struct SpirvOutlineStats {
     std::size_t functions = 0;
     std::size_t calls = 0;
+    std::size_t armFunctions = 0;
+    std::size_t armCalls = 0;
 };
 
 [[nodiscard]] bool SpirvOutliningEnabled();
 
-[[nodiscard]] std::vector<std::uint32_t> OutlineRepeatedSpirvRegions(std::span<const std::uint32_t> words, SpirvOutlineStats* stats = nullptr);
+[[nodiscard]] bool SpirvSharedCalleesEnabled();
+
+[[nodiscard]] std::vector<std::uint32_t> OutlineRepeatedSpirvRegions(std::span<const std::uint32_t> words, SpirvOutlineStats* stats = nullptr, bool arms = false);
 
 }
 
