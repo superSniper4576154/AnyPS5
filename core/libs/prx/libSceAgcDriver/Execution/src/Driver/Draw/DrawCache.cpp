@@ -81,13 +81,88 @@ std::uint64_t Driver::DrawCacheBytes() {
 }
 
 bool Driver::drawCacheIndirect() {
-    static const bool indirect = std::getenv("APS5_DRAW_CACHE_INDIRECT") != nullptr;
+    static const bool indirect = std::getenv("APS5_DRAW_CACHE_INDIRECT") != nullptr || DrawShapeKeys();
     return indirect;
 }
 
 bool Driver::drawCachePushWord() {
-    static const bool pushWord = std::getenv("APS5_DRAW_CACHE_PUSH_WORD") != nullptr;
+    static const bool pushWord = std::getenv("APS5_DRAW_CACHE_PUSH_WORD") != nullptr || DrawShapeKeys();
     return pushWord;
+}
+
+bool DrawShapeKeys() {
+    static const bool enabled = std::getenv("APS5_DRAW_SHAPE_KEY") != nullptr;
+    return enabled;
+}
+
+std::uint64_t VerifyDrawHitsEvery() {
+    static const std::uint64_t every = [] {
+        const char* text = std::getenv("APS5_VERIFY_DRAW_HITS");
+        return text != nullptr ? static_cast<std::uint64_t>(std::strtoull(text, nullptr, 10)) : std::uint64_t{0};
+    }();
+    return every;
+}
+
+bool DrawHitVerifyDue(std::atomic<std::uint64_t>& counter) {
+    const auto every = VerifyDrawHitsEvery();
+    return every != 0 && counter.fetch_add(1, std::memory_order_relaxed) % every == 0;
+}
+
+std::uint64_t PinnedUserWords(std::uint64_t used, std::uint64_t walked, const ShaderRecompiler::RecompileResult& compiled, const ShaderRecompiler::ShaderVertexStageInfo* vertexInfo, const DrawProgram& program) {
+    constexpr auto all = ~std::uint64_t{0};
+    if (used == all) return all;
+    std::uint64_t pinned = used & walked;
+    const auto pinPair = [&](std::uint32_t reg) { pinned |= reg + 1u < 64u ? std::uint64_t{3} << reg : all; };
+    if (vertexInfo != nullptr) {
+        pinPair(static_cast<std::uint32_t>(vertexInfo->fetchAttribReg));
+        pinPair(static_cast<std::uint32_t>(vertexInfo->fetchBufferReg));
+    }
+    if (program.snapshot != nullptr && program.snapshot->userDataTailRegister) {
+        const auto reg = *program.snapshot->userDataTailRegister;
+        if (reg < program.firstUserSgpr) return all;
+        pinPair(reg - program.firstUserSgpr);
+    }
+    const auto& forwarded = compiled.shaderDataUserWords;
+    for (std::uint32_t word = 0; word < 64u; ++word) {
+        const auto bit = std::uint64_t{1} << word;
+        if ((used & bit) == 0 || (pinned & bit) != 0) continue;
+        if (word >= ShaderRecompiler::SrtUserDataUse::TrackedWords || word < program.hiddenUserWords || std::find(forwarded.begin(), forwarded.end(), word) == forwarded.end()) pinned |= bit;
+    }
+    return pinned;
+}
+
+std::uint64_t UnpinRecordWords(std::uint64_t pinned, std::uint64_t exempt, std::uint64_t walked) {
+    if (pinned == ~std::uint64_t{0}) return pinned;
+    return pinned & ~(exempt & ~walked);
+}
+
+void AppendPinnedRegisters(const DrawProgram& program, std::uint64_t pinned, std::vector<std::uint32_t>& registers) {
+    const auto hidden = static_cast<std::size_t>(program.hiddenUserWords);
+    const auto words = program.userData.size();
+    const auto appendAll = [&] {
+        for (std::size_t index = 0; index + hidden < words && index < 32; ++index) registers.push_back(program.userDataBase + static_cast<std::uint32_t>(index));
+        if (program.merged) {
+            registers.push_back(program.mergedPointer);
+            registers.push_back(program.mergedPointer + 1u);
+        }
+    };
+    if (pinned == ~std::uint64_t{0} || words > 64) {
+        appendAll();
+        return;
+    }
+    for (std::size_t word = 0; word < words; ++word) {
+        if ((pinned >> word & 1u) == 0) continue;
+        if (word < hidden) {
+            if (program.merged && word < 2) registers.push_back(program.mergedPointer + static_cast<std::uint32_t>(word));
+            continue;
+        }
+        const auto index = word - hidden;
+        if (index >= 32) {
+            appendAll();
+            return;
+        }
+        registers.push_back(program.userDataBase + static_cast<std::uint32_t>(index));
+    }
 }
 
 bool Driver::verifyDrawPushWord() {
@@ -186,6 +261,7 @@ struct EntryBackoff {
 }
 
 bool Driver::drawEntriesThisDraw() {
+    if (DrawShapeKeys()) return true;
     static std::mutex mutex;
     static EntryBackoff backoff;
     std::lock_guard lock(mutex);
