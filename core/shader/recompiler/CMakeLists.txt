@@ -322,6 +322,9 @@ function(add_shader_recompiler target runtimeTarget)
             ResourceMaterializer::MaterializeNanoseconds
             ReleaseUndrawnResourcePlan
             ResourcePlanTotals
+            IrOpcode
+            IrValue
+            RegIndex
             ResourceMaterializer::SpecializationNanoseconds
             RuntimeAbi::RequireVersion
             GcnGuestShaders
