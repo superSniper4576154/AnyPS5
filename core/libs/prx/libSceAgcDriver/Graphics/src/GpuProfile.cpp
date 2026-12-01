@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Execution/include/TraceFile.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -12,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -206,7 +208,7 @@ void Report() {
         const auto& [key, totals] = top[i];
         const double ms = totals.ns / 1e6;
         topMs += ms;
-        AgcDriver::ProfilePrint_nid_no_patch("[gputop] #%zu %s %s x%llu total %.2f ms avg %.1f us max %.1f us %.1fMiB %s; %s of batch spans, %s of GPU busy\n", i + 1, kindOf(key), labelOf(key).c_str(), static_cast<unsigned long long>(totals.count), ms, totals.ns / 1e3 / static_cast<double>(totals.count), totals.maxNs / 1e3, static_cast<double>(totals.bytes) / 1048576.0, queueList(totals.queues).c_str(), percent(ms, spanMs).c_str(), percent(ms, windowBusyMs).c_str());
+        AgcDriver::ProfilePrint_nid_no_patch("[gputop] #%zu %s%s x%llu total %.2f ms avg %.1f us max %.1f us %.1fMiB %s; %s of batch spans, %s of GPU busy\n", i + 1, std::string_view(kindOf(key)) == "program" ? "program " : "", labelOf(key).c_str(), static_cast<unsigned long long>(totals.count), ms, totals.ns / 1e3 / static_cast<double>(totals.count), totals.maxNs / 1e3, static_cast<double>(totals.bytes) / 1048576.0, queueList(totals.queues).c_str(), percent(ms, spanMs).c_str(), percent(ms, windowBusyMs).c_str());
     }
     AgcDriver::ProfilePrint_nid_no_patch("[gputop] top %zu programs and draw keys: %.1f ms = %s of batch spans, %s of GPU busy, %s of all program and draw-key time\n", top.size(), topMs, percent(topMs, spanMs).c_str(), percent(topMs, windowBusyMs).c_str(), percent(topMs, programMs).c_str());
     for (const auto& [variant, totals] : hottest(shared.passByVariant, TopPassVariants, Keys::All)) {
