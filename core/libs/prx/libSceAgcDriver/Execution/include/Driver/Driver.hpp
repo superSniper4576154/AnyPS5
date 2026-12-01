@@ -382,6 +382,27 @@ private:
     static std::vector<PendingWait>& pendingWaits();
     static void notePendingWait(std::span<const std::uint32_t> packet, std::uint32_t queue, std::uint64_t received);
     void landPendingWaits(std::uint32_t queue);
+    struct PreparedAheadHandle {
+        std::shared_ptr<PreparedDispatch> prepared;
+        PreparedAheadHandle() = default;
+        PreparedAheadHandle(PreparedAheadHandle&& other) noexcept : prepared(std::move(other.prepared)) {}
+        PreparedAheadHandle& operator=(PreparedAheadHandle&& other) noexcept;
+        PreparedAheadHandle(const PreparedAheadHandle&) = delete;
+        PreparedAheadHandle& operator=(const PreparedAheadHandle&) = delete;
+        ~PreparedAheadHandle();
+    };
+    struct PreparedAhead {
+        std::shared_ptr<VulkanDevice> device;
+        std::vector<Graphics::GuestMemorySnapshot> snapshots;
+        std::shared_ptr<const std::vector<ShaderRecompiler::RegisteredImageView>> keepViews;
+        const ShaderRecompiler::RecompileResult* result = nullptr;
+        const std::vector<ShaderRecompiler::RegisteredImageView>* views = nullptr;
+        std::uint64_t threads = 0;
+        std::optional<std::uint64_t> borderColorTable;
+        std::array<std::uint32_t, 3> groups{};
+        std::optional<ShaderRecompiler::ImageOverwriteDispatch> overwrite;
+        PreparedAheadHandle handle;
+    };
     struct ResolvedDispatch {
         std::uint64_t address = 0, key = 0, indirectArguments = 0, forgetAtCapture = 0;
         std::array<std::uint32_t, 5> packet{};
@@ -396,6 +417,7 @@ private:
         std::shared_ptr<const ShaderRecompiler::ResourceCapture> capture;
         bool dataHit = false, cached = false, validated = false, missedDiffering = false, noDispatchCache = false;
         std::chrono::steady_clock::time_point resolvedAt{};
+        PreparedAhead preparedAhead;
     };
     struct GroupCaptureStats {
         std::uint64_t runs = 0, resolved = 0, resolvedHits = 0, adopted = 0, addressMismatches = 0, keyMismatches = 0, memoryMismatches = 0, failures = 0, stale = 0, labelOverlaps = 0, writtenBefore = 0, unknownWrites = 0, deviceRejects = 0, argumentMismatches = 0;
@@ -408,6 +430,8 @@ private:
     static bool& resolvingAhead();
     static bool& speculatingAhead();
     static bool& gateOpened();
+    static std::size_t& preparesLeft();
+    static std::size_t prepareAheadLimit();
     void resolveGroupAhead(const Submission& submission, const QueueState& live, std::size_t from);
     bool resolveGroupAheadAsync(const Submission& submission, const QueueState& live, std::size_t from);
     bool runGroupAhead(const Submission& submission, const QueueState& live, std::size_t from, AheadMail* mail, ComputeLookahead::Progress* progress, const DeferredLabels* labelSeed);

@@ -149,6 +149,69 @@ void ReportDispatchItems(bool profile) {
     AgcDriver::ProfilePrint_nid_no_patch("[dispatch-item] %llu commit items (%llu recipes rebuilt on the committer, %llu queued after a cache miss, %llu queued without a recipe, %llu cached ones kept off the queue as not plain); drained instead, cumulative:%s\n", static_cast<unsigned long long>(itemCommits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(itemRebuilds.load(std::memory_order_relaxed)), static_cast<unsigned long long>(itemMisses.load(std::memory_order_relaxed)), static_cast<unsigned long long>(itemRecipeLess.load(std::memory_order_relaxed)), static_cast<unsigned long long>(itemNotPlain.load(std::memory_order_relaxed)), drained.c_str());
 }
 
+std::size_t CountFromText(const char* text) {
+    return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::size_t{0};
+}
+
+std::size_t PrepareAheadVerifyEvery() {
+    static const std::size_t every = CountFromText(std::getenv("APS5_VERIFY_PREPARE_AHEAD"));
+    return every;
+}
+
+enum class PrepareAheadEvent : std::size_t { Prepared, Failed, Adopted, Refused, Stale, Verified, Count };
+std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(PrepareAheadEvent::Count)> prepareAheadEvents{};
+std::atomic<std::int64_t> prepareAheadReported{0};
+
+void CountPrepareAhead(PrepareAheadEvent event) {
+    prepareAheadEvents[static_cast<std::size_t>(event)].fetch_add(1, std::memory_order_relaxed);
+}
+
+void NotePrepareAhead(PrepareAheadEvent event) {
+    CountPrepareAhead(event);
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    if (!profile) return;
+    const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    auto last = prepareAheadReported.load(std::memory_order_relaxed);
+    if (last == 0) {
+        prepareAheadReported.compare_exchange_strong(last, nowMs);
+        return;
+    }
+    if (nowMs - last < 10000 || !prepareAheadReported.compare_exchange_strong(last, nowMs)) return;
+    std::array<unsigned long long, static_cast<std::size_t>(PrepareAheadEvent::Count)> counts{};
+    for (std::size_t index = 0; index < counts.size(); ++index) counts[index] = static_cast<unsigned long long>(prepareAheadEvents[index].exchange(0, std::memory_order_relaxed));
+    AgcDriver::ProfilePrint_nid_no_patch("[prepare-ahead] (10 s): %llu dispatch preparations made on group-ahead workers (%llu failed); %llu adopted by the queue, %llu refused at adoption (inputs, result or cached object changed), %llu stale (resolve not adopted, cleared, or served by a recipe), %llu verified (APS5_VERIFY_PREPARE_AHEAD)\n", counts[0], counts[1], counts[2], counts[3], counts[4], counts[5]);
+}
+
+struct DispatchShape {
+    std::array<std::uint32_t, 3> groups{};
+    std::uint64_t threads = 0;
+    std::optional<std::uint64_t> borderColorTable;
+    std::optional<ShaderRecompiler::ImageOverwriteDispatch> overwrite;
+};
+
+bool SameOverwrite(const std::optional<ShaderRecompiler::ImageOverwriteDispatch>& left, const std::optional<ShaderRecompiler::ImageOverwriteDispatch>& right) {
+    if (left.has_value() != right.has_value()) return false;
+    if (!left.has_value()) return true;
+    return left->groups == right->groups && left->partialThreads == right->partialThreads && left->userData == right->userData && left->userCount == right->userCount;
+}
+
+}
+
+Driver::PreparedAheadHandle& Driver::PreparedAheadHandle::operator=(PreparedAheadHandle&& other) noexcept {
+    if (this != &other) {
+        if (prepared != nullptr) CountPrepareAhead(PrepareAheadEvent::Stale);
+        prepared = std::move(other.prepared);
+    }
+    return *this;
+}
+
+Driver::PreparedAheadHandle::~PreparedAheadHandle() {
+    if (prepared != nullptr) CountPrepareAhead(PrepareAheadEvent::Stale);
+}
+
+std::size_t Driver::prepareAheadLimit() {
+    static const std::size_t limit = CountFromText(std::getenv("APS5_PREPARE_AHEAD"));
+    return limit;
 }
 
 bool Driver::capturedCurrent(std::span<const ShaderRecompiler::MemoryRegion> captured, const ShaderSnapshot& code, const PreparedShaderState::UserDataLink* linking) {
@@ -521,6 +584,23 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         for (std::uint32_t axis = 0; axis < 3; ++axis) threadGroup[axis] = std::max(readRegister(queue.shader, 0x207 + axis) & 0xffffu, 1u);
         compute.partialThreads = {~0u, ~0u, ~0u};
     }
+    const auto shapeOf = [&] {
+        DispatchShape shape;
+        shape.groups = {packet[1], packet[2], packet[3]};
+        if (indirectArguments == 0 && (packet[4] & 0x20u) != 0) {
+            for (std::uint32_t axis = 0; axis < 3; ++axis) shape.groups[axis] = ThreadDimensionGroups(shape.groups[axis], std::max(readRegister(queue.shader, 0x207 + axis) & 0xffffu, 1u));
+        }
+        shape.borderColorTable = Graphics::BorderColorTableBase(queue.userConfig, Graphics::ComputeBorderColorBase);
+        shape.threads = indirectArguments != 0 ? 0 : std::uint64_t{shape.groups[0]} * shape.groups[1] * shape.groups[2] * compute.numThreads[0] * compute.numThreads[1] * compute.numThreads[2];
+        if (indirectArguments == 0 && readUserData(queue.shader, computeStartX) == 0 && readUserData(queue.shader, computeStartY) == 0 && readUserData(queue.shader, computeStartZ) == 0) {
+            auto& overwrite = shape.overwrite.emplace();
+            overwrite.groups = shape.groups;
+            overwrite.partialThreads = compute.partialThreads;
+            for (std::size_t index = 0; index < userData.size() && index < overwrite.userData.size(); ++index) overwrite.userData[index] = userData[index];
+            overwrite.userCount = static_cast<std::uint32_t>(std::min<std::size_t>(userData.size(), overwrite.userData.size()));
+        }
+        return shape;
+    };
     ShaderRecompiler::RecompileRequest request{
         {ShaderRecompiler::ShaderStage::Compute, address, std::span(snapshot.code).subspan(codeOffset), snapshot.headerAddress, snapshot.header},
         {(packet[4] & 0x8000u) != 0 ? 32u : 64u, 0, userData, compute, std::nullopt, std::nullopt, memory, DispatchFloatMode(snapshot, queue.shader)},
@@ -676,6 +756,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             ++entryCounters.shapeAheadRejected;
         }
     }
+    if (!fromAhead) ahead.preparedAhead = PreparedAhead{};
     phaseTiming.Phase(PhaseKey);
     timing.Mark("decode_key_device_setup");
     bool readsClear = false;
@@ -895,6 +976,32 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             }
             if (speculatingAhead()) ComputeLookahead::NoteStarted(compiledResult->spirv.ContentHash(), address, compiledResult->spirv.size());
         }
+        const bool recipeLikely = cached && keepVariant != nullptr && !stampValidate() && keepVariant->recipe.load(std::memory_order_acquire) != nullptr;
+        if (preparesLeft() != 0 && !speculatingAhead() && compiledResult != nullptr && !recipeLikely && localDevice->HasComputePipeline(*compiledResult)) {
+            --preparesLeft();
+            PreparedAhead made;
+            made.device = localDevice;
+            made.snapshots.reserve(parked.captured.size());
+            for (const auto& region : parked.captured) made.snapshots.push_back({region.guestAddress, region.bytes});
+            made.result = compiledResult.get();
+            made.views = registeredViews;
+            if (capture == nullptr && keepVariant != nullptr) made.keepViews = keepVariant->registeredViews;
+            auto shape = shapeOf();
+            made.threads = shape.threads;
+            made.borderColorTable = shape.borderColorTable;
+            made.groups = shape.groups;
+            made.overwrite = std::move(shape.overwrite);
+            try {
+                const Graphics::OverwriteDispatchScope aheadOverwrite(made.overwrite ? &*made.overwrite : nullptr);
+                made.handle.prepared = localDevice->PrepareDispatch(*compiledResult, made.snapshots, made.threads, address, std::nullopt, made.views, made.borderColorTable);
+            } catch (const std::exception&) {
+                NotePrepareAhead(PrepareAheadEvent::Failed);
+            }
+            if (made.handle.prepared != nullptr) {
+                NotePrepareAhead(PrepareAheadEvent::Prepared);
+                parked.preparedAhead = std::move(made);
+            }
+        }
         return;
     }
     if (!cached && compiledResult != nullptr && compiledResult->spirv.size() >= ComputeLookahead::MinimumWords()) ComputeLookahead::NoteDispatched(compiledResult->spirv.ContentHash(), address, compiledResult->spirv.size(), localDevice->HasComputePipeline(*compiledResult));
@@ -981,24 +1088,11 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     std::vector<Graphics::GuestMemorySnapshot> snapshots;
     snapshots.reserve(captured.size());
     for (const auto& region : captured) snapshots.push_back({region.guestAddress, region.bytes});
-    std::array<std::uint32_t, 3> groups{packet[1], packet[2], packet[3]};
-    if (indirectArguments == 0 && (packet[4] & 0x20u) != 0) {
-
-        for (std::uint32_t axis = 0; axis < 3; ++axis) {
-            const auto threads = std::max(readRegister(queue.shader, 0x207 + axis) & 0xffffu, 1u);
-            groups[axis] = ThreadDimensionGroups(groups[axis], threads);
-        }
-    }
-    const auto borderColorTable = Graphics::BorderColorTableBase(queue.userConfig, Graphics::ComputeBorderColorBase);
-    const std::uint64_t dispatchThreads = indirectArguments != 0 ? 0 : std::uint64_t{groups[0]} * groups[1] * groups[2] * compute.numThreads[0] * compute.numThreads[1] * compute.numThreads[2];
-    std::optional<ShaderRecompiler::ImageOverwriteDispatch> overwriteDispatch;
-    if (indirectArguments == 0 && readUserData(queue.shader, computeStartX) == 0 && readUserData(queue.shader, computeStartY) == 0 && readUserData(queue.shader, computeStartZ) == 0) {
-        overwriteDispatch.emplace();
-        overwriteDispatch->groups = groups;
-        overwriteDispatch->partialThreads = compute.partialThreads;
-        for (std::size_t index = 0; index < userData.size() && index < overwriteDispatch->userData.size(); ++index) overwriteDispatch->userData[index] = userData[index];
-        overwriteDispatch->userCount = static_cast<std::uint32_t>(std::min<std::size_t>(userData.size(), overwriteDispatch->userData.size()));
-    }
+    auto shape = shapeOf();
+    std::array<std::uint32_t, 3> groups = shape.groups;
+    const auto borderColorTable = shape.borderColorTable;
+    const std::uint64_t dispatchThreads = shape.threads;
+    std::optional<ShaderRecompiler::ImageOverwriteDispatch> overwriteDispatch = std::move(shape.overwrite);
     const Graphics::OverwriteDispatchScope overwriteScope(overwriteDispatch ? &*overwriteDispatch : nullptr);
     if (Graphics::DispatchIoTraceOpen()) {
 
@@ -1158,21 +1252,60 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     }
     bool captureChecked = fromAhead;
 
+    std::shared_ptr<PreparedDispatch> adoptedPrepared;
+    if (fromAhead && ahead.preparedAhead.handle.prepared != nullptr) {
+        auto& made = ahead.preparedAhead;
+        if (recipeHit != nullptr && !VulkanDevice::VerifyRecipes()) {
+            made.handle = PreparedAheadHandle{};
+        } else if (made.device != localDevice || made.result != compiledResult.get() || made.views != registeredViews || htileClearCompletion.has_value() || made.threads != dispatchThreads || made.borderColorTable != borderColorTable || made.groups != groups || !SameOverwrite(made.overwrite, overwriteDispatch) || !localDevice->PreparedCurrent(*made.handle.prepared)) {
+            made.handle.prepared.reset();
+            NotePrepareAhead(PrepareAheadEvent::Refused);
+        } else {
+            adoptedPrepared = std::move(made.handle.prepared);
+            snapshots = std::move(made.snapshots);
+        }
+    }
+    if (adoptedPrepared != nullptr && PrepareAheadVerifyEvery() != 0) {
+        static std::atomic<std::uint64_t> adoptionsSeen{0};
+        if (adoptionsSeen.fetch_add(1, std::memory_order_relaxed) % PrepareAheadVerifyEvery() == 0) {
+            std::shared_ptr<PreparedDispatch> fresh;
+            try {
+                fresh = localDevice->PrepareDispatch(compiled, snapshots, dispatchThreads, address, htileClearCompletion, registeredViews, borderColorTable);
+            } catch (const std::exception& error) {
+                if (rethrow(error)) return;
+            }
+            const auto difference = fresh == nullptr ? std::string("the synchronous preparation made none") : VulkanDevice::PreparationDifference(*adoptedPrepared, *fresh);
+            if (!difference.empty()) {
+                char where[96];
+                std::snprintf(where, sizeof(where), "compute shader 0x%llx: the preparation made ahead differs: ", static_cast<unsigned long long>(address));
+                throw std::runtime_error(where + difference);
+            }
+            NotePrepareAhead(PrepareAheadEvent::Verified);
+            adoptedPrepared = std::move(fresh);
+        }
+    }
+
     for (;;) {
 
         std::shared_ptr<PreparedDispatch> prepared;
         if (recipeHit == nullptr || VulkanDevice::VerifyRecipes()) {
-            try {
-                prepared = localDevice->PrepareDispatch(compiled, snapshots, dispatchThreads, address, htileClearCompletion, registeredViews, borderColorTable);
-            } catch (const std::exception& error) {
-                if (rethrow(error)) return;
+            const bool adoptedNow = adoptedPrepared != nullptr;
+            if (adoptedNow) {
+                prepared = std::move(adoptedPrepared);
+                NotePrepareAhead(PrepareAheadEvent::Adopted);
+            } else {
+                try {
+                    prepared = localDevice->PrepareDispatch(compiled, snapshots, dispatchThreads, address, htileClearCompletion, registeredViews, borderColorTable);
+                } catch (const std::exception& error) {
+                    if (rethrow(error)) return;
+                }
             }
             if (profile) {
                 const auto now = std::chrono::steady_clock::now();
                 const auto prepareMs = std::chrono::duration<double, std::milli>(now - phaseLap).count();
                 phaseLap = now;
                 double parts = 0;
-                if (prepared != nullptr) {
+                if (prepared != nullptr && !adoptedNow) {
                     const auto phases = VulkanDevice::PreparePhaseMs(*prepared);
                     phaseMs[PhasePrepareKey] += phases[0];
                     phaseMs[PhasePrepareFind] += phases[1];

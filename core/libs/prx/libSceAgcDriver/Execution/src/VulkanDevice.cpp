@@ -6366,6 +6366,28 @@ std::span<const double, 5> VulkanDevice::PreparePhaseMs(const PreparedDispatch& 
     return std::span<const double, 5>(prepared.phaseMs);
 }
 
+bool VulkanDevice::PreparedCurrent(const PreparedDispatch& prepared) {
+    if (prepared.cached == nullptr) return true;
+    return state->resourceCache.Find(prepared.key) == prepared.cached;
+}
+
+std::string VulkanDevice::PreparationDifference(const PreparedDispatch& ahead, const PreparedDispatch& now) {
+    const auto layoutKey = [](const PreparedDispatch& prepared) {
+        const auto* built = prepared.resources != nullptr ? prepared.resources.get() : prepared.cached.get();
+        if (built != nullptr && built->Layout() != VK_NULL_HANDLE) {
+            const auto key = built->SetLayouts().mainKey;
+            return std::vector<std::uint32_t>(key.begin(), key.end());
+        }
+        return prepared.describedLayoutKey;
+    };
+    if (ahead.dispatchThreads != now.dispatchThreads) return "the dispatch thread counts differ (" + std::to_string(ahead.dispatchThreads) + " ahead, " + std::to_string(now.dispatchThreads) + " now)";
+    if (ahead.exact == now.exact && ahead.key != now.key) return "the resource cache keys differ (" + std::to_string(ahead.key.size()) + " words ahead, " + std::to_string(now.key.size()) + " now)";
+    const auto aheadLayout = layoutKey(ahead);
+    const auto nowLayout = layoutKey(now);
+    if (!aheadLayout.empty() && !nowLayout.empty() && aheadLayout != nowLayout) return "the descriptor set layout keys differ";
+    return {};
+}
+
 std::shared_ptr<RecipeHit> VulkanDevice::PrepareRecipe(const std::shared_ptr<const Recipe>& recipe, bool indirect) {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     auto& counters = Recipes().kinds[indirect ? 1 : 0];
