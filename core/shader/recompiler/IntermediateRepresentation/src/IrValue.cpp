@@ -186,6 +186,17 @@ void IrValue::SetDetachedOperands(std::vector<IrValue*> arguments, std::vector<I
     this->phiBlocks = std::move(phiBlocks);
 }
 
+void IrValue::SetDetachedOperands(std::span<IrValue* const> arguments) {
+    if (!this->arguments.empty() || !this->phiBlocks.empty()) {
+        throw std::runtime_error("IrValue::SetDetachedOperands called on a value with operands");
+    }
+    if (IsPhi() && !arguments.empty()) {
+        throw std::runtime_error("IrValue::SetDetachedOperands phi blocks do not match the arguments");
+    }
+    this->arguments.reserve(arguments.size());
+    for (IrValue* argument : arguments) this->arguments.push_back(argument);
+}
+
 void IrValue::ReplaceOpcode(IrOpcode opcode) {
     this->opcode = opcode;
 }
