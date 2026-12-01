@@ -2326,6 +2326,7 @@ void noteMemoMiss(std::uint64_t variantId, std::uint64_t fullHash, std::uint64_t
 struct ResultMemoCounters {
     std::atomic<std::uint64_t> hits{0}, patched{0}, misses{0}, evictions{0}, trimmed{0}, populateNanoseconds{0}, patchNanoseconds{0}, mismatches{0};
     std::atomic<std::uint64_t> tablePatched{0}, tableNanoseconds{0}, tableNoEntry{0}, tableRecipeInvalid{0}, tableVerified{0}, tableChecks{0};
+    std::atomic<std::uint64_t> tableCopyNanoseconds{0}, tableResolveNanoseconds{0}, tableBindingNanoseconds{0}, tableBindlessNanoseconds{0}, tableVerifyNanoseconds{0}, tableInFlight{0}, tableInFlightPeak{0};
     std::atomic<std::int64_t> lastReport{0};
     std::atomic<std::uint64_t> clock{0}, heldBytes{0}, heldEntries{0};
 };
@@ -2546,21 +2547,79 @@ void verifyTablePatchedResult(const RecompileResult& patched, const RecompileRes
     throw std::runtime_error(message);
 }
 
-void applyTablePatch(RecompileResult& result, const MemoPatch& patch, const CompiledVariant& variant, const RecompileRequest& request, const ResourceSnapshot& captured) {
+std::uint64_t lapNanoseconds(std::chrono::steady_clock::time_point& mark) {
+    const auto now = std::chrono::steady_clock::now();
+    const auto elapsed = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - mark).count());
+    mark = now;
+    return elapsed;
+}
+
+struct TablePatchTimes {
+    std::uint64_t resolve = 0;
+    std::uint64_t bindings = 0;
+    std::uint64_t bindless = 0;
+};
+
+class TablePatchInFlight {
+public:
+    explicit TablePatchInFlight(ResultMemoCounters& owner) : counters(owner) {
+        const auto running = counters.tableInFlight.fetch_add(1, std::memory_order_relaxed) + 1u;
+        auto peak = counters.tableInFlightPeak.load(std::memory_order_relaxed);
+        while (running > peak && !counters.tableInFlightPeak.compare_exchange_weak(peak, running, std::memory_order_relaxed)) {
+        }
+    }
+    TablePatchInFlight(const TablePatchInFlight&) = delete;
+    TablePatchInFlight& operator=(const TablePatchInFlight&) = delete;
+    ~TablePatchInFlight() { counters.tableInFlight.fetch_sub(1, std::memory_order_relaxed); }
+
+private:
+    ResultMemoCounters& counters;
+};
+
+RecompileResult tablePatchBase(const RecompileResult& donor, const MemoPatch& patch) {
+    RecompileResult result;
+    static_cast<CompiledShaderArtifact&>(result) = static_cast<const CompiledShaderArtifact&>(donor);
+    result.specialization = donor.specialization;
+    result.specializationId = donor.specializationId;
+    result.pushConstants = donor.pushConstants;
+    result.readsDepthRemapPush = donor.readsDepthRemapPush;
+    result.vertexAttributes = donor.vertexAttributes;
+    result.userDataRegisterReads = donor.userDataRegisterReads;
+    result.poisonedSrtReads = donor.poisonedSrtReads;
+    if (!donor.bindlessHeap) result.bindlessTables = donor.bindlessTables;
+    result.cacheHit = donor.cacheHit;
+    result.workgroupMemoryDwords = donor.workgroupMemoryDwords;
+    result.shaderDataUserWords = donor.shaderDataUserWords;
+    result.bindings.reserve(donor.bindings.size());
+    auto table = patch.tables.begin();
+    for (std::size_t position = 0; position < donor.bindings.size(); ++position) {
+        const auto& binding = donor.bindings[position];
+        if (table == patch.tables.end() || table->first != position) {
+            result.bindings.push_back(binding);
+            continue;
+        }
+        const auto& descriptor = table->second.descriptor;
+        if (binding.role != descriptor.role || binding.binding != descriptor.binding) throw std::runtime_error("ShaderRecompiler: a table-patched binding changed its role or slot");
+        result.bindings.push_back(descriptor);
+        ++table;
+    }
+    if (table != patch.tables.end()) throw std::runtime_error("ShaderRecompiler: a table patch names a binding its cached result does not have");
+    return result;
+}
+
+void applyTablePatch(RecompileResult& result, const MemoPatch& patch, const CompiledVariant& variant, const RecompileRequest& request, const ResourceSnapshot& captured, TablePatchTimes& times) {
+    auto mark = std::chrono::steady_clock::now();
     ResourceSnapshot merged;
     const auto& snapshot = mergeTargetImage(variant, request, captured, false, merged);
     const auto resolved = ResourceMaterializer::ResolveImageTablesShared(variant.info.info, snapshot, variant.artifact.variantId);
     const auto& tables = *resolved;
     if (tables.map.empty()) throw std::runtime_error("ShaderRecompiler: a table-patched result resolved no image table map");
-    for (const auto& [position, entry] : patch.tables) {
-        auto physical = entry.descriptor;
-        DescriptorBindingBuilder::PopulateTableBinding(physical, entry, &tables);
-        auto& binding = result.bindings.at(position);
-        if (binding.role != physical.role || binding.binding != physical.binding) throw std::runtime_error("ShaderRecompiler: a table-patched binding changed its role or slot");
-        binding = std::move(physical);
-    }
+    times.resolve += lapNanoseconds(mark);
+    for (const auto& [position, entry] : patch.tables) DescriptorBindingBuilder::PopulateTableBinding(result.bindings.at(position), entry, &tables);
     assignTableResult(result, tables, snapshot);
+    times.bindings += lapNanoseconds(mark);
     if (result.bindlessHeap) result.bindlessTables = ResourceMaterializer::BindlessTables(variant.info.info, variant.info.stage, snapshot);
+    times.bindless += lapNanoseconds(mark);
 }
 
 void verifyPatchedResult(const RecompileResult& patched, const RecompileResult& full, std::uint64_t variantId) {
@@ -2595,8 +2654,15 @@ void reportResultMemo() {
     const auto tableNoEntry = counters.tableNoEntry.exchange(0, std::memory_order_relaxed);
     const auto tableRecipeInvalid = counters.tableRecipeInvalid.exchange(0, std::memory_order_relaxed);
     const auto tableVerified = counters.tableVerified.exchange(0, std::memory_order_relaxed);
-    char tableText[256] = "";
-    if (MemoTablePatch()) std::snprintf(tableText, sizeof(tableText), "; table patched %llu (%.1f us each), refused: no table entry %llu, recipe not patchable %llu; %llu verified", static_cast<unsigned long long>(tablePatched), tablePatched != 0 ? static_cast<double>(tablePatching) / 1000.0 / static_cast<double>(tablePatched) : 0.0, static_cast<unsigned long long>(tableNoEntry), static_cast<unsigned long long>(tableRecipeInvalid), static_cast<unsigned long long>(tableVerified));
+    const auto tableCopy = counters.tableCopyNanoseconds.exchange(0, std::memory_order_relaxed);
+    const auto tableResolve = counters.tableResolveNanoseconds.exchange(0, std::memory_order_relaxed);
+    const auto tableBinding = counters.tableBindingNanoseconds.exchange(0, std::memory_order_relaxed);
+    const auto tableBindless = counters.tableBindlessNanoseconds.exchange(0, std::memory_order_relaxed);
+    const auto tableVerify = counters.tableVerifyNanoseconds.exchange(0, std::memory_order_relaxed);
+    const auto tableInFlightPeak = counters.tableInFlightPeak.exchange(counters.tableInFlight.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    const auto perTablePatch = [&](std::uint64_t nanoseconds) { return tablePatched != 0 ? static_cast<double>(nanoseconds) / 1000.0 / static_cast<double>(tablePatched) : 0.0; };
+    char tableText[512] = "";
+    if (MemoTablePatch()) std::snprintf(tableText, sizeof(tableText), "; table patched %llu (%.1f us each: copy and word patch %.1f, table resolve %.1f, table bindings %.1f, bindless tables %.1f; the module and its specialization are the cached result's; up to %llu at once), refused: no table entry %llu, recipe not patchable %llu; %llu verified (%.1f ms in total, outside the patch time)", static_cast<unsigned long long>(tablePatched), perTablePatch(tablePatching), perTablePatch(tableCopy), perTablePatch(tableResolve), perTablePatch(tableBinding), perTablePatch(tableBindless), static_cast<unsigned long long>(tableInFlightPeak), static_cast<unsigned long long>(tableNoEntry), static_cast<unsigned long long>(tableRecipeInvalid), static_cast<unsigned long long>(tableVerified), static_cast<double>(tableVerify) / 1e6);
     const auto total = static_cast<double>(hits + patched + misses + tablePatched);
     ProfileLine("[recompile] result memo (10 s): %llu hits, %llu patched, %llu misses (%.1f%% hits, %.1f%% patched), Populate %.1f us per miss / %.1f ms in total, patch %.1f us each / %.1f ms in total, %llu evictions, %llu patch mismatches, %llu trimmed; %llu results held, %.1f MiB%s\n", static_cast<unsigned long long>(hits), static_cast<unsigned long long>(patched), static_cast<unsigned long long>(misses), total != 0.0 ? 100.0 * static_cast<double>(hits) / total : 0.0, total != 0.0 ? 100.0 * static_cast<double>(patched) / total : 0.0, misses != 0 ? static_cast<double>(populate) / 1000.0 / static_cast<double>(misses) : 0.0, static_cast<double>(populate) / 1e6, patched != 0 ? static_cast<double>(patching) / 1000.0 / static_cast<double>(patched) : 0.0, static_cast<double>(patching) / 1e6, static_cast<unsigned long long>(evictions), static_cast<unsigned long long>(mismatches), static_cast<unsigned long long>(trimmed), static_cast<unsigned long long>(counters.heldEntries.load(std::memory_order_relaxed)), static_cast<double>(counters.heldBytes.load(std::memory_order_relaxed)) / 1048576.0, tableText);
     {
@@ -2879,11 +2945,27 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
     std::shared_ptr<RecompileResult> result;
     std::shared_ptr<MemoPatch> patch;
     if (tableDonor != nullptr) {
-        result = std::make_shared<RecompileResult>(*tableDonor);
-        applyMemoPatch(*result, *tableDonorPatch, snapshot);
-        applyTablePatch(*result, *tableDonorPatch, *variant, request, snapshot);
-        if (const auto every = VerifyMemoTablePatchEvery(); every != 0 && counters.tableChecks.fetch_add(1, std::memory_order_relaxed) % every == 0) verifyTablePatchedResult(*result, materializeResult(*variant, request, snapshot, false, nullptr, &substitutes), variantId);
-        if (profile) counters.tableNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
+        TablePatchTimes times;
+        {
+            const TablePatchInFlight inFlight(counters);
+            auto mark = std::chrono::steady_clock::now();
+            result = std::make_shared<RecompileResult>(tablePatchBase(*tableDonor, *tableDonorPatch));
+            applyMemoPatch(*result, *tableDonorPatch, snapshot);
+            const auto copied = lapNanoseconds(mark);
+            applyTablePatch(*result, *tableDonorPatch, *variant, request, snapshot, times);
+            if (profile) {
+                counters.tableNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
+                counters.tableCopyNanoseconds.fetch_add(copied, std::memory_order_relaxed);
+                counters.tableResolveNanoseconds.fetch_add(times.resolve, std::memory_order_relaxed);
+                counters.tableBindingNanoseconds.fetch_add(times.bindings, std::memory_order_relaxed);
+                counters.tableBindlessNanoseconds.fetch_add(times.bindless, std::memory_order_relaxed);
+            }
+        }
+        if (const auto every = VerifyMemoTablePatchEvery(); every != 0 && counters.tableChecks.fetch_add(1, std::memory_order_relaxed) % every == 0) {
+            auto mark = std::chrono::steady_clock::now();
+            verifyTablePatchedResult(*result, materializeResult(*variant, request, snapshot, false, nullptr, &substitutes), variantId);
+            if (profile) counters.tableVerifyNanoseconds.fetch_add(lapNanoseconds(mark), std::memory_order_relaxed);
+        }
         counters.tablePatched.fetch_add(1, std::memory_order_relaxed);
     } else if (donor != nullptr) {
         result = std::make_shared<RecompileResult>(*donor);
@@ -2900,10 +2982,11 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
     }
     result->cacheHit = cacheHit;
     std::shared_ptr<const RecompileResult> shared = std::move(result);
-    if (donor != nullptr || tableDonor != nullptr) {
+    if (donor != nullptr) {
         reportResultMemo();
         return shared;
     }
+    const std::shared_ptr<const MemoPatch> maskedRecipe = tableDonor != nullptr ? tableDonorPatch : std::shared_ptr<const MemoPatch>(patch);
     const auto charge = std::make_shared<MemoCharge>(resultBytes(*shared));
     const auto insert = [&](std::unique_ptr<ResultMemoTable>& table, std::uint64_t at, std::uint64_t key, std::shared_ptr<const MemoPatch> recipe, bool count) {
         if (table == nullptr) {
@@ -2939,8 +3022,8 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
     {
         std::lock_guard lock(source.mutex);
         shared = insert(source.memo, index, hash, nullptr, true);
-        if (patch != nullptr && patch->valid) static_cast<void>(insert(source.maskedMemo, maskedIndex, maskedHash, patch, false));
-        if (tablePatching) {
+        if (maskedRecipe != nullptr && maskedRecipe->valid) static_cast<void>(insert(source.maskedMemo, maskedIndex, maskedHash, maskedRecipe, false));
+        if (tablePatching && tableDonor == nullptr) {
             if (patch != nullptr && patch->valid && patch->resolvedTables) static_cast<void>(insert(source.tableMemo, tableIndex, tableHash, patch, false));
             else counters.tableRecipeInvalid.fetch_add(1, std::memory_order_relaxed);
         }
