@@ -16,11 +16,14 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -30,6 +33,7 @@
 #include <unordered_set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -2152,9 +2156,391 @@ std::size_t resolutionFootprint(const ResolvedImageTables& resolved, const std::
     return footprint;
 }
 
+std::uint64_t wholeNumberSetting(const char* text, const char* name, std::uint64_t fallback) {
+    if (text == nullptr || *text == '\0') return fallback;
+    char* end = nullptr;
+    const auto value = std::strtoull(text, &end, 10);
+    if (end == text || *end != '\0') throw std::runtime_error(std::string(name) + " must be a whole number");
+    return static_cast<std::uint64_t>(value);
 }
 
-ResolvedImageTables ResourceMaterializer::ResolveImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey) {
+bool IncrementalTableResolve() {
+    static const bool enabled = std::getenv("APS5_INCREMENTAL_TABLE_RESOLVE") != nullptr;
+    return enabled;
+}
+
+std::uint64_t VerifyIncrementalTableResolve() {
+    static const auto every = wholeNumberSetting(std::getenv("APS5_VERIFY_INCREMENTAL_TABLE_RESOLVE"), "APS5_VERIFY_INCREMENTAL_TABLE_RESOLVE", 0u);
+    return every;
+}
+
+std::size_t TableResolveThreads() {
+    static const auto threads = [] {
+        const auto configured = wholeNumberSetting(std::getenv("APS5_TABLE_RESOLVE_THREADS"), "APS5_TABLE_RESOLVE_THREADS", 0u);
+        if (configured != 0u) return static_cast<std::size_t>(configured);
+        return static_cast<std::size_t>(std::max(1u, std::thread::hardware_concurrency() / 4u));
+    }();
+    return threads;
+}
+
+constexpr std::size_t MebibyteWords = (std::size_t{1} << 20u) / sizeof(std::uint32_t);
+
+std::size_t IncrementalOutcomeWords() {
+    static const auto words = static_cast<std::size_t>(wholeNumberSetting(std::getenv("APS5_INCREMENTAL_TABLE_RESOLVE_MB"), "APS5_INCREMENTAL_TABLE_RESOLVE_MB", 512u)) * MebibyteWords;
+    return words;
+}
+
+std::size_t HugeResolutionWords() {
+    static const auto words = static_cast<std::size_t>(wholeNumberSetting(std::getenv("APS5_TABLE_RESOLUTION_HUGE_MB"), "APS5_TABLE_RESOLUTION_HUGE_MB", 512u)) * MebibyteWords;
+    return words;
+}
+
+constexpr std::size_t HugeResolutionEntryWords = std::size_t{1} << 20u;
+
+struct IncrementalCounters {
+    std::atomic<std::uint64_t> incremental{0};
+    std::atomic<std::uint64_t> full{0};
+    std::atomic<std::uint64_t> reused{0};
+    std::atomic<std::uint64_t> resolved{0};
+    std::atomic<std::uint64_t> shared{0};
+    std::atomic<std::uint64_t> dedupedWaits{0};
+    std::atomic<std::uint64_t> cappedWaits{0};
+    std::atomic<std::uint64_t> verified{0};
+    std::atomic<std::uint64_t> verifySeen{0};
+    std::atomic<std::uint64_t> nanoseconds{0};
+    std::atomic<std::uint64_t> decodeNanoseconds{0};
+    std::atomic<std::uint64_t> memoEntries{0};
+    std::atomic<std::uint64_t> memoWords{0};
+    std::atomic<std::uint64_t> hugeEntries{0};
+    std::atomic<std::uint64_t> hugeWords{0};
+    std::atomic<std::uint64_t> outcomeSets{0};
+    std::atomic<std::uint64_t> outcomeWords{0};
+    std::atomic<std::int64_t> lastReport{0};
+};
+
+IncrementalCounters& incrementalCounters() {
+    static IncrementalCounters counters;
+    return counters;
+}
+
+void reportIncrementalResolve() {
+    if (!MaterializeProfiled()) return;
+    auto& counters = incrementalCounters();
+    const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    auto last = counters.lastReport.load(std::memory_order_relaxed);
+    if (last == 0) {
+        counters.lastReport.compare_exchange_strong(last, now, std::memory_order_relaxed);
+        return;
+    }
+    if (now - last < 10'000'000'000ll || !counters.lastReport.compare_exchange_strong(last, now, std::memory_order_relaxed)) return;
+    const auto take = [](std::atomic<std::uint64_t>& value) { return static_cast<unsigned long long>(value.exchange(0, std::memory_order_relaxed)); };
+    const auto read = [](const std::atomic<std::uint64_t>& value) { return static_cast<unsigned long long>(value.load(std::memory_order_relaxed)); };
+    const auto incremental = take(counters.incremental);
+    const auto full = take(counters.full);
+    const auto nanoseconds = take(counters.nanoseconds);
+    const auto decode = take(counters.decodeNanoseconds);
+    const auto resolves = incremental + full;
+    const auto resolved = take(counters.resolved);
+    const auto reused = take(counters.reused);
+    const auto shared = take(counters.shared);
+    const auto dedupedWaits = take(counters.dedupedWaits);
+    const auto cappedWaits = take(counters.cappedWaits);
+    const auto verified = take(counters.verified);
+    ShaderRecompiler::ProfileLine("[image-table] incremental resolve (10 s): %llu incremental / %llu full resolves (%.1f ms each, of which %.1f ms resolving new entries), entries %llu re-resolved / %llu reused, %llu served from the memo, %llu deduped waits, %llu capped waits (APS5_TABLE_RESOLVE_THREADS %zu), %llu verified; memo holds %llu entries / %llu words and %llu huge entries / %llu words (APS5_TABLE_RESOLUTION_MEMO_MB, APS5_TABLE_RESOLUTION_HUGE_MB); entry cache holds %llu tables / %llu words (APS5_INCREMENTAL_TABLE_RESOLVE_MB)\n",
+        incremental, full, resolves != 0u ? static_cast<double>(nanoseconds) / 1e6 / static_cast<double>(resolves) : 0.0, resolves != 0u ? static_cast<double>(decode) / 1e6 / static_cast<double>(resolves) : 0.0, resolved, reused, shared, dedupedWaits, cappedWaits, TableResolveThreads(), verified,
+        read(counters.memoEntries), read(counters.memoWords), read(counters.hugeEntries), read(counters.hugeWords), read(counters.outcomeSets), read(counters.outcomeWords));
+}
+
+enum class OutcomeState : std::uint8_t { Null, Poison, Element };
+
+struct ImageOutcome {
+    DescriptorValue words;
+    std::array<std::uint32_t, 8> element{};
+    std::uint64_t wordsHash = 0;
+    std::uint64_t elementHash = 0;
+    std::uint32_t decoded = 0;
+    PoisonReason reason = PoisonReason::OutsideSnapshot;
+    RdnaImageDimension dimension = RdnaImageDimension::Unknown;
+    DescriptorBindingKind kind = DescriptorBindingKind::Buffers;
+    bool depthCompare = false;
+    OutcomeState state = OutcomeState::Null;
+};
+
+std::uint64_t outcomeWordsHash(const DescriptorValue& words) {
+    return hashWords(words.dwords, (static_cast<std::uint64_t>(words.availableDwordMask) << 32u) | words.dwordCount);
+}
+
+DescriptorValue tableImageWords(const ImageTableColumnSnapshot& column, std::uint32_t resource, std::uint32_t code) {
+    const auto& rawWords = column.words.at(code);
+    const auto view = std::find_if(column.resourceViews.begin(), column.resourceViews.end(), [resource](const auto& candidate) { return candidate.resource == resource; });
+    return view != column.resourceViews.end() ? view->words.at(code) : gcnTableImageWords(rawWords);
+}
+
+ImageOutcome resolveImageOutcome(const ShaderInfo& info, std::uint32_t resource, const DescriptorValue& words, std::uint64_t memoKey, bool reducing) {
+    ImageOutcome out;
+    out.words = words;
+    const auto& image = info.images[resource];
+    const bool available = (words.availableDwordMask & (1u << 3u)) != 0u;
+    if (available && nullImageDescriptor(image, words)) return out;
+    out.state = OutcomeState::Poison;
+    if (!available) {
+        out.reason = PoisonReason::OutsideSnapshot;
+        return out;
+    }
+    const auto& modes = info.runtimeImageModes[resource];
+    const auto decoded = decodeTableEntry(image, modes, words, memoKey, resource);
+    if ((decoded & DecodeFailed) != 0u) {
+        out.reason = static_cast<PoisonReason>(decoded & ~DecodeFailed);
+        return out;
+    }
+    const auto& mode = modes.at(decoded);
+    if (mode.dimension == RdnaImageDimension::Dim2DMsaa || mode.dimension == RdnaImageDimension::Dim2DMsaaArray) {
+        out.reason = PoisonReason::Multisampled;
+        return out;
+    }
+    if (requiresPointSampler(mode) && reducing) {
+        out.reason = PoisonReason::Reduction;
+        return out;
+    }
+    auto element = words.dwords;
+    if (image.packed && image.resourceClass == ImageResourceClass::Storage) {
+        auto viewFormat = mode.packedFormat;
+        switch (viewFormat) {
+            case IrBufferFormat::Format16SInt: viewFormat = IrBufferFormat::Format16UInt; break;
+            case IrBufferFormat::Format8_8SInt: viewFormat = IrBufferFormat::Format8_8UInt; break;
+            case IrBufferFormat::Format16_16SInt: viewFormat = IrBufferFormat::Format16_16UInt; break;
+            case IrBufferFormat::Format32SInt: viewFormat = IrBufferFormat::Format32UInt; break;
+            case IrBufferFormat::Format32_32SInt: viewFormat = IrBufferFormat::Format32_32UInt; break;
+            case IrBufferFormat::Format32_32_32_32SInt: viewFormat = IrBufferFormat::Format32_32_32_32UInt; break;
+            default: break;
+        }
+        element[1] = (element[1] & ~(0x1ffu << 20u)) | (static_cast<std::uint32_t>(viewFormat) << 20u);
+    }
+    if (mode.conversionFormat != IrBufferFormat::Invalid || mode.depthBits) element[3] = (element[3] & ~0xfffu) | ShaderImageIdentitySwizzle;
+    const auto kind = DescriptorBindingForImage(mode);
+    out.state = OutcomeState::Element;
+    out.element = element;
+    out.decoded = decoded;
+    out.dimension = mode.dimension;
+    out.depthCompare = mode.depthCompare;
+    out.kind = kind;
+    out.elementHash = hashWords(element, (static_cast<std::uint64_t>(image.atomic64) << 25u) ^ (static_cast<std::uint64_t>(image.atomic) << 24u) ^ (static_cast<std::uint64_t>(mode.dimension) << 16u) ^ (static_cast<std::uint64_t>(mode.depthCompare) << 8u) ^ static_cast<std::uint64_t>(kind));
+    return out;
+}
+
+constexpr std::uint32_t NoOutcome = std::numeric_limits<std::uint32_t>::max();
+
+struct OutcomeSet {
+    std::uint64_t memoKey = 0;
+    std::uint32_t resource = 0;
+    bool reducing = false;
+    bool viewed = false;
+    SharedValues<DescriptorValue> source;
+    std::vector<std::uint32_t> byCode;
+    std::vector<ImageOutcome> outcomes;
+    std::vector<std::uint32_t> slots;
+
+    const ImageOutcome* Find(std::uint64_t hash, const DescriptorValue& words) const {
+        if (slots.empty()) return nullptr;
+        const auto mask = slots.size() - 1u;
+        for (auto at = static_cast<std::size_t>(hash) & mask; slots[at] != 0u; at = (at + 1u) & mask) {
+            const auto& outcome = outcomes[slots[at] - 1u];
+            if (outcome.wordsHash == hash && outcome.words == words) return &outcome;
+        }
+        return nullptr;
+    }
+
+    void Reserve(std::size_t count) {
+        outcomes.reserve(count);
+        slots.assign(std::bit_ceil(std::max<std::size_t>(64u, count * 2u + 2u)), 0u);
+    }
+
+    std::uint32_t Add(const ImageOutcome& outcome) {
+        const auto position = static_cast<std::uint32_t>(outcomes.size());
+        outcomes.push_back(outcome);
+        if (outcomes.size() * 2u > slots.size()) {
+            slots.assign(std::max<std::size_t>(64u, slots.size() * 2u), 0u);
+            for (std::uint32_t known = 0; known < outcomes.size(); known++) place(known);
+        } else {
+            place(position);
+        }
+        return position;
+    }
+
+    std::size_t Footprint() const {
+        return 16u + (outcomes.capacity() * sizeof(ImageOutcome) + source.size() * sizeof(DescriptorValue)) / sizeof(std::uint32_t) + byCode.capacity() + slots.size();
+    }
+
+private:
+    void place(std::uint32_t position) {
+        const auto mask = slots.size() - 1u;
+        auto at = static_cast<std::size_t>(outcomes[position].wordsHash) & mask;
+        while (slots[at] != 0u) at = (at + 1u) & mask;
+        slots[at] = position + 1u;
+    }
+};
+
+struct OutcomeCache {
+    using Sets = std::list<std::shared_ptr<const OutcomeSet>>;
+    std::mutex mutex;
+    Sets sets;
+    std::map<std::pair<std::uint64_t, std::uint32_t>, Sets::iterator> index;
+    std::size_t words = 0;
+};
+
+OutcomeCache& outcomeCache() {
+    static OutcomeCache cache;
+    return cache;
+}
+
+std::shared_ptr<const OutcomeSet> findOutcomes(std::uint64_t memoKey, std::uint32_t resource, bool reducing) {
+    auto& cache = outcomeCache();
+    std::lock_guard lock(cache.mutex);
+    const auto found = cache.index.find(std::pair<std::uint64_t, std::uint32_t>{memoKey, resource});
+    if (found == cache.index.end()) return nullptr;
+    cache.sets.splice(cache.sets.begin(), cache.sets, found->second);
+    const auto& set = *found->second;
+    return set->reducing == reducing ? set : nullptr;
+}
+
+void storeOutcomes(std::shared_ptr<const OutcomeSet> set) {
+    const auto footprint = set->Footprint();
+    if (footprint > IncrementalOutcomeWords()) return;
+    std::vector<std::shared_ptr<const OutcomeSet>> released;
+    auto& cache = outcomeCache();
+    std::lock_guard lock(cache.mutex);
+    const std::pair<std::uint64_t, std::uint32_t> key{set->memoKey, set->resource};
+    if (const auto found = cache.index.find(key); found != cache.index.end()) {
+        cache.words -= (*found->second)->Footprint();
+        released.push_back(std::move(*found->second));
+        cache.sets.erase(found->second);
+        cache.index.erase(found);
+    }
+    cache.sets.push_front(std::move(set));
+    cache.index.emplace(key, cache.sets.begin());
+    cache.words += footprint;
+    while (cache.words > IncrementalOutcomeWords() && !cache.sets.empty()) {
+        auto& oldest = cache.sets.back();
+        cache.words -= oldest->Footprint();
+        cache.index.erase(std::pair<std::uint64_t, std::uint32_t>{oldest->memoKey, oldest->resource});
+        released.push_back(std::move(oldest));
+        cache.sets.pop_back();
+    }
+    auto& counters = incrementalCounters();
+    counters.outcomeSets.store(cache.sets.size(), std::memory_order_relaxed);
+    counters.outcomeWords.store(cache.words, std::memory_order_relaxed);
+}
+
+class IncrementalOutcomes {
+public:
+    IncrementalOutcomes(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey, const ElementFlags& reducing) : info(info), memoKey(memoKey), reducing(reducing), builders(info.images.size()) {
+        const auto& columns = snapshot.tables.tables;
+        for (std::uint32_t resource = 0; resource < info.images.size(); resource++) {
+            const auto table = info.images[resource].table;
+            if (table == NoTable || table >= columns.size()) continue;
+            auto& builder = builders[resource];
+            builder.top = &columns[table];
+            const auto view = std::find_if(builder.top->resourceViews.begin(), builder.top->resourceViews.end(), [resource](const auto& candidate) { return candidate.resource == resource; });
+            auto& next = builder.next;
+            next.memoKey = memoKey;
+            next.resource = resource;
+            next.reducing = reducing[resource];
+            next.viewed = view != builder.top->resourceViews.end();
+            next.source = next.viewed ? view->words : builder.top->words;
+            next.byCode.assign(next.source.size(), NoOutcome);
+            next.Reserve(next.source.size());
+            builder.previous = findOutcomes(memoKey, resource, next.reducing);
+            if (builder.previous == nullptr) continue;
+            previousSets++;
+            builder.sameSource = !next.source.empty() && builder.previous->source.Shares(next.source) && builder.previous->viewed == next.viewed;
+        }
+    }
+
+    IncrementalOutcomes(const IncrementalOutcomes&) = delete;
+    IncrementalOutcomes& operator=(const IncrementalOutcomes&) = delete;
+
+    const ImageOutcome& Outcome(std::uint32_t resource, const ImageTableColumnSnapshot& column, std::uint32_t code) {
+        auto& builder = builders.at(resource);
+        auto& next = builder.next;
+        const bool top = &column == builder.top;
+        if (top && builder.sameSource && code < builder.previous->byCode.size()) {
+            if (const auto known = builder.previous->byCode[code]; known != NoOutcome) {
+                reused++;
+                return remember(next, builder.previous->outcomes[known], top, code);
+            }
+        }
+        const auto words = tableImageWords(column, resource, code);
+        const auto hash = outcomeWordsHash(words);
+        if (const auto* known = next.Find(hash, words)) {
+            reused++;
+            if (top && code < next.byCode.size()) next.byCode[code] = static_cast<std::uint32_t>(known - next.outcomes.data());
+            return *known;
+        }
+        if (builder.previous != nullptr) {
+            if (const auto* known = builder.previous->Find(hash, words)) {
+                reused++;
+                return remember(next, *known, top, code);
+            }
+        }
+        const auto started = MaterializeProfiled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        auto outcome = resolveImageOutcome(info, resource, words, memoKey, reducing[resource]);
+        if (MaterializeProfiled()) decodeNanoseconds += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
+        outcome.wordsHash = hash;
+        builder.computed = true;
+        resolved++;
+        return remember(next, outcome, top, code);
+    }
+
+    void Publish() {
+        for (auto& builder : builders) {
+            if (builder.top == nullptr) continue;
+            if (builder.previous != nullptr && builder.sameSource && !builder.computed) continue;
+            storeOutcomes(std::make_shared<const OutcomeSet>(std::move(builder.next)));
+        }
+    }
+
+    bool Incremental() const {
+        return previousSets != 0u;
+    }
+
+    std::uint64_t Reused() const {
+        return reused;
+    }
+
+    std::uint64_t Resolved() const {
+        return resolved;
+    }
+
+    std::uint64_t DecodeNanoseconds() const {
+        return decodeNanoseconds;
+    }
+
+private:
+    struct Builder {
+        const ImageTableColumnSnapshot* top = nullptr;
+        std::shared_ptr<const OutcomeSet> previous;
+        bool sameSource = false;
+        bool computed = false;
+        OutcomeSet next;
+    };
+
+    static const ImageOutcome& remember(OutcomeSet& next, const ImageOutcome& outcome, bool top, std::uint32_t code) {
+        const auto position = next.Add(outcome);
+        if (top && code < next.byCode.size()) next.byCode[code] = position;
+        return next.outcomes[position];
+    }
+
+    const ShaderInfo& info;
+    std::uint64_t memoKey;
+    const ElementFlags& reducing;
+    std::vector<Builder> builders;
+    std::size_t previousSets = 0;
+    std::uint64_t reused = 0;
+    std::uint64_t resolved = 0;
+    std::uint64_t decodeNanoseconds = 0;
+};
+
+ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey, IncrementalOutcomes* source) {
     namespace Abi = ImageTableAbi;
     ResolvedImageTables out;
     std::uint32_t count = 0;
@@ -2225,60 +2611,27 @@ ResolvedImageTables ResourceMaterializer::ResolveImageTables(const ShaderInfo& i
         if (info.samplers.at(pair.sampler).table == NoTable) directSamplers.at(pair.image) |= std::uint64_t{1} << pair.sampler;
     }
     const auto reducingSampler = reducingSamplers(info, snapshot);
-    const auto imageRecord = [&](std::uint32_t resource, const DescriptorValue& words) {
+    const auto imageRecord = [&](std::uint32_t resource, const ImageOutcome& outcome) {
         const auto& image = info.images[resource];
-        const auto& modes = info.runtimeImageModes[resource];
-        std::array<std::uint32_t, Abi::ImageRecordWords> record{0u, words.dwords[3], 0u};
-        if ((words.availableDwordMask & (1u << 3u)) == 0u) {
-            record[Abi::ImageRecordFlags] = poison(resource, PoisonReason::OutsideSnapshot, &words);
-            const auto offset = static_cast<std::uint32_t>(out.map.size());
-            growMap(record.size());
-            out.map.insert(out.map.end(), record.begin(), record.end());
-            return offset;
-        }
-        const auto decoded = decodeTableEntry(image, modes, words, memoKey, resource);
-        if ((decoded & DecodeFailed) != 0u) {
-            record[Abi::ImageRecordFlags] = poison(resource, static_cast<PoisonReason>(decoded & ~DecodeFailed), &words);
+        std::array<std::uint32_t, Abi::ImageRecordWords> record{0u, outcome.words.dwords[3], 0u};
+        if (outcome.state == OutcomeState::Poison) {
+            record[Abi::ImageRecordFlags] = poison(resource, outcome.reason, &outcome.words);
         } else {
-            const auto& mode = modes.at(decoded);
-            if (mode.dimension == RdnaImageDimension::Dim2DMsaa || mode.dimension == RdnaImageDimension::Dim2DMsaaArray) {
-                record[Abi::ImageRecordFlags] = poison(resource, PoisonReason::Multisampled, &words);
-            } else if (requiresPointSampler(mode) && reducingSampler[resource]) {
-                record[Abi::ImageRecordFlags] = poison(resource, PoisonReason::Reduction, &words);
+            auto index = elementIndex.Find(outcome.elementHash, [&](std::uint32_t known) {
+                const auto& entry = out.elements[known];
+                return entry.words == outcome.element && entry.dimension == outcome.dimension && entry.depthCompare == outcome.depthCompare && entry.kind == outcome.kind && entry.atomic == image.atomic && entry.atomic64 == image.atomic64;
+            });
+            if (!index.has_value() && out.elements.size() >= Abi::ImageElementBudget) {
+                record[Abi::ImageRecordFlags] = poison(resource, PoisonReason::Budget, &outcome.words);
             } else {
-                auto element = words.dwords;
-                if (image.packed && image.resourceClass == ImageResourceClass::Storage) {
-                    auto viewFormat = mode.packedFormat;
-                    switch (viewFormat) {
-                        case IrBufferFormat::Format16SInt: viewFormat = IrBufferFormat::Format16UInt; break;
-                        case IrBufferFormat::Format8_8SInt: viewFormat = IrBufferFormat::Format8_8UInt; break;
-                        case IrBufferFormat::Format16_16SInt: viewFormat = IrBufferFormat::Format16_16UInt; break;
-                        case IrBufferFormat::Format32SInt: viewFormat = IrBufferFormat::Format32UInt; break;
-                        case IrBufferFormat::Format32_32SInt: viewFormat = IrBufferFormat::Format32_32UInt; break;
-                        case IrBufferFormat::Format32_32_32_32SInt: viewFormat = IrBufferFormat::Format32_32_32_32UInt; break;
-                        default: break;
-                    }
-                    element[1] = (element[1] & ~(0x1ffu << 20u)) | (static_cast<std::uint32_t>(viewFormat) << 20u);
+                if (!index.has_value()) {
+                    index = static_cast<std::uint32_t>(out.elements.size());
+                    out.elements.push_back({outcome.element, outcome.dimension, outcome.depthCompare, outcome.kind, 0u, image.atomic, image.atomic64});
+                    elementIndex.Insert(outcome.elementHash, *index);
                 }
-                if (mode.conversionFormat != IrBufferFormat::Invalid || mode.depthBits) element[3] = (element[3] & ~0xfffu) | ShaderImageIdentitySwizzle;
-                const auto kind = DescriptorBindingForImage(mode);
-                const auto hash = hashWords(element, (static_cast<std::uint64_t>(image.atomic64) << 25u) ^ (static_cast<std::uint64_t>(image.atomic) << 24u) ^ (static_cast<std::uint64_t>(mode.dimension) << 16u) ^ (static_cast<std::uint64_t>(mode.depthCompare) << 8u) ^ static_cast<std::uint64_t>(kind));
-                auto index = elementIndex.Find(hash, [&](std::uint32_t known) {
-                    const auto& entry = out.elements[known];
-                    return entry.words == element && entry.dimension == mode.dimension && entry.depthCompare == mode.depthCompare && entry.kind == kind && entry.atomic == image.atomic && entry.atomic64 == image.atomic64;
-                });
-                if (!index.has_value() && out.elements.size() >= Abi::ImageElementBudget) {
-                    record[Abi::ImageRecordFlags] = poison(resource, PoisonReason::Budget, &words);
-                } else {
-                    if (!index.has_value()) {
-                        index = static_cast<std::uint32_t>(out.elements.size());
-                        out.elements.push_back({element, mode.dimension, mode.depthCompare, kind, 0u, image.atomic, image.atomic64});
-                        elementIndex.Insert(hash, *index);
-                    }
-                    out.elements[*index].samplers |= directSamplers[resource];
-                    record[Abi::ImageRecordFlags] = decoded << Abi::ModeShift;
-                    record[Abi::ImageRecordElement] = *index;
-                }
+                out.elements[*index].samplers |= directSamplers[resource];
+                record[Abi::ImageRecordFlags] = outcome.decoded << Abi::ModeShift;
+                record[Abi::ImageRecordElement] = *index;
             }
         }
         const auto offset = static_cast<std::uint32_t>(out.map.size());
@@ -2375,11 +2728,15 @@ ResolvedImageTables ResourceMaterializer::ResolveImageTables(const ShaderInfo& i
             } else if (out.map[header + Abi::TableFault] == 0u) {
                 if (const auto known = records.Find(code)) {
                     mapped = *known;
+                } else if (sampler) {
+                    mapped = samplerRecord(resource, column.words.at(code));
+                    records.Set(code, mapped);
                 } else {
-                    const auto& rawWords = column.words.at(code);
-                    const auto view = sampler ? column.resourceViews.end() : std::find_if(column.resourceViews.begin(), column.resourceViews.end(), [resource](const auto& candidate) { return candidate.resource == resource; });
-                    const auto words = sampler ? rawWords : view != column.resourceViews.end() ? view->words.at(code) : gcnTableImageWords(rawWords);
-                    if (sampler || (words.availableDwordMask & (1u << 3u)) == 0u || !nullImageDescriptor(info.images[resource], words)) mapped = sampler ? samplerRecord(resource, words) : imageRecord(resource, words);
+                    ImageOutcome computed;
+                    const ImageOutcome* outcome = &computed;
+                    if (source != nullptr) outcome = &source->Outcome(resource, column, code);
+                    else computed = resolveImageOutcome(info, resource, tableImageWords(column, resource, code), memoKey, reducingSampler[resource]);
+                    if (outcome->state != OutcomeState::Null) mapped = imageRecord(resource, *outcome);
                     records.Set(code, mapped);
                 }
             }
@@ -2427,6 +2784,314 @@ ResolvedImageTables ResourceMaterializer::ResolveImageTables(const ShaderInfo& i
     return out;
 }
 
+const char* resolvedDifference(const ResolvedImageTables& left, const ResolvedImageTables& right) {
+    if (left.map != right.map) return "map";
+    if (!std::equal(left.elements.begin(), left.elements.end(), right.elements.begin(), right.elements.end(), [](const ImageTableElement& a, const ImageTableElement& b) { return a.words == b.words && a.dimension == b.dimension && a.depthCompare == b.depthCompare && a.kind == b.kind && a.samplers == b.samplers && a.atomic == b.atomic && a.atomic64 == b.atomic64; })) return "elements";
+    if (!std::equal(left.samplers.begin(), left.samplers.end(), right.samplers.begin(), right.samplers.end(), [](const ImageTableSamplerElement& a, const ImageTableSamplerElement& b) { return a.words == b.words && a.compare == b.compare && a.point == b.point; })) return "samplers";
+    if (!std::equal(left.poison.begin(), left.poison.end(), right.poison.begin(), right.poison.end(), [](const ImageTablePoisonRecord& a, const ImageTablePoisonRecord& b) { return a.words == b.words && a.dwordCount == b.dwordCount && a.resource == b.resource && a.reason == b.reason; })) return "poison records";
+    if (left.faults != right.faults) return "fault count";
+    return nullptr;
+}
+
+struct ResolveGate {
+    std::mutex mutex;
+    std::condition_variable released;
+    std::size_t active = 0;
+};
+
+ResolveGate& resolveGate() {
+    static ResolveGate gate;
+    return gate;
+}
+
+class ResolveSlot {
+public:
+    ResolveSlot() {
+        const auto limit = TableResolveThreads();
+        auto& gate = resolveGate();
+        std::unique_lock lock(gate.mutex);
+        if (gate.active >= limit) {
+            incrementalCounters().cappedWaits.fetch_add(1, std::memory_order_relaxed);
+            gate.released.wait(lock, [&] { return gate.active < limit; });
+        }
+        gate.active++;
+    }
+
+    ~ResolveSlot() {
+        auto& gate = resolveGate();
+        {
+            std::lock_guard lock(gate.mutex);
+            gate.active--;
+        }
+        gate.released.notify_one();
+    }
+
+    ResolveSlot(const ResolveSlot&) = delete;
+    ResolveSlot& operator=(const ResolveSlot&) = delete;
+};
+
+bool equalColumns(const std::vector<ImageTableColumnSnapshot>& left, const std::vector<ImageTableColumnSnapshot>& right) {
+    if (left.size() != right.size()) return false;
+    for (std::size_t index = 0; index < left.size(); index++) {
+        const auto& a = left[index];
+        const auto& b = right[index];
+        if (a.base != b.base || a.size != b.size || a.records != b.records || a.keys != b.keys || a.fault != b.fault || a.outside != b.outside || a.nested != b.nested || a.pointerKeyed != b.pointerKeyed) return false;
+        if (!(a.pointers == b.pointers) || !(a.codes == b.codes) || !(a.words == b.words) || a.resourceViews != b.resourceViews) return false;
+    }
+    return true;
+}
+
+std::uint64_t resolutionHash(std::uint64_t memoKey, const ElementFlags& reducing, const ImageTableSnapshot& tables) {
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    const auto mix = [&](std::uint64_t value) { hash = (hash ^ value) * 0x100000001b3ull; };
+    mix(memoKey);
+    mix(reducing.size());
+    for (std::size_t index = 0; index < reducing.size(); index++) mix(reducing[index] ? 1u : 0u);
+    const auto columns = [&](const std::vector<ImageTableColumnSnapshot>& list) {
+        mix(list.size());
+        for (const auto& column : list) {
+            mix(column.base);
+            mix(column.size);
+            mix(column.records);
+            mix(column.keys);
+            mix(column.fault);
+            mix((column.outside ? 1u : 0u) | (column.nested ? 2u : 0u) | (column.pointerKeyed ? 4u : 0u));
+            mix(column.pointers.Hash());
+            mix(column.codes.Hash());
+            mix(column.words.Hash());
+            mix(column.resourceViews.size());
+            for (const auto& view : column.resourceViews) {
+                mix(view.resource);
+                mix(view.words.Hash());
+                mix(view.identities.size());
+            }
+        }
+    };
+    columns(tables.tables);
+    columns(tables.nested);
+    return hash;
+}
+
+struct InFlightResolution {
+    std::uint64_t memoKey = 0;
+    std::uint64_t hash = 0;
+    std::vector<ImageTableColumnSnapshot> tables;
+    std::vector<ImageTableColumnSnapshot> nested;
+    ElementFlags reducing;
+    std::promise<std::shared_ptr<const ResolvedImageTables>> promise;
+    std::shared_future<std::shared_ptr<const ResolvedImageTables>> result;
+};
+
+struct SharedResolution {
+    std::uint64_t memoKey = 0;
+    std::uint64_t hash = 0;
+    std::vector<ImageTableColumnSnapshot> tables;
+    std::vector<ImageTableColumnSnapshot> nested;
+    ElementFlags reducing;
+    std::shared_ptr<const ResolvedImageTables> resolved;
+    std::size_t resolvedWords = 0;
+    bool huge = false;
+};
+
+struct SharedResolutions {
+    std::mutex mutex;
+    std::vector<SharedResolution> entries;
+    std::vector<std::shared_ptr<InFlightResolution>> inFlight;
+};
+
+SharedResolutions& sharedResolutions() {
+    static SharedResolutions shared;
+    return shared;
+}
+
+template <typename TEntry>
+bool sameResolution(const TEntry& entry, std::uint64_t memoKey, std::uint64_t hash, const ElementFlags& reducing, const ImageTableSnapshot& tables) {
+    return entry.memoKey == memoKey && entry.hash == hash && entry.reducing == reducing && equalColumns(entry.tables, tables.tables) && equalColumns(entry.nested, tables.nested);
+}
+
+std::size_t heldColumnWords(const SharedResolution& entry, std::unordered_set<const void*>& seen, bool keep) {
+    std::size_t words = 0;
+    std::vector<const void*> added;
+    const auto count = [&](const void* block, std::size_t size) {
+        if (block == nullptr || seen.contains(block) || std::find(added.begin(), added.end(), block) != added.end()) return;
+        added.push_back(block);
+        words += size;
+    };
+    const auto columns = [&](const std::vector<ImageTableColumnSnapshot>& list) {
+        for (const auto& column : list) {
+            words += 16u;
+            count(column.codes.data(), column.codes.size());
+            count(column.words.data(), column.words.size() * (sizeof(DescriptorValue) / sizeof(std::uint32_t)));
+            count(column.pointers.data(), column.pointers.size() * 2u);
+            for (const auto& view : column.resourceViews) {
+                count(view.words.data(), view.words.size() * (sizeof(DescriptorValue) / sizeof(std::uint32_t)));
+                words += view.identities.size() * (sizeof(RegisteredImageView) / sizeof(std::uint32_t));
+            }
+        }
+    };
+    columns(entry.tables);
+    columns(entry.nested);
+    if (keep) seen.insert(added.begin(), added.end());
+    return words;
+}
+
+void insertSharedResolution(SharedResolutions& shared, SharedResolution entry, std::vector<SharedResolution>& released) {
+    std::unordered_set<const void*> standalone;
+    entry.resolvedWords = resolutionFootprint(*entry.resolved, {});
+    const auto own = entry.resolvedWords + heldColumnWords(entry, standalone, false);
+    entry.huge = own > HugeResolutionEntryWords;
+    if (own > (entry.huge ? HugeResolutionWords() : ResolutionMemoWords())) return;
+    const auto memoKey = entry.memoKey;
+    shared.entries.insert(shared.entries.begin(), std::move(entry));
+    std::unordered_set<const void*> seen;
+    std::size_t kept = 0;
+    std::size_t regular = 0;
+    std::size_t variantEntries = 0;
+    std::size_t words = 0;
+    std::size_t hugeEntries = 0;
+    std::size_t hugeWords = 0;
+    for (std::size_t index = 0; index < shared.entries.size(); index++) {
+        auto& candidate = shared.entries[index];
+        const bool sameVariant = candidate.memoKey == memoKey;
+        const auto marginal = candidate.resolvedWords + heldColumnWords(candidate, seen, false);
+        const bool fits = candidate.huge ? hugeWords + marginal <= HugeResolutionWords() : regular < ResolutionMemoEntries() && words + marginal <= ResolutionMemoWords();
+        if ((sameVariant && variantEntries == ResolutionMemoVariantEntries()) || !fits) {
+            released.push_back(std::move(candidate));
+            continue;
+        }
+        static_cast<void>(heldColumnWords(candidate, seen, true));
+        if (sameVariant) variantEntries++;
+        if (candidate.huge) {
+            hugeEntries++;
+            hugeWords += marginal;
+        } else {
+            regular++;
+            words += marginal;
+        }
+        if (kept != index) shared.entries[kept] = std::move(candidate);
+        kept++;
+    }
+    shared.entries.resize(kept);
+    auto& counters = incrementalCounters();
+    counters.memoEntries.store(regular, std::memory_order_relaxed);
+    counters.memoWords.store(words, std::memory_order_relaxed);
+    counters.hugeEntries.store(hugeEntries, std::memory_order_relaxed);
+    counters.hugeWords.store(hugeWords, std::memory_order_relaxed);
+}
+
+std::shared_ptr<const ResolvedImageTables> resolveCapped(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey, const ElementFlags& reducing) {
+    ResolveSlot slot;
+    auto& counters = incrementalCounters();
+    const auto started = std::chrono::steady_clock::now();
+    IncrementalOutcomes outcomes(info, snapshot, memoKey, reducing);
+    auto resolved = std::make_shared<const ResolvedImageTables>(resolveImageTables(info, snapshot, memoKey, &outcomes));
+    counters.nanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
+    if (outcomes.Incremental()) {
+        counters.incremental.fetch_add(1, std::memory_order_relaxed);
+        if (const auto every = VerifyIncrementalTableResolve(); every != 0u && (counters.verifySeen.fetch_add(1, std::memory_order_relaxed) + 1u) % every == 0u) {
+            const auto full = resolveImageTables(info, snapshot, memoKey, nullptr);
+            if (const auto* difference = resolvedDifference(*resolved, full)) {
+                char message[256];
+                std::snprintf(message, sizeof(message), "image table resolution of variant %016llx: the incremental resolve differs from the full resolve in its %s (APS5_VERIFY_INCREMENTAL_TABLE_RESOLVE)", static_cast<unsigned long long>(memoKey), difference);
+                throw std::runtime_error(message);
+            }
+            counters.verified.fetch_add(1, std::memory_order_relaxed);
+        }
+    } else {
+        counters.full.fetch_add(1, std::memory_order_relaxed);
+    }
+    outcomes.Publish();
+    counters.reused.fetch_add(outcomes.Reused(), std::memory_order_relaxed);
+    counters.resolved.fetch_add(outcomes.Resolved(), std::memory_order_relaxed);
+    counters.decodeNanoseconds.fetch_add(outcomes.DecodeNanoseconds(), std::memory_order_relaxed);
+    tableReuseTotals().resolutions.fetch_add(1, std::memory_order_relaxed);
+    return resolved;
+}
+
+std::shared_ptr<const ResolvedImageTables> resolveSharedIncremental(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey) {
+    const auto reducing = reducingSamplers(info, snapshot);
+    const auto& tables = snapshot.tables;
+    const auto hash = resolutionHash(memoKey, reducing, tables);
+    auto& shared = sharedResolutions();
+    auto& counters = incrementalCounters();
+    std::shared_ptr<const ResolvedImageTables> hit;
+    std::shared_ptr<InFlightResolution> owned;
+    std::shared_future<std::shared_ptr<const ResolvedImageTables>> pending;
+    {
+        std::lock_guard lock(shared.mutex);
+        if (TableResolutionReuse()) {
+            const auto found = std::find_if(shared.entries.begin(), shared.entries.end(), [&](const SharedResolution& entry) { return sameResolution(entry, memoKey, hash, reducing, tables); });
+            if (found != shared.entries.end()) {
+                std::rotate(shared.entries.begin(), found, found + 1);
+                hit = shared.entries.front().resolved;
+            }
+        }
+        if (hit == nullptr) {
+            const auto flight = std::find_if(shared.inFlight.begin(), shared.inFlight.end(), [&](const std::shared_ptr<InFlightResolution>& entry) { return sameResolution(*entry, memoKey, hash, reducing, tables); });
+            if (flight != shared.inFlight.end()) {
+                pending = (*flight)->result;
+            } else {
+                owned = std::make_shared<InFlightResolution>();
+                owned->memoKey = memoKey;
+                owned->hash = hash;
+                owned->tables = tables.tables;
+                owned->nested = tables.nested;
+                owned->reducing = reducing;
+                owned->result = owned->promise.get_future().share();
+                shared.inFlight.push_back(owned);
+            }
+        }
+    }
+    if (hit != nullptr) {
+        tableReuseTotals().resolutionsShared.fetch_add(1, std::memory_order_relaxed);
+        counters.shared.fetch_add(1, std::memory_order_relaxed);
+        reportIncrementalResolve();
+        return hit;
+    }
+    if (pending.valid()) {
+        counters.dedupedWaits.fetch_add(1, std::memory_order_relaxed);
+        auto resolved = pending.get();
+        reportIncrementalResolve();
+        return resolved;
+    }
+    std::shared_ptr<const ResolvedImageTables> resolved;
+    try {
+        resolved = resolveCapped(info, snapshot, memoKey, reducing);
+    } catch (...) {
+        {
+            std::lock_guard lock(shared.mutex);
+            std::erase(shared.inFlight, owned);
+        }
+        owned->promise.set_exception(std::current_exception());
+        throw;
+    }
+    std::vector<SharedResolution> released;
+    {
+        std::lock_guard lock(shared.mutex);
+        std::erase(shared.inFlight, owned);
+        if (TableResolutionReuse()) {
+            SharedResolution entry;
+            entry.memoKey = memoKey;
+            entry.hash = hash;
+            entry.tables = std::move(owned->tables);
+            entry.nested = std::move(owned->nested);
+            entry.reducing = reducing;
+            entry.resolved = resolved;
+            insertSharedResolution(shared, std::move(entry), released);
+        }
+    }
+    owned->promise.set_value(resolved);
+    released.clear();
+    reportIncrementalResolve();
+    return resolved;
+}
+
+}
+
+ResolvedImageTables ResourceMaterializer::ResolveImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey) {
+    return resolveImageTables(info, snapshot, memoKey, nullptr);
+}
+
 std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::ResolveImageTablesShared(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey) {
     if (snapshot.tables.tables.empty()) {
         struct EmptyTablesStorage {};
@@ -2435,7 +3100,9 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::ResolveImageTab
         static_cast<void>(ResolveImageTables(info, snapshot, memoKey));
         return none;
     }
-    if (memoKey == 0u || !TableResolutionReuse()) return std::make_shared<const ResolvedImageTables>(ResolveImageTables(info, snapshot, memoKey));
+    if (memoKey == 0u) return std::make_shared<const ResolvedImageTables>(ResolveImageTables(info, snapshot, memoKey));
+    if (IncrementalTableResolve()) return resolveSharedIncremental(info, snapshot, memoKey);
+    if (!TableResolutionReuse()) return std::make_shared<const ResolvedImageTables>(ResolveImageTables(info, snapshot, memoKey));
     auto reducing = reducingSamplers(info, snapshot);
     auto& memo = resolutionMemo();
     auto& totals = tableReuseTotals();
