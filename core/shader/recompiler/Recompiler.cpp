@@ -1182,6 +1182,38 @@ CompiledVariant compileVariant(const RecompileRequest& request, IrProgram progra
     });
 }
 
+bool specConstantFormats() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_SPEC_CONSTANT_FORMATS");
+        return value != nullptr && std::string_view(value) == "1";
+    }();
+    return enabled;
+}
+
+bool sharedFormatConstant(std::uint32_t id) {
+    return specConstantFormats() && PipelineSpecialization::IsBufferFormat(id);
+}
+
+std::uint64_t moduleKeyWord(const PipelineSpecializationConstant& constant) {
+    return (static_cast<std::uint64_t>(constant.id) << 32u) | (sharedFormatConstant(constant.id) ? 0u : constant.value);
+}
+
+struct SpecializedShrink {
+    std::atomic<std::uint64_t> modules{0};
+    std::atomic<std::uint64_t> wordsBefore{0};
+    std::atomic<std::uint64_t> wordsAfter{0};
+    std::atomic<std::uint64_t> calleeFunctions{0};
+    std::atomic<std::uint64_t> calleeSites{0};
+    std::atomic<std::uint64_t> calleeFallbacks{0};
+    std::atomic<std::uint64_t> formatModules{0};
+    std::atomic<std::uint64_t> formatShared{0};
+};
+
+SpecializedShrink& specializedShrink() {
+    static SpecializedShrink shrink;
+    return shrink;
+}
+
 struct SpecializedModule {
     std::uint64_t specializationId = 0;
     std::vector<PipelineSpecializationConstant> specialization;
@@ -1230,7 +1262,7 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
             }
             const auto found = supplied.find(words[cursor + 3u]);
             if (found == supplied.end()) throw std::runtime_error("missing prepared specialization value");
-            if (found->first == PipelineSpecialization::MeshLayerBase || found->first == PipelineSpecialization::MeshLayerCount) {
+            if (found->first == PipelineSpecialization::MeshLayerBase || found->first == PipelineSpecialization::MeshLayerCount || sharedFormatConstant(found->first)) {
                 retained.insert(words[cursor + 1u]);
                 cursor += count;
                 continue;
@@ -1298,14 +1330,43 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
         cursor += count;
     }
     materialized = std::move(compact);
+    auto& shrink = specializedShrink();
+    const auto wordsBefore = materialized.size();
+    std::vector<std::uint32_t> withoutCallees;
     if (materialized.size() >= SpirvShrinkMinimumWords()) {
         if (SpirvRedundancyEnabled()) materialized = EliminateRedundantSpirv(materialized);
-        if (SpirvOutliningEnabled()) materialized = OutlineRepeatedSpirvRegions(materialized);
+        if (SpirvOutliningEnabled() && SpirvSharedCalleesEnabled()) {
+            SpirvOutlineStats stats;
+            auto outlined = OutlineRepeatedSpirvRegions(materialized, &stats, true);
+            if (stats.armFunctions != 0u) {
+                withoutCallees = std::move(materialized);
+                shrink.calleeFunctions.fetch_add(stats.armFunctions, std::memory_order_relaxed);
+                shrink.calleeSites.fetch_add(stats.armCalls, std::memory_order_relaxed);
+            }
+            materialized = std::move(outlined);
+        } else if (SpirvOutliningEnabled()) {
+            materialized = OutlineRepeatedSpirvRegions(materialized);
+        }
     }
     if (SpirvDeadConstantsEnabled()) materialized = EliminateDeadConstants(materialized);
 #if ANYPS5_ENABLE_SPIRV_TOOLS
-    materialized = ValidateAndOptimizeSpirv(materialized, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, false);
+    if (withoutCallees.empty()) {
+        materialized = ValidateAndOptimizeSpirv(materialized, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, false);
+    } else {
+        try {
+            materialized = ValidateAndOptimizeSpirv(materialized, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, false);
+        } catch (const std::runtime_error& error) {
+            shrink.calleeFallbacks.fetch_add(1, std::memory_order_relaxed);
+            std::fprintf(stderr, "[recompile] a module with shared callees (APS5_SHARED_TABLE_CALLEES) failed SPIR-V validation or optimization, so it is built without them: %.600s\n", error.what());
+            materialized = OutlineRepeatedSpirvRegions(withoutCallees);
+            if (SpirvDeadConstantsEnabled()) materialized = EliminateDeadConstants(materialized);
+            materialized = ValidateAndOptimizeSpirv(materialized, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, false);
+        }
+    }
 #endif
+    shrink.modules.fetch_add(1, std::memory_order_relaxed);
+    shrink.wordsBefore.fetch_add(wordsBefore, std::memory_order_relaxed);
+    shrink.wordsAfter.fetch_add(materialized.size(), std::memory_order_relaxed);
     return materialized;
 }
 
@@ -1321,7 +1382,7 @@ std::vector<std::byte> specializedCacheKey(const CompiledShaderArtifact& artifac
     const auto content = artifact.spirv.ContentHash();
     put(content.low);
     put(content.high);
-    put((SpirvRedundancyEnabled() ? 1u : 0u) | (SpirvOutliningEnabled() ? 2u : 0u) | (SpirvDeadConstantsEnabled() ? 4u : 0u));
+    put((SpirvRedundancyEnabled() ? 1u : 0u) | (SpirvOutliningEnabled() ? 2u : 0u) | (SpirvDeadConstantsEnabled() ? 4u : 0u) | (SpirvSharedCalleesEnabled() ? 8u : 0u) | (specConstantFormats() ? 16u : 0u));
     put(SpirvShrinkMinimumWords());
     put(artifact.vertexInputPatches.size());
     for (const auto& patch : artifact.vertexInputPatches) {
@@ -1337,7 +1398,7 @@ std::vector<std::byte> specializedCacheKey(const CompiledShaderArtifact& artifac
     put(classes.size());
     for (const auto value : classes) put(value);
     put(constants.size());
-    for (const auto& constant : constants) put((static_cast<std::uint64_t>(constant.id) << 32u) | constant.value);
+    for (const auto& constant : constants) put(moduleKeyWord(constant));
     put(target.vulkanVersion);
     put(target.spirvVersion);
     put(target.subgroupSize);
@@ -1475,7 +1536,40 @@ struct PreparedModuleEntry {
     std::exception_ptr failure;
     std::shared_ptr<const SpecializedModule> module;
     DescriptorBindingPlan bindings;
+    std::vector<PipelineSpecializationConstant> specialization;
+    std::uint64_t specializationId = 0;
 };
+
+std::uint64_t formatSpecializationId(std::uint64_t moduleId, std::span<const PipelineSpecializationConstant> specialization) {
+    std::vector<std::uint64_t> key{moduleId};
+    for (const auto& constant : specialization) {
+        if (PipelineSpecialization::IsBufferFormat(constant.id)) key.push_back((static_cast<std::uint64_t>(constant.id) << 32u) | constant.value);
+    }
+    static std::mutex mutex;
+    static std::map<std::vector<std::uint64_t>, std::uint64_t> ids;
+    std::lock_guard lock(mutex);
+    const auto [found, inserted] = ids.try_emplace(std::move(key), 0u);
+    if (inserted) found->second = nextVariantId();
+    return found->second;
+}
+
+void shareFormatModule(PreparedModuleEntry& entry, std::span<const PipelineSpecializationConstant> supplied) {
+    bool retained = false;
+    bool differs = false;
+    for (auto& constant : entry.specialization) {
+        if (!PipelineSpecialization::IsBufferFormat(constant.id)) continue;
+        const auto found = std::ranges::find(supplied, constant.id, &PipelineSpecializationConstant::id);
+        if (found == supplied.end()) throw std::runtime_error("ShaderRecompiler: a format specialization value kept in a shared module is missing from the binding plan");
+        retained = true;
+        differs = differs || found->value != constant.value;
+        constant.value = found->value;
+    }
+    if (!retained) return;
+    auto& shrink = specializedShrink();
+    shrink.formatModules.fetch_add(1, std::memory_order_relaxed);
+    if (differs) shrink.formatShared.fetch_add(1, std::memory_order_relaxed);
+    entry.specializationId = formatSpecializationId(entry.specializationId, entry.specialization);
+}
 
 struct PreparedBindingPlan {
     std::once_flag ready;
@@ -1593,7 +1687,7 @@ SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::s
     auto& key = HostThreadLocal<std::vector<std::uint64_t>, ModuleKeyStorage>();
     key.clear();
     key.push_back(artifact.variantId);
-    for (const auto& constant : constants) key.push_back((static_cast<std::uint64_t>(constant.id) << 32u) | constant.value);
+    for (const auto& constant : constants) key.push_back(moduleKeyWord(constant));
     static PrimedSharedMutex mutex;
     static std::map<std::vector<std::uint64_t>, std::shared_ptr<SpecializedModuleEntry>> modules;
     std::shared_ptr<SpecializedModuleEntry> entry;
@@ -1858,6 +1952,9 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
             auto selected = DescriptorBindingBuilder{}.Select(plan->bindings, module->bindings);
             entry->bindings = std::move(selected);
             entry->module = module;
+            entry->specialization = module->specialization;
+            entry->specializationId = module->specializationId;
+            if (specConstantFormats()) shareFormatModule(*entry, plan->bindings.specialization);
             built = std::move(specialized.spirv);
         };
         runOnce(*entry, [&] {
@@ -1871,9 +1968,9 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         const auto& module = entry->module;
         if (built.empty()) built = lockedWords(*module);
         if (built.empty()) built = specialize().spirv;
-        result.specializationId = module->specializationId;
+        result.specializationId = entry->specializationId;
         result.spirv = std::move(built);
-        result.specialization = module->specialization;
+        result.specialization = entry->specialization;
         bindingPlan = &entry->bindings;
     } else {
         result.spirv = artifact.spirv;
@@ -2686,6 +2783,18 @@ void reportResultMemo() {
         const auto words = rebuilds.words.exchange(0, std::memory_order_relaxed);
         const auto nanoseconds = rebuilds.nanoseconds.exchange(0, std::memory_order_relaxed);
         ProfileLine("[recompile] specialized modules built again after their words were released (10 s): %llu, %.1f ms in total, %llu SPIR-V words (APS5_KEEP_SPECIALIZED_MIB keeps them)\n", static_cast<unsigned long long>(count), static_cast<double>(nanoseconds) / 1e6, static_cast<unsigned long long>(words));
+    }
+    {
+        auto& shrink = specializedShrink();
+        const auto modules = shrink.modules.exchange(0, std::memory_order_relaxed);
+        const auto before = shrink.wordsBefore.exchange(0, std::memory_order_relaxed);
+        const auto after = shrink.wordsAfter.exchange(0, std::memory_order_relaxed);
+        const auto functions = shrink.calleeFunctions.exchange(0, std::memory_order_relaxed);
+        const auto sites = shrink.calleeSites.exchange(0, std::memory_order_relaxed);
+        const auto fallbacks = shrink.calleeFallbacks.exchange(0, std::memory_order_relaxed);
+        const auto formatModules = shrink.formatModules.exchange(0, std::memory_order_relaxed);
+        const auto formatShared = shrink.formatShared.exchange(0, std::memory_order_relaxed);
+        ProfileLine("[recompile] specialized module words (10 s): %llu modules specialized, %llu SPIR-V words before redundancy elimination and outlining, %llu after (%.1f%%); shared callees (APS5_SHARED_TABLE_CALLEES): %llu functions called from %llu sites, %llu modules built again without them; format specialization constants (APS5_SPEC_CONSTANT_FORMATS): %llu prepared modules keep them, %llu of them share a module first built for other format values\n", static_cast<unsigned long long>(modules), static_cast<unsigned long long>(before), static_cast<unsigned long long>(after), before != 0u ? 100.0 * static_cast<double>(after) / static_cast<double>(before) : 0.0, static_cast<unsigned long long>(functions), static_cast<unsigned long long>(sites), static_cast<unsigned long long>(fallbacks), static_cast<unsigned long long>(formatModules), static_cast<unsigned long long>(formatShared));
     }
     auto& plans = resourcePlans();
     const auto interval = TakeResourcePlanInterval();
