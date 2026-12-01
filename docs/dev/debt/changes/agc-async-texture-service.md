@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Opt-in draw paths
+
+- [Asynchronous texture service](../../../core/libs/prx/libSceAgcDriver/Graphics/src/TextureService.cpp) (`APS5_ASYNC_TEXTURE_SERVICE`) - opt-in. A stale bindless entry is kept without a resolve only when it views a cached storage image (no DCC, no per-use copy, no other pending image at its address) whose write generation covers the surface's last write; the sampled lookup is not re-run, so a depth surface or alias a fresh lookup would now prefer is not seen. Every other stale entry is still resolved under the GPU lock, because `CachedTableTexture` records uploads and flushes on the active recorder. `APS5_VERIFY_ASYNC_TEXTURE_SERVICE` compares against the locked resolve and throws on any different image view, including a new view of the same storage image after a texture-cache eviction. Closes when: a run of PPSA38500 with the verify switch shows no difference and the `[bindless]` line shows the stale count and the revalidate time under the GPU lock below 5 ms.
