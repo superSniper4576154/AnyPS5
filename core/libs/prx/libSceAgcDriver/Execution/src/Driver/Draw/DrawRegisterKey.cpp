@@ -5,11 +5,38 @@
 #include <array>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <unordered_map>
 
 namespace AgcDriver::DriverDetail {
 
 namespace {
+
+using UserRegisterSnapshot = std::vector<std::pair<std::uint32_t, std::uint32_t>>;
+
+struct ShapeRegisters {
+    std::mutex mutex;
+    std::unordered_map<std::uint64_t, std::shared_ptr<const std::vector<std::uint32_t>>> learned;
+};
+
+ShapeRegisters& shapeRegisters() {
+    static ShapeRegisters registers;
+    return registers;
+}
+
+std::shared_ptr<const std::vector<std::uint32_t>> learnedShapeRegisters(std::uint64_t shape) {
+    auto& state = shapeRegisters();
+    std::lock_guard lock(state.mutex);
+    const auto found = state.learned.find(shape);
+    return found == state.learned.end() ? nullptr : found->second;
+}
+
+std::uint32_t snapshotValue(const UserRegisterSnapshot& registers, std::uint32_t offset, bool& present) {
+    const auto it = std::lower_bound(registers.begin(), registers.end(), offset, [](const std::pair<std::uint32_t, std::uint32_t>& entry, std::uint32_t value) { return entry.first < value; });
+    present = it != registers.end() && it->first == offset;
+    return present ? it->second : 0u;
+}
 
 bool runtimeRegister(std::uint32_t offset) {
     return offset - 0x00cu < 32u || offset - 0x04cu < 16u || offset - 0x08cu < 32u || offset - 0x10cu < 32u || offset == 0x082u || offset == 0x083u || offset == 0x102u || offset == 0x103u;
@@ -99,6 +126,58 @@ std::uint64_t DrawShaderSetKey(const QueueState& queue, const ShaderRegistry& re
         mix(address - it->first);
     }
     return key;
+}
+
+void SnapshotDrawUserRegisters(const QueueState& queue, std::vector<std::pair<std::uint32_t, std::uint32_t>>& registers) {
+    registers.clear();
+    const auto copy = [&](std::uint32_t first, std::uint32_t end) {
+        for (auto it = queue.shader.lower_bound(first); it != queue.shader.end() && it->first < end; ++it) registers.emplace_back(it->first, it->second);
+    };
+    copy(0x00bu, 0x02cu);
+    copy(0x04bu, 0x06cu);
+    copy(0x082u, 0x084u);
+    copy(0x08bu, 0x0acu);
+    copy(0x0cbu, 0x0ecu);
+    copy(0x102u, 0x104u);
+    copy(0x10bu, 0x12cu);
+    copy(0x14bu, 0x16cu);
+}
+
+std::uint64_t DrawShapeKey(std::uint64_t shape, bool indirect, const std::vector<std::pair<std::uint32_t, std::uint32_t>>& registers, std::span<const std::uint32_t> skipped) {
+    std::uint64_t key = 0x9ae16a3b2f90404full;
+    const auto mix = [&](std::uint64_t value) { key = (key ^ value) * 0x100000001b3ull; };
+    mix(shape);
+    mix(indirect ? 1u : 0u);
+    for (const auto base : {0x00cu, 0x04cu, 0x08cu, 0x0ccu, 0x10cu, 0x14cu}) {
+        bool present = false;
+        const auto resources = snapshotValue(registers, base - 1, present);
+        mix(present ? ((resources >> 1u) & 0x1fu) | (((resources >> 27u) & 1u) << 5u) : 0x40u);
+    }
+    if (const auto learned = learnedShapeRegisters(shape); learned != nullptr) {
+        for (const auto offset : *learned) {
+            if (std::find(skipped.begin(), skipped.end(), offset) != skipped.end()) continue;
+            bool present = false;
+            const auto value = snapshotValue(registers, offset, present);
+            mix(offset);
+            mix(value);
+        }
+    }
+    return key == 0 ? 1 : key;
+}
+
+void LearnDrawShapeRegisters(std::uint64_t shape, std::span<const std::uint32_t> registers) {
+    if (registers.empty()) return;
+    auto& state = shapeRegisters();
+    std::lock_guard lock(state.mutex);
+    if (state.learned.size() >= 65536 && !state.learned.contains(shape)) state.learned.clear();
+    auto& slot = state.learned[shape];
+    auto merged = slot != nullptr ? *slot : std::vector<std::uint32_t>{};
+    const auto before = merged.size();
+    merged.insert(merged.end(), registers.begin(), registers.end());
+    std::sort(merged.begin(), merged.end());
+    merged.erase(std::unique(merged.begin(), merged.end()), merged.end());
+    if (slot != nullptr && merged.size() == before) return;
+    slot = std::make_shared<const std::vector<std::uint32_t>>(std::move(merged));
 }
 
 std::uint64_t Driver::drawIdentityKey(const QueueState& queue, const ShaderRegistry& registry) {

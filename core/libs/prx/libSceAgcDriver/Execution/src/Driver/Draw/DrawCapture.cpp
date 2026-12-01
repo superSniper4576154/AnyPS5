@@ -360,7 +360,8 @@ void Driver::recordStageDataPositions(DispatchVariant& variant, const ShaderReco
 
 void Driver::cacheDrawStages(bool useDrawEntries, bool drawHit, const Pm4::DrawParameters& drawParameters, const std::optional<Graphics::IndirectDrawPath>& indirectCpu, const std::vector<DrawProgram>& programs, const std::vector<StageCapture>& stageCaptures, const std::vector<std::optional<ShaderRecompiler::ShaderVertexStageInfo>>& vertexInfos, const std::vector<std::vector<Graphics::DecodeRead>>& decodeReads, bool verifyHit, const std::vector<std::shared_ptr<DispatchVariant>>& matched, const std::vector<StageDataHit>& stageData, std::vector<std::shared_ptr<DispatchVariant>>& fresh, std::uint64_t drawKey, bool registerKey, const std::shared_ptr<const DrawDecode>& decode, DrawPhaseTiming& phaseTiming, const std::vector<bool>& reused, const std::shared_ptr<DrawEntry>& entry, std::uint64_t shapeKey, bool shapeNeedsEntry) {
     const bool cacheable = useDrawEntries && !drawHit && (drawCacheIndirect() || !(drawParameters.indirect && indirectCpu));
-    const bool admitted = cacheable && (verifyHit || admitDrawKey(drawKey, registerKey && drawDataHits() ? shapeKey : 0));
+    const std::uint64_t dataShape = registerKey && drawDataHits() && !DrawShapeKeys() ? shapeKey : 0;
+    const bool admitted = cacheable && (verifyHit || admitDrawKey(drawKey, dataShape));
     const bool replaceShape = cacheable && !admitted && shapeNeedsEntry;
     if ((admitted || replaceShape) && (!DrawInsertGuardEnabled() || GlobalDrawInsertGuard().AllowInsert())) {
         const LabProfile::ScopedElapsed insertTimer(LabProfile::DrawInsertNs);
@@ -433,10 +434,17 @@ void Driver::cacheDrawStages(bool useDrawEntries, bool drawHit, const Pm4::DrawP
             if (verifyHit && matched[i] != nullptr) {
                 const auto& words = stageData[i].compiled != nullptr ? stageData[i].words : matched[i]->words;
                 const auto& compiled = stageData[i].compiled != nullptr ? *stageData[i].compiled : *matched[i]->compiled;
-                if (!sameContent(*matched[i], words, *variant) || !sameForwardedWords(compiled, *variant->compiled, programs[i].hiddenUserWords)) {
+                const bool verifyEvery = VerifyDrawHitsEvery() != 0;
+                const char* what = !sameContent(*matched[i], words, *variant) ? "captured words" : !sameForwardedWords(compiled, *variant->compiled, programs[i].hiddenUserWords) ? "forwarded words" : verifyEvery && compiled.variantId != variant->compiled->variantId ? "variant" : nullptr;
+                if (what != nullptr) {
                     ++mismatches;
                     static std::atomic<std::uint64_t> reports{0};
                     if (reports.fetch_add(1) < 20) std::fprintf(stderr, "[draw-cache] verify: stage %zu (program 0x%llx) of a hit captured differently: %zu runs / %zu words matched, %zu / %zu fresh\n", i, static_cast<unsigned long long>(programs[i].binary.codeAddress), matched[i]->runs.size(), words.size(), variant->runs.size(), variant->words.size());
+                    if (verifyEvery) {
+                        char message[320];
+                        std::snprintf(message, sizeof(message), "APS5_VERIFY_DRAW_HITS: stage %zu (program 0x%llx) of a draw-cache hit differs from its full build in its %s (key 0x%llx, shape 0x%llx; %zu runs / %zu words kept, %zu / %zu fresh)", i, static_cast<unsigned long long>(programs[i].binary.codeAddress), what, static_cast<unsigned long long>(drawKey), static_cast<unsigned long long>(shapeKey), matched[i]->runs.size(), words.size(), variant->runs.size(), variant->words.size());
+                        throw std::runtime_error(message);
+                    }
                 }
             }
             if (insertCompare()) {
@@ -451,7 +459,7 @@ void Driver::cacheDrawStages(bool useDrawEntries, bool drawHit, const Pm4::DrawP
         }
         {
             const LabProfile::ScopedElapsed entryTimer(LabProfile::DrawInsertEntryNs);
-            insertDrawEntry(drawKey, fresh, registerKey ? decode : nullptr, registerKey && drawDataHits() ? shapeKey : 0, replaceShape);
+            insertDrawEntry(drawKey, fresh, registerKey ? decode : nullptr, dataShape, replaceShape);
         }
         std::uint64_t dataInserts = 0, dataPositions = 0;
         for (std::size_t i = 0; i < programs.size(); ++i) {
