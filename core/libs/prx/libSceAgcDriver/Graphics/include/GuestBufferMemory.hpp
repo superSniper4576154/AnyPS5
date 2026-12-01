@@ -156,6 +156,9 @@ void SetSpaceGenerationBump(bool enabled);
 bool SpaceGenerationBump();
 void SetSpaceTrimLease(bool enabled);
 bool SpaceTrimLease();
+void SetPatchAddressSpace(bool enabled);
+bool PatchAddressSpace();
+void SetVerifyPatchAddressSpace(std::uint64_t every);
 void SetImportRetireCredit(bool enabled);
 // The larger of 6 GiB and half the physical memory, at most the largest host heap less the larger of 2 GiB and half
 // that heap: the other half stays for the buffers, mirrors and textures that share it.
@@ -327,6 +330,18 @@ struct AddressSpaceStats {
     std::uint64_t builtAnewUs = 0;
     std::uint64_t waiterDropsGpu = 0;
     std::uint64_t waiterDropsOther = 0;
+    std::uint64_t patchedGeneration = 0;
+    std::uint64_t patchedWaiterDrop = 0;
+    std::uint64_t patchedImports = 0;
+    std::uint64_t patchedGrowth = 0;
+    std::uint64_t patchedOther = 0;
+    std::uint64_t patchedUs = 0;
+    std::uint64_t patchKeptRegions = 0;
+    std::uint64_t patchRebuiltRanges = 0;
+    std::uint64_t patchMappedRanges = 0;
+    std::uint64_t patchAbandoned = 0;
+    std::uint64_t patchVerified = 0;
+    std::uint64_t patchVerifySkipped = 0;
 };
 AddressSpaceStats AddressSpaceCounters();
 
@@ -647,6 +662,8 @@ private:
     enum class BaseOverlap { None, Inside, Partial };
     BaseOverlap baseOverlap(std::uint64_t begin, std::uint64_t end, const Region** owner) const;
     std::shared_ptr<const AddressSpace> takeCachedSpace(std::uint64_t generation, std::uint64_t expectedSerial, std::optional<SplitFallback>& refused);
+    enum class SpaceMiss : std::uint8_t { None, First, Device, Generation, Epoch, Growth, WaiterDrop, HeapImport, Sparse };
+    SpaceMiss spaceMiss = SpaceMiss::None;
     // Copies the space's base regions into this build's own regions (today's per-build form) and
     // drops the space: for a region that partially overlaps a base region, and for a build whose
     // imports changed under the space (`resolve`: the direct regions are re-resolved by UploadFinish).
