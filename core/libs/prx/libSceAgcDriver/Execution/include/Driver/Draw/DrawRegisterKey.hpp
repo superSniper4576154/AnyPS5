@@ -3,6 +3,10 @@
 
 #include "prx/libSceAgcDriver/Execution/include/QueueState.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
+#include <cstdint>
+#include <span>
+#include <utility>
+#include <vector>
 
 namespace AgcDriver::DriverDetail {
 
@@ -14,6 +18,9 @@ struct RegisterStateKeyParts {
 
 std::uint64_t RegisterStateKey(const QueueState& queue, bool allUserWords = false, bool incremental = true, std::uint64_t* shapeKey = nullptr, RegisterStateKeyParts* parts = nullptr);
 std::uint64_t DrawShaderSetKey(const QueueState& queue, const ShaderRegistry& registry);
+void SnapshotDrawUserRegisters(const QueueState& queue, std::vector<std::pair<std::uint32_t, std::uint32_t>>& registers);
+std::uint64_t DrawShapeKey(std::uint64_t shape, bool indirect, const std::vector<std::pair<std::uint32_t, std::uint32_t>>& registers, std::span<const std::uint32_t> skipped);
+void LearnDrawShapeRegisters(std::uint64_t shape, std::span<const std::uint32_t> registers);
 
 }
 
