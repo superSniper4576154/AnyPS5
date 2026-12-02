@@ -468,22 +468,19 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
         clock.Next(TranslationStage::Simplify);
         dumpIr("ssa");
 
-        constantFolder.Fold(program);
-        deadCodeEliminator.RemoveIdentities(program);
+        constantFolder.FoldAndRemoveIdentities(program);
         deadCodeEliminator.Eliminate(program);
         const auto pruned = NanFlagPruner{}.Prune(program);
         program.Metadata().nanSpeculationPrunedChecks += pruned.removedChecks;
         if (pruned.removedChecks != 0u) {
-            constantFolder.Fold(program);
-            deadCodeEliminator.RemoveIdentities(program);
+            constantFolder.FoldAndRemoveIdentities(program);
             deadCodeEliminator.Eliminate(program);
         }
         dumpIr("fold");
 
         const auto readLaneStats = readLaneEliminator.Eliminate(program, translateOptions.waveSize);
         if (readLaneStats.rewrittenReads != 0u) {
-            constantFolder.Fold(program);
-            deadCodeEliminator.RemoveIdentities(program);
+            constantFolder.FoldAndRemoveIdentities(program);
             deadCodeEliminator.Eliminate(program);
         }
 
@@ -503,8 +500,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
                 });
             });
             if (liveAncillary || maskedSelects.immediateSelects != 0u) {
-                constantFolder.Fold(program);
-                deadCodeEliminator.RemoveIdentities(program);
+                constantFolder.FoldAndRemoveIdentities(program);
                 deadCodeEliminator.Eliminate(program);
             }
         }
