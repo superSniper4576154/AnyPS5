@@ -1109,7 +1109,7 @@ private:
 
     template<typename TValue>
     static TValue& slot(std::vector<TValue>& table, std::uint32_t id, TValue fill) {
-        if (id >= table.size()) table.resize(id + 1u, fill);
+        if (id >= table.size()) table.resize(std::max<std::size_t>(id + 1u, table.size() * 2u), fill);
         return table[id];
     }
 
