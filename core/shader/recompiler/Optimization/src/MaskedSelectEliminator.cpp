@@ -531,6 +531,27 @@ private:
     std::uint32_t opened = 0;
 };
 
+class ValueNumbers {
+public:
+    static constexpr std::uint32_t None = 0xffffffffu;
+
+    std::uint32_t Of(const IrValue& value) {
+        const std::size_t id = value.Id();
+        if (id >= numbers.size()) numbers.resize(std::max(id + 1u, numbers.size() * 2u), None);
+        std::uint32_t& number = numbers[id];
+        if (number == None) number = next++;
+        return number;
+    }
+
+    [[nodiscard]] std::uint32_t Find(const IrValue& value) const {
+        return value.Id() < numbers.size() ? numbers[value.Id()] : None;
+    }
+
+private:
+    std::vector<std::uint32_t> numbers;
+    std::uint32_t next = 0;
+};
+
 struct MaskFamily {
     bool acrossLoops = false;
     bool wholeQuads = false;
@@ -556,7 +577,7 @@ struct ImplicationKeyHash {
 
 class ImpliedMasks {
 public:
-    ImpliedMasks(const std::vector<Region>& regions, const BlockSet& uniform, std::uint32_t waveSize, MaskFamily family, MaskSets& sets, std::uint64_t& steps) : regions(regions), uniform(uniform), waveSize(waveSize), family(family), sets(sets), steps(steps) {}
+    ImpliedMasks(const std::vector<Region>& regions, const BlockSet& uniform, std::uint32_t waveSize, MaskFamily family, MaskSets& sets, std::uint64_t& steps, ValueNumbers& numbers) : regions(regions), uniform(uniform), waveSize(waveSize), family(family), sets(sets), steps(steps), numbers(numbers) {}
 
     void AddMask(const IrValue* mask) {
         if (!mark(masks, mask)) return;
@@ -583,7 +604,8 @@ public:
     }
 
     [[nodiscard]] bool Follows(const IrValue& value) const {
-        return value.Id() < followed.size() && followed[value.Id()] != 0u;
+        const std::uint32_t number = numbers.Find(value);
+        return number < followed.size() && followed[number] != 0u;
     }
 
 private:
@@ -608,9 +630,10 @@ private:
         MaskSet set = MaskSets::None;
     };
 
-    static bool mark(std::vector<std::uint8_t>& marks, const IrValue* value) {
-        if (value->Id() >= marks.size()) marks.resize(value->Id() + 1u, 0u);
-        return std::exchange(marks[value->Id()], std::uint8_t{1}) == 0u;
+    bool mark(std::vector<std::uint8_t>& marks, const IrValue* value) {
+        const std::uint32_t number = numbers.Of(*value);
+        if (number >= marks.size()) marks.resize(number + 1u, 0u);
+        return std::exchange(marks[number], std::uint8_t{1}) == 0u;
     }
 
     std::uint32_t add(const ImplicationKey& key) {
@@ -632,9 +655,13 @@ private:
 
     std::uint32_t condition(const IrValue* value) {
         value = value->Resolve();
-        if (value->Id() >= conditionNodes.size()) conditionNodes.resize(value->Id() + 1u, Unknown);
-        if (conditionNodes[value->Id()] == Unknown) conditionNodes[value->Id()] = add(ImplicationKey{value});
-        return conditionNodes[value->Id()];
+        const std::uint32_t number = numbers.Of(*value);
+        if (number >= conditionNodes.size()) conditionNodes.resize(number + 1u, Unknown);
+        if (conditionNodes[number] == Unknown) {
+            const std::uint32_t node = add(ImplicationKey{value});
+            conditionNodes[number] = node;
+        }
+        return conditionNodes[number];
     }
 
     bool merges(const IrValue& phi) const {
@@ -670,7 +697,7 @@ private:
     }
 
     void expandCondition(const IrValue* value, Node& shape) {
-        if (value->Id() < masks.size() && masks[value->Id()] != 0u && !threadBit(value, waveSize)) shape.own = sets.Single(value->Id());
+        if (const std::uint32_t number = numbers.Find(*value); number < masks.size() && masks[number] != 0u && !threadBit(value, waveSize)) shape.own = sets.Single(value->Id());
         if (value->HasImmediate()) {
             if (value->Type() == IrType::Bool && !value->ImmediateBool()) shape.own = MaskSets::All;
             return;
@@ -779,6 +806,7 @@ private:
     MaskFamily family;
     MaskSets& sets;
     std::uint64_t& steps;
+    ValueNumbers& numbers;
     std::vector<std::uint8_t> masks;
     std::vector<std::uint8_t> followed;
     std::vector<Quads> quads;
@@ -1003,8 +1031,8 @@ using FirstLaneReads = std::array<std::unique_ptr<UnreadLanes>, 4>;
 
 class UnreadLanes {
 public:
-    UnreadLanes(IrProgram& program, const std::vector<Region>& regions, const BlockSet& uniform, MaskFamily family, std::uint64_t& steps, FirstLaneReads* shared = nullptr)
-        : program(program), regions(regions), uniform(uniform), family(family), sampledByQuad(family.wholeQuads && program.Resources().stage == IrShaderStage::Pixel), firstLane(shared != nullptr), sameBlock(firstLane && !family.acrossLoops), steps(steps), sets(steps), implied(regions, uniform, program.WaveSize(), family, sets, steps), firstLanes(firstLane ? *shared : owned) {
+    UnreadLanes(IrProgram& program, const std::vector<Region>& regions, const BlockSet& uniform, MaskFamily family, std::uint64_t& steps, ValueNumbers& numbers, FirstLaneReads* shared = nullptr)
+        : program(program), regions(regions), uniform(uniform), family(family), sampledByQuad(family.wholeQuads && program.Resources().stage == IrShaderStage::Pixel), firstLane(shared != nullptr), sameBlock(firstLane && !family.acrossLoops), steps(steps), numbers(numbers), sets(steps), implied(regions, uniform, program.WaveSize(), family, sets, steps, numbers), firstLanes(firstLane ? *shared : owned) {
         if (!firstLane) return;
         for (const IrBlock* block : program.BlockOrder()) {
             for (const IrValue* inst : block->Instructions()) {
@@ -1019,13 +1047,15 @@ public:
         if (solving) return false;
         solving = true;
         static_cast<void>(readerOf(read));
-        components.From(read.Id(), [this](std::uint32_t node, std::vector<std::uint32_t>& out) { expand(node, out); }, [this](const std::vector<std::uint32_t>& members, bool cyclic) { settle(members, cyclic); });
+        const std::uint32_t node = numbers.Of(read);
+        components.From(node, [this](std::uint32_t member, std::vector<std::uint32_t>& out) { expand(member, out); }, [this](const std::vector<std::uint32_t>& members, bool cyclic) { settle(members, cyclic); });
         solving = false;
-        return sets.Contains(unread[read.Id()], read.Argument(1)->Resolve()->Id());
+        return sets.Contains(unread[node], read.Argument(1)->Resolve()->Id());
     }
 
     [[nodiscard]] bool Follows(const IrValue& value) const {
-        return implied.Follows(value) || (value.Id() < readers.size() && readers[value.Id()] != Reader::Unknown);
+        const std::uint32_t number = numbers.Find(value);
+        return implied.Follows(value) || (number < readers.size() && readers[number] != Reader::Unknown);
     }
 
     std::uint32_t Remove(std::uint32_t& immediateSelects) {
@@ -1040,15 +1070,26 @@ public:
                 const IrValue* mask = inst->Argument(0)->Resolve();
                 if (familyOf(regions, mask, program.WaveSize()) != family) continue;
                 implied.AddMask(mask);
-                slot(writes, inst->Id(), static_cast<const IrValue*>(nullptr)) = mask;
+                slot(writes, numbers.Of(*inst), static_cast<const IrValue*>(nullptr)) = mask;
                 found = true;
             }
         }
         if (!found) return 0;
-        for (IrValue* inst : order) {
+        const std::size_t count = order.size();
+        for (std::size_t index = 0; index < count; ++index) {
             if (halted) break;
+            if (index + ValuesAhead < count) PrefetchValue(order[index + ValuesAhead]);
+            if (index + UsesAhead < count) {
+                const IrUseList& uses = order[index + UsesAhead]->OperandUses();
+                if (!uses.empty()) __builtin_prefetch(uses.data());
+            }
+            if (index + UsersAhead < count) {
+                const IrUseList& uses = order[index + UsersAhead]->OperandUses();
+                for (std::size_t use = 0; use < std::min<std::size_t>(uses.size(), UsersPrefetched); ++use) PrefetchValue(uses[use].user);
+            }
+            IrValue* inst = order[index];
             static_cast<void>(readerOf(*inst));
-            components.From(inst->Id(), [this](std::uint32_t node, std::vector<std::uint32_t>& out) { expand(node, out); }, [this](const std::vector<std::uint32_t>& members, bool cyclic) { settle(members, cyclic); });
+            components.From(numbers.Of(*inst), [this](std::uint32_t node, std::vector<std::uint32_t>& out) { expand(node, out); }, [this](const std::vector<std::uint32_t>& members, bool cyclic) { settle(members, cyclic); });
         }
         if (removed != 0u) {
             for (IrBlock* block : program.BlockOrder()) std::erase_if(block->Instructions(), [](const IrValue* inst) { return inst->Parent() == nullptr; });
@@ -1059,6 +1100,10 @@ public:
 
 private:
     static constexpr std::uint32_t Queued = 0xffffffffu;
+    static constexpr std::size_t ValuesAhead = 24;
+    static constexpr std::size_t UsesAhead = 16;
+    static constexpr std::size_t UsersAhead = 8;
+    static constexpr std::size_t UsersPrefetched = 4;
 
     template<typename TValue>
     static TValue& slot(std::vector<TValue>& table, std::uint32_t id, TValue fill) {
@@ -1069,11 +1114,12 @@ private:
     enum class Reader : std::uint8_t { Unknown, Outside, Reads, Passes };
 
     Reader readerOf(IrValue& user) {
-        Reader& known = slot(readers, user.Id(), Reader::Unknown);
+        const std::uint32_t number = numbers.Of(user);
+        Reader& known = slot(readers, number, Reader::Unknown);
         if (known != Reader::Unknown) return known;
-        slot(values, user.Id(), static_cast<IrValue*>(nullptr)) = &user;
-        slot(unread, user.Id(), MaskSets::All);
-        slot(groups, user.Id(), std::uint32_t{0});
+        slot(values, number, static_cast<IrValue*>(nullptr)) = &user;
+        slot(unread, number, MaskSets::All);
+        slot(groups, number, std::uint32_t{0});
         if (sameBlock ? user.IsPhi() : !followable(regions, user.Parent(), family.acrossLoops)) return known = Reader::Outside;
         const bool passes = user.IsPhi() || isLaneLocal(user.Opcode()) || isExplicitLodSample(program, user) || (sampledByQuad && user.Opcode() == IrOpcode::ImageSampleRaw);
         return known = passes ? Reader::Passes : Reader::Reads;
@@ -1093,10 +1139,10 @@ private:
 
     bool unreadOutsideItsMask(IrValue& read) {
         const IrValue* mask = read.Argument(1)->Resolve();
-        if (solvedHere(read)) return sets.Contains(unread[read.Id()], mask->Id());
+        if (solvedHere(read)) return sets.Contains(unread[numbers.Of(read)], mask->Id());
         const MaskFamily readFamily = familyOf(regions, mask, program.WaveSize());
         auto& reads = firstLanes[(readFamily.acrossLoops ? 2u : 0u) + (readFamily.wholeQuads ? 1u : 0u)];
-        if (!reads) reads = std::make_unique<UnreadLanes>(program, regions, uniform, readFamily, steps, &firstLanes);
+        if (!reads) reads = std::make_unique<UnreadLanes>(program, regions, uniform, readFamily, steps, numbers, &firstLanes);
         return reads->UnreadOutsideItsMask(read);
     }
 
@@ -1104,7 +1150,7 @@ private:
         for (const IrUse& use : values[node]->OperandUses()) {
             const Reader reader = readerOf(*use.user);
             if (reader == Reader::Outside || leaves(*values[node], *use.user)) continue;
-            if (reader == Reader::Passes || (readsFirstLane(use) && solvedHere(*use.user))) out.push_back(use.user->Id());
+            if (reader == Reader::Passes || (readsFirstLane(use) && solvedHere(*use.user))) out.push_back(numbers.Of(*use.user));
         }
     }
 
@@ -1124,7 +1170,7 @@ private:
             if (guarded != MaskSets::None && !unreadOutsideItsMask(*user)) guarded = MaskSets::None;
         }
         if (guarded == MaskSets::All || reader != Reader::Passes) return guarded;
-        return sets.Union(guarded, unread[user->Id()]);
+        return sets.Union(guarded, unread[numbers.Of(*user)]);
     }
 
     MaskSet evaluate(std::uint32_t node) {
@@ -1155,9 +1201,11 @@ private:
             if (sets.Same(result, unread[member])) continue;
             unread[member] = result;
             for (const IrValue* argument : values[member]->Arguments()) {
-                if (argument == nullptr || argument->Id() >= groups.size() || groups[argument->Id()] != group) continue;
-                groups[argument->Id()] = Queued;
-                queue.push_back(argument->Id());
+                if (argument == nullptr) continue;
+                const std::uint32_t number = numbers.Find(*argument);
+                if (number >= groups.size() || groups[number] != group) continue;
+                groups[number] = Queued;
+                queue.push_back(number);
             }
         }
     }
@@ -1182,6 +1230,7 @@ private:
     bool firstLane;
     bool sameBlock;
     std::uint64_t& steps;
+    ValueNumbers& numbers;
     MaskSets sets;
     ImpliedMasks implied;
     FirstLaneReads owned;
@@ -1238,9 +1287,10 @@ MaskedSelectEliminationStats MaskedSelectEliminator::Eliminate(IrProgram& progra
     const auto regions = blockRegions(program);
     const BlockSet uniform = uniformEntryBlocks(program);
     std::vector<IrValue*> selects;
+    ValueNumbers numbers;
     std::uint32_t removed = removeFullWaveSelects(program, regions, selects, stats.immediateSelects);
     for (const MaskFamily family : {MaskFamily{true, false}, MaskFamily{true, true}, MaskFamily{false, false}, MaskFamily{false, true}}) {
-        if (hasUnreadCandidate(selects, regions, family, program.WaveSize())) removed += UnreadLanes(program, regions, uniform, family, stats.steps).Remove(stats.immediateSelects);
+        if (hasUnreadCandidate(selects, regions, family, program.WaveSize())) removed += UnreadLanes(program, regions, uniform, family, stats.steps, numbers).Remove(stats.immediateSelects);
     }
     stats.removedSelects = removed;
     if (removed != 0u) DeadCodeEliminator{}.Eliminate(program);
@@ -1259,7 +1309,8 @@ bool GuardImplies(const IrProgram& program, const IrValue* condition, const IrVa
     const BlockSet uniform = uniformEntryBlocks(program);
     std::uint64_t steps = 0;
     MaskSets sets(steps);
-    ImpliedMasks implied(regions, uniform, program.WaveSize(), familyOf(regions, consequence, program.WaveSize()), sets, steps);
+    ValueNumbers numbers;
+    ImpliedMasks implied(regions, uniform, program.WaveSize(), familyOf(regions, consequence, program.WaveSize()), sets, steps, numbers);
     implied.AddMask(consequence);
     return sets.Contains(implied.Of(condition), consequence->Id()) || GuardProof(program, regions, uniform, condition).Implies(condition, consequence);
 }
