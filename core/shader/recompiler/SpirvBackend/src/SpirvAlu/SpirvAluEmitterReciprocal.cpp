@@ -471,11 +471,7 @@ std::uint32_t HardwareReciprocal(SpirvEmitterState& state, std::uint32_t value) 
 }
 
 void DefineReciprocalCorrectionFunction(SpirvEmitterState& state) {
-    bool used = false;
-    for (const IrBlock* block : state.program.BlockOrder()) {
-        for (const IrValue* inst : block->Instructions()) used = used || inst->Opcode() == IrOpcode::FPRecip32 || inst->Opcode() == IrOpcode::FPRecipIFlag32;
-    }
-    if (!used || !ExactReciprocal()) return;
+    if (!state.instructions.UsesAny({IrOpcode::FPRecip32, IrOpcode::FPRecipIFlag32}) || !ExactReciprocal()) return;
     const auto u32 = TypeU32(state);
     state.reciprocalCorrectionFunction = state.module.AllocateId();
     state.module.AddName(state.reciprocalCorrectionFunction, "rcp_f32_correction");

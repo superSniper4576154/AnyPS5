@@ -1239,14 +1239,9 @@ std::uint32_t TessellationPointer(SpirvValueEmitContext& ctx, const IrValue& ins
 
 void DefineTessellationInterfaces(SpirvEmitterState& state) {
     std::array<bool, 11> used {};
-    for (const IrBlock* block : state.program.BlockOrder()) {
-        for (const IrValue* inst : block->Instructions()) {
-            if (inst->Opcode() != IrOpcode::GetTessellationAttribute && inst->Opcode() != IrOpcode::SetTessellationAttribute) {
-                continue;
-            }
-            used.at(inst->Argument(0)->ImmediateU32()) = true;
-        }
-    }
+    state.instructions.ForEach({IrOpcode::GetTessellationAttribute, IrOpcode::SetTessellationAttribute}, [&](const IrValue* inst) {
+        used.at(inst->Argument(0)->ImmediateU32()) = true;
+    });
     if (std::none_of(used.begin(), used.end(), [](bool value) { return value; })) {
         return;
     }
@@ -1973,16 +1968,10 @@ void EmitProgram(SpirvEmitterState& state) {
     DefineDot2F32F16Function(state);
     DefineIntegerFloat64Functions(state);
     DefineReciprocalCorrectionFunction(state);
-    for (const IrBlock* block : program.BlockOrder()) {
-        const bool needsScratch = std::any_of(block->Instructions().begin(), block->Instructions().end(), [](const IrValue* inst) {
-            return inst->Opcode() == IrOpcode::SwizzleU32;
-        });
-        if (needsScratch) {
-            ctx.scratchU32Variable = state.module.AllocateId();
-            if (state.laneCount == 2u) {
-                high.scratchU32Variable = state.module.AllocateId();
-            }
-            break;
+    if (state.instructions.Uses(IrOpcode::SwizzleU32)) {
+        ctx.scratchU32Variable = state.module.AllocateId();
+        if (state.laneCount == 2u) {
+            high.scratchU32Variable = state.module.AllocateId();
         }
     }
     if (program.Resources().stage == IrShaderStage::Pixel && state.bdaStopsInvocations && !OrderedPixelShader(state)) {

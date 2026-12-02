@@ -195,6 +195,7 @@ struct SpirvEmitterState {
     std::array<std::uint32_t, 11> tessVariables {};
     std::uint32_t tessInnerVariable = 0;
 
+    SpirvInstructionIndex instructions;
     SpirvRequirements requirements;
     std::uint32_t laneCount = 1;
     std::uint32_t hostSubgroupSize = 0;
