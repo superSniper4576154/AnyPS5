@@ -1069,10 +1069,15 @@ public:
         auto& stored = shard.entries[entry->Record().name];
         if (!stored) count.fetch_add(1, std::memory_order_relaxed);
         else if (stored->Record().order > entry->Record().order) return;
+        const bool hadModule = stored && stored->Bytes() != 0;
+        const bool hasModule = entry->Bytes() != 0;
+        if (hasModule && !hadModule) modules.fetch_add(1, std::memory_order_relaxed);
+        if (hadModule && !hasModule) modules.fetch_sub(1, std::memory_order_relaxed);
         stored.swap(entry);
     }
 
     [[nodiscard]] std::uint64_t Count() const { return count.load(std::memory_order_relaxed); }
+    [[nodiscard]] std::uint64_t Modules() const { return modules.load(std::memory_order_relaxed); }
 
 private:
     struct alignas(64) Shard {
@@ -1083,6 +1088,7 @@ private:
     static_assert(std::has_single_bit(ShardCount));
     std::array<Shard, ShardCount> shards;
     std::atomic<std::uint64_t> count{0};
+    std::atomic<std::uint64_t> modules{0};
 };
 
 struct Reservation {
@@ -1236,6 +1242,7 @@ struct EntryStore::State {
     JournalMap journal;
     JournalWriter writer;
     std::uint64_t packEntries = 0;
+    std::uint64_t packModules = 0;
     std::uint64_t packBytes = 0;
     std::uint64_t rejectedFiles = 0;
 
@@ -1269,6 +1276,7 @@ struct EntryStore::State {
             return;
         }
         packEntries += pack->Reader().Entries().size();
+        packModules += static_cast<std::uint64_t>(std::ranges::count_if(pack->Reader().Entries(), [](const EntryRecord& record) { return record.moduleBlob != NoBlob; }));
         packBytes += pack->Reader().FileBytes();
         packs.push_back(std::move(pack));
     }
@@ -1383,10 +1391,12 @@ void EntryStore::Seal() {
 EntryStoreStats EntryStore::Stats() const {
     EntryStoreStats stats;
     stats.journalEntries = state->journal.Count();
+    stats.journalModules = state->journal.Modules();
     stats.journalSegments = state->writer.segments.load(std::memory_order_relaxed);
     stats.journalBytes = state->writer.journalBytes.load(std::memory_order_relaxed);
     stats.packs = state->packs.size();
     stats.packEntries = state->packEntries;
+    stats.packModules = state->packModules;
     stats.packBytes = state->packBytes;
     stats.rejectedFiles = state->rejectedFiles;
     stats.modulesDecoded = state->decoders->modulesDecoded.load(std::memory_order_relaxed);

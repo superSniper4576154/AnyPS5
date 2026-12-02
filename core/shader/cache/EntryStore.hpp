@@ -44,10 +44,12 @@ struct EntryStoreOptions {
 
 struct EntryStoreStats {
     std::uint64_t journalEntries = 0;
+    std::uint64_t journalModules = 0;
     std::uint64_t journalSegments = 0;
     std::uint64_t journalBytes = 0;
     std::uint64_t packs = 0;
     std::uint64_t packEntries = 0;
+    std::uint64_t packModules = 0;
     std::uint64_t packBytes = 0;
     std::uint64_t rejectedFiles = 0;
     std::uint64_t modulesDecoded = 0;
