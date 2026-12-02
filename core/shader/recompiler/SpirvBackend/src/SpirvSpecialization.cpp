@@ -373,12 +373,23 @@ private:
 
 class Specialization {
 public:
-    explicit Specialization(std::span<const std::uint32_t> words) {
+    explicit Specialization(std::span<const std::uint32_t> source) {
+        wordPool.reserve(source.size() + source.size() / 4u + 64u);
+        wordPool.assign(source.begin(), source.end());
+        index();
+    }
+
+    explicit Specialization(std::vector<std::uint32_t>&& source) : wordPool(std::move(source)) {
+        wordPool.reserve(wordPool.size() + wordPool.size() / 4u + 64u);
+        index();
+    }
+
+private:
+    void index() {
+        const std::span<const std::uint32_t> words(wordPool);
         if (words.size() < 5u || words[0] != spv::MagicNumber) throw std::runtime_error("invalid prepared SPIR-V header");
         header.assign(words.begin(), words.begin() + 5);
         bound = header[3];
-        wordPool.reserve(words.size() + words.size() / 4u + 64u);
-        wordPool.assign(words.begin(), words.end());
         instructions.reserve(words.size() / 4u + 16u);
         idFlags.assign(bound, 0u);
         scalarWidth.assign(bound, 0u);
@@ -499,6 +510,7 @@ public:
         }
     }
 
+public:
     std::vector<std::uint32_t> Run() {
         scratchId.assign(bound, kInvalidIndex);
         bool changed = true;
@@ -1566,6 +1578,10 @@ private:
 
 std::vector<std::uint32_t> SpecializeSpirv(std::span<const std::uint32_t> words) {
     return Specialization(words).Run();
+}
+
+std::vector<std::uint32_t> SpecializeSpirv(std::vector<std::uint32_t>&& words) {
+    return Specialization(std::move(words)).Run();
 }
 
 }

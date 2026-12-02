@@ -1469,7 +1469,7 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
         cursor += count;
     }
     std::vector<std::uint32_t> materialized;
-    materialized.reserve(words.size() + 1u);
+    materialized.reserve(words.size() + words.size() / 4u + 65u);
     materialized.assign(words.begin(), words.begin() + 5);
     std::size_t keptBegin = 5;
     std::size_t keptEnd = 5;
@@ -1503,7 +1503,7 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
         cursor += count;
     }
     flushKept(words.size());
-    materialized = SpecializeFragmentOutputs(SpecializeSpirv(materialized), constants, specializedIds);
+    materialized = SpecializeFragmentOutputs(SpecializeSpirv(std::move(materialized)), constants, specializedIds);
 #if ANYPS5_ENABLE_SPIRV_TOOLS
     materialized = ValidateAndOptimizeSpirv(materialized, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, true, retained.empty());
 #endif
