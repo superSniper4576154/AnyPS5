@@ -899,7 +899,8 @@ bool RegionArithmetic(const IrValue* inst) {
 
 class RegionEntryBounds {
 public:
-    RegionEntryBounds(SpirvEmitterState& state, std::uint32_t region, int exponent) : state(state), region(region), inputExponent(exponent) {
+    RegionEntryBounds(SpirvEmitterState& state, std::uint32_t region, int exponent, std::vector<const IrValue*>& inputs) : inputs(inputs), state(state), region(region), inputExponent(exponent) {
+        inputs.clear();
         if (++state.nanRegionProof != 0u) return;
         state.nanRegionBounds.Clear();
         state.nanRegionProof = 1u;
@@ -922,7 +923,7 @@ public:
         });
     }
 
-    std::vector<const IrValue*> inputs;
+    std::vector<const IrValue*>& inputs;
 
 private:
     std::optional<int> Join(std::optional<int> first, std::optional<int> second, bool product, bool add) {
@@ -977,7 +978,8 @@ private:
                 default: break;
             }
         }
-        if (const auto* member = state.nanRegionMembers.Find(value); member == nullptr || member->region != region) {
+        const auto* member = state.nanRegionMembers.Find(value);
+        if (member == nullptr || member->region != region) {
             if (value->Type() != IrType::U32 && value->Type() != IrType::F32) return std::nullopt;
             if (auto& entry = state.nanRegionBounds.At(value); !entry.input) {
                 entry.input = true;
@@ -985,6 +987,7 @@ private:
             }
             return inputExponent;
         }
+        const bool bypassed = member->bypassed;
         if (value->Flags<std::uint64_t>() != 0u) return std::nullopt;
         switch (value->Opcode()) {
             case IrOpcode::FPAbs32:
@@ -996,7 +999,7 @@ private:
             case IrOpcode::FPMad32: return Join(Join(Bound(value->Argument(0)), Bound(value->Argument(1)), true, false), Bound(value->Argument(2)), false, true);
             case IrOpcode::SelectU32:
             case IrOpcode::SelectF32:
-                if (RegionNanSource(state, value) != nullptr || False(value->Argument(0), [&](const IrValue* source) { return Bound(source).has_value(); })) return Bound(value->Argument(2));
+                if (bypassed || False(value->Argument(0), [&](const IrValue* source) { return Bound(source).has_value(); })) return Bound(value->Argument(2));
                 return Join(Bound(value->Argument(1)), Bound(value->Argument(2)), false, false);
             case IrOpcode::FPSin:
             case IrOpcode::FPCos:
@@ -1018,7 +1021,7 @@ private:
     int inputExponent;
 };
 
-bool EmitNanRegion(SpirvValueEmitContext& ctx, const std::vector<const IrValue*>& region) {
+bool EmitNanRegion(SpirvValueEmitContext& ctx, std::span<const IrValue* const> region) {
     auto& state = ctx.state;
     if (++state.nanRegion == 0u) {
         state.nanRegionMembers.Clear();
@@ -1032,7 +1035,8 @@ bool EmitNanRegion(SpirvValueEmitContext& ctx, const std::vector<const IrValue*>
     };
     auto& uniqueSources = state.nanRegionSources;
     uniqueSources.Begin();
-    std::vector<const IrValue*> sources;
+    auto& [sources, entryInputs, proofInputs, fastDefined, fastIds, exactDefined, exactIds] = state.nanRegionScratch;
+    sources.clear();
     std::size_t bypassedCount = 0u;
     for (const auto* value : region) {
         if (const auto* source = RegionNanSource(state, value)) {
@@ -1043,21 +1047,21 @@ bool EmitNanRegion(SpirvValueEmitContext& ctx, const std::vector<const IrValue*>
     }
     if (bypassedCount < 2u) return false;
     int low = -149, high = 126, accepted = -150;
-    std::vector<const IrValue*> entryInputs;
+    entryInputs.clear();
     while (low <= high) {
         const int exponent = low + (high - low) / 2;
-        RegionEntryBounds proof(state, regionId, exponent);
+        RegionEntryBounds proof(state, regionId, exponent, proofInputs);
         bool valid = true;
         for (const auto* source : sources) if (!proof.Bound(source)) { valid = false; break; }
         if (valid) {
             accepted = exponent;
-            entryInputs = std::move(proof.inputs);
+            entryInputs.swap(proofInputs);
             low = exponent + 1;
         } else high = exponent - 1;
     }
     const bool entryGuard = accepted >= -149 && entryInputs.size() < sources.size();
     if (entryGuard) {
-        RegionEntryBounds certificate(state, regionId, accepted);
+        RegionEntryBounds certificate(state, regionId, accepted, proofInputs);
         for (const auto* source : sources) certificate.Bound(source);
         for (const auto* value : region) {
             if ((value->Opcode() == IrOpcode::SelectU32 || value->Opcode() == IrOpcode::SelectF32 || value->Opcode() == IrOpcode::SelectU1) && certificate.KnownFalse(value->Argument(0))) member(value)->bypassed = true;
@@ -1069,8 +1073,8 @@ bool EmitNanRegion(SpirvValueEmitContext& ctx, const std::vector<const IrValue*>
         EmitDirectInstruction(ctx, *region[first]);
         ++first;
     }
-    const auto suffix = std::span(region).subspan(first);
-    std::vector<const IrValue*> fastDefined;
+    const auto suffix = region.subspan(first);
+    fastDefined.clear();
     ctx.definitions.RecordAdded(&fastDefined);
     const auto exceptional = state.module.AllocateId();
     const auto merge = state.module.AllocateId();
@@ -1104,16 +1108,16 @@ bool EmitNanRegion(SpirvValueEmitContext& ctx, const std::vector<const IrValue*>
     }
     EmitLabel(state, exceptional);
     ctx.definitions.RecordAdded(nullptr);
-    std::vector<std::pair<const IrValue*, std::uint32_t>> fastIds;
+    fastIds.clear();
     fastIds.reserve(fastDefined.size());
     for (const auto* value : fastDefined) {
         fastIds.emplace_back(value, *ctx.definitions.Find(value));
         ctx.definitions.Erase(value);
     }
-    std::vector<const IrValue*> exactDefined;
+    exactDefined.clear();
     ctx.definitions.RecordAdded(&exactDefined);
     for (const auto* value : suffix) EmitDirectInstruction(ctx, *value);
-    std::vector<std::uint32_t> exactIds;
+    exactIds.clear();
     exactIds.reserve(suffix.size());
     for (const auto* output : suffix) exactIds.push_back(ctx.Def(output));
     ctx.definitions.RecordAdded(nullptr);
@@ -1289,27 +1293,26 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
     EmitLabel(state, ctx.Label(block));
     const auto selected = FindUniformSelectRegion(ctx, block);
     const bool defers = !selected.deferred.empty();
-    std::vector<std::vector<const IrValue*>> regions;
+    std::vector<std::pair<std::size_t, std::size_t>> regions;
     const auto* info = BlockInfoFor(state, block);
     std::vector<const IrValue*> listedInstructions;
     const auto& blockInfos = state.program.Metadata().blockInfo;
     const auto blockInstructions = state.instructions.InBlock(info != nullptr ? static_cast<std::size_t>(info - blockInfos.data()) : blockInfos.size(), *block, listedInstructions);
     if (state.laneCount == 1u && !state.continueTarget && info != nullptr && !info->terminator.loopHeader) {
-        std::vector<const IrValue*> region;
-        const auto finish = [&] {
-            if (region.size() > 1u) {
-                std::size_t queries = 0u;
-                for (const auto* value : region) queries += RegionNanSource(state, value) != nullptr;
-                if (queries > 1u) regions.push_back(std::move(region));
+        std::size_t begin = 0u;
+        for (std::size_t index = 0; index <= blockInstructions.size(); ++index) {
+            if (index < blockInstructions.size()) {
+                const auto* value = blockInstructions[index];
+                const bool listed = (defers && selected.deferred.contains(value)) || std::ranges::find(selected.outputs, value) != selected.outputs.end();
+                if (!listed && RegionArithmetic(value)) continue;
             }
-            region.clear();
-        };
-        for (const auto* value : blockInstructions) {
-            if ((defers && selected.deferred.contains(value)) || std::ranges::find(selected.outputs, value) != selected.outputs.end()) finish();
-            else if (RegionArithmetic(value)) region.push_back(value);
-            else finish();
+            if (index - begin > 1u) {
+                std::size_t queries = 0u;
+                for (std::size_t member = begin; member < index; ++member) queries += RegionNanSource(state, blockInstructions[member]) != nullptr;
+                if (queries > 1u) regions.emplace_back(begin, index);
+            }
+            begin = index + 1u;
         }
-        finish();
     }
     bool emittedNonPhi = false;
     std::size_t nextRegion = 0u;
@@ -1322,8 +1325,9 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
         if (defers && selected.deferred.contains(inst)) continue;
         if (!selected.outputs.empty() && inst == selected.outputs.front()) EmitUniformSelectRegion(ctx, selected);
         if (std::ranges::find(selected.outputs, inst) != selected.outputs.end()) continue;
-        if (nextRegion < regions.size() && inst == regions[nextRegion].front()) {
-            const auto& region = regions[nextRegion++];
+        if (nextRegion < regions.size() && inst == blockInstructions[regions[nextRegion].first]) {
+            const auto region = blockInstructions.subspan(regions[nextRegion].first, regions[nextRegion].second - regions[nextRegion].first);
+            ++nextRegion;
             if (!EmitNanRegion(ctx, region)) for (const auto* value : region) EmitDirectInstruction(ctx, *value);
             grouped = region.size();
         }

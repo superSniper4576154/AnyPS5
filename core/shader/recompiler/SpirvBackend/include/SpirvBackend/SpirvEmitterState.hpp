@@ -466,6 +466,16 @@ struct SpirvEmitterState {
     SpirvValueMap<NanRegionBound> nanRegionBounds;
     std::uint32_t nanRegion = 0;
     std::uint32_t nanRegionProof = 0;
+    struct NanRegionScratch {
+        std::vector<const IrValue*> sources;
+        std::vector<const IrValue*> entryInputs;
+        std::vector<const IrValue*> proofInputs;
+        std::vector<const IrValue*> fastDefined;
+        std::vector<std::pair<const IrValue*, std::uint32_t>> fastIds;
+        std::vector<const IrValue*> exactDefined;
+        std::vector<std::uint32_t> exactIds;
+    };
+    NanRegionScratch nanRegionScratch;
 };
 
 class SpirvDefinitionTable {
