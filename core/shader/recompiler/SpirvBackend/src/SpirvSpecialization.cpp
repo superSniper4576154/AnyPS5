@@ -506,6 +506,7 @@ public:
             changed = fold();
             changed |= prune();
             changed |= propagateCopies();
+            if (changed) dropRemoved();
         }
         shareConstants();
         removeDeadComputations();
@@ -548,6 +549,11 @@ private:
         bool hasSelectionMerge = false;
         bool hasPhi = false;
     };
+
+    void dropRemoved() {
+        const auto body = instructions.begin() + std::min<std::size_t>(firstFunctionInst, instructions.size());
+        instructions.erase(std::remove_if(body, instructions.end(), [](const InstSlice slice) { return slice.empty(); }), instructions.end());
+    }
 
     void checkBound(std::uint32_t id) const {
         if (id >= bound) throw std::runtime_error("prepared SPIR-V id exceeds the module bound");
