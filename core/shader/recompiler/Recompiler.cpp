@@ -1299,6 +1299,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
         }
         targetOptions.registrationModules = false;
         targetOptions.programValidated = true;
+        targetOptions.instructionsIndexed = discarded == nullptr;
         targetOptions.wordLimit = std::numeric_limits<std::size_t>::max();
         clock.Next(TranslationStage::Emit);
         result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);

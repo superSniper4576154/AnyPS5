@@ -266,7 +266,8 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     IrInstructionSequence sequence;
     if (!target.programValidated) ValidateProgram(program, true, sequence);
     ValidateBdaTarget(program, target);
-    SpirvEmitterState state(program, inputInfo, target.programValidated ? SpirvInstructionIndex(program) : SpirvInstructionIndex(program, std::move(sequence)));
+    const bool indexed = target.instructionsIndexed && target.programValidated && info != nullptr;
+    SpirvEmitterState state(program, inputInfo, indexed ? std::move(info->instructions) : target.programValidated ? SpirvInstructionIndex(program) : SpirvInstructionIndex(program, std::move(sequence)));
     state.module.RequireVersion(target.spirvVersion);
     state.module.ExpectFunctionWords(state.instructions.values.size() * ExpectedWordsPerInstruction);
     state.spirvVersion = target.spirvVersion;
