@@ -1709,10 +1709,14 @@ struct TarjanState {
     std::vector<bool> onStack;
     std::vector<std::uint32_t> stack;
     std::vector<StronglyConnectedComponent> components;
+    std::size_t emitted = 0;
 };
 
 void emitComponent(TarjanState& state, std::uint32_t blockId) {
-    StronglyConnectedComponent component;
+    if (state.emitted == state.components.size()) state.components.emplace_back();
+    StronglyConnectedComponent& component = state.components[state.emitted++];
+    component.blocks.clear();
+    component.entryBlocks.clear();
     for (;;) {
         const auto member = state.stack.back();
         state.stack.pop_back();
@@ -1738,7 +1742,6 @@ void emitComponent(TarjanState& state, std::uint32_t blockId) {
     }
     sortUnique(component.entryBlocks);
     component.irreducible = cyclic && component.entryBlocks.size() > 1u;
-    state.components.push_back(std::move(component));
 }
 
 void tarjanVisit(TarjanState& state, std::uint32_t root) {
@@ -2458,6 +2461,7 @@ void Structurizer::computeStronglyConnectedComponents(ControlFlowGraph& graph) c
     state.lowlink.assign(graph.blocks.size(), InvalidControlFlowId);
     state.onStack.assign(graph.blocks.size(), false);
     state.stack.reserve(graph.blocks.size());
+    state.components = std::move(graph.components);
     state.components.reserve(graph.blocks.size());
 
     for (const auto& block : graph.blocks) {
@@ -2466,6 +2470,7 @@ void Structurizer::computeStronglyConnectedComponents(ControlFlowGraph& graph) c
         }
     }
 
+    state.components.resize(state.emitted);
     graph.components = std::move(state.components);
     graph.irreducible = false;
     for (const auto& component : graph.components) {

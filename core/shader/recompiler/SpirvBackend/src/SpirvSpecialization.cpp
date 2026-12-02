@@ -423,23 +423,33 @@ public:
         if (firstFunctionInst == kInvalidIndex) firstFunctionInst = static_cast<std::uint32_t>(instructions.size());
         if (!privateTables.empty()) {
             std::unordered_map<std::uint32_t, std::uint32_t> tablePointers;
+            std::vector<std::uint32_t> tracked;
+            const auto track = [&](std::uint32_t id) {
+                if (id >= bound || (idFlags[id] & kFlagScratchActive) != 0u) return;
+                idFlags[id] |= kFlagScratchActive;
+                tracked.push_back(id);
+            };
+            const auto untracked = [&](std::uint32_t id) { return id < bound && (idFlags[id] & kFlagScratchActive) == 0u; };
+            for (const auto& table : privateTables) track(table.first);
             for (const auto slice : instructions) {
                 const auto instruction = cview(slice);
                 const auto op = Opcode(instruction);
-                if ((op == spv::OpAccessChain || op == spv::OpInBoundsAccessChain) && instruction.size() == 5u && privateTables.contains(instruction[3])) {
-                    tablePointers.emplace(instruction[2], instruction[3]);
+                if ((op == spv::OpAccessChain || op == spv::OpInBoundsAccessChain) && instruction.size() == 5u && !untracked(instruction[3]) && privateTables.contains(instruction[3])) {
+                    if (tablePointers.emplace(instruction[2], instruction[3]).second) track(instruction[2]);
                     continue;
                 }
-                if (op == spv::OpLoad && instruction.size() == 4u && tablePointers.contains(instruction[3])) continue;
+                if (op == spv::OpLoad && instruction.size() == 4u && !untracked(instruction[3]) && tablePointers.contains(instruction[3])) continue;
                 if (op == spv::OpVariable || op == spv::OpEntryPoint) continue;
                 std::uint32_t switchLiteralWords = 1u;
                 if (op == spv::OpSwitch && instruction.size() > 1u && is64BitSelector(instruction[1])) switchLiteralWords = 2u;
                 VisitIdOperands(instruction, switchLiteralWords, [&](std::size_t index) {
+                    if (untracked(instruction[index])) return;
                     privateTables.erase(instruction[index]);
                     const auto found = tablePointers.find(instruction[index]);
                     if (found != tablePointers.end()) privateTables.erase(found->second);
                 });
             }
+            for (const auto id : tracked) idFlags[id] &= static_cast<std::uint8_t>(~kFlagScratchActive);
         }
     }
 
@@ -1003,7 +1013,10 @@ private:
                 if (i > 0u && blockList[i].label < blockList[i - 1u].label) sorted = false;
             }
             if (!sorted) {
-                std::sort(blockOrder.begin(), blockOrder.end(), [&](std::uint32_t a, std::uint32_t b) { return blockList[a].label < blockList[b].label; });
+                blockKeys.resize(blockList.size());
+                for (std::uint32_t i = 0u; i < blockList.size(); ++i) blockKeys[i] = (static_cast<std::uint64_t>(blockList[i].label) << 32u) | i;
+                std::sort(blockKeys.begin(), blockKeys.end());
+                for (std::uint32_t i = 0u; i < blockList.size(); ++i) blockOrder[i] = static_cast<std::uint32_t>(blockKeys[i]);
             }
 
             if (linearStamp.size() < blockList.size()) linearStamp.assign(blockList.size(), 0u);
@@ -1490,6 +1503,7 @@ private:
     std::unordered_map<std::uint64_t, std::uint32_t> canonical;
     std::vector<BlockInfo> blockList;
     std::vector<std::uint32_t> blockOrder;
+    std::vector<std::uint64_t> blockKeys;
     std::vector<std::uint32_t> edgePool;
     std::vector<std::uint32_t> linearStamp;
     std::uint32_t linearEpoch = 0u;

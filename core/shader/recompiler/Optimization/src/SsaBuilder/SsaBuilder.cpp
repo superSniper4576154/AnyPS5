@@ -3,27 +3,29 @@
 #include "Optimization/SsaBuilder/SsaPass.hpp"
 #include "Optimization/SsaBuilder/SsaRegisterStateCleanup.hpp"
 
-#include <vector>
-
 namespace ShaderRecompiler {
 
 void SsaBuilder::Rewrite(IrProgram& program, std::span<IrBlock* const> blocks) const {
     Detail::Pass pass(program);
-    std::vector<Detail::RegisterStatePseudo> pseudos;
     for (IrBlock* block : blocks) {
         auto& instructions = block->Instructions();
         IrInstructionLookahead lookahead(instructions);
-        for (auto position = instructions.begin(); position != instructions.end(); ++position) {
+        for (auto position = instructions.begin(); position != instructions.end();) {
             lookahead.Advance();
             IrValue* inst = *position;
             Detail::VisitInstruction(pass, *block, *inst);
-            if (Detail::IsRegisterStateWrite(inst->Opcode())) pseudos.push_back({block, position});
+            if (!Detail::IsRegisterStateWrite(inst->Opcode())) {
+                ++position;
+                continue;
+            }
+            inst->Invalidate();
+            position = instructions.erase(position);
+            inst->SetParent(nullptr);
         }
     }
     for (IrBlock* block : blocks) {
         pass.Seal(block);
     }
-    Detail::RemoveRegisterStatePseudos(pseudos);
 }
 
 void SsaBuilder::Rewrite(IrProgram& program) const {

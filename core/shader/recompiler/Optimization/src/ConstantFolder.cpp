@@ -806,6 +806,11 @@ bool isPackedAncillary(const IrValue& builtin) {
     return isImmediate(kind, IrType::U32) && static_cast<StageInputKind>(kind.ImmediateU32()) == StageInputKind::PackedAncillary;
 }
 
+bool mayBePackedAncillary(const IrValue& builtin) {
+    auto& kind = resolveArg(builtin, 0);
+    return !isImmediate(kind, IrType::U32) || static_cast<StageInputKind>(kind.ImmediateU32()) == StageInputKind::PackedAncillary;
+}
+
 IrValue& insertBefore(IrProgram& program, IrValue& next, IrOpcode opcode, IrValue& lhs, IrValue& rhs) {
     IrValue& created = program.CreateValue(opcode, IrType::U32);
     created.AddArgument(&lhs);
@@ -1404,18 +1409,21 @@ void foldValues(IrProgram& program, std::span<IrBlock* const> blocks, std::vecto
     }
 }
 
-void foldBlocks(IrProgram& program, std::span<IrBlock* const> blocks, std::vector<FoldSite>* sites) {
+bool foldBlocks(IrProgram& program, std::span<IrBlock* const> blocks, std::vector<FoldSite>* sites) {
     std::vector<IrValue*> words;
     foldValues(program, blocks, &words, sites);
     IrBuilder builder(program);
     bool lowered = false;
+    bool ancillary = false;
     for (IrValue* word : words) {
+        ancillary = ancillary || mayBePackedAncillary(*word);
         lowered = lowerPackedAncillary(program, builder, *word) || lowered;
     }
     if (lowered) {
         if (sites != nullptr) sites->clear();
         foldValues(program, blocks, nullptr, sites);
     }
+    return ancillary;
 }
 
 } // namespace
@@ -1429,9 +1437,9 @@ void ConstantFolder::Fold(IrProgram& program) const {
     ResolveControlFlowIdentities(program);
 }
 
-void ConstantFolder::FoldAndRemoveIdentities(IrProgram& program) const {
+bool ConstantFolder::FoldAndRemoveIdentities(IrProgram& program) const {
     std::vector<FoldSite> sites;
-    foldBlocks(program, program.BlockOrder(), &sites);
+    const bool ancillary = foldBlocks(program, program.BlockOrder(), &sites);
     ResolveControlFlowIdentities(program);
     for (const FoldSite& site : sites) {
         IrValue* inst = *site.position;
@@ -1440,6 +1448,7 @@ void ConstantFolder::FoldAndRemoveIdentities(IrProgram& program) const {
         site.block->Instructions().erase(site.position);
         inst->SetParent(nullptr);
     }
+    return ancillary;
 }
 
 bool ConstantFolder::FoldVertexLaneBounds(IrProgram& program, std::uint32_t hostSubgroupSize, std::uint32_t spirvVersion) const {

@@ -4,6 +4,7 @@
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include <cstdint>
 #include <span>
+#include <vector>
 
 namespace ShaderRecompiler {
 
@@ -15,7 +16,7 @@ struct MaskedSelectEliminationStats {
 
 class MaskedSelectEliminator {
 public:
-    [[nodiscard]] MaskedSelectEliminationStats Eliminate(IrProgram& program) const;
+    [[nodiscard]] MaskedSelectEliminationStats Eliminate(IrProgram& program, std::vector<IrValue*>* released = nullptr) const;
 };
 
 [[nodiscard]] bool GuardImplies(const IrProgram& program, const IrValue* condition, const IrValue* consequence);

@@ -5,6 +5,7 @@
 #include <iomanip>
 #include <limits>
 #include <map>
+#include <memory_resource>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -301,6 +302,7 @@ std::size_t IrProgram::ReclaimUnusedValues() {
 }
 
 void IrProgram::ReleaseUseArena() {
+    if (useArena.Empty()) return;
     for (const auto& value : values) value->MoveUsesToHeap();
     useArena = IrUseArena{};
 }
@@ -903,7 +905,7 @@ void ValidateProgram(const IrProgram& program, bool requireSsa, IrInstructionSeq
                     if (sawNonPhi) {
                         fail("value IR Phi appears after a non-Phi instruction");
                     }
-                    const std::vector<IrBlock*>& phiBlocks = inst->PhiBlocks();
+                    const IrPhiBlocks& phiBlocks = inst->PhiBlocks();
                     if (phiBlocks.size() != argumentCount) {
                         fail("value IR Phi parent table is inconsistent");
                     }
@@ -1317,8 +1319,12 @@ IrValue* ResolveInvariantPhi(const IrResourcePlan& program, IrValue* value) {
         return value;
     }
     IrValue* invariant = nullptr;
-    std::vector<IrValue*> pending{value};
-    std::unordered_set<const IrValue*> visited;
+    std::array<std::byte, 1024> inlined;
+    std::pmr::monotonic_buffer_resource storage(inlined.data(), inlined.size());
+    std::pmr::vector<IrValue*> pending(&storage);
+    pending.reserve(16);
+    pending.push_back(value);
+    std::pmr::unordered_set<const IrValue*> visited(&storage);
     while (!pending.empty()) {
         auto* raw = pending.back();
         pending.pop_back();

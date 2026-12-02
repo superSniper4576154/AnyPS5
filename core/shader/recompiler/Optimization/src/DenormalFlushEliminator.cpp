@@ -188,7 +188,7 @@ private:
 
 }
 
-DenormalFlushEliminationStats DenormalFlushEliminator::Eliminate(IrProgram& program) const {
+DenormalFlushEliminationStats DenormalFlushEliminator::Eliminate(IrProgram& program, std::vector<IrValue*>* released) const {
     DenormalFlushEliminationStats stats;
     DenormalFreeValues denormalFree;
     for (auto* block : program.BlockOrder()) {
@@ -197,6 +197,7 @@ DenormalFlushEliminationStats DenormalFlushEliminator::Eliminate(IrProgram& prog
             IrValue* source = flushedSource(*inst);
             if (source == nullptr || !denormalFree.Contains(source)) continue;
             inst->ReplaceAllUsesWith(source);
+            if (released != nullptr) released->push_back(inst);
             ++stats.removedFlushes;
         }
     }

@@ -3844,14 +3844,21 @@ void ownPlanValues(IrResourcePlan& plan) {
 
     struct Copy {
         std::uint32_t index = 0;
+        std::uint32_t edges = 0;
         bool listed = false;
         bool closed = false;
         bool opened = false;
         bool whole = false;
         bool linked = false;
     };
+    struct Pending {
+        const IrValue* value = nullptr;
+        std::uint32_t edge = 0;
+        bool closure = false;
+    };
+    constexpr std::uint32_t Unset = 0xffffffffu;
+    constexpr std::uint32_t Null = 0xfffffffeu;
     constexpr std::size_t ValuesAhead = 16;
-    constexpr std::size_t ArgumentsAhead = 8;
     IrValueTable<Copy> copies;
     IrValue* clones = nullptr;
     const auto cloneOf = [&](const IrValue* value) {
@@ -3863,19 +3870,44 @@ void ownPlanValues(IrResourcePlan& plan) {
         std::unordered_set<const IrValue*> handles;
         std::vector<const IrValue*> phis;
         std::vector<const IrValue*> order;
-        std::vector<std::pair<const IrValue*, bool>> pending;
+        std::vector<std::uint32_t> expansions;
+        std::vector<std::uint32_t> edges;
+        std::vector<Pending> pending;
         for (std::size_t index = 0; index < roots.size(); ++index) {
-            if (*roots[index] != nullptr) pending.emplace_back(*roots[index], index < closures);
+            if (*roots[index] != nullptr) pending.push_back({*roots[index], Unset, index < closures});
         }
+        const auto expand = [&](const IrValue* value, bool closure, bool ahead) {
+            const IrOperands& arguments = value->Arguments();
+            if (arguments.size() >= Null - edges.size()) throw std::length_error("a resource plan has too many operands");
+            const auto first = static_cast<std::uint32_t>(edges.size());
+            edges.resize(edges.size() + arguments.size(), Null);
+            for (std::size_t index = 0; index < arguments.size(); ++index) {
+                const IrValue* argument = arguments[index];
+                if (argument == nullptr) continue;
+                const auto edge = first + static_cast<std::uint32_t>(index);
+                const Copy* known = copies.Find(argument);
+                if (known != nullptr && known->listed && (known->closed || (!closure && !known->whole && known->opened))) {
+                    edges[edge] = known->index;
+                    continue;
+                }
+                edges[edge] = Unset;
+                pending.push_back({argument, edge, closure});
+                if (ahead) PrefetchValue(argument);
+            }
+            return first;
+        };
         while (!pending.empty()) {
-            const auto value = pending.back().first;
-            Copy& copy = copies[value];
-            const auto closure = pending.back().second || copy.whole;
+            const Pending next = pending.back();
             pending.pop_back();
+            const IrValue* value = next.value;
+            Copy& copy = copies[value];
+            const auto closure = next.closure || copy.whole;
             if (!std::exchange(copy.listed, true)) {
                 copy.index = static_cast<std::uint32_t>(order.size());
                 order.push_back(value);
+                expansions.push_back(copy.opened ? copy.edges : Unset);
             }
+            if (next.edge != Unset) edges[next.edge] = copy.index;
             auto reads = closure ? Detail::EvaluatorReads::Closure : Detail::Evaluator::Reads(plan, *value);
             if (reads == Detail::EvaluatorReads::Nothing && copy.linked) reads = Detail::EvaluatorReads::Arguments;
             if (reads == Detail::EvaluatorReads::Nothing || copy.closed) continue;
@@ -3886,18 +3918,15 @@ void ownPlanValues(IrResourcePlan& plan) {
             } else if (value->IsPhi()) {
                 phis.push_back(value);
             }
-            for (const auto* argument : value->Arguments()) {
-                if (argument == nullptr) continue;
-                pending.emplace_back(argument, closure);
-                PrefetchValue(argument);
-            }
+            copy.edges = expand(value, closure, true);
+            expansions[copy.index] = copy.edges;
             if (!closure && reads == Detail::EvaluatorReads::Closure && value->ArgumentCount() != 0u && value->Argument(0) != nullptr) {
                 const auto* handle = value->Argument(0)->Resolve();
                 handles.insert(handle);
-                if (!std::exchange(copies[handle].opened, true)) {
-                    for (const auto* argument : handle->Arguments()) {
-                        if (argument != nullptr) pending.emplace_back(argument, false);
-                    }
+                Copy& source = copies[handle];
+                if (!std::exchange(source.opened, true)) {
+                    source.edges = expand(handle, false, false);
+                    if (source.listed) expansions[source.index] = source.edges;
                 }
             }
         }
@@ -3919,22 +3948,18 @@ void ownPlanValues(IrResourcePlan& plan) {
         for (std::size_t position = 0; position < order.size(); ++position) {
             const auto* value = order[position];
             if (position + ValuesAhead < order.size()) PrefetchValue(order[position + ValuesAhead]);
-            if (position + ArgumentsAhead < order.size()) {
-                for (const auto* argument : order[position + ArgumentsAhead]->Arguments()) {
-                    if (argument != nullptr) __builtin_prefetch(argument);
-                }
-            }
             auto* clone = storage.Create(value->Opcode(), value->Type(), static_cast<std::uint32_t>(storage.Size()));
             clone->SetFlags(value->Flags<std::uint64_t>());
             if (value->HasImmediate()) clone->SetImmediateU64(value->ImmediateU64());
             clone->SetRegister(value->Register());
-            const Copy& copy = *copies.Find(value);
-            const auto count = copy.closed || copy.opened ? value->ArgumentCount() : 0u;
+            const auto first = expansions[position];
+            const auto count = first != Unset ? value->ArgumentCount() : 0u;
             arguments.clear();
             phiBlocks.clear();
             for (std::size_t index = 0; index < count; index++) {
-                const auto* argument = value->Argument(index);
-                arguments.push_back(argument == nullptr ? nullptr : cloneOf(argument));
+                const auto edge = edges[first + index];
+                if (edge == Unset) throw std::out_of_range("a resource plan value has no copy");
+                arguments.push_back(edge == Null ? nullptr : clones + edge);
                 if (value->IsPhi()) phiBlocks.push_back(blockFor(value->PhiBlock(index)));
             }
             clone->AssignDetachedOperands(arguments, phiBlocks);

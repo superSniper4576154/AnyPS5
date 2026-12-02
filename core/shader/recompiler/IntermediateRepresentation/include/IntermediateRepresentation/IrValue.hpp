@@ -5,6 +5,7 @@
 #include "IntermediateRepresentation/IrType.hpp"
 #include "IntermediateRepresentation/GuestRegister.hpp"
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
@@ -62,6 +63,7 @@ public:
         if (resource == nullptr) resource = std::make_unique<std::pmr::monotonic_buffer_resource>();
         return resource.get();
     }
+    [[nodiscard]] bool Empty() const noexcept { return resource == nullptr; }
 
 private:
     std::unique_ptr<std::pmr::monotonic_buffer_resource> resource;
@@ -74,67 +76,73 @@ struct IrUse {
     bool operator==(const IrUse& other) const;
 };
 
-class IrOperands {
+template<typename TPointer, std::size_t TInline>
+class IrPointerArray {
 public:
-    IrOperands() = default;
-    IrOperands(const IrOperands&) = delete;
-    IrOperands& operator=(const IrOperands&) = delete;
-    ~IrOperands() {
+    IrPointerArray() = default;
+    IrPointerArray(const IrPointerArray&) = delete;
+    IrPointerArray& operator=(const IrPointerArray&) = delete;
+    ~IrPointerArray() {
         if (allocated > InlineCapacity) delete[] heap;
     }
 
-    IrOperands& operator=(std::vector<IrValue*>&& values) {
-        if (allocated > InlineCapacity) delete[] heap;
-        allocated = InlineCapacity;
+    void assign(std::span<TPointer const> values, std::pmr::memory_resource* arena) {
+        if (allocated > InlineCapacity && allocated != values.size()) {
+            if (arena == nullptr) delete[] heap;
+            allocated = InlineCapacity;
+        }
         count = 0;
-        reserve(values.size());
-        for (IrValue* value : values) data()[count++] = value;
-        values.clear();
-        return *this;
+        reserve(values.size(), arena);
+        for (TPointer value : values) data()[count++] = value;
     }
 
-    void assign(std::span<IrValue* const> values) {
-        if (allocated > InlineCapacity) delete[] heap;
-        allocated = InlineCapacity;
-        count = 0;
-        reserve(values.size());
-        for (IrValue* value : values) data()[count++] = value;
+    void reserve(std::size_t size, std::pmr::memory_resource* arena) {
+        if (size > allocated) grow(size, arena);
     }
-
-    void reserve(std::size_t size) {
-        if (size > allocated) grow(size);
-    }
-    void push_back(IrValue* value) {
-        if (count == allocated) grow(static_cast<std::size_t>(allocated) * 2u);
+    void push_back(TPointer value, std::pmr::memory_resource* arena) {
+        if (count == allocated) grow(static_cast<std::size_t>(allocated) * 2u, arena);
         data()[count++] = value;
     }
     void clear() {
         count = 0;
     }
+    [[nodiscard]] std::unique_ptr<TPointer[]> HeapCopy() const {
+        if (allocated <= InlineCapacity) return nullptr;
+        std::unique_ptr<TPointer[]> copy(new TPointer[allocated]);
+        for (std::uint32_t index = 0; index < count; ++index) copy[index] = heap[index];
+        return copy;
+    }
+    void Adopt(std::unique_ptr<TPointer[]> copy) noexcept {
+        if (copy != nullptr) heap = copy.release();
+    }
+    void Abandon() noexcept {
+        allocated = InlineCapacity;
+        count = 0;
+    }
 
-    static constexpr std::size_t InlineCapacity = 3;
+    static constexpr std::size_t InlineCapacity = TInline;
 
     [[nodiscard]] std::size_t size() const { return count; }
     [[nodiscard]] std::size_t capacity() const { return allocated; }
     [[nodiscard]] bool empty() const { return count == 0; }
-    [[nodiscard]] IrValue* const* begin() const { return data(); }
-    [[nodiscard]] IrValue* const* end() const { return data() + count; }
-    [[nodiscard]] IrValue* const& operator[](std::size_t index) const { return data()[index]; }
-    [[nodiscard]] IrValue*& operator[](std::size_t index) { return data()[index]; }
-    [[nodiscard]] IrValue* at(std::size_t index) const {
+    [[nodiscard]] TPointer const* begin() const { return data(); }
+    [[nodiscard]] TPointer const* end() const { return data() + count; }
+    [[nodiscard]] TPointer const& operator[](std::size_t index) const { return data()[index]; }
+    [[nodiscard]] TPointer& operator[](std::size_t index) { return data()[index]; }
+    [[nodiscard]] TPointer at(std::size_t index) const {
         if (index >= count) throw std::out_of_range("IrOperands::at index is out of range");
         return data()[index];
     }
-    [[nodiscard]] IrValue* front() const { return data()[0]; }
-    [[nodiscard]] IrValue* back() const { return data()[count - 1]; }
+    [[nodiscard]] TPointer front() const { return data()[0]; }
+    [[nodiscard]] TPointer back() const { return data()[count - 1]; }
 
 private:
-    [[nodiscard]] IrValue* const* data() const { return allocated > InlineCapacity ? heap : local; }
-    [[nodiscard]] IrValue** data() { return allocated > InlineCapacity ? heap : local; }
-    void grow(std::size_t size) {
-        auto* grown = new IrValue*[size];
+    [[nodiscard]] TPointer const* data() const { return allocated > InlineCapacity ? heap : local; }
+    [[nodiscard]] TPointer* data() { return allocated > InlineCapacity ? heap : local; }
+    void grow(std::size_t size, std::pmr::memory_resource* arena) {
+        auto* grown = arena != nullptr ? static_cast<TPointer*>(arena->allocate(size * sizeof(TPointer), alignof(TPointer))) : new TPointer[size];
         for (std::uint32_t index = 0; index < count; ++index) grown[index] = data()[index];
-        if (allocated > InlineCapacity) delete[] heap;
+        if (allocated > InlineCapacity && arena == nullptr) delete[] heap;
         heap = grown;
         allocated = static_cast<std::uint32_t>(size);
     }
@@ -142,18 +150,22 @@ private:
     std::uint32_t count = 0;
     std::uint32_t allocated = InlineCapacity;
     union {
-        IrValue* local[InlineCapacity];
-        IrValue** heap;
+        TPointer local[InlineCapacity];
+        TPointer* heap;
     };
 };
 
-class IrValue {
+using IrOperands = IrPointerArray<IrValue*, 3>;
+using IrPhiBlocks = IrPointerArray<IrBlock*, 2>;
+
+class alignas(64) IrValue {
 public:
     IrValue(IrOpcode opcode, IrType type, std::uint32_t id, std::pmr::memory_resource* useArena = nullptr);
     IrValue(const IrValue& other) = delete;
     IrValue& operator=(const IrValue& other) = delete;
     IrValue(IrValue&& other) = delete;
     IrValue& operator=(IrValue&& other) = delete;
+    ~IrValue();
 
     [[nodiscard]] IrOpcode Opcode() const;
     [[nodiscard]] IrType Type() const;
@@ -194,7 +206,7 @@ public:
     [[nodiscard]] std::size_t PhiBlockCount() const;
     [[nodiscard]] IrValue* Argument(std::size_t index) const;
     [[nodiscard]] IrBlock* PhiBlock(std::size_t index) const;
-    [[nodiscard]] const std::vector<IrBlock*>& PhiBlocks() const;
+    [[nodiscard]] const IrPhiBlocks& PhiBlocks() const;
     [[nodiscard]] const IrUseList& OperandUses() const;
     void MoveUsesToHeap();
     [[nodiscard]] std::uint64_t ImmediateU64() const;
@@ -223,20 +235,27 @@ public:
 
 private:
     IrOpcode opcode;
+    bool hasImmediate;
+    std::uint8_t registerBank = 0;
     IrType type;
     std::uint32_t id;
+    std::uint32_t registerIndex = 0;
     std::uint64_t immediateBits = 0;
-    GuestRegister registerValue{};
     std::uint64_t flags = 0;
-    std::vector<IrBlock*> phiBlocks;
-    IrUseList operandUses;
-    bool hasImmediate;
     IrOperands arguments;
     IrBlock* parent;
+    IrUseList operandUses;
+    IrPhiBlocks phiBlocks;
 };
 
 inline auto IrValue::Uses() const {
     return std::views::transform(operandUses, [](const IrUse& use) { return use.user; });
+}
+
+inline IrValue::~IrValue() {
+    if (operandUses.get_allocator().Arena() == nullptr) return;
+    arguments.Abandon();
+    phiBlocks.Abandon();
 }
 
 inline std::uint32_t IrValue::Id() const {
@@ -247,7 +266,7 @@ inline const IrOperands& IrValue::Arguments() const {
     return arguments;
 }
 
-inline const std::vector<IrBlock*>& IrValue::PhiBlocks() const {
+inline const IrPhiBlocks& IrValue::PhiBlocks() const {
     return phiBlocks;
 }
 
@@ -313,45 +332,108 @@ inline IrValue* IrValue::Resolve() const {
     return const_cast<IrValue*>(current);
 }
 
+inline bool IrValue::IsEmpty() const {
+    return opcode == IrOpcode::Void;
+}
+
+inline std::size_t IrValue::PhiBlockCount() const {
+    return phiBlocks.size();
+}
+
+inline IrBlock* IrValue::PhiBlock(std::size_t index) const {
+    if (index >= phiBlocks.size()) {
+        throw std::out_of_range("IrValue::PhiBlock index is out of range");
+    }
+    return phiBlocks[index];
+}
+
+inline std::uint64_t IrValue::ImmediateU64() const {
+    return immediateBits;
+}
+
+inline std::uint16_t IrValue::ImmediateF16Bits() const {
+    return static_cast<std::uint16_t>(immediateBits);
+}
+
+inline float IrValue::ImmediateF32() const {
+    return std::bit_cast<float>(static_cast<std::uint32_t>(immediateBits));
+}
+
+inline bool IrValue::ImmediateBool() const {
+    return immediateBits != 0u;
+}
+
+inline std::uint8_t IrValue::ImmediateU8() const {
+    return static_cast<std::uint8_t>(immediateBits);
+}
+
+inline std::uint16_t IrValue::ImmediateU16() const {
+    return static_cast<std::uint16_t>(immediateBits);
+}
+
+inline GuestRegister IrValue::Register() const {
+    return {static_cast<RegisterBank>(registerBank), registerIndex};
+}
+
 inline void PrefetchValue(const IrValue* value) {
     const char* bytes = reinterpret_cast<const char*>(value);
     __builtin_prefetch(bytes);
     __builtin_prefetch(bytes + 64);
-    __builtin_prefetch(bytes + sizeof(IrValue) - 1);
+    if (sizeof(IrValue) > 128) __builtin_prefetch(bytes + sizeof(IrValue) - 1);
 }
 
 template<typename TEntry>
 class IrValueTable {
 public:
     [[nodiscard]] TEntry& operator[](const IrValue* value) {
-        const std::size_t id = value->Id();
-        if (id < DenseLimit) {
-            if (id >= slots.size()) slots.resize(std::max(id + 1u, std::min(slots.size() * 2u, DenseLimit)));
-            Slot& slot = slots[id];
-            if (slot.key == nullptr) slot.key = value;
+        if ((used + 1u) * 2u > slots.size()) grow();
+        for (std::size_t index = slotOf(value);; index = (index + 1u) & (slots.size() - 1u)) {
+            Slot& slot = slots[index];
             if (slot.key == value) return slot.entry;
+            if (slot.key == nullptr) {
+                slot.key = value;
+                ++used;
+                return slot.entry;
+            }
         }
-        return others[value];
     }
 
     [[nodiscard]] TEntry* Find(const IrValue* value) {
-        const std::size_t id = value->Id();
-        if (id < slots.size() && slots[id].key == value) return &slots[id].entry;
-        if (others.empty()) return nullptr;
-        const auto found = others.find(value);
-        return found == others.end() ? nullptr : &found->second;
+        if (used == 0u) return nullptr;
+        for (std::size_t index = slotOf(value);; index = (index + 1u) & (slots.size() - 1u)) {
+            Slot& slot = slots[index];
+            if (slot.key == value) return &slot.entry;
+            if (slot.key == nullptr) return nullptr;
+        }
     }
 
 private:
-    static constexpr std::size_t DenseLimit = std::size_t{1} << 22u;
-
     struct Slot {
         const IrValue* key = nullptr;
         TEntry entry{};
     };
 
+    [[nodiscard]] std::size_t slotOf(const IrValue* value) const {
+        return static_cast<std::size_t>(((reinterpret_cast<std::uintptr_t>(value) >> 3u) * 0x9e3779b97f4a7c15ull) >> shift);
+    }
+
+    void grow() {
+        std::vector<Slot> previous(std::max<std::size_t>(slots.size() * 2u, 64u));
+        previous.swap(slots);
+        shift = 64u - static_cast<std::uint32_t>(std::countr_zero(slots.size()));
+        for (Slot& slot : previous) {
+            if (slot.key == nullptr) continue;
+            for (std::size_t index = slotOf(slot.key);; index = (index + 1u) & (slots.size() - 1u)) {
+                if (slots[index].key != nullptr) continue;
+                slots[index] = std::move(slot);
+                break;
+            }
+        }
+    }
+
     std::vector<Slot> slots;
-    std::unordered_map<const IrValue*, TEntry> others;
+    std::size_t used = 0;
+    std::uint32_t shift = 0;
 };
 
 template<IrType TValueType>

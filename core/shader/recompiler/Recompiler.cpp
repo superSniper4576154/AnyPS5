@@ -461,6 +461,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     constexpr MaskedSelectEliminator maskedSelectEliminator;
     constexpr VectorWindowIndexNarrower vectorWindowIndexNarrower;
     constexpr VectorWindowStoreEliminator vectorWindowStoreEliminator;
+    std::vector<IrValue*> released;
     const auto simplify = [&] {
         dumpIr("translate");
         clock.Next(TranslationStage::Ssa);
@@ -468,7 +469,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
         clock.Next(TranslationStage::Simplify);
         dumpIr("ssa");
 
-        constantFolder.FoldAndRemoveIdentities(program);
+        const bool ancillary = constantFolder.FoldAndRemoveIdentities(program) || program.Blocks().size() != program.BlockOrder().size();
         deadCodeEliminator.Eliminate(program);
         const auto pruned = NanFlagPruner{}.Prune(program);
         program.Metadata().nanSpeculationPrunedChecks += pruned.removedChecks;
@@ -489,12 +490,15 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
             deadCodeEliminator.Eliminate(program);
         }
 
-        if (vectorWindowStoreEliminator.Eliminate(program).removedStores != 0u) {
-            deadCodeEliminator.Eliminate(program);
+        released.clear();
+        if (vectorWindowStoreEliminator.Eliminate(program, &released).removedStores != 0u) {
+            deadCodeEliminator.EliminateReleased(program, released);
         }
 
-        if (const auto maskedSelects = maskedSelectEliminator.Eliminate(program); maskedSelects.removedSelects != 0u) {
-            const bool liveAncillary = std::ranges::any_of(program.Blocks(), [](const auto& block) {
+        released.clear();
+        if (const auto maskedSelects = maskedSelectEliminator.Eliminate(program, &released); maskedSelects.removedSelects != 0u) {
+            deadCodeEliminator.EliminateReleased(program, released);
+            const bool liveAncillary = ancillary && std::ranges::any_of(program.Blocks(), [](const auto& block) {
                 return std::ranges::any_of(block->Instructions(), [](const IrValue* value) {
                     return value->Opcode() == IrOpcode::GetBuiltin && value->HasUses() && value->Argument(0)->Resolve()->ImmediateU32() == static_cast<std::uint32_t>(StageInputKind::PackedAncillary);
                 });
@@ -504,21 +508,34 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
                 deadCodeEliminator.Eliminate(program);
             }
         }
-        if (constantFolder.ComposePackedAncillary(program)) {
+        if (ancillary && constantFolder.ComposePackedAncillary(program)) {
             deadCodeEliminator.Eliminate(program);
         }
     };
     simplify();
     clock.Next(TranslationStage::Lower);
     if (stageKind == ShaderStageKind::Pixel && !translateOptions.fragmentShaderBarycentricEnabled) program.Metadata().barycentricBuiltinsUnnormalized = request.target.fragmentBarycentricBuiltins && !hostInterpolationFirst;
-    if (stageKind == ShaderStageKind::Pixel && !translateOptions.fragmentShaderBarycentricEnabled && !HostInterpolationChecker{}.Lower(program, *inputInfo.pixel, request.target.fragmentBarycentricBuiltins && !hostInterpolationFirst, !hostInterpolationFirst)) {
-        translateOptions.fragmentShaderBarycentricEnabled = true;
-        clock.Next(TranslationStage::Translate);
-        program = translator.Translate(decoded, cfg, translateOptions);
-        program.Metadata().barycentricEmulation = !hostInterpolationFirst;
-        simplify();
-        clock.Next(TranslationStage::Lower);
+    bool swept = true;
+    if (stageKind == ShaderStageKind::Pixel && !translateOptions.fragmentShaderBarycentricEnabled) {
+        if (HostInterpolationChecker{}.Lower(program, *inputInfo.pixel, request.target.fragmentBarycentricBuiltins && !hostInterpolationFirst, !hostInterpolationFirst)) {
+            swept = false;
+        } else {
+            translateOptions.fragmentShaderBarycentricEnabled = true;
+            clock.Next(TranslationStage::Translate);
+            program = translator.Translate(decoded, cfg, translateOptions);
+            program.Metadata().barycentricEmulation = !hostInterpolationFirst;
+            simplify();
+            clock.Next(TranslationStage::Lower);
+        }
     }
+    const auto eliminateReleased = [&] {
+        if (swept) {
+            deadCodeEliminator.EliminateReleased(program, released);
+        } else {
+            deadCodeEliminator.Eliminate(program);
+            swept = true;
+        }
+    };
 
     if (NanSpeculation().enabled) {
         const auto& metadata = program.Metadata();
@@ -527,23 +544,27 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     }
 
     constexpr DenormalFlushEliminator denormalFlushEliminator;
-    if (denormalFlushEliminator.Eliminate(program).removedFlushes != 0u) {
-        deadCodeEliminator.Eliminate(program);
+    released.clear();
+    if (denormalFlushEliminator.Eliminate(program, &released).removedFlushes != 0u) {
+        eliminateReleased();
     }
 
     static const bool nanPayloadElimination = std::getenv("APS5_NO_NAN_PAYLOAD_ELIMINATION") == nullptr;
     if (nanPayloadElimination && ExactF32Arithmetic()) {
         constexpr NanPayloadEliminator nanPayloadEliminator;
-        if (nanPayloadEliminator.Eliminate(program).removedSelects != 0u) deadCodeEliminator.Eliminate(program);
+        released.clear();
+        if (nanPayloadEliminator.Eliminate(program, &released).removedSelects != 0u) eliminateReleased();
     }
 
     if (inputInfo.vertex != nullptr) {
         constexpr TessellationLowering tessellationLowering;
         tessellationLowering.Lower(program, inputInfo.vertex->tess, request.target.tessellation ? &*request.target.tessellation : nullptr);
+        swept = false;
     }
 
-    deadCodeEliminator.EliminateUnobservedPhis(program);
-    deadCodeEliminator.Eliminate(program);
+    released.clear();
+    deadCodeEliminator.EliminateUnobservedPhis(program, &released);
+    eliminateReleased();
     constexpr GotoPhiRefiner gotoPhiRefiner;
     if (gotoPhiRefiner.Refine(program).replacedOperands != 0u) {
         deadCodeEliminator.Eliminate(program);
@@ -1019,7 +1040,7 @@ std::shared_ptr<SourceEntry> getSource(const RecompileRequest& request, ShaderPr
                     ResourceProgram resource(request, preparation, reclaim);
                     source->plan = std::move(resource.plan);
                     if (!hasPreparedArtifact && std::ranges::none_of(source->variants, [&](const auto& variant) { return sameLayout(variant->layout, request.layout); })) {
-                        resource.program->ReleaseUseArena();
+                        if (reclaim) resource.program->ReleaseUseArena();
                         source->program = std::move(resource.program);
                     }
                 } catch (...) {
@@ -2369,7 +2390,23 @@ auto CountedCompile(Compile&& compile) {
     }
 }
 
+struct HeldProgramArena {
+    SourceEntry& source;
+    explicit HeldProgramArena(SourceEntry& source) : source(source) {}
+    HeldProgramArena(const HeldProgramArena&) = delete;
+    HeldProgramArena& operator=(const HeldProgramArena&) = delete;
+    ~HeldProgramArena() {
+        if (source.program == nullptr) return;
+        try {
+            source.program->ReleaseUseArena();
+        } catch (...) {
+            source.program.reset();
+        }
+    }
+};
+
 std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source, const RecompileRequest& request, bool& cacheHit, ShaderPreparationContext* preparation = nullptr) {
+    const HeldProgramArena held(source);
     if (source.nanSpeculated) MarkNanSpeculationApplied(request.shader.codeAddress);
     for (const auto& candidate : source.variants) {
         if (sameLayout(candidate->layout, request.layout)) {

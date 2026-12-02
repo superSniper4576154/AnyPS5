@@ -146,7 +146,7 @@ bool HostInterpolationChecker::Lower(IrProgram& program, const ShaderPixelInputI
         }
     }
     DeadCodeEliminator{}.Eliminate(program);
-    if (MaskedSelectEliminator{}.Eliminate(program).removedSelects != 0u) DeadCodeEliminator{}.Eliminate(program);
+    static_cast<void>(MaskedSelectEliminator{}.Eliminate(program));
     bool smooth = false;
     bool noPerspective = false;
     for (const auto& block : program.Blocks()) {

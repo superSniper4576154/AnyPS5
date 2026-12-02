@@ -5,7 +5,7 @@
 
 namespace ShaderRecompiler {
 
-void DeadCodeEliminator::EliminateUnobservedPhis(IrProgram& program) const {
+void DeadCodeEliminator::EliminateUnobservedPhis(IrProgram& program, std::vector<IrValue*>* released) const {
     std::unordered_set<IrValue*> phis;
     for (IrBlock* block : program.BlockOrder()) {
         for (IrValue* value : block->Instructions()) {
@@ -31,7 +31,10 @@ void DeadCodeEliminator::EliminateUnobservedPhis(IrProgram& program) const {
     for (IrValue* phi : phis) {
         if (observed.contains(phi)) continue;
         unobserved.push_back(phi);
-        for (std::size_t index = 0; index < phi->ArgumentCount(); ++index) phi->ReplaceArgument(index, nullptr);
+        for (std::size_t index = 0; index < phi->ArgumentCount(); ++index) {
+            if (released != nullptr && phi->Argument(index) != nullptr) released->push_back(phi->Argument(index));
+            phi->ReplaceArgument(index, nullptr);
+        }
     }
     for (IrValue* phi : unobserved) {
         phi->Parent()->RemoveInstruction(phi);

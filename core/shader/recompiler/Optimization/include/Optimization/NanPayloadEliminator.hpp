@@ -3,6 +3,7 @@
 
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include <cstdint>
+#include <vector>
 
 namespace ShaderRecompiler {
 
@@ -14,7 +15,7 @@ struct NanPayloadEliminationStats {
 
 class NanPayloadEliminator {
 public:
-    [[nodiscard]] NanPayloadEliminationStats Eliminate(IrProgram& program) const;
+    [[nodiscard]] NanPayloadEliminationStats Eliminate(IrProgram& program, std::vector<IrValue*>* released = nullptr) const;
 };
 
 }

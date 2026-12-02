@@ -24,7 +24,7 @@ void transfer(const IrValue* inst, LiveSlots& live) {
 
 }
 
-VectorWindowStoreEliminationStats VectorWindowStoreEliminator::Eliminate(IrProgram& program) const {
+VectorWindowStoreEliminationStats VectorWindowStoreEliminator::Eliminate(IrProgram& program, std::vector<IrValue*>* released) const {
     VectorWindowStoreEliminationStats stats;
     const std::size_t slots = program.Metadata().vectorWindowSize;
     if (slots == 0u) return stats;
@@ -76,6 +76,11 @@ VectorWindowStoreEliminationStats VectorWindowStoreEliminator::Eliminate(IrProgr
             if (value->Opcode() == IrOpcode::StoreVectorWindow) {
                 const IrValue* slot = constantSlot(value, slots);
                 if (slot != nullptr && !live[slot->ImmediateU32()]) {
+                    if (released != nullptr) {
+                        for (IrValue* argument : value->Arguments()) {
+                            if (argument != nullptr) released->push_back(argument);
+                        }
+                    }
                     value->Invalidate();
                     block->Instructions().erase(*inst);
                     value->SetParent(nullptr);

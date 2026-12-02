@@ -14,7 +14,7 @@ public:
 
     void Fold(IrProgram& program, std::span<IrBlock* const> blocks) const;
 
-    void FoldAndRemoveIdentities(IrProgram& program) const;
+    bool FoldAndRemoveIdentities(IrProgram& program) const;
 
     [[nodiscard]] bool FoldVertexLaneBounds(IrProgram& program, std::uint32_t hostSubgroupSize, std::uint32_t spirvVersion) const;
 
