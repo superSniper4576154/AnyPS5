@@ -211,6 +211,7 @@ public:
     void SetImmediateU16(std::uint16_t value);
     void SetRegister(const GuestRegister& reg);
     void AddPhiOperand(IrBlock* predecessor, IrValue* value);
+    void ReservePhiOperands(std::size_t count);
     void SetDetachedOperands(std::vector<IrValue*> arguments, std::vector<IrBlock*> phiBlocks);
     void SetDetachedOperands(std::span<IrValue* const> arguments);
     void AssignDetachedOperands(std::span<IrValue* const> arguments, std::span<IrBlock* const> phiBlocks);

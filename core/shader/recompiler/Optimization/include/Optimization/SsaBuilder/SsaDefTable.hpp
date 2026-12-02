@@ -4,8 +4,10 @@
 #include "IntermediateRepresentation/IrBlock.hpp"
 #include "IntermediateRepresentation/IrValue.hpp"
 #include "Optimization/SsaBuilder/SsaVariable.hpp"
+#include <cstddef>
 #include <cstdint>
 #include <unordered_map>
+#include <vector>
 
 namespace ShaderRecompiler::Detail {
 
@@ -39,15 +41,32 @@ public:
     void Set(IrBlock& block, M0Tag variable, IrValue* value);
 
 private:
-    std::unordered_map<IrBlock*, IrValue*> _scc;
-    std::unordered_map<IrBlock*, IrValue*> _exec;
-    std::unordered_map<IrBlock*, IrValue*> _execLo;
-    std::unordered_map<IrBlock*, IrValue*> _execHi;
-    std::unordered_map<IrBlock*, IrValue*> _vcc;
-    std::unordered_map<IrBlock*, IrValue*> _vccLo;
-    std::unordered_map<IrBlock*, IrValue*> _vccHi;
-    std::unordered_map<IrBlock*, IrValue*> _m0;
-    std::unordered_map<std::uint32_t, std::unordered_map<IrBlock*, IrValue*>> _gotoVariables;
+    class BlockValues {
+    public:
+        [[nodiscard]] IrValue* Get(const IrBlock& block) const {
+            const std::size_t id = block.Id();
+            return id < values.size() ? values[id] : nullptr;
+        }
+
+        void Set(const IrBlock& block, IrValue* value) {
+            const std::size_t id = block.Id();
+            if (id >= values.size()) values.resize(id + 1u, nullptr);
+            values[id] = value;
+        }
+
+    private:
+        std::vector<IrValue*> values;
+    };
+
+    BlockValues _scc;
+    BlockValues _exec;
+    BlockValues _execLo;
+    BlockValues _execHi;
+    BlockValues _vcc;
+    BlockValues _vccLo;
+    BlockValues _vccHi;
+    BlockValues _m0;
+    std::unordered_map<std::uint32_t, BlockValues> _gotoVariables;
 };
 
 }

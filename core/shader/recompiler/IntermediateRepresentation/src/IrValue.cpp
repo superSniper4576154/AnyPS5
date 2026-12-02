@@ -175,6 +175,11 @@ void IrValue::AddPhiOperand(IrBlock* predecessor, IrValue* value) {
     AddArgument(value);
 }
 
+void IrValue::ReservePhiOperands(std::size_t count) {
+    phiBlocks.reserve(count);
+    arguments.reserve(count);
+}
+
 void IrValue::SetDetachedOperands(std::vector<IrValue*> arguments, std::vector<IrBlock*> phiBlocks) {
     if (!this->arguments.empty() || !this->phiBlocks.empty()) {
         throw std::runtime_error("IrValue::SetDetachedOperands called on a value with operands");
