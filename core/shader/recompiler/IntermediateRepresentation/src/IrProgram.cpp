@@ -112,7 +112,12 @@ bool sameValue(const IrValue* left, const IrValue* right) {
 
 class VisitedPairs {
 public:
-    using Pair = std::pair<const IrValue*, const IrValue*>;
+    struct Pair {
+        const IrValue* left;
+        const IrValue* right;
+
+        bool operator==(const Pair&) const = default;
+    };
 
     [[nodiscard]] bool Contains(const Pair& entry) const {
         const std::size_t inlined = std::min(count, Inline);
@@ -159,7 +164,7 @@ bool equivalentValueImpl(const IrResourcePlan& program, const IrValue* left, con
     if (left->Opcode() != right->Opcode() || left->ArgumentCount() != right->ArgumentCount()) {
         return false;
     }
-    const auto entry = std::make_pair(left, right);
+    const VisitedPairs::Pair entry{left, right};
     if (visited.Contains(entry)) {
         return true;
     }
