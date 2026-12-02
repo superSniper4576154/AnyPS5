@@ -9,6 +9,7 @@
 #include <list>
 #include <memory>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -1025,21 +1026,30 @@ private:
     std::uint32_t remaining = 8192u;
 };
 
+struct SelectSite {
+    IrValue* select = nullptr;
+    IrBlock* block = nullptr;
+    IrInstructionList::iterator position;
+};
+
+struct WalkedProgram {
+    std::vector<IrValue*> order;
+    std::vector<SelectSite> selects;
+    std::vector<const IrValue*> firstLaneReads;
+};
+
 class UnreadLanes;
 
 using FirstLaneReads = std::array<std::unique_ptr<UnreadLanes>, 4>;
 
 class UnreadLanes {
 public:
-    UnreadLanes(IrProgram& program, const std::vector<Region>& regions, const BlockSet& uniform, MaskFamily family, std::uint64_t& steps, ValueNumbers& numbers, FirstLaneReads* shared = nullptr)
-        : program(program), regions(regions), uniform(uniform), family(family), sampledByQuad(family.wholeQuads && program.Resources().stage == IrShaderStage::Pixel), firstLane(shared != nullptr), sameBlock(firstLane && !family.acrossLoops), steps(steps), numbers(numbers), sets(steps), implied(regions, uniform, program.WaveSize(), family, sets, steps, numbers), firstLanes(firstLane ? *shared : owned) {
+    UnreadLanes(IrProgram& program, const std::vector<Region>& regions, const BlockSet& uniform, const WalkedProgram& walked, MaskFamily family, std::uint64_t& steps, ValueNumbers& numbers, FirstLaneReads* shared = nullptr)
+        : program(program), regions(regions), uniform(uniform), walked(walked), family(family), sampledByQuad(family.wholeQuads && program.Resources().stage == IrShaderStage::Pixel), firstLane(shared != nullptr), sameBlock(firstLane && !family.acrossLoops), steps(steps), numbers(numbers), sets(steps), implied(regions, uniform, program.WaveSize(), family, sets, steps, numbers), firstLanes(firstLane ? *shared : owned) {
         if (!firstLane) return;
-        for (const IrBlock* block : program.BlockOrder()) {
-            for (const IrValue* inst : block->Instructions()) {
-                if (inst->Opcode() != IrOpcode::ReadFirstLane) continue;
-                const IrValue* mask = inst->Argument(1)->Resolve();
-                if (familyOf(regions, mask, program.WaveSize()) == family) implied.AddMask(mask);
-            }
+        for (const IrValue* inst : walked.firstLaneReads) {
+            const IrValue* mask = inst->Argument(1)->Resolve();
+            if (familyOf(regions, mask, program.WaveSize()) == family) implied.AddMask(mask);
         }
     }
 
@@ -1058,23 +1068,17 @@ public:
         return implied.Follows(value) || (number < readers.size() && readers[number] != Reader::Unknown);
     }
 
-    std::uint32_t Remove(std::uint32_t& immediateSelects) {
-        std::vector<IrValue*> order;
-        for (auto blockIt = program.BlockOrder().rbegin(); blockIt != program.BlockOrder().rend(); ++blockIt) {
-            const bool single = regionOf(regions, *blockIt) == Region::Once;
-            const auto& instructions = (*blockIt)->Instructions();
-            for (auto it = instructions.rbegin(); it != instructions.rend(); ++it) {
-                IrValue* inst = *it;
-                order.push_back(inst);
-                if (!single || !isSelect(inst->Opcode()) || inst->ArgumentCount() != 3u || !inst->HasUses()) continue;
-                const IrValue* mask = inst->Argument(0)->Resolve();
-                if (familyOf(regions, mask, program.WaveSize()) != family) continue;
-                implied.AddMask(mask);
-                slot(writes, numbers.Of(*inst), static_cast<const IrValue*>(nullptr)) = mask;
-                found = true;
-            }
+    std::uint32_t Remove(std::span<const std::uint32_t> candidates, std::uint32_t& immediateSelects) {
+        if (candidates.empty()) return 0;
+        for (const std::uint32_t candidate : candidates) {
+            IrValue* inst = walked.selects[candidate].select;
+            const IrValue* mask = inst->Argument(0)->Resolve();
+            implied.AddMask(mask);
+            const std::uint32_t number = numbers.Of(*inst);
+            slot(writes, number, static_cast<const IrValue*>(nullptr)) = mask;
+            slot(sites, number, std::uint32_t{0}) = candidate;
         }
-        if (!found) return 0;
+        const std::vector<IrValue*>& order = walked.order;
         const std::size_t count = order.size();
         for (std::size_t index = 0; index < count; ++index) {
             if (halted) break;
@@ -1091,9 +1095,7 @@ public:
             static_cast<void>(readerOf(*inst));
             components.From(numbers.Of(*inst), [this](std::uint32_t node, std::vector<std::uint32_t>& out) { expand(node, out); }, [this](const std::vector<std::uint32_t>& members, bool cyclic) { settle(members, cyclic); });
         }
-        if (removed != 0u) {
-            for (IrBlock* block : program.BlockOrder()) std::erase_if(block->Instructions(), [](const IrValue* inst) { return inst->Parent() == nullptr; });
-        }
+        for (const std::uint32_t site : erased) walked.selects[site].block->Instructions().erase(walked.selects[site].position);
         immediateSelects += immediate;
         return removed;
     }
@@ -1142,7 +1144,7 @@ private:
         if (solvedHere(read)) return sets.Contains(unread[numbers.Of(read)], mask->Id());
         const MaskFamily readFamily = familyOf(regions, mask, program.WaveSize());
         auto& reads = firstLanes[(readFamily.acrossLoops ? 2u : 0u) + (readFamily.wholeQuads ? 1u : 0u)];
-        if (!reads) reads = std::make_unique<UnreadLanes>(program, regions, uniform, readFamily, steps, numbers, &firstLanes);
+        if (!reads) reads = std::make_unique<UnreadLanes>(program, regions, uniform, walked, readFamily, steps, numbers, &firstLanes);
         return reads->UnreadOutsideItsMask(read);
     }
 
@@ -1219,12 +1221,14 @@ private:
         select->ReplaceAllUsesWith(select->Argument(1));
         select->Invalidate();
         select->SetParent(nullptr);
+        erased.push_back(sites[node]);
         ++removed;
     }
 
     IrProgram& program;
     const std::vector<Region>& regions;
     const BlockSet& uniform;
+    const WalkedProgram& walked;
     MaskFamily family;
     bool sampledByQuad;
     bool firstLane;
@@ -1238,6 +1242,8 @@ private:
     Components components;
     std::vector<IrValue*> values;
     std::vector<const IrValue*> writes;
+    std::vector<std::uint32_t> sites;
+    std::vector<std::uint32_t> erased;
     std::vector<MaskSet> unread;
     std::vector<Reader> readers;
     std::vector<std::uint32_t> groups;
@@ -1245,24 +1251,28 @@ private:
     std::uint32_t group = 0;
     std::uint32_t removed = 0;
     std::uint32_t immediate = 0;
-    bool found = false;
     bool halted = false;
     bool solving = false;
 };
 
-std::uint32_t removeFullWaveSelects(IrProgram& program, const std::vector<Region>& regions, std::vector<IrValue*>& selects, std::uint32_t& immediate) {
+std::uint32_t removeFullWaveSelects(IrProgram& program, const std::vector<Region>& regions, WalkedProgram& walked, std::uint32_t& immediate) {
     std::uint32_t removed = 0;
-    selects.clear();
     for (auto blockIt = program.BlockOrder().rbegin(); blockIt != program.BlockOrder().rend(); ++blockIt) {
-        const bool single = regionOf(regions, *blockIt) == Region::Once;
-        auto& instructions = (*blockIt)->Instructions();
+        IrBlock* block = *blockIt;
+        const bool single = regionOf(regions, block) == Region::Once;
+        auto& instructions = block->Instructions();
         auto it = instructions.end();
         while (it != instructions.begin()) {
             --it;
             IrValue* inst = *it;
-            if (!isSelect(inst->Opcode()) || inst->ArgumentCount() != 3u) continue;
+            if (!isSelect(inst->Opcode()) || inst->ArgumentCount() != 3u) {
+                if (inst->Opcode() == IrOpcode::ReadFirstLane) walked.firstLaneReads.push_back(inst);
+                walked.order.push_back(inst);
+                continue;
+            }
             if (!inst->HasUses() || !alwaysTrue(inst->Argument(0), program.WaveSize())) {
-                if (single) selects.push_back(inst);
+                if (single) walked.selects.push_back({inst, block, it});
+                walked.order.push_back(inst);
                 continue;
             }
             if (inst->Argument(1)->Resolve()->HasImmediate()) ++immediate;
@@ -1273,11 +1283,33 @@ std::uint32_t removeFullWaveSelects(IrProgram& program, const std::vector<Region
             ++removed;
         }
     }
+    std::reverse(walked.firstLaneReads.begin(), walked.firstLaneReads.end());
     return removed;
 }
 
-bool hasUnreadCandidate(const std::vector<IrValue*>& selects, const std::vector<Region>& regions, MaskFamily family, std::uint32_t waveSize) {
-    return std::any_of(selects.begin(), selects.end(), [&](const IrValue* select) { return select->Parent() != nullptr && select->HasUses() && familyOf(regions, select->Argument(0)->Resolve(), waveSize) == family; });
+constexpr std::uint8_t NoFamily = 4;
+
+std::uint8_t familyIndex(MaskFamily family) {
+    return static_cast<std::uint8_t>((family.acrossLoops ? 2u : 0u) + (family.wholeQuads ? 1u : 0u));
+}
+
+void classifySelects(const std::vector<SelectSite>& selects, const std::vector<Region>& regions, std::uint32_t waveSize, std::vector<std::uint8_t>& families) {
+    families.resize(selects.size());
+    const IrValue* known = nullptr;
+    std::uint8_t knownFamily = NoFamily;
+    for (std::size_t index = 0; index < selects.size(); ++index) {
+        const IrValue* select = selects[index].select;
+        if (select->Parent() == nullptr || !select->HasUses()) {
+            families[index] = NoFamily;
+            continue;
+        }
+        const IrValue* mask = select->Argument(0)->Resolve();
+        if (mask != known) {
+            known = mask;
+            knownFamily = familyIndex(familyOf(regions, mask, waveSize));
+        }
+        families[index] = knownFamily;
+    }
 }
 
 }
@@ -1286,11 +1318,25 @@ MaskedSelectEliminationStats MaskedSelectEliminator::Eliminate(IrProgram& progra
     MaskedSelectEliminationStats stats;
     const auto regions = blockRegions(program);
     const BlockSet uniform = uniformEntryBlocks(program);
-    std::vector<IrValue*> selects;
+    WalkedProgram walked;
     ValueNumbers numbers;
-    std::uint32_t removed = removeFullWaveSelects(program, regions, selects, stats.immediateSelects);
+    std::uint32_t removed = removeFullWaveSelects(program, regions, walked, stats.immediateSelects);
+    std::vector<std::uint8_t> families;
+    std::vector<std::uint32_t> candidates;
+    bool classified = false;
     for (const MaskFamily family : {MaskFamily{true, false}, MaskFamily{true, true}, MaskFamily{false, false}, MaskFamily{false, true}}) {
-        if (hasUnreadCandidate(selects, regions, family, program.WaveSize())) removed += UnreadLanes(program, regions, uniform, family, stats.steps, numbers).Remove(stats.immediateSelects);
+        if (!classified) {
+            classifySelects(walked.selects, regions, program.WaveSize(), families);
+            classified = true;
+        }
+        candidates.clear();
+        for (std::size_t index = 0; index < families.size(); ++index) {
+            if (families[index] == familyIndex(family)) candidates.push_back(static_cast<std::uint32_t>(index));
+        }
+        if (candidates.empty()) continue;
+        const std::uint32_t unread = UnreadLanes(program, regions, uniform, walked, family, stats.steps, numbers).Remove(candidates, stats.immediateSelects);
+        removed += unread;
+        classified = unread == 0u;
     }
     stats.removedSelects = removed;
     if (removed != 0u) DeadCodeEliminator{}.Eliminate(program);
