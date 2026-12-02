@@ -1028,6 +1028,8 @@ bool EmitNanRegion(SpirvValueEmitContext& ctx, std::span<const IrValue* const> r
         state.nanRegion = 1u;
     }
     const auto regionId = state.nanRegion;
+    state.nanRegionMembers.Trim();
+    state.nanRegionBounds.Trim();
     for (std::size_t index = 0; index < region.size(); ++index) state.nanRegionMembers.At(region[index]) = {regionId, static_cast<std::uint32_t>(index), false};
     const auto member = [&](const IrValue* value) {
         auto* found = state.nanRegionMembers.Find(value);
@@ -1290,6 +1292,7 @@ void EmitUniformSelectRegion(SpirvValueEmitContext& ctx, const UniformSelectRegi
 void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& functionState, const IrBlock* block) {
     auto& state = ctx.state;
     state.currentBlock = block;
+    state.nanConditions.Trim();
     EmitLabel(state, ctx.Label(block));
     const auto selected = FindUniformSelectRegion(ctx, block);
     const bool defers = !selected.deferred.empty();

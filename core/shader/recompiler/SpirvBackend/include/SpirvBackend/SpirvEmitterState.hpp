@@ -131,7 +131,16 @@ public:
         count = 0u;
     }
 
+    void Trim() {
+        if (count < TrimCount) return;
+        if (slots.size() > TrimCount * 4u) std::vector<Slot>(TrimCount * 4u).swap(slots);
+        else std::fill(slots.begin(), slots.end(), Slot{});
+        count = 0u;
+    }
+
 private:
+    static constexpr std::size_t TrimCount = 1024;
+
     struct Slot {
         const IrValue* key = nullptr;
         TMapped mapped{};
@@ -161,6 +170,7 @@ private:
 class SpirvValueMarks {
 public:
     void Begin() {
+        marks.Trim();
         if (++pass != 0u) return;
         marks.Clear();
         pass = 1u;
