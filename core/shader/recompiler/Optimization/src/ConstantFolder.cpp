@@ -7,7 +7,7 @@
 #include <bit>
 #include <cstdint>
 #include <optional>
-#include <unordered_map>
+#include <span>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -351,27 +351,71 @@ template <typename TFunction> bool foldU32Compare(IrBuilder& builder, IrValue& i
 constexpr std::size_t ValueSetLimit = 64u;
 constexpr std::uint32_t ValueSetDepth = 6u;
 
-using ValueSet = std::optional<std::vector<std::uint32_t>>;
+constexpr std::size_t ValueSumLimit = ((ValueSetLimit + 1u) / 2u) * ((ValueSetLimit + 2u) / 2u);
 
-ValueSet normalizedSet(std::vector<std::uint32_t> values) {
+struct ValueSet {
+    std::array<std::uint32_t, ValueSetLimit> values {};
+    std::size_t count = 0u;
+    bool known = false;
+
+    explicit operator bool() const {
+        return known;
+    }
+
+    [[nodiscard]] std::span<const std::uint32_t> Values() const {
+        return {values.data(), count};
+    }
+};
+
+ValueSet normalizedSet(std::span<std::uint32_t> values) {
+    ValueSet result;
     std::sort(values.begin(), values.end());
-    values.erase(std::unique(values.begin(), values.end()), values.end());
-    if (values.size() > ValueSetLimit) return std::nullopt;
-    return values;
+    const auto count = static_cast<std::size_t>(std::unique(values.begin(), values.end()) - values.begin());
+    if (count > ValueSetLimit) return result;
+    std::copy_n(values.begin(), count, result.values.begin());
+    result.count = count;
+    result.known = true;
+    return result;
+}
+
+ValueSet singleSet(std::uint32_t value) {
+    ValueSet result;
+    result.values[0] = value;
+    result.count = 1u;
+    result.known = true;
+    return result;
 }
 
 ValueSet rangeSet(std::uint32_t count) {
-    std::vector<std::uint32_t> values(count);
-    for (std::uint32_t index = 0u; index < count; ++index) values[index] = index;
-    return values;
+    ValueSet result;
+    if (count > ValueSetLimit) return result;
+    for (std::uint32_t index = 0u; index < count; ++index) result.values[index] = index;
+    result.count = count;
+    result.known = true;
+    return result;
 }
 
 template <typename TFunction> ValueSet mappedSet(const ValueSet& source, TFunction function) {
-    if (!source) return std::nullopt;
-    std::vector<std::uint32_t> values;
-    values.reserve(source->size());
-    for (const std::uint32_t value : *source) values.push_back(static_cast<std::uint32_t>(function(value)));
-    return normalizedSet(std::move(values));
+    if (!source) return {};
+    std::array<std::uint32_t, ValueSetLimit> values;
+    for (std::size_t index = 0u; index < source.count; ++index) values[index] = static_cast<std::uint32_t>(function(source.values[index]));
+    return normalizedSet(std::span(values.data(), source.count));
+}
+
+ValueSet summedSet(const ValueSet& lhs, const ValueSet& rhs) {
+    std::array<std::uint32_t, ValueSumLimit> values;
+    std::size_t count = 0u;
+    for (const std::uint32_t left : lhs.Values()) {
+        for (const std::uint32_t right : rhs.Values()) values[count++] = left + right;
+    }
+    return normalizedSet(std::span(values.data(), count));
+}
+
+ValueSet joinedSet(const ValueSet& lhs, const ValueSet& rhs) {
+    std::array<std::uint32_t, ValueSetLimit * 2u> values;
+    std::copy_n(lhs.values.begin(), lhs.count, values.begin());
+    std::copy_n(rhs.values.begin(), rhs.count, values.begin() + lhs.count);
+    return normalizedSet(std::span(values.data(), lhs.count + rhs.count));
 }
 
 struct KnownBits {
@@ -496,105 +540,123 @@ bool immediateOperand(const IrValue& inst, const IrValue*& other, std::uint32_t&
 }
 
 ValueSet possibleValues(const IrValue& value, std::uint32_t depth, std::uint32_t& budget) {
-    if (isImmediate(value, IrType::U32)) return std::vector<std::uint32_t>{value.ImmediateU32()};
-    if (value.Type() != IrType::U32 || depth == 0u || budget == 0u) return std::nullopt;
+    if (isImmediate(value, IrType::U32)) return singleSet(value.ImmediateU32());
+    if (value.Type() != IrType::U32 || depth == 0u || budget == 0u) return {};
     --budget;
     const IrValue* other = nullptr;
     std::uint32_t immediate = 0u;
     switch (value.Opcode()) {
         case IrOpcode::ShiftRightLogical32: {
             auto& amount = resolveArg(value, 1);
-            if (!isImmediate(amount, IrType::U32) || amount.ImmediateU32() >= 32u) return std::nullopt;
+            if (!isImmediate(amount, IrType::U32) || amount.ImmediateU32() >= 32u) return {};
             const std::uint32_t shift = amount.ImmediateU32();
-            if (ValueSet source = possibleValues(resolveArg(value, 0), depth - 1u, budget)) return mappedSet(source, [shift](std::uint32_t v) { return v >> shift; });
-            if (shift < 26u) return std::nullopt;
+            if (const ValueSet source = possibleValues(resolveArg(value, 0), depth - 1u, budget)) return mappedSet(source, [shift](std::uint32_t v) { return v >> shift; });
+            if (shift < 26u) return {};
             return rangeSet(std::uint32_t{1} << (32u - shift));
         }
         case IrOpcode::ShiftLeftLogical32: {
             auto& amount = resolveArg(value, 1);
-            if (!isImmediate(amount, IrType::U32) || amount.ImmediateU32() >= 32u) return std::nullopt;
+            if (!isImmediate(amount, IrType::U32) || amount.ImmediateU32() >= 32u) return {};
             const std::uint32_t shift = amount.ImmediateU32();
             return mappedSet(possibleValues(resolveArg(value, 0), depth - 1u, budget), [shift](std::uint32_t v) { return v << shift; });
         }
         case IrOpcode::BitFieldUExtract: {
             auto& offset = resolveArg(value, 1);
             auto& count = resolveArg(value, 2);
-            if (!isImmediate(offset, IrType::U32) || !isImmediate(count, IrType::U32) || count.ImmediateU32() == 0u || count.ImmediateU32() > 6u || offset.ImmediateU32() > 32u - count.ImmediateU32()) return std::nullopt;
+            if (!isImmediate(offset, IrType::U32) || !isImmediate(count, IrType::U32) || count.ImmediateU32() == 0u || count.ImmediateU32() > 6u || offset.ImmediateU32() > 32u - count.ImmediateU32()) return {};
             const std::uint32_t shift = offset.ImmediateU32();
             const std::uint32_t mask = (std::uint32_t{1} << count.ImmediateU32()) - 1u;
-            if (ValueSet source = possibleValues(resolveArg(value, 0), depth - 1u, budget)) return mappedSet(source, [shift, mask](std::uint32_t v) { return (v >> shift) & mask; });
+            if (const ValueSet source = possibleValues(resolveArg(value, 0), depth - 1u, budget)) return mappedSet(source, [shift, mask](std::uint32_t v) { return (v >> shift) & mask; });
             return rangeSet(mask + 1u);
         }
         case IrOpcode::BitwiseAnd32: {
-            if (!immediateOperand(value, other, immediate)) return std::nullopt;
-            if (ValueSet source = possibleValues(*other, depth - 1u, budget)) return mappedSet(source, [immediate](std::uint32_t v) { return v & immediate; });
+            if (!immediateOperand(value, other, immediate)) return {};
+            if (const ValueSet source = possibleValues(*other, depth - 1u, budget)) return mappedSet(source, [immediate](std::uint32_t v) { return v & immediate; });
             const KnownBits bits = knownBits(*other, depth - 1u, budget);
             const std::uint32_t mask = immediate & ~(bits.zero | bits.one);
             const std::uint32_t fixed = immediate & bits.one;
-            if (std::popcount(mask) > 6) return std::nullopt;
-            std::vector<std::uint32_t> values;
+            if (std::popcount(mask) > 6) return {};
+            std::array<std::uint32_t, ValueSetLimit> values;
+            std::size_t count = 0u;
             std::uint32_t subset = 0u;
             do {
-                values.push_back(subset | fixed);
+                values[count++] = subset | fixed;
                 subset = (subset - mask) & mask;
             } while (subset != 0u);
-            return normalizedSet(std::move(values));
+            return normalizedSet(std::span(values.data(), count));
         }
         case IrOpcode::BitwiseOr32:
-            if (!immediateOperand(value, other, immediate)) return std::nullopt;
+            if (!immediateOperand(value, other, immediate)) return {};
             return mappedSet(possibleValues(*other, depth - 1u, budget), [immediate](std::uint32_t v) { return v | immediate; });
         case IrOpcode::BitwiseXor32:
-            if (!immediateOperand(value, other, immediate)) return std::nullopt;
+            if (!immediateOperand(value, other, immediate)) return {};
             return mappedSet(possibleValues(*other, depth - 1u, budget), [immediate](std::uint32_t v) { return v ^ immediate; });
         case IrOpcode::IMul32:
-            if (!immediateOperand(value, other, immediate)) return std::nullopt;
+            if (!immediateOperand(value, other, immediate)) return {};
             return mappedSet(possibleValues(*other, depth - 1u, budget), [immediate](std::uint32_t v) { return v * immediate; });
         case IrOpcode::IAdd32: {
             const ValueSet lhs = possibleValues(resolveArg(value, 0), depth - 1u, budget);
-            const ValueSet rhs = lhs ? possibleValues(resolveArg(value, 1), depth - 1u, budget) : std::nullopt;
-            if (!rhs || lhs->size() + rhs->size() - 1u > ValueSetLimit) return std::nullopt;
-            std::vector<std::uint32_t> values;
-            for (const std::uint32_t left : *lhs) {
-                for (const std::uint32_t right : *rhs) values.push_back(left + right);
-            }
-            return normalizedSet(std::move(values));
+            const ValueSet rhs = lhs ? possibleValues(resolveArg(value, 1), depth - 1u, budget) : ValueSet{};
+            if (!rhs || lhs.count + rhs.count - 1u > ValueSetLimit) return {};
+            return summedSet(lhs, rhs);
         }
         case IrOpcode::UMin32: {
-            if (!immediateOperand(value, other, immediate)) return std::nullopt;
+            if (!immediateOperand(value, other, immediate)) return {};
             const std::uint32_t limit = immediate;
-            if (ValueSet source = possibleValues(*other, depth - 1u, budget)) return mappedSet(source, [limit](std::uint32_t v) { return std::min(v, limit); });
-            if (limit >= ValueSetLimit) return std::nullopt;
+            if (const ValueSet source = possibleValues(*other, depth - 1u, budget)) return mappedSet(source, [limit](std::uint32_t v) { return std::min(v, limit); });
+            if (limit >= ValueSetLimit) return {};
             return rangeSet(limit + 1u);
         }
         case IrOpcode::SelectU32: {
-            ValueSet lhs = possibleValues(resolveArg(value, 1), depth - 1u, budget);
-            const ValueSet rhs = lhs ? possibleValues(resolveArg(value, 2), depth - 1u, budget) : std::nullopt;
-            if (!rhs) return std::nullopt;
-            lhs->insert(lhs->end(), rhs->begin(), rhs->end());
-            return normalizedSet(std::move(*lhs));
+            const ValueSet lhs = possibleValues(resolveArg(value, 1), depth - 1u, budget);
+            const ValueSet rhs = lhs ? possibleValues(resolveArg(value, 2), depth - 1u, budget) : ValueSet{};
+            if (!rhs) return {};
+            return joinedSet(lhs, rhs);
         }
         default:
-            return std::nullopt;
+            return {};
     }
 }
 
 class OperandFacts {
 public:
     KnownBits Bits(const IrValue& value) {
-        if (const auto found = bits.find(&value); found != bits.end()) return found->second;
-        std::uint32_t budget = FactBudget;
-        return bits.emplace(&value, knownBits(value, KnownBitsDepth, budget)).first->second;
+        Fact& fact = facts[&value];
+        if (!fact.hasBits) {
+            std::uint32_t budget = FactBudget;
+            fact.bits = knownBits(value, KnownBitsDepth, budget);
+            fact.hasBits = true;
+        }
+        return fact.bits;
     }
 
-    const ValueSet& Values(const IrValue& value) {
-        if (const auto found = values.find(&value); found != values.end()) return found->second;
-        std::uint32_t budget = FactBudget;
-        return values.emplace(&value, possibleValues(value, ValueSetDepth, budget)).first->second;
+    std::optional<std::span<const std::uint32_t>> Values(const IrValue& value) {
+        Fact& fact = facts[&value];
+        if (!fact.hasValues) {
+            std::uint32_t budget = FactBudget;
+            const ValueSet found = possibleValues(value, ValueSetDepth, budget);
+            fact.first = members.size();
+            fact.count = found.count;
+            fact.known = found.known;
+            fact.hasValues = true;
+            members.insert(members.end(), found.values.begin(), found.values.begin() + found.count);
+        }
+        if (!fact.known) return std::nullopt;
+        return std::span<const std::uint32_t>(members.data() + fact.first, fact.count);
     }
 
 private:
-    std::unordered_map<const IrValue*, KnownBits> bits;
-    std::unordered_map<const IrValue*, ValueSet> values;
+    struct Fact {
+        KnownBits bits;
+        std::size_t first = 0u;
+        std::size_t count = 0u;
+        bool hasBits = false;
+        bool hasValues = false;
+        bool known = false;
+    };
+
+    IrValueTable<Fact> facts;
+    std::vector<std::uint32_t> members;
 };
 
 bool foldEqualityByValueSet(IrBuilder& builder, IrValue& inst, bool equal, OperandFacts& facts) {
@@ -606,7 +668,7 @@ bool foldEqualityByValueSet(IrBuilder& builder, IrValue& inst, bool equal, Opera
         replaceWith(inst, builder.ConstantBool(!equal));
         return true;
     }
-    const ValueSet& values = facts.Values(*other);
+    const auto values = facts.Values(*other);
     if (!values) return false;
     const bool contains = std::binary_search(values->begin(), values->end(), immediate);
     if (contains && values->size() != 1u) return false;
@@ -622,7 +684,7 @@ bool foldULessThanByRange(IrBuilder& builder, IrValue& inst, OperandFacts& facts
     const KnownBits bits = facts.Bits(lhs);
     std::uint32_t lowest = bits.one;
     std::uint32_t highest = ~bits.zero;
-    if (const ValueSet& values = facts.Values(lhs); values && !values->empty()) {
+    if (const auto values = facts.Values(lhs); values && !values->empty()) {
         lowest = std::max(lowest, values->front());
         highest = std::min(highest, values->back());
     }
