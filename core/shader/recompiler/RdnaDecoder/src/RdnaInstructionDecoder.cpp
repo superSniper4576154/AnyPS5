@@ -189,10 +189,9 @@ void DecodeRdnaProgram(std::span<const std::uint32_t> code, RdnaProgram& program
     std::vector<SkippedWord> skippedWords;
     for (std::uint32_t wordIndex = 0; wordIndex < code.size();) {
         const std::uint32_t programCounter = wordIndex * static_cast<std::uint32_t>(sizeof(std::uint32_t));
-        RdnaInstruction decoded;
         std::exception_ptr error;
         try {
-            decoded = DecodeRdnaInstruction(programCounter, code, wordIndex);
+            program.instructions.push_back(DecodeRdnaInstruction(programCounter, code, wordIndex));
         } catch (const std::runtime_error&) {
             error = std::current_exception();
         } catch (const std::logic_error&) {
@@ -206,7 +205,6 @@ void DecodeRdnaProgram(std::span<const std::uint32_t> code, RdnaProgram& program
             ++wordIndex;
             continue;
         }
-        program.instructions.push_back(decoded);
 
         const RdnaInstruction& instruction = program.instructions.back();
         wordIndex += instruction.wordCount;
