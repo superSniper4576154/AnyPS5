@@ -5,6 +5,7 @@
 #include "IntermediateRepresentation/IrType.hpp"
 #include "IntermediateRepresentation/GuestRegister.hpp"
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
@@ -324,34 +325,54 @@ template<typename TEntry>
 class IrValueTable {
 public:
     [[nodiscard]] TEntry& operator[](const IrValue* value) {
-        const std::size_t id = value->Id();
-        if (id < DenseLimit) {
-            if (id >= slots.size()) slots.resize(std::max(id + 1u, std::min(slots.size() * 2u, DenseLimit)));
-            Slot& slot = slots[id];
-            if (slot.key == nullptr) slot.key = value;
+        if ((used + 1u) * 2u > slots.size()) grow();
+        for (std::size_t index = slotOf(value);; index = (index + 1u) & (slots.size() - 1u)) {
+            Slot& slot = slots[index];
             if (slot.key == value) return slot.entry;
+            if (slot.key == nullptr) {
+                slot.key = value;
+                ++used;
+                return slot.entry;
+            }
         }
-        return others[value];
     }
 
     [[nodiscard]] TEntry* Find(const IrValue* value) {
-        const std::size_t id = value->Id();
-        if (id < slots.size() && slots[id].key == value) return &slots[id].entry;
-        if (others.empty()) return nullptr;
-        const auto found = others.find(value);
-        return found == others.end() ? nullptr : &found->second;
+        if (used == 0u) return nullptr;
+        for (std::size_t index = slotOf(value);; index = (index + 1u) & (slots.size() - 1u)) {
+            Slot& slot = slots[index];
+            if (slot.key == value) return &slot.entry;
+            if (slot.key == nullptr) return nullptr;
+        }
     }
 
 private:
-    static constexpr std::size_t DenseLimit = std::size_t{1} << 22u;
-
     struct Slot {
         const IrValue* key = nullptr;
         TEntry entry{};
     };
 
+    [[nodiscard]] std::size_t slotOf(const IrValue* value) const {
+        return static_cast<std::size_t>(((reinterpret_cast<std::uintptr_t>(value) >> 3u) * 0x9e3779b97f4a7c15ull) >> shift);
+    }
+
+    void grow() {
+        std::vector<Slot> previous(std::max<std::size_t>(slots.size() * 2u, 64u));
+        previous.swap(slots);
+        shift = 64u - static_cast<std::uint32_t>(std::countr_zero(slots.size()));
+        for (Slot& slot : previous) {
+            if (slot.key == nullptr) continue;
+            for (std::size_t index = slotOf(slot.key);; index = (index + 1u) & (slots.size() - 1u)) {
+                if (slots[index].key != nullptr) continue;
+                slots[index] = std::move(slot);
+                break;
+            }
+        }
+    }
+
     std::vector<Slot> slots;
-    std::unordered_map<const IrValue*, TEntry> others;
+    std::size_t used = 0;
+    std::uint32_t shift = 0;
 };
 
 template<IrType TValueType>
