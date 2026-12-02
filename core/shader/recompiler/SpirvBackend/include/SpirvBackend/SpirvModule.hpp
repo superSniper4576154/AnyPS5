@@ -143,8 +143,7 @@ public:
     }
 
 private:
-    static constexpr std::size_t DeclarationCacheSize = 512;
-    static constexpr std::size_t DeclarationCacheProbes = 8;
+    static constexpr std::size_t InitialDeclarationCacheSize = 512;
     static constexpr std::size_t MaxCachedDeclarationWords = 4;
 
     struct DeclarationSlot {
@@ -153,35 +152,45 @@ private:
         std::uint32_t id = 0;
     };
 
-    static std::size_t declarationCacheSlot(const std::uint32_t* words, std::uint32_t length) {
+    static std::size_t declarationCacheHash(const std::uint32_t* words, std::uint32_t length) {
         std::uint64_t hash = 14695981039346656037ull;
         for (std::uint32_t index = 0; index < length; index++) {
             hash ^= words[index];
             hash *= 1099511628211ull;
         }
-        return static_cast<std::size_t>(hash) & (DeclarationCacheSize - 1u);
+        return static_cast<std::size_t>(hash ^ (hash >> 29u));
+    }
+
+    void growDeclarationCache() {
+        std::vector<DeclarationSlot> previous(declarationCache.size() * 2u);
+        previous.swap(declarationCache);
+        const auto mask = declarationCache.size() - 1u;
+        for (const DeclarationSlot& slot : previous) {
+            if (slot.id == 0) continue;
+            auto index = declarationCacheHash(slot.words.data(), slot.length) & mask;
+            while (declarationCache[index].id != 0) index = (index + 1u) & mask;
+            declarationCache[index] = slot;
+        }
     }
 
     template<typename TDeclare>
     std::uint32_t interned(const std::uint32_t* words, std::uint32_t length, TDeclare&& declare) {
-        const auto start = declarationCacheSlot(words, length);
-        std::size_t target = start;
-        for (std::size_t probe = 0; probe < DeclarationCacheProbes; ++probe) {
-            const auto index = (start + probe) & (DeclarationCacheSize - 1u);
-            auto& slot = declarationCache[index];
-            if (slot.id == 0) {
-                target = index;
-                break;
-            }
+        if ((declarationCacheCount + 1u) * 2u > declarationCache.size()) growDeclarationCache();
+        const auto mask = declarationCache.size() - 1u;
+        auto index = declarationCacheHash(words, length) & mask;
+        for (;; index = (index + 1u) & mask) {
+            const auto& slot = declarationCache[index];
+            if (slot.id == 0) break;
             if (slot.length == length && std::equal(words, words + length, slot.words.begin())) {
                 return slot.id;
             }
         }
         const auto id = declare();
-        auto& slot = declarationCache[target];
+        auto& slot = declarationCache[index];
         std::copy(words, words + length, slot.words.begin());
         slot.length = length;
         slot.id = id;
+        ++declarationCacheCount;
         return id;
     }
 
@@ -256,7 +265,8 @@ private:
     std::set<std::string> requiredExtensions;
     std::map<std::string, std::uint32_t> importIds;
     std::map<std::vector<std::uint32_t>, std::uint32_t> declarationIds;
-    std::array<DeclarationSlot, DeclarationCacheSize> declarationCache = {};
+    std::vector<DeclarationSlot> declarationCache = std::vector<DeclarationSlot>(InitialDeclarationCacheSize);
+    std::size_t declarationCacheCount = 0;
     std::size_t unpatchedPhiIncomings = 0;
     std::map<std::size_t, std::pair<std::size_t, std::size_t>> pendingDeferredPhis;
     std::vector<std::uint32_t> capabilities;
