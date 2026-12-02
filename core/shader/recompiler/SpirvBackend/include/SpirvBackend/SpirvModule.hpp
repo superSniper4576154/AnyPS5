@@ -76,7 +76,7 @@ public:
 
     std::uint32_t Type(std::uint32_t opcode) {
         const std::uint32_t key[2] = {opcode, 0u};
-        return interned(key, 2u, [this, opcode]() { return declareType(opcode, makeTypeKey(opcode)); });
+        return interned(key, 2u, [this, opcode, &key]() { return declareType(opcode, key); });
     }
 
     template<typename TWord>
@@ -84,7 +84,7 @@ public:
     std::uint32_t Type(std::uint32_t opcode, TWord width) {
         const auto narrowed = narrowWord(width);
         const std::uint32_t key[3] = {opcode, 1u, narrowed};
-        return interned(key, 3u, [this, opcode, width]() { return declareType(opcode, makeTypeKey(opcode, width)); });
+        return interned(key, 3u, [this, opcode, &key]() { return declareType(opcode, key); });
     }
 
     template<typename TWord, typename TSign>
@@ -93,11 +93,12 @@ public:
         const auto narrowedWidth = narrowWord(width);
         const auto narrowedSignness = narrowWord(signness);
         const std::uint32_t key[4] = {opcode, 2u, narrowedWidth, narrowedSignness};
-        return interned(key, 4u, [this, opcode, width, signness]() { return declareType(opcode, makeTypeKey(opcode, width, signness)); });
+        return interned(key, 4u, [this, opcode, &key]() { return declareType(opcode, key); });
     }
 
     template<typename... TOperands>
     std::uint32_t DecoratedType(std::uint32_t opcode, std::initializer_list<SpirvTypeAnnotation> annotations, const TOperands&... operands) {
+        if (annotations.size() == 0u) return Type(opcode, operands...);
         return declareDecoratedType(opcode, makeTypeKey(opcode, operands...), annotations);
     }
 
@@ -111,12 +112,7 @@ public:
 
     std::uint32_t Constant(std::uint32_t opcode, std::uint32_t type) {
         const std::uint32_t key[2] = {opcode, type};
-        return interned(key, 2u, [this, opcode, type]() {
-            std::vector<std::uint32_t> keyWords;
-            keyWords.reserve(2u);
-            appendOperands(keyWords, opcode, type);
-            return declareConstant(opcode, std::move(keyWords));
-        });
+        return interned(key, 2u, [this, opcode, &key]() { return declareConstant(opcode, key); });
     }
 
     template<typename TValue>
@@ -124,12 +120,7 @@ public:
     std::uint32_t Constant(std::uint32_t opcode, std::uint32_t type, TValue value) {
         const auto narrowed = narrowWord(value);
         const std::uint32_t key[3] = {opcode, type, narrowed};
-        return interned(key, 3u, [this, opcode, type, value]() {
-            std::vector<std::uint32_t> keyWords;
-            keyWords.reserve(3u);
-            appendOperands(keyWords, opcode, type, value);
-            return declareConstant(opcode, std::move(keyWords));
-        });
+        return interned(key, 3u, [this, opcode, &key]() { return declareConstant(opcode, key); });
     }
 
     template<typename... TOperands>
@@ -253,9 +244,9 @@ private:
         section[offset] |= wordCount << spv::WordCountShift;
     }
 
-    std::uint32_t declareType(std::uint32_t opcode, std::vector<std::uint32_t> key);
+    std::uint32_t declareType(std::uint32_t opcode, std::span<const std::uint32_t> key);
     std::uint32_t declareDecoratedType(std::uint32_t opcode, std::vector<std::uint32_t> key, std::initializer_list<SpirvTypeAnnotation> annotationList);
-    std::uint32_t declareConstant(std::uint32_t opcode, std::vector<std::uint32_t> key);
+    std::uint32_t declareConstant(std::uint32_t opcode, std::span<const std::uint32_t> key);
     static void appendString(std::vector<std::uint32_t>& words, const std::string& text);
 
     std::uint32_t nextId = 1;
@@ -269,7 +260,7 @@ private:
     std::set<std::uint32_t> requiredCapabilities;
     std::set<std::string> requiredExtensions;
     std::map<std::string, std::uint32_t> importIds;
-    std::map<std::vector<std::uint32_t>, std::uint32_t> declarationIds;
+    std::map<std::vector<std::uint32_t>, std::uint32_t> decoratedTypeIds;
     std::vector<DeclarationSlot> declarationCache = std::vector<DeclarationSlot>(InitialDeclarationCacheSize);
     std::size_t declarationCacheCount = 0;
     std::vector<std::uint32_t> declarationKeys;

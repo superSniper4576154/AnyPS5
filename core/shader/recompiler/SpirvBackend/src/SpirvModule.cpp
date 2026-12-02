@@ -162,20 +162,13 @@ std::uint32_t SpirvModule::Import(const std::string& name) {
     return id;
 }
 
-std::uint32_t SpirvModule::declareType(std::uint32_t opcode, std::vector<std::uint32_t> key) {
-    if (const auto it = declarationIds.find(key); it != declarationIds.end()) {
-        return it->second;
-    }
+std::uint32_t SpirvModule::declareType(std::uint32_t opcode, std::span<const std::uint32_t> key) {
     const auto id = AllocateId();
-    appendInstruction(declarations, opcode, id, std::span<const std::uint32_t>(key).subspan(2));
-    declarationIds.emplace(std::move(key), id);
+    appendInstruction(declarations, opcode, id, key.subspan(2));
     return id;
 }
 
 std::uint32_t SpirvModule::declareDecoratedType(std::uint32_t opcode, std::vector<std::uint32_t> key, std::initializer_list<SpirvTypeAnnotation> annotationList) {
-    if (annotationList.size() == 0) {
-        return declareType(opcode, std::move(key));
-    }
     const auto operandCount = key[1];
     key.push_back(static_cast<std::uint32_t>(annotationList.size()));
     for (const auto& annotation : annotationList) {
@@ -183,12 +176,12 @@ std::uint32_t SpirvModule::declareDecoratedType(std::uint32_t opcode, std::vecto
         key.push_back(static_cast<std::uint32_t>(annotation.operands.size()));
         key.insert(key.end(), annotation.operands.begin(), annotation.operands.end());
     }
-    if (const auto it = declarationIds.find(key); it != declarationIds.end()) {
+    if (const auto it = decoratedTypeIds.find(key); it != decoratedTypeIds.end()) {
         return it->second;
     }
     const auto id = AllocateId();
     appendInstruction(declarations, opcode, id, std::span<const std::uint32_t>(key).subspan(2, operandCount));
-    declarationIds.emplace(std::move(key), id);
+    decoratedTypeIds.emplace(std::move(key), id);
     for (const auto& annotation : annotationList) {
         appendInstruction(annotations, annotation.opcode, id, annotation.operands);
     }
@@ -204,13 +197,9 @@ std::uint32_t SpirvModule::SpecializationConstant(std::uint32_t type, std::uint3
     return id;
 }
 
-std::uint32_t SpirvModule::declareConstant(std::uint32_t opcode, std::vector<std::uint32_t> key) {
-    if (const auto it = declarationIds.find(key); it != declarationIds.end()) {
-        return it->second;
-    }
+std::uint32_t SpirvModule::declareConstant(std::uint32_t opcode, std::span<const std::uint32_t> key) {
     const auto id = AllocateId();
-    appendInstruction(declarations, opcode, key[1], id, std::span<const std::uint32_t>(key).subspan(2));
-    declarationIds.emplace(std::move(key), id);
+    appendInstruction(declarations, opcode, key[1], id, key.subspan(2));
     return id;
 }
 
