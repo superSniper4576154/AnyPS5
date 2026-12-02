@@ -1,21 +1,28 @@
 #pragma once
+#include "EntryStore.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <functional>
+#include <span>
 #include <string>
 #include <vector>
 
 namespace ShaderCachePack {
 
+inline constexpr int BuildLevel = 12;
+inline constexpr int CompactLevel = 3;
+
 struct BuildOptions {
     unsigned threads = 0;
-    int level = 12;
+    int level = BuildLevel;
     std::uint64_t limit = 0;
     bool delta = true;
     bool dictionary = true;
     double minimumSimilarity = 0.5;
     std::uint64_t memoryMiB = 4096;
+    std::vector<std::filesystem::path> existingPacks;
+    bool skipEmptyPack = false;
     std::FILE* progress = nullptr;
     std::function<void()> afterList;
     std::function<void()> afterPlan;
@@ -64,6 +71,9 @@ struct BuildReport {
     std::vector<SkippedFile> skipped;
     std::uint64_t skippedBytes = 0;
     std::uint64_t unreadableAtScan = 0;
+    std::vector<Hash128> alreadyPacked;
+    std::uint64_t alreadyPackedBytes = 0;
+    bool packWritten = false;
     std::uint64_t entriesWithModule = 0;
     std::uint64_t moduleBytes = 0;
     std::uint64_t distinctModules = 0;
@@ -108,12 +118,14 @@ struct BuildReport {
 };
 
 [[nodiscard]] BuildReport BuildPack(const std::filesystem::path& cacheFolder, const std::filesystem::path& packPath, const BuildOptions& options);
+[[nodiscard]] BuildReport BuildPackFromParts(std::span<const EntryParts> parts, const std::filesystem::path& packPath, const BuildOptions& options);
 [[nodiscard]] std::string FormatBuildReport(const BuildReport& report);
 
 struct VerifyOptions {
     unsigned threads = 0;
     std::uint64_t limit = 0;
     bool decodePass = true;
+    std::vector<Hash128> exclude;
     std::FILE* progress = nullptr;
     std::function<void()> afterList;
 };
@@ -143,7 +155,50 @@ struct VerifyReport {
 };
 
 [[nodiscard]] VerifyReport VerifyPack(const std::filesystem::path& cacheFolder, const std::filesystem::path& packPath, const VerifyOptions& options);
+[[nodiscard]] VerifyReport VerifyPackAgainstParts(std::span<const EntryParts> parts, const std::filesystem::path& packPath, const VerifyOptions& options);
 [[nodiscard]] std::string FormatVerifyReport(const VerifyReport& report);
+
+struct PublishOptions {
+    BuildOptions build;
+    std::function<void(const std::filesystem::path&)> afterBuild;
+};
+
+struct PublishReport {
+    bool ok = false;
+    std::string error;
+    std::filesystem::path packPath;
+    bool packKept = false;
+    BuildReport build;
+    VerifyReport verify;
+    double flushSeconds = 0.0;
+    double totalSeconds = 0.0;
+};
+
+struct Journal {
+    std::span<const EntryParts> entries;
+    std::uint64_t bytes = 0;
+    std::uint64_t dropped = 0;
+    std::filesystem::path packPath;
+    std::function<bool(std::string&)> remove;
+};
+
+struct CompactReport {
+    bool ok = false;
+    std::string error;
+    std::uint64_t journalEntries = 0;
+    std::uint64_t journalBytes = 0;
+    std::uint64_t journalDropped = 0;
+    bool journalRemoved = false;
+    PublishReport pack;
+    double removeSeconds = 0.0;
+    double totalSeconds = 0.0;
+};
+
+[[nodiscard]] std::vector<std::filesystem::path> ListPacks(const std::filesystem::path& cacheFolder);
+[[nodiscard]] CompactReport CompactJournal(const Journal& journal, bool keepJournal, const PublishOptions& options);
+[[nodiscard]] std::string FormatCompactReport(const CompactReport& report);
+[[nodiscard]] PublishReport ImportFolder(const std::filesystem::path& entryFolder, const std::filesystem::path& packPath, const PublishOptions& options);
+[[nodiscard]] std::string FormatImportReport(const std::filesystem::path& entryFolder, const PublishReport& report);
 
 struct PackStats {
     bool ok = false;

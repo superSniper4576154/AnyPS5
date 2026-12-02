@@ -1,9 +1,15 @@
+#include "EntryStore.hpp"
 #include "PackBuild.hpp"
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
+#include <filesystem>
+#include <memory>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -12,6 +18,8 @@ namespace {
 constexpr const char* UsageText =
     "usage:\n"
     "  shader_cache_pack build  <cache-folder> <out.pack> [--threads N] [--level L] [--limit N] [--no-delta] [--no-dictionary] [--min-similarity X] [--memory-mib M]\n"
+    "  shader_cache_pack compact <cache-folder> [--threads N] [--level L] [--memory-mib M] [--no-delta] [--no-dictionary] [--min-similarity X] [--keep-journal]\n"
+    "  shader_cache_pack import <folder of entry files> <cache-folder> [--threads N] [--level L] [--memory-mib M] [--no-delta] [--no-dictionary] [--min-similarity X]\n"
     "  shader_cache_pack verify <cache-folder> <pack> [--threads N] [--limit N]\n"
     "  shader_cache_pack stats  <pack>\n";
 
@@ -97,36 +105,109 @@ bool ThreadsOption(const std::string& value, unsigned& threads, std::string& pro
     return true;
 }
 
+bool BuildArguments(const Arguments& arguments, ShaderCachePack::BuildOptions& options, std::string& problem) {
+    for (const auto& [name, value] : arguments.values) {
+        if (name == "--threads") {
+            if (!ThreadsOption(value, options.threads, problem)) return false;
+        } else if (name == "--level") {
+            long long level = 0;
+            if (!ParseInteger(value, level) || level < -7 || level > 22) problem = "--level takes a zstd level from -7 to 22";
+            options.level = static_cast<int>(level);
+        } else if (name == "--limit") {
+            if (!ParseUnsigned(value, options.limit)) problem = "--limit takes an entry count";
+        } else if (name == "--min-similarity") {
+            if (!ParseFraction(value, options.minimumSimilarity) || !(options.minimumSimilarity > 0.0 && options.minimumSimilarity <= 1.0)) problem = "--min-similarity takes a fraction above 0 and at most 1";
+        } else if (name == "--memory-mib") {
+            if (!ParseUnsigned(value, options.memoryMiB) || options.memoryMiB == 0) problem = "--memory-mib takes a positive size in MiB";
+        }
+        if (!problem.empty()) return false;
+    }
+    for (const auto& flag : arguments.flags) {
+        if (flag == "--no-delta") options.delta = false;
+        if (flag == "--no-dictionary") options.dictionary = false;
+    }
+    options.progress = stderr;
+    return true;
+}
+
 int Build(int argc, char** argv) {
     Arguments arguments;
     std::string problem;
     if (!Split(argc, argv, {"--threads", "--level", "--limit", "--min-similarity", "--memory-mib"}, {"--no-delta", "--no-dictionary"}, arguments, problem)) return Usage(problem);
     if (arguments.positional.size() != 2) return Usage("build takes a cache folder and an output pack");
     ShaderCachePack::BuildOptions options;
-    options.progress = stderr;
-    for (const auto& [name, value] : arguments.values) {
-        if (name == "--threads") {
-            if (!ThreadsOption(value, options.threads, problem)) return Usage(problem);
-        } else if (name == "--level") {
-            long long level = 0;
-            if (!ParseInteger(value, level) || level < -7 || level > 22) return Usage("--level takes a zstd level from -7 to 22");
-            options.level = static_cast<int>(level);
-        } else if (name == "--limit") {
-            if (!ParseUnsigned(value, options.limit)) return Usage("--limit takes an entry count");
-        } else if (name == "--min-similarity") {
-            if (!ParseFraction(value, options.minimumSimilarity) || !(options.minimumSimilarity > 0.0 && options.minimumSimilarity <= 1.0)) return Usage("--min-similarity takes a fraction above 0 and at most 1");
-        } else if (name == "--memory-mib") {
-            if (!ParseUnsigned(value, options.memoryMiB) || options.memoryMiB == 0) return Usage("--memory-mib takes a positive size in MiB");
-        }
-    }
-    for (const auto& flag : arguments.flags) {
-        if (flag == "--no-delta") options.delta = false;
-        if (flag == "--no-dictionary") options.dictionary = false;
-    }
+    if (!BuildArguments(arguments, options, problem)) return Usage(problem);
     const auto report = ShaderCachePack::BuildPack(arguments.positional[0], arguments.positional[1], options);
     std::fputs(ShaderCachePack::FormatBuildReport(report).c_str(), stdout);
     std::fflush(stdout);
     if (!report.ok) std::fprintf(stderr, "shader_cache_pack: build failed: %s\n", report.error.c_str());
+    return report.ok ? 0 : 1;
+}
+
+std::unique_ptr<ShaderCachePack::JournalSnapshot> OpenCache(const std::filesystem::path& folder) {
+    std::string error;
+    auto snapshot = ShaderCachePack::JournalSnapshot::OpenExclusive(folder, error);
+    if (!snapshot) std::fprintf(stderr, "shader_cache_pack: cannot get exclusive access to the shader cache %s: %s\nIf a game is using this folder, close it and run the command again.\n", folder.string().c_str(), error.c_str());
+    return snapshot;
+}
+
+int Compact(int argc, char** argv) {
+    Arguments arguments;
+    std::string problem;
+    if (!Split(argc, argv, {"--threads", "--level", "--min-similarity", "--memory-mib"}, {"--no-delta", "--no-dictionary", "--keep-journal"}, arguments, problem)) return Usage(problem);
+    if (arguments.positional.size() != 1) return Usage("compact takes a cache folder");
+    ShaderCachePack::PublishOptions options;
+    options.build.level = ShaderCachePack::CompactLevel;
+    if (!BuildArguments(arguments, options.build, problem)) return Usage(problem);
+    const bool keepJournal = std::find(arguments.flags.begin(), arguments.flags.end(), "--keep-journal") != arguments.flags.end();
+    const std::filesystem::path folder = arguments.positional[0];
+    std::error_code error;
+    if (!std::filesystem::is_directory(folder, error)) {
+        std::fprintf(stderr, "shader_cache_pack: %s is not a folder\n", folder.string().c_str());
+        return 1;
+    }
+    const auto snapshot = OpenCache(folder);
+    if (!snapshot) return 1;
+    ShaderCachePack::Journal journal;
+    journal.entries = snapshot->Entries();
+    journal.bytes = snapshot->Bytes();
+    journal.dropped = snapshot->Dropped();
+    if (journal.entries.empty() && (journal.bytes == 0 || keepJournal)) {
+        std::printf("nothing to compact in %s\n", folder.string().c_str());
+        return 0;
+    }
+    journal.packPath = snapshot->NextPackPath();
+    journal.remove = [&](std::string& removeError) { return snapshot->RemoveJournal(removeError); };
+    options.build.existingPacks = ShaderCachePack::ListPacks(folder);
+    const auto report = ShaderCachePack::CompactJournal(journal, keepJournal, options);
+    std::fputs(ShaderCachePack::FormatCompactReport(report).c_str(), stdout);
+    std::fflush(stdout);
+    if (!report.ok) std::fprintf(stderr, "shader_cache_pack: compact failed: %s\n", report.error.c_str());
+    return report.ok ? 0 : 1;
+}
+
+int Import(int argc, char** argv) {
+    Arguments arguments;
+    std::string problem;
+    if (!Split(argc, argv, {"--threads", "--level", "--min-similarity", "--memory-mib"}, {"--no-delta", "--no-dictionary"}, arguments, problem)) return Usage(problem);
+    if (arguments.positional.size() != 2) return Usage("import takes a folder of entry files and a cache folder");
+    ShaderCachePack::PublishOptions options;
+    if (!BuildArguments(arguments, options.build, problem)) return Usage(problem);
+    const std::filesystem::path entryFolder = arguments.positional[0];
+    const std::filesystem::path cacheFolder = arguments.positional[1];
+    std::error_code error;
+    if (!std::filesystem::is_directory(entryFolder, error)) {
+        std::fprintf(stderr, "shader_cache_pack: %s is not a folder\n", entryFolder.string().c_str());
+        return 1;
+    }
+    std::filesystem::create_directories(cacheFolder);
+    const auto snapshot = OpenCache(cacheFolder);
+    if (!snapshot) return 1;
+    options.build.existingPacks = ShaderCachePack::ListPacks(cacheFolder);
+    const auto report = ShaderCachePack::ImportFolder(entryFolder, snapshot->NextPackPath(), options);
+    std::fputs(ShaderCachePack::FormatImportReport(entryFolder, report).c_str(), stdout);
+    std::fflush(stdout);
+    if (!report.ok) std::fprintf(stderr, "shader_cache_pack: import failed: %s\n", report.error.c_str());
     return report.ok ? 0 : 1;
 }
 
@@ -165,10 +246,12 @@ int Stats(int argc, char** argv) {
 
 }
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
     if (argc < 2) return Usage("");
     const std::string command = argv[1];
     if (command == "build") return Build(argc, argv);
+    if (command == "compact") return Compact(argc, argv);
+    if (command == "import") return Import(argc, argv);
     if (command == "verify") return Verify(argc, argv);
     if (command == "stats") return Stats(argc, argv);
     if (command == "--help" || command == "-h" || command == "help") {
@@ -176,4 +259,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     return Usage("unknown command " + command);
+} catch (const std::exception& exception) {
+    std::fprintf(stderr, "shader_cache_pack: %s\n", exception.what());
+    return 1;
 }
