@@ -7,8 +7,11 @@
 #include <cstring>
 #include <initializer_list>
 #include <iterator>
+#include <memory>
+#include <mutex>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace ShaderCachePack {
 namespace {
@@ -937,6 +940,38 @@ private:
     bool briefName = false;
 };
 
+template<typename TCoder>
+class CoderPool {
+public:
+    [[nodiscard]] std::unique_ptr<TCoder> Take() {
+        {
+            std::lock_guard lock(mutex);
+            if (!idle.empty()) {
+                auto coder = std::move(idle.back());
+                idle.pop_back();
+                return coder;
+            }
+        }
+        return std::make_unique<TCoder>();
+    }
+
+    void Return(std::unique_ptr<TCoder> coder) {
+        std::lock_guard lock(mutex);
+        if (idle.size() < MaximumIdle) idle.push_back(std::move(coder));
+    }
+
+private:
+    static constexpr std::size_t MaximumIdle = 48;
+    std::mutex mutex;
+    std::vector<std::unique_ptr<TCoder>> idle;
+};
+
+template<typename TCoder>
+CoderPool<TCoder>& Coders() {
+    static auto* pool = new CoderPool<TCoder>();
+    return *pool;
+}
+
 }
 
 bool EncodeSpirv(std::span<const std::byte> module, std::vector<std::byte>& encoded) {
@@ -945,21 +980,25 @@ bool EncodeSpirv(std::span<const std::byte> module, std::vector<std::byte>& enco
     if (module.size() % 4 != 0 || words < HeaderWords || words > MaximumWords) return false;
     if (LoadWord(module.data()) != SpirvMagic) return false;
     if (!PlausibleBound(LoadWord(module.data() + BoundWord * 4))) return false;
-    static thread_local Encoder encoder;
-    encoder.Survey(module);
-    if (!Walker<Encoder>(encoder, words).Run()) return false;
-    encoder.Choose();
-    if (!Walker<Encoder>(encoder, words).Run()) return false;
-    encoder.Finish(encoded);
-    return true;
+    auto encoder = Coders<Encoder>().Take();
+    encoder->Survey(module);
+    bool done = Walker<Encoder>(*encoder, words).Run();
+    if (done) {
+        encoder->Choose();
+        done = Walker<Encoder>(*encoder, words).Run();
+    }
+    if (done) encoder->Finish(encoded);
+    Coders<Encoder>().Return(std::move(encoder));
+    return done;
 }
 
 bool DecodeSpirv(std::span<const std::byte> encoded, std::span<std::byte> module) {
     const auto words = module.size() / 4;
     if (module.size() % 4 != 0 || words < HeaderWords || words > MaximumWords) return false;
-    static thread_local Decoder decoder;
-    if (!decoder.Begin(encoded, module)) return false;
-    return Walker<Decoder>(decoder, words).Run() && decoder.Finish();
+    auto decoder = Coders<Decoder>().Take();
+    const bool done = decoder->Begin(encoded, module) && Walker<Decoder>(*decoder, words).Run() && decoder->Finish();
+    Coders<Decoder>().Return(std::move(decoder));
+    return done;
 }
 
 }
