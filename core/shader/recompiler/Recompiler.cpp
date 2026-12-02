@@ -664,7 +664,8 @@ struct CompactPlanImage {
 };
 
 struct EmittedLayout {
-    BindingLayout layout;
+    const IrProgram* program = nullptr;
+    std::uint64_t variantId = 0;
     CompiledBindingLayout bindings;
     std::size_t discardedWords = 0;
     bool twoLanes = false;
@@ -1143,18 +1144,18 @@ bool sameBindings(const CompiledBindingLayout& left, const CompiledBindingLayout
     return left.pushConstantOffsetBytes == right.pushConstantOffsetBytes && left.pushConstantSizeBytes == right.pushConstantSizeBytes && left.layout == right.layout;
 }
 
-const CompiledVariant* emittedVariant(const SourceEntry& source, const CompiledBindingLayout& bindings, bool registration) {
+const CompiledVariant* emittedVariant(const SourceEntry& source, const IrProgram& program, const CompiledBindingLayout& bindings, bool registration) {
     for (const auto& emitted : source.emitted) {
-        if (emitted.discardedWords != 0u || !sameBindings(emitted.bindings, bindings)) continue;
+        if (emitted.program != &program || emitted.discardedWords != 0u || !sameBindings(emitted.bindings, bindings)) continue;
         for (const auto& variant : source.variants) {
-            if (sameLayout(variant->layout, emitted.layout) && variant->artifact.registrationModule == registration && sameBindings(variant->bindings, bindings)) return variant.get();
+            if (variant->artifact.variantId == emitted.variantId && variant->artifact.registrationModule == registration) return variant.get();
         }
     }
     return nullptr;
 }
 
-const EmittedLayout* discardedRegistration(const SourceEntry& source, const CompiledBindingLayout& bindings, std::size_t limit) {
-    const auto found = std::ranges::find_if(source.emitted, [&](const EmittedLayout& emitted) { return emitted.discardedWords > limit && sameBindings(emitted.bindings, bindings); });
+const EmittedLayout* discardedRegistration(const SourceEntry& source, const IrProgram& program, const CompiledBindingLayout& bindings, std::size_t limit) {
+    const auto found = std::ranges::find_if(source.emitted, [&](const EmittedLayout& emitted) { return emitted.program == &program && emitted.discardedWords > limit && sameBindings(emitted.bindings, bindings); });
     return found != source.emitted.end() ? &*found : nullptr;
 }
 
@@ -1168,12 +1169,14 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
     auto bindings = bindingAllocator.Allocate(program, request.layout, registration, stencilReplay);
     std::optional<EmittedLayout> record;
     if (source != nullptr) {
-        if (const auto* emitted = emittedVariant(*source, bindings, registration)) {
+        if (const auto* emitted = emittedVariant(*source, program, bindings, registration)) {
             CompiledVariant reused{request.layout, {}, emitted->bindings, emitted->artifact, {}};
             reused.artifact.variantId = nextVariantId();
             return reused;
         }
-        record.emplace(request.layout, bindings);
+        record.emplace();
+        record->program = &program;
+        record->bindings = bindings;
     }
     clock.Next(TranslationStage::Finish);
 
@@ -1253,7 +1256,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
     CompiledShaderArtifact result;
     result.variantId = nextVariantId();
     SpirvEmitInfo emitted;
-    const EmittedLayout* discarded = record && registration && program.EmitValidated() ? discardedRegistration(*source, bindings, request.target.registrationWordLimit) : nullptr;
+    const EmittedLayout* discarded = record && registration && program.EmitValidated() ? discardedRegistration(*source, program, bindings, request.target.registrationWordLimit) : nullptr;
     bool twoLanes = discarded != nullptr && discarded->twoLanes;
     if (discarded != nullptr) {
         if (twoLanes) targetOptions.spannedWaves = false;
@@ -1354,7 +1357,10 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
     }
 #endif
     result.atomicLockTable = declaresAtomicLockTable(result.spirv.Words());
-    if (record) source->emitted.push_back(std::move(*record));
+    if (record) {
+        record->variantId = result.variantId;
+        source->emitted.push_back(std::move(*record));
+    }
 
     return {request.layout, {}, std::move(static_cast<CompiledBindingLayout&>(bindings)), std::move(result)};
 }
