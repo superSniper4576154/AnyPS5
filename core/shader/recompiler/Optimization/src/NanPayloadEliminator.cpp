@@ -621,7 +621,7 @@ private:
     std::vector<const IrValue*> tieSelects;
 };
 
-std::size_t valueBound(IrProgram& program) {
+std::size_t valueBound(IrProgram& program, std::vector<IrValue*>& tests) {
     std::size_t bound = 0;
     const auto include = [&](const IrValue* value) {
         bound = std::max<std::size_t>(bound, std::size_t{value->Id()} + 1u);
@@ -633,6 +633,7 @@ std::size_t valueBound(IrProgram& program) {
             lookahead.Advance();
             include(inst);
             for (std::size_t index = 0; index < inst->ArgumentCount(); ++index) include(inst->Argument(index));
+            if (inst->Opcode() == IrOpcode::NanPropagateF32 || isSelect(*inst)) tests.push_back(inst);
         }
     }
     return bound;
@@ -644,27 +645,23 @@ NanPayloadEliminationStats NanPayloadEliminator::Eliminate(IrProgram& program, s
     NanPayloadEliminationStats stats;
     std::vector<IrValue*> removable;
     try {
-        PayloadAnalysis analysis(valueBound(program));
+        std::vector<IrValue*> tests;
+        PayloadAnalysis analysis(valueBound(program, tests));
         std::vector<IrValue*> candidates;
-        for (auto* block : program.BlockOrder()) {
-            IrInstructionLookahead lookahead(block->Instructions());
-            for (auto* inst : block->Instructions()) {
-                lookahead.Advance();
-                if (!inst->HasUses()) continue;
-                if (inst->Opcode() == IrOpcode::NanPropagateF32) {
-                    ++stats.candidates;
-                    candidates.push_back(inst);
-                    continue;
-                }
-                if (!isSelect(*inst)) continue;
-                const IrValue* tested = nanTested(inst->Argument(0));
-                if (tested == nullptr) continue;
+        for (IrValue* inst : tests) {
+            if (!inst->HasUses()) continue;
+            if (inst->Opcode() == IrOpcode::NanPropagateF32) {
                 ++stats.candidates;
-                const SortedMembers tied{&analysis.TiesOf(tested)};
-                const IrValue* falseArm = inst->Argument(2);
-                const bool falseNan = contains(tied, falseArm) || analysis.AlwaysNan(falseArm);
-                if (falseNan && analysis.TakenIsNan(inst->Argument(1), tested, tied)) candidates.push_back(inst);
+                candidates.push_back(inst);
+                continue;
             }
+            const IrValue* tested = nanTested(inst->Argument(0));
+            if (tested == nullptr) continue;
+            ++stats.candidates;
+            const SortedMembers tied{&analysis.TiesOf(tested)};
+            const IrValue* falseArm = inst->Argument(2);
+            const bool falseNan = contains(tied, falseArm) || analysis.AlwaysNan(falseArm);
+            if (falseNan && analysis.TakenIsNan(inst->Argument(1), tested, tied)) candidates.push_back(inst);
         }
         bool exhausted = false;
         removable = analysis.Removable(candidates, exhausted);
