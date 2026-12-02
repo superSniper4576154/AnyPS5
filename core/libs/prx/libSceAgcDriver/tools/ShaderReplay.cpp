@@ -375,5 +375,6 @@ int main(int argc, char** argv) {
             ++failures;
         }
     }
+    ShaderRecompiler::ReportTranslationStages();
     return failures == 0 ? 0 : 1;
 }
