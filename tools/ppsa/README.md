@@ -58,7 +58,8 @@ Each run writes `E:\raw_dump-pc\replay-set\runs\<time>\replay.jsonl` (one JSON o
 
 Deploys a build's `.prx` files (copied and verified, like `deploy-and-run.ps1`) and starts
 `D:\a5\run-ppsa38500.ps1` (`app-nowd.exe`, the usual environment). It waits for the save/trophy load,
-lets the game load story for `-CheckpointMin` minutes (default 5), samples the game's private bytes,
+lets the game load story for `-CheckpointMin` minutes (default 5) or until the early-stop detector
+knows the verdict, samples the game's private bytes,
 closes the game so it saves its pipeline cache, and summarizes the archived run:
 
 - how the run ended: clean, FATAL, guest assert or watchdog;
@@ -86,9 +87,47 @@ FAIL on:
   `[shader-disk-cache]` window (more misses than hits) and raises its limit by `-ColdExtraMin` (8) minutes;
   its boot time is then a cold boot, so run it twice to compare warm numbers.
 
+- **Early stop**: `smoke_summary.py --watch` follows `run.log` beside the game and ends the run as soon
+  as the verdict is known; `-CheckpointMin` stays the upper bound and `-NoEarlyStop` runs it in full.
+  `-SaveBaseline` always runs in full.
+  - FAIL at once on:
+    - a FATAL, an uncaught C++ exception, a guest assert;
+    - Vulkan device lost (`Vulkan result -4`, `[device-fault]`);
+    - a recorded batch still running on the GPU after `-GpuHangS` (60);
+    - more lookahead misses than the baseline allows.
+  - FAIL after the `[trophy]` load when no present is reported for `-PresentStallS` (90) or queue 0 does
+    not advance for `-QueueStallS` (90). The longest healthy gap in the archived runs' 5-minute windows
+    is 62 s; 45 or 60 s would have failed that run.
+  - FAIL at once when the boot is so late that the checkpoint falls after the time limit.
+  - PASS once all of these hold:
+    - queue 0 is past the baseline's submission;
+    - the run has reached the baseline's giant-dispatch count (lookahead hits + misses) and `-SettleS`
+      (60) have passed since;
+    - at least `-MinPassS` (180) have passed since `[trophy]`;
+    - no failure has been seen.
+
+    Queue 0 alone is not enough. Archived runs pass 4,644 submissions about 100 s after boot, but five
+    of them crash 138–170 s after boot, and the lookahead misses come in bursts 150–300 s after boot
+    when the story's giant dispatches start.
+  - A PASS closes the game through its window as before (pipeline cache saved). A FAIL kills it, after
+    up to 30 s for a crash to finish writing its log.
+  - The summary prints the reason and the seconds saved against the full checkpoint. Both go into
+    `early-stop.json` in the archived run and into `smoke.json`.
+- **Offline check of the detector**: `--replay` feeds archived runs through the same detector. Each
+  line is timed by the `[memory] working set` line the runner's `APS5_TRACE_MEMORY` writes every 10 s.
+  The output is a table: when each run would have stopped, why, the seconds saved, and whether the
+  verdict differs from the full smoke run (the log cut at the checkpoint or time limit, judged by the
+  rules above apart from boot time and RAM). It exits 1 on any flip:
+
+  ```powershell
+  python tools\ppsa\smoke_summary.py --replay "E:\raw_dump-pc\runs\*"
+  python tools\ppsa\smoke_summary.py --replay "E:\raw_dump-pc\runs\*" --min-pass-s 0 --settle-s 0   # try thresholds
+  ```
+
 ```powershell
 tools\ppsa\smoke-run.ps1 -Build D:\a5\build\core\libs\libs
 tools\ppsa\smoke-run.ps1 -NoDeploy -SaveBaseline
+tools\ppsa\smoke-run.ps1 -NoEarlyStop                # today's fixed-length run
 ```
 
 ## 3. The gate (`check-change.ps1`)
