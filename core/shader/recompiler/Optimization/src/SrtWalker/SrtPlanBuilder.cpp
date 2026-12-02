@@ -11,6 +11,39 @@
 
 namespace ShaderRecompiler::Detail {
 
+namespace {
+
+constexpr std::uint32_t ShapeDepth = 6;
+
+std::uint64_t mixShape(std::uint64_t hash, std::uint64_t value) {
+    hash ^= value + 0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u);
+    return hash;
+}
+
+std::uint64_t shapeOf(const IrValue* value, std::uint32_t depth) {
+    if (value == nullptr) {
+        return 0u;
+    }
+    value = value->Resolve();
+    const auto type = static_cast<std::uint64_t>(value->Type());
+    if (value->HasImmediate()) {
+        return mixShape(mixShape(1u, type), value->ImmediateU64());
+    }
+    if (value->Type() == IrType::ScalarReg || value->Type() == IrType::VectorReg) {
+        return mixShape(2u, type);
+    }
+    std::uint64_t hash = mixShape(mixShape(mixShape(3u, type), static_cast<std::uint64_t>(value->Opcode())), value->ArgumentCount());
+    if (depth == 0u || value->Opcode() == IrOpcode::Phi) {
+        return hash;
+    }
+    for (std::size_t index = 0; index < value->ArgumentCount(); index++) {
+        hash = mixShape(hash, shapeOf(value->Argument(index), depth - 1u));
+    }
+    return hash;
+}
+
+}
+
 void PlanBuilder::Run() {
     _program.Resources().srtReads.clear();
     _program.Metadata().dynamicReads.clear();
@@ -108,8 +141,8 @@ void PlanBuilder::Record(IrValue* inst) {
         }
         return;
     }
-    std::vector<std::uint32_t>& sameOffset = _slotsByOffset[offset->ImmediateU64()];
-    for (const std::uint32_t slot : sameOffset) {
+    std::vector<std::uint32_t>& sameShape = _slotsByShape[shapeOf(inst, ShapeDepth)];
+    for (const std::uint32_t slot : sameShape) {
         if (EquivalentValue(_program.Resources(), inst, _program.Resources().srtReads[slot].value)) {
             _patches.push_back({inst, slot, false});
             return;
@@ -117,7 +150,7 @@ void PlanBuilder::Record(IrValue* inst) {
     }
     const auto slot = static_cast<std::uint32_t>(_program.Resources().srtReads.size());
     _program.Resources().srtReads.push_back({inst, slot});
-    sameOffset.push_back(slot);
+    sameShape.push_back(slot);
     _patches.push_back({inst, slot, true});
 }
 

@@ -44,7 +44,7 @@ private:
     IrValueTable<Visit> _visits;
     std::vector<Patch> _patches;
     std::vector<Site> _sites;
-    std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> _slotsByOffset;
+    std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> _slotsByShape;
 };
 
 }
