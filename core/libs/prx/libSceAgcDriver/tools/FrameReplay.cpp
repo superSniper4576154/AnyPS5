@@ -1434,7 +1434,8 @@ int usage() {
                          "                      driver skipped while they built to finish, so a pass does not skip work; 0 does not wait\n"
                          "  --no-capture-env    does not copy the environment variables the capture recorded (its header's env) into this process; by\n"
                          "                      default each is set unless already set, except the capture, frame dump, trace and profile switches, and\n"
-                         "                      APS5_ASYNC_DRAW_COMPILE, which is set to 0 so that no pass skips work while a pipeline builds\n"
+                         "                      APS5_ASYNC_DRAW_COMPILE and APS5_ASYNC_PIPELINE_WORDS, which are set to 0 so that no pass skips work\n"
+                         "                      while a pipeline builds\n"
                          "  --profile           turns on the driver's APS5_PROFILE_DRAW accounting and reports, on stderr with a [lab] prefix, for\n"
                          "                      every frame and pass the driver's own phase totals (dispatch queue 0 direct, indirect and other\n"
                          "                      queues, draw packets and draw finisher, device call, ahead step), dispatch, draw and cache hit\n"
@@ -2127,7 +2128,7 @@ bool replayKeeps(const std::string& name) {
 }
 
 const char* replayValue(const std::string& name, const char* captured) {
-    return name == "APS5_ASYNC_DRAW_COMPILE" ? "0" : captured;
+    return name == "APS5_ASYNC_DRAW_COMPILE" || name == "APS5_ASYNC_PIPELINE_WORDS" ? "0" : captured;
 }
 
 void applyCapturedEnvironment(const Options& options) {
