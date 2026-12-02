@@ -3,6 +3,7 @@
 #include "Optimization/SrtWalker/SrtInstructionPredicates.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <iterator>
 #include <map>
@@ -1376,57 +1377,101 @@ bool StencilReferenceDefinedForKeptInvocations(const IrProgram& program) {
     return valid;
 }
 
+namespace {
+
+enum class LayerReplayClass : std::uint8_t { Safe, Unsafe, SharedMemory, Message };
+
+LayerReplayClass layerReplayClassOf(IrOpcode opcode) {
+    if (opcode == IrOpcode::ImageBvhIntersectRay || (BufferAccessOf(opcode) == BufferAccess::Write || BufferAccessOf(opcode) == BufferAccess::Atomic) || AddressOpcodeInfoOf(opcode).access == AddressAccess::Write || AddressOpcodeInfoOf(opcode).access == AddressAccess::Atomic || ImageOpcodeInfoOf(opcode).access == ImageAccess::Write || ImageOpcodeInfoOf(opcode).access == ImageAccess::Atomic) return LayerReplayClass::Unsafe;
+    if (opcode == IrOpcode::UndefU1 || opcode == IrOpcode::UndefU8 || opcode == IrOpcode::UndefU16 || opcode == IrOpcode::UndefU32 || opcode == IrOpcode::UndefU64) return LayerReplayClass::Unsafe;
+    if (opcode == IrOpcode::ShaderClock || opcode == IrOpcode::RealtimeClock) return LayerReplayClass::Unsafe;
+    if (SharedAccessOf(opcode) != SharedAccess::None) return LayerReplayClass::SharedMemory;
+    if (!IrOpcodeHasSideEffects(opcode)) return LayerReplayClass::Safe;
+    switch (opcode) {
+        case IrOpcode::Barrier:
+        case IrOpcode::MeshAllocate:
+        case IrOpcode::Branch:
+        case IrOpcode::BranchConditional:
+        case IrOpcode::Return:
+        case IrOpcode::Unreachable:
+        case IrOpcode::Discard:
+        case IrOpcode::Reference:
+        case IrOpcode::ReferenceU32:
+        case IrOpcode::SetAttribute:
+        case IrOpcode::InterpolateHostP2:
+        case IrOpcode::SetRegister:
+        case IrOpcode::SetThreadBitScalarRegister:
+        case IrOpcode::SetScalarMaskTag:
+        case IrOpcode::SetScalarRegister:
+        case IrOpcode::SetVectorRegister:
+        case IrOpcode::StoreVectorWindow:
+        case IrOpcode::SetGotoVariable:
+        case IrOpcode::SetScc:
+        case IrOpcode::SetExec:
+        case IrOpcode::SetExecLo:
+        case IrOpcode::SetExecHi:
+        case IrOpcode::SetVcc:
+        case IrOpcode::SetVccLo:
+        case IrOpcode::SetVccHi:
+        case IrOpcode::SetM0:
+        case IrOpcode::Waitcnt:
+        case IrOpcode::InstPrefetch:
+            return LayerReplayClass::Safe;
+        case IrOpcode::Sendmsg:
+            return LayerReplayClass::Message;
+        default:
+            return LayerReplayClass::Unsafe;
+    }
+}
+
+using LayerReplayClasses = std::array<LayerReplayClass, static_cast<std::size_t>(IrOpcode::Count)>;
+
+const LayerReplayClasses& layerReplayClasses() {
+    static const LayerReplayClasses classes = [] {
+        LayerReplayClasses table {};
+        for (std::size_t opcode = 0; opcode < table.size(); ++opcode) table[opcode] = layerReplayClassOf(static_cast<IrOpcode>(opcode));
+        return table;
+    }();
+    return classes;
+}
+
+bool layerReplayKeeps(const IrProgram& program, const IrValue* instruction, LayerReplayClass kind) {
+    if (kind == LayerReplayClass::Safe) return true;
+    if (kind == LayerReplayClass::SharedMemory) {
+        const auto memory = instruction->Flags<MemoryFlags>().index;
+        return memory < program.Resources().memoryInfo.size() && program.Resources().memoryInfo[memory].kind == ResourceKind::Lds;
+    }
+    return kind == LayerReplayClass::Message && instruction->ArgumentCount() == 0u;
+}
+
+}
+
 bool LayerReplaySafe(const IrProgram& program) {
     if (program.Info().bdaWrites) return false;
+    const auto& classes = layerReplayClasses();
     for (const auto& block : program.Blocks()) {
         for (const auto* instruction : block->Instructions()) {
-            const auto opcode = instruction->Opcode();
-            if (opcode == IrOpcode::ImageBvhIntersectRay || (BufferAccessOf(opcode) == BufferAccess::Write || BufferAccessOf(opcode) == BufferAccess::Atomic) || AddressOpcodeInfoOf(opcode).access == AddressAccess::Write || AddressOpcodeInfoOf(opcode).access == AddressAccess::Atomic || ImageOpcodeInfoOf(opcode).access == ImageAccess::Write || ImageOpcodeInfoOf(opcode).access == ImageAccess::Atomic) return false;
-            if (opcode == IrOpcode::UndefU1 || opcode == IrOpcode::UndefU8 || opcode == IrOpcode::UndefU16 || opcode == IrOpcode::UndefU32 || opcode == IrOpcode::UndefU64) return false;
-            if (opcode == IrOpcode::ShaderClock || opcode == IrOpcode::RealtimeClock) return false;
-            if (SharedAccessOf(opcode) != SharedAccess::None) {
-                const auto memory = instruction->Flags<MemoryFlags>().index;
-                if (memory >= program.Resources().memoryInfo.size() || program.Resources().memoryInfo[memory].kind != ResourceKind::Lds) return false;
-                continue;
-            }
-            if (!instruction->MayHaveSideEffects()) continue;
-            switch (opcode) {
-                case IrOpcode::Barrier:
-                case IrOpcode::MeshAllocate:
-                case IrOpcode::Branch:
-                case IrOpcode::BranchConditional:
-                case IrOpcode::Return:
-                case IrOpcode::Unreachable:
-                case IrOpcode::Discard:
-                case IrOpcode::Reference:
-                case IrOpcode::ReferenceU32:
-                case IrOpcode::SetAttribute:
-                case IrOpcode::InterpolateHostP2:
-                case IrOpcode::SetRegister:
-                case IrOpcode::SetThreadBitScalarRegister:
-                case IrOpcode::SetScalarMaskTag:
-                case IrOpcode::SetScalarRegister:
-                case IrOpcode::SetVectorRegister:
-                case IrOpcode::StoreVectorWindow:
-                case IrOpcode::SetGotoVariable:
-                case IrOpcode::SetScc:
-                case IrOpcode::SetExec:
-                case IrOpcode::SetExecLo:
-                case IrOpcode::SetExecHi:
-                case IrOpcode::SetVcc:
-                case IrOpcode::SetVccLo:
-                case IrOpcode::SetVccHi:
-                case IrOpcode::SetM0:
-                case IrOpcode::Waitcnt:
-                case IrOpcode::InstPrefetch:
-                    break;
-                case IrOpcode::Sendmsg:
-                    if (instruction->ArgumentCount() != 0u) return false;
-                    break;
-                default:
-                    return false;
-            }
+            const auto opcode = static_cast<std::size_t>(instruction->Opcode());
+            if (!layerReplayKeeps(program, instruction, opcode < classes.size() ? classes[opcode] : layerReplayClassOf(instruction->Opcode()))) return false;
         }
+    }
+    return true;
+}
+
+bool LayerReplaySafe(const IrProgram& program, std::span<const IrValue* const> instructions, std::span<const std::uint32_t> opcodeCounts) {
+    const auto& classes = layerReplayClasses();
+    if (opcodeCounts.size() != classes.size()) return LayerReplaySafe(program);
+    if (program.Info().bdaWrites) return false;
+    bool inspect = false;
+    for (std::size_t opcode = 0; opcode < classes.size(); ++opcode) {
+        if (opcodeCounts[opcode] == 0u || classes[opcode] == LayerReplayClass::Safe) continue;
+        if (classes[opcode] == LayerReplayClass::Unsafe) return false;
+        inspect = true;
+    }
+    if (!inspect) return true;
+    for (const auto* instruction : instructions) {
+        const auto opcode = static_cast<std::size_t>(instruction->Opcode());
+        if (!layerReplayKeeps(program, instruction, opcode < classes.size() ? classes[opcode] : layerReplayClassOf(instruction->Opcode()))) return false;
     }
     return true;
 }
