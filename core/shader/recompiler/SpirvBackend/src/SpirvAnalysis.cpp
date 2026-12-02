@@ -449,6 +449,10 @@ SpirvInstructionIndex::SpirvInstructionIndex(const IrProgram& program) {
     const auto& storage = program.Blocks();
     storageOrder = order.size() == storage.size();
     blockEnds.reserve(order.size());
+    std::size_t instructions = 0;
+    for (const IrBlock* block : order) instructions += block->Instructions().size();
+    values.reserve(instructions);
+    opcodes.reserve(instructions);
     for (std::size_t block = 0; block < order.size(); ++block) {
         storageOrder = storageOrder && storage[block].get() == order[block];
         for (const IrValue* inst : order[block]->Instructions()) {
