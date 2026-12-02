@@ -14,10 +14,15 @@ bool isRemovable(const IrValue* value) {
     return !value->HasUses() && value->Parent() != nullptr && !value->MayHaveSideEffects();
 }
 
+constexpr std::size_t SweepLookahead = 32;
+
 void sweep(IrBlock& block, std::vector<IrValue*>& released) {
     auto& instructions = block.Instructions();
     auto it = instructions.end();
+    auto ahead = it;
+    for (std::size_t step = 0; step < SweepLookahead && ahead != instructions.begin(); ++step) PrefetchValue(*--ahead);
     while (it != instructions.begin()) {
+        if (ahead != instructions.begin()) PrefetchValue(*--ahead);
         --it;
         IrValue* inst = *it;
         if (inst->HasUses() || inst->MayHaveSideEffects()) {
