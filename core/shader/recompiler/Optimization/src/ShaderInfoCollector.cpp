@@ -4,9 +4,11 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace ShaderRecompiler {
 namespace {
@@ -37,6 +39,62 @@ void AddOutput(ShaderInfo& info, StageOutputKind kind, std::uint32_t index, std:
     if (!HasOutput(info, kind, index)) {
         info.outputs.push_back(StageOutput {kind, index, location, std::move(name)});
     }
+}
+
+using ListedValues = std::span<const IrValue* const>;
+
+constexpr std::uint8_t ListedTrait = 1u;
+constexpr std::uint8_t SharedAtomicTrait = 2u;
+
+const std::array<std::uint8_t, static_cast<std::size_t>(IrOpcode::Count)>& OpcodeTraits() {
+    static const auto table = [] {
+        std::array<std::uint8_t, static_cast<std::size_t>(IrOpcode::Count)> built{};
+        for (std::size_t index = 0; index < built.size(); ++index) {
+            const auto opcode = static_cast<IrOpcode>(index);
+            bool listed = ImageOpcodeInfoOf(opcode).needsSampler;
+            switch (opcode) {
+                case IrOpcode::GetAttribute:
+                case IrOpcode::GetInterpolationParameter:
+                case IrOpcode::GetInterpolationParameterF16:
+                case IrOpcode::InterpolateHostP1:
+                case IrOpcode::InterpolateHostP2:
+                case IrOpcode::GetBuiltin:
+                case IrOpcode::SetAttribute:
+                case IrOpcode::LaneId:
+                case IrOpcode::SetTessellationAttribute:
+                    listed = true;
+                    break;
+                default:
+                    break;
+            }
+            built[index] = static_cast<std::uint8_t>((listed ? ListedTrait : 0u) | (SharedAccessOf(opcode) == SharedAccess::Atomic ? SharedAtomicTrait : 0u));
+        }
+        return built;
+    }();
+    return table;
+}
+
+struct ProgramScan {
+    std::vector<const IrValue*> listed;
+    bool bitwiseXor = false;
+    bool sharedAtomic64 = false;
+};
+
+ProgramScan ScanProgram(const IrProgram& program) {
+    ProgramScan scan;
+    const auto& traits = OpcodeTraits();
+    for (const auto& block : program.Blocks()) {
+        IrInstructionLookahead lookahead(block->Instructions());
+        for (const IrValue* inst : block->Instructions()) {
+            lookahead.Advance();
+            const IrOpcode opcode = inst->Opcode();
+            const std::uint8_t trait = traits[static_cast<std::size_t>(opcode)];
+            if ((trait & ListedTrait) != 0u) scan.listed.push_back(inst);
+            if ((trait & SharedAtomicTrait) != 0u && inst->Type() == IrType::U64) scan.sharedAtomic64 = true;
+            if (opcode == IrOpcode::BitwiseXor32) scan.bitwiseXor = true;
+        }
+    }
+    return scan;
 }
 
 void ValidateOptions(const IrProgram& program, ShaderStageInputInfo inputInfo) {
@@ -74,26 +132,24 @@ void ValidateOptions(const IrProgram& program, ShaderStageInputInfo inputInfo) {
     }
 }
 
-void EnsurePixelInterpolatorCoverage(const IrProgram& program, ShaderPixelInputInfo& pixel) {
+void EnsurePixelInterpolatorCoverage(ListedValues listed, ShaderPixelInputInfo& pixel) {
     std::uint32_t needed = pixel.inputNum;
     const auto consider = [&](std::uint32_t attribute) {
         if (attribute < 32u && attribute + 1u > needed) needed = attribute + 1u;
     };
-    for (const auto& block : program.Blocks()) {
-        for (const IrValue* inst : block->Instructions()) {
-            switch (inst->Opcode()) {
-                case IrOpcode::GetAttribute:
-                case IrOpcode::GetInterpolationParameter:
-                case IrOpcode::GetInterpolationParameterF16:
-                case IrOpcode::InterpolateHostP1:
-                case IrOpcode::InterpolateHostP2: {
-                    const IrValue* attribute = inst->Argument(0)->Resolve();
-                    if (attribute->HasImmediate() && attribute->Type() == IrType::U32) consider(attribute->ImmediateU32());
-                    break;
-                }
-                default:
-                    break;
+    for (const IrValue* inst : listed) {
+        switch (inst->Opcode()) {
+            case IrOpcode::GetAttribute:
+            case IrOpcode::GetInterpolationParameter:
+            case IrOpcode::GetInterpolationParameterF16:
+            case IrOpcode::InterpolateHostP1:
+            case IrOpcode::InterpolateHostP2: {
+                const IrValue* attribute = inst->Argument(0)->Resolve();
+                if (attribute->HasImmediate() && attribute->Type() == IrType::U32) consider(attribute->ImmediateU32());
+                break;
             }
+            default:
+                break;
         }
     }
     if (needed <= pixel.inputNum) return;
@@ -103,160 +159,156 @@ void EnsurePixelInterpolatorCoverage(const IrProgram& program, ShaderPixelInputI
     pixel.inputNum = needed;
 }
 
-void ValidateValueReferences(const IrProgram& program, ShaderStageInputInfo inputInfo) {
-    for (const auto& block : program.Blocks()) {
-        for (const IrValue* inst : block->Instructions()) {
-            switch (inst->Opcode()) {
-                case IrOpcode::GetAttribute: {
-                    const IrValue* attribute = inst->Argument(0)->Resolve();
-                    const IrValue* channel = inst->Argument(1)->Resolve();
-                    if (!attribute->HasImmediate() || attribute->Type() != IrType::U32 || !channel->HasImmediate() || channel->Type() != IrType::U32) {
-                        return Fail("typed attribute reference is not constant");
-                    }
-                    const auto stage = program.Resources().stage;
-                    if ((stage == IrShaderStage::Vertex || stage == IrShaderStage::Local) &&
-                        (channel->ImmediateU32() >= 4u || attribute->ImmediateU32() >= static_cast<std::uint32_t>(inputInfo.vertex->resourcesNum))) {
-                        return Fail("vertex input reference is out of range");
-                    }
-                    if (stage == IrShaderStage::Pixel && (channel->ImmediateU32() >= 4u || attribute->ImmediateU32() >= inputInfo.pixel->inputNum)) {
-                        return Fail("pixel input reference is out of range");
-                    }
-                    break;
+void ValidateValueReferences(const IrProgram& program, ListedValues listed, ShaderStageInputInfo inputInfo) {
+    for (const IrValue* inst : listed) {
+        switch (inst->Opcode()) {
+            case IrOpcode::GetAttribute: {
+                const IrValue* attribute = inst->Argument(0)->Resolve();
+                const IrValue* channel = inst->Argument(1)->Resolve();
+                if (!attribute->HasImmediate() || attribute->Type() != IrType::U32 || !channel->HasImmediate() || channel->Type() != IrType::U32) {
+                    return Fail("typed attribute reference is not constant");
                 }
-                case IrOpcode::GetInterpolationParameter: {
-                    const IrValue* input = inst->Argument(0)->Resolve();
-                    const IrValue* component = inst->Argument(1)->Resolve();
-                    const IrValue* mode = inst->Argument(2)->Resolve();
-                    if (program.Resources().stage != IrShaderStage::Pixel || !input->HasImmediate() || input->Type() != IrType::U32 ||
-                        !component->HasImmediate() || component->Type() != IrType::U32 || !mode->HasImmediate() || mode->Type() != IrType::U32) {
-                        return Fail("interpolation parameter reference is invalid");
-                    }
-                    if (input->ImmediateU32() >= inputInfo.pixel->inputNum || component->ImmediateU32() >= 4u || mode->ImmediateU32() >= 3u) {
-                        return Fail("interpolation parameter reference is out of range (attribute " + std::to_string(input->ImmediateU32()) + " component " + std::to_string(component->ImmediateU32()) + " mode " + std::to_string(mode->ImmediateU32()) + ", " + std::to_string(inputInfo.pixel->inputNum) + " inputs)");
-                    }
-                    break;
+                const auto stage = program.Resources().stage;
+                if ((stage == IrShaderStage::Vertex || stage == IrShaderStage::Local) &&
+                    (channel->ImmediateU32() >= 4u || attribute->ImmediateU32() >= static_cast<std::uint32_t>(inputInfo.vertex->resourcesNum))) {
+                    return Fail("vertex input reference is out of range");
                 }
-                case IrOpcode::GetInterpolationParameterF16: {
-                    const IrValue* input = inst->Argument(0)->Resolve();
-                    const IrValue* component = inst->Argument(1)->Resolve();
-                    const IrValue* mode = inst->Argument(2)->Resolve();
-                    const IrValue* high = inst->Argument(3)->Resolve();
-                    if (program.Resources().stage != IrShaderStage::Pixel || !input->HasImmediate() || input->Type() != IrType::U32 || !component->HasImmediate() || component->Type() != IrType::U32 ||
-                        !mode->HasImmediate() || mode->Type() != IrType::U32 || !high->HasImmediate() || high->Type() != IrType::U32) {
-                        return Fail("16-bit interpolation parameter reference is invalid");
-                    }
-                    if (input->ImmediateU32() >= inputInfo.pixel->inputNum || component->ImmediateU32() >= 4u || mode->ImmediateU32() >= 3u || high->ImmediateU32() >= 2u) {
-                        return Fail("16-bit interpolation parameter reference is out of range");
-                    }
-                    break;
+                if (stage == IrShaderStage::Pixel && (channel->ImmediateU32() >= 4u || attribute->ImmediateU32() >= inputInfo.pixel->inputNum)) {
+                    return Fail("pixel input reference is out of range");
                 }
-                case IrOpcode::GetBuiltin: {
-                    const IrValue* kindValue = inst->Argument(0)->Resolve();
-                    const IrValue* componentValue = inst->Argument(1)->Resolve();
-                    if (!kindValue->HasImmediate() || kindValue->Type() != IrType::U32 || !componentValue->HasImmediate() || componentValue->Type() != IrType::U32) {
-                        return Fail("typed builtin reference is not constant");
-                    }
-                    const auto kind = static_cast<StageInputKind>(kindValue->ImmediateU32());
-                    const auto component = componentValue->ImmediateU32();
-                    switch (kind) {
-                        case StageInputKind::PackedAncillary: {
-                            std::string uses;
-                            for (const IrValue* user : inst->Uses()) {
-                                uses += uses.empty() ? " (used by " : ", ";
-                                uses += IrOpcodeName(user->Opcode());
-                                for (std::size_t i = 1; i < user->ArgumentCount(); ++i) {
-                                    const IrValue* argument = user->Argument(i)->Resolve();
-                                    uses += argument->HasImmediate() && argument->Type() == IrType::U32 ? " " + std::to_string(argument->ImmediateU32()) : " ?";
-                                }
-                            }
-                            return Fail("packed pixel ancillary input has an unsupported live use" + uses + (uses.empty() ? "" : ")"));
-                        }
-                        case StageInputKind::Layer:
-                        case StageInputKind::SampleId:
-                        case StageInputKind::SampleMask:
-                        case StageInputKind::RasterPrimitive:
-                        case StageInputKind::LayerExported:
-                            if (program.Resources().stage != IrShaderStage::Pixel || component != 0u) {
-                                return Fail("typed pixel scalar input is invalid");
-                            }
-                            break;
-                        case StageInputKind::VertexIndex:
-                        case StageInputKind::InstanceIndex:
-                        case StageInputKind::BaseInstance:
-                        case StageInputKind::InvocationId:
-                        case StageInputKind::PrimitiveId:
-                        case StageInputKind::FrontFacing:
-                        case StageInputKind::HelperInvocation:
-                        case StageInputKind::LocalInvocationIndex:
-                            if (component != 0u) {
-                                return Fail("typed scalar builtin component is out of range");
-                            }
-                            break;
-                        case StageInputKind::FragCoord:
-                            if (component >= 4u) {
-                                return Fail("typed fragment-coordinate component is out of range");
-                            }
-                            break;
-                        case StageInputKind::BaryCoordSmooth:
-                        case StageInputKind::BaryCoordNoPerspective:
-                            if (component >= 2u) {
-                                return Fail("typed barycentric component is out of range");
-                            }
-                            break;
-                        case StageInputKind::BaryCoordSmoothCenter:
-                        case StageInputKind::BaryCoordNoPerspectiveCenter:
-                        case StageInputKind::BaryCoordSmoothSample:
-                        case StageInputKind::BaryCoordNoPerspectiveSample:
-                            if (program.Resources().stage != IrShaderStage::Pixel || component >= 2u) {
-                                return Fail("typed offset barycentric input is invalid");
-                            }
-                            break;
-                        case StageInputKind::TessCoord:
-                        case StageInputKind::WorkgroupId:
-                        case StageInputKind::LocalInvocationId:
-                        case StageInputKind::GlobalInvocationId:
-                        case StageInputKind::DispatchThreadLimit:
-                            if (component >= 3u) {
-                                return Fail("typed invocation builtin component is out of range");
-                            }
-                            break;
-                        case StageInputKind::Parameter:
-                        default:
-                            return Fail("typed builtin kind is invalid");
-                    }
-                    break;
-                }
-                case IrOpcode::SetAttribute: {
-                    const auto index = inst->Flags<ExportFlags>().index;
-                    if (index >= program.Metadata().exportInfo.size()) {
-                        return Fail("typed export metadata index is out of range");
-                    }
-                    const auto& exportInfo = program.Metadata().exportInfo[index];
-                    const auto stage = program.Resources().stage;
-                    if (exportInfo.kind == ExportTargetKind::Position && exportInfo.index != 0u && exportInfo.en != 0u &&
-                        stage != IrShaderStage::Vertex && stage != IrShaderStage::Mesh && stage != IrShaderStage::TessellationEvaluation) {
-                        return Fail("auxiliary position export requires a vertex, mesh, or tessellation evaluation shader");
-                    }
-                    break;
-                }
-                default:
-                    break;
+                break;
             }
+            case IrOpcode::GetInterpolationParameter: {
+                const IrValue* input = inst->Argument(0)->Resolve();
+                const IrValue* component = inst->Argument(1)->Resolve();
+                const IrValue* mode = inst->Argument(2)->Resolve();
+                if (program.Resources().stage != IrShaderStage::Pixel || !input->HasImmediate() || input->Type() != IrType::U32 ||
+                    !component->HasImmediate() || component->Type() != IrType::U32 || !mode->HasImmediate() || mode->Type() != IrType::U32) {
+                    return Fail("interpolation parameter reference is invalid");
+                }
+                if (input->ImmediateU32() >= inputInfo.pixel->inputNum || component->ImmediateU32() >= 4u || mode->ImmediateU32() >= 3u) {
+                    return Fail("interpolation parameter reference is out of range (attribute " + std::to_string(input->ImmediateU32()) + " component " + std::to_string(component->ImmediateU32()) + " mode " + std::to_string(mode->ImmediateU32()) + ", " + std::to_string(inputInfo.pixel->inputNum) + " inputs)");
+                }
+                break;
+            }
+            case IrOpcode::GetInterpolationParameterF16: {
+                const IrValue* input = inst->Argument(0)->Resolve();
+                const IrValue* component = inst->Argument(1)->Resolve();
+                const IrValue* mode = inst->Argument(2)->Resolve();
+                const IrValue* high = inst->Argument(3)->Resolve();
+                if (program.Resources().stage != IrShaderStage::Pixel || !input->HasImmediate() || input->Type() != IrType::U32 || !component->HasImmediate() || component->Type() != IrType::U32 ||
+                    !mode->HasImmediate() || mode->Type() != IrType::U32 || !high->HasImmediate() || high->Type() != IrType::U32) {
+                    return Fail("16-bit interpolation parameter reference is invalid");
+                }
+                if (input->ImmediateU32() >= inputInfo.pixel->inputNum || component->ImmediateU32() >= 4u || mode->ImmediateU32() >= 3u || high->ImmediateU32() >= 2u) {
+                    return Fail("16-bit interpolation parameter reference is out of range");
+                }
+                break;
+            }
+            case IrOpcode::GetBuiltin: {
+                const IrValue* kindValue = inst->Argument(0)->Resolve();
+                const IrValue* componentValue = inst->Argument(1)->Resolve();
+                if (!kindValue->HasImmediate() || kindValue->Type() != IrType::U32 || !componentValue->HasImmediate() || componentValue->Type() != IrType::U32) {
+                    return Fail("typed builtin reference is not constant");
+                }
+                const auto kind = static_cast<StageInputKind>(kindValue->ImmediateU32());
+                const auto component = componentValue->ImmediateU32();
+                switch (kind) {
+                    case StageInputKind::PackedAncillary: {
+                        std::string uses;
+                        for (const IrValue* user : inst->Uses()) {
+                            uses += uses.empty() ? " (used by " : ", ";
+                            uses += IrOpcodeName(user->Opcode());
+                            for (std::size_t i = 1; i < user->ArgumentCount(); ++i) {
+                                const IrValue* argument = user->Argument(i)->Resolve();
+                                uses += argument->HasImmediate() && argument->Type() == IrType::U32 ? " " + std::to_string(argument->ImmediateU32()) : " ?";
+                            }
+                        }
+                        return Fail("packed pixel ancillary input has an unsupported live use" + uses + (uses.empty() ? "" : ")"));
+                    }
+                    case StageInputKind::Layer:
+                    case StageInputKind::SampleId:
+                    case StageInputKind::SampleMask:
+                    case StageInputKind::RasterPrimitive:
+                    case StageInputKind::LayerExported:
+                        if (program.Resources().stage != IrShaderStage::Pixel || component != 0u) {
+                            return Fail("typed pixel scalar input is invalid");
+                        }
+                        break;
+                    case StageInputKind::VertexIndex:
+                    case StageInputKind::InstanceIndex:
+                    case StageInputKind::BaseInstance:
+                    case StageInputKind::InvocationId:
+                    case StageInputKind::PrimitiveId:
+                    case StageInputKind::FrontFacing:
+                    case StageInputKind::HelperInvocation:
+                    case StageInputKind::LocalInvocationIndex:
+                        if (component != 0u) {
+                            return Fail("typed scalar builtin component is out of range");
+                        }
+                        break;
+                    case StageInputKind::FragCoord:
+                        if (component >= 4u) {
+                            return Fail("typed fragment-coordinate component is out of range");
+                        }
+                        break;
+                    case StageInputKind::BaryCoordSmooth:
+                    case StageInputKind::BaryCoordNoPerspective:
+                        if (component >= 2u) {
+                            return Fail("typed barycentric component is out of range");
+                        }
+                        break;
+                    case StageInputKind::BaryCoordSmoothCenter:
+                    case StageInputKind::BaryCoordNoPerspectiveCenter:
+                    case StageInputKind::BaryCoordSmoothSample:
+                    case StageInputKind::BaryCoordNoPerspectiveSample:
+                        if (program.Resources().stage != IrShaderStage::Pixel || component >= 2u) {
+                            return Fail("typed offset barycentric input is invalid");
+                        }
+                        break;
+                    case StageInputKind::TessCoord:
+                    case StageInputKind::WorkgroupId:
+                    case StageInputKind::LocalInvocationId:
+                    case StageInputKind::GlobalInvocationId:
+                    case StageInputKind::DispatchThreadLimit:
+                        if (component >= 3u) {
+                            return Fail("typed invocation builtin component is out of range");
+                        }
+                        break;
+                    case StageInputKind::Parameter:
+                    default:
+                        return Fail("typed builtin kind is invalid");
+                }
+                break;
+            }
+            case IrOpcode::SetAttribute: {
+                const auto index = inst->Flags<ExportFlags>().index;
+                if (index >= program.Metadata().exportInfo.size()) {
+                    return Fail("typed export metadata index is out of range");
+                }
+                const auto& exportInfo = program.Metadata().exportInfo[index];
+                const auto stage = program.Resources().stage;
+                if (exportInfo.kind == ExportTargetKind::Position && exportInfo.index != 0u && exportInfo.en != 0u &&
+                    stage != IrShaderStage::Vertex && stage != IrShaderStage::Mesh && stage != IrShaderStage::TessellationEvaluation) {
+                    return Fail("auxiliary position export requires a vertex, mesh, or tessellation evaluation shader");
+                }
+                break;
+            }
+            default:
+                break;
         }
     }
 }
 
-void CollectVertexInputs(const IrProgram& program, const ShaderVertexInputInfo* vertex, ShaderInfo& info) {
+void CollectVertexInputs(ListedValues listed, const ShaderVertexInputInfo* vertex, ShaderInfo& info) {
     AddInput(info, StageInputKind::VertexIndex, 0, 1, "gl_VertexIndex");
     AddInput(info, StageInputKind::InstanceIndex, 0, 1, "gl_InstanceIndex");
     std::array<std::uint32_t, ShaderVertexInputInfo::MaxResources> usedComponents {};
-    for (const auto& block : program.Blocks()) {
-        for (const IrValue* inst : block->Instructions()) {
-            if (inst->Opcode() == IrOpcode::GetAttribute) {
-                const auto attribute = inst->Argument(0)->Resolve()->ImmediateU32();
-                const auto channel = inst->Argument(1)->Resolve()->ImmediateU32();
-                usedComponents[attribute] = std::max(usedComponents[attribute], inst->Flags<std::uint32_t>() == 1u ? 4u : channel + 1u);
-            }
+    for (const IrValue* inst : listed) {
+        if (inst->Opcode() == IrOpcode::GetAttribute) {
+            const auto attribute = inst->Argument(0)->Resolve()->ImmediateU32();
+            const auto channel = inst->Argument(1)->Resolve()->ImmediateU32();
+            usedComponents[attribute] = std::max(usedComponents[attribute], inst->Flags<std::uint32_t>() == 1u ? 4u : channel + 1u);
         }
     }
     for (std::uint32_t attribute = 0; attribute < static_cast<std::uint32_t>(vertex->resourcesNum); attribute++) {
@@ -275,7 +327,7 @@ bool IsPixelParameterFlat(const ShaderPixelInputInfo& pixel, std::uint32_t input
     return input < pixel.inputNum && (pixel.interpolatorSettings[input] & flatShadeBit) != 0u && !IsPixelParameterCustom(pixel, input);
 }
 
-void CollectPixelInputs(const IrProgram& program, const ShaderPixelInputInfo* pixel, ShaderInfo& info) {
+void CollectPixelInputs(const IrProgram& program, ListedValues listed, const ShaderPixelInputInfo* pixel, ShaderInfo& info) {
     if (pixel->HasPositionInput() || pixel->psDitheredAlphaToCoverage || pixel->QuadMasked() || pixel->SampleLocationsVary() || pixel->ReordersSamples()) {
         AddInput(info, StageInputKind::FragCoord, 0, 4, "gl_FragCoord");
     }
@@ -291,30 +343,28 @@ void CollectPixelInputs(const IrProgram& program, const ShaderPixelInputInfo* pi
     const auto flat = [&](std::uint32_t input) {
         return IsPixelParameterFlat(*pixel, input) || (input < 32u && (program.Metadata().pixelFirstVertexInputs >> input & 1u) != 0u);
     };
-    for (const auto& block : program.Blocks()) {
-        for (const IrValue* inst : block->Instructions()) {
-            if (inst->Opcode() == IrOpcode::GetAttribute) {
-                const auto input = inst->Argument(0)->Resolve()->ImmediateU32();
-                if (IsPixelParameterCustom(*pixel, input)) {
-                    throw std::runtime_error("pixel input " + std::to_string(input) + " passes its vertices through unchanged but is read with v_interp_p1/p2");
-                }
+    for (const IrValue* inst : listed) {
+        if (inst->Opcode() == IrOpcode::GetAttribute) {
+            const auto input = inst->Argument(0)->Resolve()->ImmediateU32();
+            if (IsPixelParameterCustom(*pixel, input)) {
+                throw std::runtime_error("pixel input " + std::to_string(input) + " passes its vertices through unchanged but is read with v_interp_p1/p2");
+            }
+            read[input] = true;
+            interpolated[input] = true;
+        } else if (inst->Opcode() == IrOpcode::GetInterpolationParameter) {
+            const auto input = inst->Argument(0)->Resolve()->ImmediateU32();
+            const auto mode = inst->Argument(2)->Resolve()->ImmediateU32();
+            read[input] = true;
+            readsP10[input] = readsP10[input] || mode == 0u;
+            readsP20[input] = readsP20[input] || mode == 1u;
+            perVertex[input] = perVertex[input] || (readsP10[input] && readsP20[input]) || !flat(input);
+        } else if (inst->Opcode() == IrOpcode::GetInterpolationParameterF16) {
+            const auto input = inst->Argument(0)->Resolve()->ImmediateU32();
+            const bool high = inst->Argument(3)->Resolve()->ImmediateU32() != 0u;
+            if (!pixel->InputHalfIsDefault(input, high)) {
                 read[input] = true;
-                interpolated[input] = true;
-            } else if (inst->Opcode() == IrOpcode::GetInterpolationParameter) {
-                const auto input = inst->Argument(0)->Resolve()->ImmediateU32();
-                const auto mode = inst->Argument(2)->Resolve()->ImmediateU32();
-                read[input] = true;
-                readsP10[input] = readsP10[input] || mode == 0u;
-                readsP20[input] = readsP20[input] || mode == 1u;
-                perVertex[input] = perVertex[input] || (readsP10[input] && readsP20[input]) || !flat(input);
-            } else if (inst->Opcode() == IrOpcode::GetInterpolationParameterF16) {
-                const auto input = inst->Argument(0)->Resolve()->ImmediateU32();
-                const bool high = inst->Argument(3)->Resolve()->ImmediateU32() != 0u;
-                if (!pixel->InputHalfIsDefault(input, high)) {
-                    read[input] = true;
-                    perVertex[input] = true;
-                    halfRead[input] = true;
-                }
+                perVertex[input] = true;
+                halfRead[input] = true;
             }
         }
     }
@@ -379,160 +429,156 @@ bool OwnControlPointWrite(const IrValue& inst) {
     return kind == TessellationAttribute::ControlOutput || kind == TessellationAttribute::ControlShared;
 }
 
-void CollectBuiltinInputs(const IrProgram& program, ShaderInfo& info) {
-    for (const auto& block : program.Blocks()) {
-        for (const IrValue* inst : block->Instructions()) {
-            if (program.Resources().stage == IrShaderStage::TessellationControl && (inst->Opcode() == IrOpcode::LaneId || OwnControlPointWrite(*inst))) {
-                AddInput(info, StageInputKind::InvocationId, 0, 1, "gl_InvocationID");
-            }
-            if (inst->Opcode() != IrOpcode::GetBuiltin) {
-                continue;
-            }
-            const auto kind = static_cast<StageInputKind>(inst->Argument(0)->Resolve()->ImmediateU32());
-            switch (kind) {
-                case StageInputKind::VertexIndex:
-                    AddInput(info, kind, 0, 1, "gl_VertexIndex");
-                    break;
-                case StageInputKind::InstanceIndex:
-                    AddInput(info, kind, 0, 1, "gl_InstanceIndex");
-                    break;
-                case StageInputKind::BaseInstance:
-                    AddInput(info, kind, 0, 1, "gl_BaseInstance");
-                    break;
-                case StageInputKind::InvocationId:
-                    AddInput(info, kind, 0, 1, "gl_InvocationID");
-                    break;
-                case StageInputKind::PrimitiveId:
-                    AddInput(info, kind, 0, 1, "gl_PrimitiveID");
-                    break;
-                case StageInputKind::TessCoord:
-                    AddInput(info, kind, 0, 3, "gl_TessCoord");
-                    break;
-                case StageInputKind::FragCoord:
-                    AddInput(info, kind, 0, 4, "gl_FragCoord");
-                    break;
-                case StageInputKind::FrontFacing:
-                    AddInput(info, kind, 0, 1, "gl_FrontFacing");
-                    break;
-                case StageInputKind::HelperInvocation:
-                    AddInput(info, kind, 0, 1, "gl_HelperInvocation");
-                    break;
-                case StageInputKind::Layer:
-                    AddInput(info, kind, 0, 1, "gl_Layer");
-                    break;
-                case StageInputKind::SampleId:
-                    AddInput(info, kind, 0, 1, "gl_SampleID");
-                    break;
-                case StageInputKind::SampleMask:
-                    AddInput(info, kind, 0, 1, "gl_SampleMaskIn");
-                    break;
-                case StageInputKind::BaryCoordSmooth:
-                    AddInput(info, StageInputKind::BaryCoordSmooth, 0, 3, "gl_BaryCoordKHR");
-                    if (program.Metadata().barycentricBuiltinsUnnormalized) AddInput(info, StageInputKind::FragCoord, 0, 4, "gl_FragCoord");
-                    break;
-                case StageInputKind::BaryCoordSmoothCenter:
-                case StageInputKind::BaryCoordSmoothSample:
-                    info.smoothOffsetBarycentrics = true;
-                    AddInput(info, StageInputKind::BaryCoordSmooth, 0, 3, "gl_BaryCoordKHR");
-                    if (kind == StageInputKind::BaryCoordSmoothSample && program.Metadata().pixelIteratesSamples) AddInput(info, StageInputKind::SampleId, 0, 1, "gl_SampleID");
-                    break;
-                case StageInputKind::BaryCoordNoPerspective:
-                case StageInputKind::BaryCoordNoPerspectiveCenter:
-                case StageInputKind::BaryCoordNoPerspectiveSample:
-                    AddInput(info, StageInputKind::BaryCoordNoPerspective, 0, 3, "gl_BaryCoordNoPerspKHR");
-                    if (kind == StageInputKind::BaryCoordNoPerspectiveSample && program.Metadata().pixelIteratesSamples) AddInput(info, StageInputKind::SampleId, 0, 1, "gl_SampleID");
-                    break;
-                case StageInputKind::WorkgroupId:
-                    AddInput(info, kind, 0, 3, "gl_WorkGroupID");
-                    break;
-                case StageInputKind::LocalInvocationId:
-                    AddInput(info, kind, 0, 3, "gl_LocalInvocationID");
-                    break;
-                case StageInputKind::LocalInvocationIndex:
-                    AddInput(info, kind, 0, 1, "gl_LocalInvocationIndex");
-                    break;
-                case StageInputKind::GlobalInvocationId:
-                    AddInput(info, kind, 0, 3, "gl_GlobalInvocationID");
-                    break;
-                case StageInputKind::DispatchThreadLimit:
-                    info.dispatchThreadLimit = true;
-                    break;
-                case StageInputKind::RasterPrimitive:
-                    info.rasterPrimitive = true;
-                    break;
-                case StageInputKind::LayerExported:
-                    info.layerExported = true;
-                    break;
-                case StageInputKind::PackedAncillary:
-                case StageInputKind::Parameter:
-                    break;
-            }
+void CollectBuiltinInputs(const IrProgram& program, ListedValues listed, ShaderInfo& info) {
+    for (const IrValue* inst : listed) {
+        if (program.Resources().stage == IrShaderStage::TessellationControl && (inst->Opcode() == IrOpcode::LaneId || OwnControlPointWrite(*inst))) {
+            AddInput(info, StageInputKind::InvocationId, 0, 1, "gl_InvocationID");
+        }
+        if (inst->Opcode() != IrOpcode::GetBuiltin) {
+            continue;
+        }
+        const auto kind = static_cast<StageInputKind>(inst->Argument(0)->Resolve()->ImmediateU32());
+        switch (kind) {
+            case StageInputKind::VertexIndex:
+                AddInput(info, kind, 0, 1, "gl_VertexIndex");
+                break;
+            case StageInputKind::InstanceIndex:
+                AddInput(info, kind, 0, 1, "gl_InstanceIndex");
+                break;
+            case StageInputKind::BaseInstance:
+                AddInput(info, kind, 0, 1, "gl_BaseInstance");
+                break;
+            case StageInputKind::InvocationId:
+                AddInput(info, kind, 0, 1, "gl_InvocationID");
+                break;
+            case StageInputKind::PrimitiveId:
+                AddInput(info, kind, 0, 1, "gl_PrimitiveID");
+                break;
+            case StageInputKind::TessCoord:
+                AddInput(info, kind, 0, 3, "gl_TessCoord");
+                break;
+            case StageInputKind::FragCoord:
+                AddInput(info, kind, 0, 4, "gl_FragCoord");
+                break;
+            case StageInputKind::FrontFacing:
+                AddInput(info, kind, 0, 1, "gl_FrontFacing");
+                break;
+            case StageInputKind::HelperInvocation:
+                AddInput(info, kind, 0, 1, "gl_HelperInvocation");
+                break;
+            case StageInputKind::Layer:
+                AddInput(info, kind, 0, 1, "gl_Layer");
+                break;
+            case StageInputKind::SampleId:
+                AddInput(info, kind, 0, 1, "gl_SampleID");
+                break;
+            case StageInputKind::SampleMask:
+                AddInput(info, kind, 0, 1, "gl_SampleMaskIn");
+                break;
+            case StageInputKind::BaryCoordSmooth:
+                AddInput(info, StageInputKind::BaryCoordSmooth, 0, 3, "gl_BaryCoordKHR");
+                if (program.Metadata().barycentricBuiltinsUnnormalized) AddInput(info, StageInputKind::FragCoord, 0, 4, "gl_FragCoord");
+                break;
+            case StageInputKind::BaryCoordSmoothCenter:
+            case StageInputKind::BaryCoordSmoothSample:
+                info.smoothOffsetBarycentrics = true;
+                AddInput(info, StageInputKind::BaryCoordSmooth, 0, 3, "gl_BaryCoordKHR");
+                if (kind == StageInputKind::BaryCoordSmoothSample && program.Metadata().pixelIteratesSamples) AddInput(info, StageInputKind::SampleId, 0, 1, "gl_SampleID");
+                break;
+            case StageInputKind::BaryCoordNoPerspective:
+            case StageInputKind::BaryCoordNoPerspectiveCenter:
+            case StageInputKind::BaryCoordNoPerspectiveSample:
+                AddInput(info, StageInputKind::BaryCoordNoPerspective, 0, 3, "gl_BaryCoordNoPerspKHR");
+                if (kind == StageInputKind::BaryCoordNoPerspectiveSample && program.Metadata().pixelIteratesSamples) AddInput(info, StageInputKind::SampleId, 0, 1, "gl_SampleID");
+                break;
+            case StageInputKind::WorkgroupId:
+                AddInput(info, kind, 0, 3, "gl_WorkGroupID");
+                break;
+            case StageInputKind::LocalInvocationId:
+                AddInput(info, kind, 0, 3, "gl_LocalInvocationID");
+                break;
+            case StageInputKind::LocalInvocationIndex:
+                AddInput(info, kind, 0, 1, "gl_LocalInvocationIndex");
+                break;
+            case StageInputKind::GlobalInvocationId:
+                AddInput(info, kind, 0, 3, "gl_GlobalInvocationID");
+                break;
+            case StageInputKind::DispatchThreadLimit:
+                info.dispatchThreadLimit = true;
+                break;
+            case StageInputKind::RasterPrimitive:
+                info.rasterPrimitive = true;
+                break;
+            case StageInputKind::LayerExported:
+                info.layerExported = true;
+                break;
+            case StageInputKind::PackedAncillary:
+            case StageInputKind::Parameter:
+                break;
         }
     }
 }
 
-void CollectOutputs(const IrProgram& program, ShaderStageInputInfo inputInfo, ShaderInfo& info) {
-    for (const auto& block : program.Blocks()) {
-        for (const IrValue* inst : block->Instructions()) {
-            if (inst->Opcode() != IrOpcode::SetAttribute) {
-                continue;
+void CollectOutputs(const IrProgram& program, ListedValues listed, ShaderStageInputInfo inputInfo, ShaderInfo& info) {
+    for (const IrValue* inst : listed) {
+        if (inst->Opcode() != IrOpcode::SetAttribute) {
+            continue;
+        }
+        const auto& exportInfo = program.Metadata().exportInfo[inst->Flags<ExportFlags>().index];
+        if (exportInfo.kind == ExportTargetKind::MrtZ) {
+            if (program.Resources().stage == IrShaderStage::Pixel && (exportInfo.en & 0x1u) != 0u && inputInfo.pixel->psDepthExportEnable) {
+                AddOutput(info, StageOutputKind::Depth, 0, 0, "gl_FragDepth");
             }
-            const auto& exportInfo = program.Metadata().exportInfo[inst->Flags<ExportFlags>().index];
-            if (exportInfo.kind == ExportTargetKind::MrtZ) {
-                if (program.Resources().stage == IrShaderStage::Pixel && (exportInfo.en & 0x1u) != 0u && inputInfo.pixel->psDepthExportEnable) {
-                    AddOutput(info, StageOutputKind::Depth, 0, 0, "gl_FragDepth");
+            if (program.Resources().stage == IrShaderStage::Pixel && (exportInfo.en & 0x4u) != 0u && inputInfo.pixel->psSampleMaskExportEnable) {
+                AddOutput(info, StageOutputKind::SampleMask, 0, 0, "gl_SampleMask");
+            }
+            if (program.Resources().stage == IrShaderStage::Pixel && (exportInfo.en & 0x2u) != 0u && inputInfo.pixel->psStencilRefExportEnable) {
+                AddOutput(info, StageOutputKind::StencilRef, 0, 0, "gl_FragStencilRefARB");
+            }
+            continue;
+        }
+        if (exportInfo.en == 0u) {
+            continue;
+        }
+        switch (exportInfo.kind) {
+            case ExportTargetKind::Position:
+                if (exportInfo.index == 0u) {
+                    AddOutput(info, StageOutputKind::Position, 0, 0, "out_position");
+                    break;
                 }
-                if (program.Resources().stage == IrShaderStage::Pixel && (exportInfo.en & 0x4u) != 0u && inputInfo.pixel->psSampleMaskExportEnable) {
-                    AddOutput(info, StageOutputKind::SampleMask, 0, 0, "gl_SampleMask");
+                if (exportInfo.compr) {
+                    return Fail("compressed auxiliary position export is unsupported");
                 }
-                if (program.Resources().stage == IrShaderStage::Pixel && (exportInfo.en & 0x2u) != 0u && inputInfo.pixel->psStencilRefExportEnable) {
-                    AddOutput(info, StageOutputKind::StencilRef, 0, 0, "gl_FragStencilRefARB");
+                for (std::uint32_t component = 0; component < 4u; component++) {
+                    if ((exportInfo.en & (1u << component)) == 0u) {
+                        continue;
+                    }
+                    const auto output = DecodePositionExportComponent(inputInfo.vertex->paClVsOutCntl, exportInfo.index, component);
+                    if (output.viewport) {
+                        AddOutput(info, StageOutputKind::ViewportIndex, 0, 0, "gl_ViewportIndex");
+                    }
+                    if (output.pointSize) {
+                        AddOutput(info, StageOutputKind::PointSize, 0, 0, "gl_PointSize");
+                    }
+                    if (output.layer) {
+                        AddOutput(info, StageOutputKind::Layer, 0, 0, "gl_Layer");
+                    }
+                    if (output.clipDistance != std::numeric_limits<std::uint32_t>::max()) {
+                        AddOutput(info, StageOutputKind::ClipDistance, output.clipDistance, 0, "gl_ClipDistance");
+                    }
+                    if (output.cullDistance != std::numeric_limits<std::uint32_t>::max()) {
+                        AddOutput(info, StageOutputKind::CullDistance, output.cullDistance, 0, "gl_CullDistance");
+                    }
                 }
-                continue;
-            }
-            if (exportInfo.en == 0u) {
-                continue;
-            }
-            switch (exportInfo.kind) {
-                case ExportTargetKind::Position:
-                    if (exportInfo.index == 0u) {
-                        AddOutput(info, StageOutputKind::Position, 0, 0, "out_position");
-                        break;
-                    }
-                    if (exportInfo.compr) {
-                        return Fail("compressed auxiliary position export is unsupported");
-                    }
-                    for (std::uint32_t component = 0; component < 4u; component++) {
-                        if ((exportInfo.en & (1u << component)) == 0u) {
-                            continue;
-                        }
-                        const auto output = DecodePositionExportComponent(inputInfo.vertex->paClVsOutCntl, exportInfo.index, component);
-                        if (output.viewport) {
-                            AddOutput(info, StageOutputKind::ViewportIndex, 0, 0, "gl_ViewportIndex");
-                        }
-                        if (output.pointSize) {
-                            AddOutput(info, StageOutputKind::PointSize, 0, 0, "gl_PointSize");
-                        }
-                        if (output.layer) {
-                            AddOutput(info, StageOutputKind::Layer, 0, 0, "gl_Layer");
-                        }
-                        if (output.clipDistance != std::numeric_limits<std::uint32_t>::max()) {
-                            AddOutput(info, StageOutputKind::ClipDistance, output.clipDistance, 0, "gl_ClipDistance");
-                        }
-                        if (output.cullDistance != std::numeric_limits<std::uint32_t>::max()) {
-                            AddOutput(info, StageOutputKind::CullDistance, output.cullDistance, 0, "gl_CullDistance");
-                        }
-                    }
-                    break;
-                case ExportTargetKind::Parameter:
-                    AddOutput(info, StageOutputKind::Parameter, exportInfo.index, exportInfo.index, "out_param_" + std::to_string(exportInfo.index));
-                    break;
-                case ExportTargetKind::Mrt:
-                    AddOutput(info, StageOutputKind::Mrt, exportInfo.index, exportInfo.index, "out_mrt_" + std::to_string(exportInfo.index));
-                    break;
-                default:
-                    break;
-            }
+                break;
+            case ExportTargetKind::Parameter:
+                AddOutput(info, StageOutputKind::Parameter, exportInfo.index, exportInfo.index, "out_param_" + std::to_string(exportInfo.index));
+                break;
+            case ExportTargetKind::Mrt:
+                AddOutput(info, StageOutputKind::Mrt, exportInfo.index, exportInfo.index, "out_mrt_" + std::to_string(exportInfo.index));
+                break;
+            default:
+                break;
         }
     }
 }
@@ -582,27 +628,25 @@ void AddTargetMerge(const ShaderPixelInputInfo& pixel, ShaderInfo& info) {
     if (std::ranges::any_of(pixel.merges, &TargetMerge::layered)) AddInput(info, StageInputKind::Layer, 0, 1, "gl_Layer");
 }
 
-void CollectSamplerUses(const IrProgram& program, ShaderInfo& info) {
+void CollectSamplerUses(const IrProgram& program, ListedValues listed, ShaderInfo& info) {
     for (auto& sampler : info.samplers) {
         sampler.uses = 0;
     }
     const auto& memoryInfo = program.Resources().memoryInfo;
-    for (const auto& block : program.Blocks()) {
-        for (const IrValue* inst : block->Instructions()) {
-            if (!ImageOpcodeInfoOf(inst->Opcode()).needsSampler) {
-                continue;
-            }
-            const auto index = inst->Flags<MemoryFlags>().index;
-            if (index >= memoryInfo.size()) {
-                return Fail("image instruction has no memory metadata");
-            }
-            const auto& memory = memoryInfo[index];
-            if (memory.sampler >= info.samplers.size()) {
-                return Fail("image instruction references an unknown sampler");
-            }
-            auto& sampler = info.samplers[memory.sampler];
-            sampler.uses = static_cast<std::uint16_t>(sampler.uses | SamplerUseOf(inst->Opcode(), memory.imageSampleFlags, program.Resources().stage));
+    for (const IrValue* inst : listed) {
+        if (!ImageOpcodeInfoOf(inst->Opcode()).needsSampler) {
+            continue;
         }
+        const auto index = inst->Flags<MemoryFlags>().index;
+        if (index >= memoryInfo.size()) {
+            return Fail("image instruction has no memory metadata");
+        }
+        const auto& memory = memoryInfo[index];
+        if (memory.sampler >= info.samplers.size()) {
+            return Fail("image instruction references an unknown sampler");
+        }
+        auto& sampler = info.samplers[memory.sampler];
+        sampler.uses = static_cast<std::uint16_t>(sampler.uses | SamplerUseOf(inst->Opcode(), memory.imageSampleFlags, program.Resources().stage));
     }
 }
 
@@ -612,28 +656,22 @@ void ShaderInfoCollector::Collect(IrProgram& program, const ShaderStageInputInfo
     if (!program.Resources().resourceTrackingComplete || program.Metadata().shaderInfoComplete) {
         return Fail(!program.Resources().resourceTrackingComplete ? "shader resources were not tracked" : "shader info already collected");
     }
+    const ProgramScan scan = ScanProgram(program);
+    const ListedValues listed(scan.listed);
     if (program.Resources().stage == IrShaderStage::Pixel && inputInfo.pixel != nullptr) {
-        EnsurePixelInterpolatorCoverage(program, const_cast<ShaderPixelInputInfo&>(*inputInfo.pixel));
+        EnsurePixelInterpolatorCoverage(listed, const_cast<ShaderPixelInputInfo&>(*inputInfo.pixel));
     }
     ValidateOptions(program, inputInfo);
-    ValidateValueReferences(program, inputInfo);
+    ValidateValueReferences(program, listed, inputInfo);
     auto next = program.Info();
     next.inputs.clear();
     next.outputs.clear();
-    next.hasBitwiseXor = std::ranges::any_of(program.Blocks(), [](const auto& block) {
-        return std::ranges::any_of(block->Instructions(), [](const IrValue* inst) {
-            return inst->Opcode() == IrOpcode::BitwiseXor32;
-        });
-    });
-    next.usesFaultBuffer = next.usesFaultBuffer || (program.Metadata().splitState && program.Resources().stage == IrShaderStage::Compute) || std::ranges::any_of(program.Blocks(), [](const auto& block) {
-        return std::ranges::any_of(block->Instructions(), [](const IrValue* inst) {
-            return SharedAccessOf(inst->Opcode()) == SharedAccess::Atomic && inst->Type() == IrType::U64;
-        });
-    });
+    next.hasBitwiseXor = scan.bitwiseXor;
+    next.usesFaultBuffer = next.usesFaultBuffer || (program.Metadata().splitState && program.Resources().stage == IrShaderStage::Compute) || scan.sharedAtomic64;
     switch (program.Resources().stage) {
         case IrShaderStage::Vertex:
         case IrShaderStage::Local:
-            CollectVertexInputs(program, inputInfo.vertex, next);
+            CollectVertexInputs(listed, inputInfo.vertex, next);
             break;
         case IrShaderStage::TessellationControl:
         case IrShaderStage::TessellationEvaluation:
@@ -642,7 +680,7 @@ void ShaderInfoCollector::Collect(IrProgram& program, const ShaderStageInputInfo
             AddInput(next, StageInputKind::LocalInvocationIndex, 0, 1, "gl_LocalInvocationIndex");
             break;
         case IrShaderStage::Pixel:
-            CollectPixelInputs(program, inputInfo.pixel, next);
+            CollectPixelInputs(program, listed, inputInfo.pixel, next);
             break;
         case IrShaderStage::Compute:
             CollectComputeInputs(inputInfo.compute, next);
@@ -651,11 +689,11 @@ void ShaderInfoCollector::Collect(IrProgram& program, const ShaderStageInputInfo
         default:
             return Fail("unsupported shader stage for info collection");
     }
-    CollectBuiltinInputs(program, next);
-    CollectOutputs(program, inputInfo, next);
+    CollectBuiltinInputs(program, listed, next);
+    CollectOutputs(program, listed, inputInfo, next);
     if (program.Resources().stage == IrShaderStage::Pixel && !inputInfo.pixel->merges.empty()) AddTargetMerge(*inputInfo.pixel, next);
     if ((program.Resources().stage == IrShaderStage::Vertex || program.Resources().stage == IrShaderStage::Mesh) && inputInfo.vertex != nullptr && inputInfo.vertex->pointList) AddOutput(next, StageOutputKind::PointSize, 0, 0, "gl_PointSize");
-    CollectSamplerUses(program, next);
+    CollectSamplerUses(program, listed, next);
     program.Info() = std::move(next);
     program.Metadata().shaderInfoComplete = true;
 }

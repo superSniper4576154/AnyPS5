@@ -1,4 +1,5 @@
 #include "Optimization/RedundantValueEliminator.hpp"
+#include "IntermediateRepresentation/IrBlock.hpp"
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -149,6 +150,21 @@ bool ClobbersReadConst(IrOpcode opcode) {
     return address == AddressAccess::Write || address == AddressAccess::Atomic || opcode == IrOpcode::Barrier;
 }
 
+constexpr std::uint8_t ClobberTrait = 1u;
+constexpr std::uint8_t RecomputableTrait = 2u;
+
+const std::array<std::uint8_t, static_cast<std::size_t>(IrOpcode::Count)>& OpcodeTraits() {
+    static const auto table = [] {
+        std::array<std::uint8_t, static_cast<std::size_t>(IrOpcode::Count)> built{};
+        for (std::size_t index = 0; index < built.size(); ++index) {
+            const auto opcode = static_cast<IrOpcode>(index);
+            built[index] = static_cast<std::uint8_t>((ClobbersReadConst(opcode) ? ClobberTrait : 0u) | (Recomputable(opcode) ? RecomputableTrait : 0u));
+        }
+        return built;
+    }();
+    return table;
+}
+
 bool Immediate(const IrValue* value, std::uint32_t bits) {
     return value->HasImmediate() && value->ImmediateU32() == bits;
 }
@@ -187,7 +203,7 @@ bool AlwaysNanBits(IrValue* value) {
     return value->HasImmediate() && value->Type() == IrType::U32 && (value->ImmediateU32() & 0x7fffffffu) > 0x7f800000u;
 }
 
-IrValue* LiftNanPredicate(IrProgram& program, IrValue* query) {
+IrValue* LiftNanPredicate(IrProgram& program, IrValue* query, std::vector<IrValue*>& created) {
     IrValue* repaired = NanSource(query);
     std::vector<IrValue*> predicates;
     while (repaired != nullptr && repaired->Opcode() == IrOpcode::SelectU32 && repaired->ArgumentCount() == 3u && repaired->Flags<std::uint64_t>() == 0u) {
@@ -201,6 +217,7 @@ IrValue* LiftNanPredicate(IrProgram& program, IrValue* query) {
                 combined.AddArgument(result);
                 combined.AddArgument(condition);
                 query->Parent()->InsertInstructionBefore(query, &combined);
+                created.push_back(&combined);
                 result = &combined;
             }
             return result;
@@ -243,7 +260,7 @@ struct Operand {
 };
 
 Operand OperandOf(const IrValue* resolved) {
-    if (resolved->Parent() == nullptr && resolved->HasImmediate()) return {nullptr, resolved->Type(), resolved->ImmediateU64()};
+    if (resolved->HasImmediate() && resolved->Parent() == nullptr) return {nullptr, resolved->Type(), resolved->ImmediateU64()};
     return {resolved, resolved->Type(), 0u};
 }
 
@@ -280,10 +297,12 @@ public:
     [[nodiscard]] std::pair<IrValue*, bool> TryEmplace(const ValueKey& key, IrValue* value) {
         const std::size_t hash = ValueKeyHash{}(key);
         if (!slots.empty()) {
+            const std::uint32_t tag = TagOf(hash);
             for (std::size_t slot = hash & mask;; slot = (slot + 1u) & mask) {
-                const std::uint32_t at = slots[slot];
-                if (at == 0u) break;
-                const Entry& entry = entries[at - 1u];
+                const Slot& candidate = slots[slot];
+                if (candidate.entry == 0u) break;
+                if (candidate.tag != tag) continue;
+                const Entry& entry = entries[candidate.entry - 1u];
                 if (entry.hash == hash && entry.key == key) return {entry.value, false};
             }
         }
@@ -300,8 +319,8 @@ public:
     void Truncate(std::size_t size) {
         while (entries.size() > size) {
             std::size_t slot = entries.back().hash & mask;
-            while (slots[slot] != entries.size()) slot = (slot + 1u) & mask;
-            slots[slot] = 0u;
+            while (slots[slot].entry != entries.size()) slot = (slot + 1u) & mask;
+            slots[slot] = Slot{};
             entries.pop_back();
         }
     }
@@ -313,20 +332,29 @@ private:
         std::size_t hash;
     };
 
+    struct Slot {
+        std::uint32_t entry = 0;
+        std::uint32_t tag = 0;
+    };
+
+    static std::uint32_t TagOf(std::size_t hash) {
+        return static_cast<std::uint32_t>(static_cast<std::uint64_t>(hash) >> 32u);
+    }
+
     void Place(std::size_t index) {
         std::size_t slot = entries[index].hash & mask;
-        while (slots[slot] != 0u) slot = (slot + 1u) & mask;
-        slots[slot] = static_cast<std::uint32_t>(index + 1u);
+        while (slots[slot].entry != 0u) slot = (slot + 1u) & mask;
+        slots[slot] = Slot{static_cast<std::uint32_t>(index + 1u), TagOf(entries[index].hash)};
     }
 
     void Grow() {
-        slots.assign(std::max<std::size_t>(64u, slots.size() * 2u), 0u);
+        slots.assign(std::max<std::size_t>(64u, slots.size() * 2u), Slot{});
         mask = slots.size() - 1u;
         for (std::size_t index = 0; index < entries.size(); ++index) Place(index);
     }
 
     std::vector<Entry> entries;
-    std::vector<std::uint32_t> slots;
+    std::vector<Slot> slots;
     std::size_t mask = 0;
 };
 
@@ -385,20 +413,69 @@ std::vector<std::vector<IrBlock*>> DominatorChildren(const std::vector<IrBlock*>
 RedundantValueEliminationStats RedundantValueEliminator::Eliminate(IrProgram& program) const {
     RedundantValueEliminationStats stats;
     if (program.BlockOrder().empty()) return stats;
-    std::unordered_map<const IrValue*, IrValue*> replacements;
-    std::vector<std::pair<IrValue*, IrValue*>> lifted;
-    for (const auto& block : program.Blocks()) {
-        for (IrValue* inst : block->Instructions()) {
-            if (!inst->HasUses()) continue;
-            if (IrValue* predicate = LiftNanPredicate(program, inst)) {
-                lifted.emplace_back(inst, predicate);
-            }
-        }
-    }
-    for (const auto& [inst, predicate] : lifted) {
-        inst->ReplaceAllUsesWith(predicate);
-        replacements.emplace(inst, predicate);
+    struct BlockRange {
+        std::size_t begin = 0;
+        std::size_t end = 0;
+        std::uint64_t clobbers = 0;
+    };
+    constexpr std::size_t ValuesAhead = 8;
+    constexpr std::size_t OperandsAhead = 3;
+    const auto& traits = OpcodeTraits();
+    IrValueTable<IrValue*> replacements;
+    const auto replace = [&](IrValue* inst, IrValue* replacement) {
+        inst->ReplaceAllUsesWith(replacement);
+        IrValue*& known = replacements[inst];
+        if (known == nullptr) known = replacement;
         ++stats.replacedValues;
+    };
+    std::vector<IrValue*> listed;
+    std::vector<std::uint8_t> listedTraits;
+    std::unordered_map<const IrBlock*, BlockRange> ranges;
+    const auto list = [&](BlockRange& range, IrValue* inst) {
+        const std::uint8_t trait = traits[static_cast<std::size_t>(inst->Opcode())];
+        listed.push_back(inst);
+        listedTraits.push_back(trait);
+        if ((trait & ClobberTrait) != 0u) ++range.clobbers;
+    };
+    const auto listBlock = [&](const IrBlock& block) {
+        BlockRange range{listed.size(), 0u, 0u};
+        IrInstructionLookahead lookahead(block.Instructions());
+        for (IrValue* inst : block.Instructions()) {
+            lookahead.Advance();
+            list(range, inst);
+        }
+        range.end = listed.size();
+        return range;
+    };
+    std::vector<std::pair<IrValue*, IrValue*>> lifted;
+    std::vector<IrValue*> created;
+    bool relist = false;
+    for (const auto& block : program.Blocks()) {
+        BlockRange range{listed.size(), 0u, 0u};
+        IrInstructionLookahead lookahead(block->Instructions());
+        for (IrValue* inst : block->Instructions()) {
+            lookahead.Advance();
+            if (inst->Opcode() == IrOpcode::UGreaterThan32 && inst->HasUses()) {
+                if (IrValue* predicate = LiftNanPredicate(program, inst, created)) {
+                    lifted.emplace_back(inst, predicate);
+                }
+                if (!created.empty()) {
+                    relist = relist || inst->Parent() != block.get();
+                    for (IrValue* value : created) list(range, value);
+                    created.clear();
+                }
+            }
+            list(range, inst);
+        }
+        range.end = listed.size();
+        ranges.insert_or_assign(block.get(), range);
+    }
+    for (const auto& [inst, predicate] : lifted) replace(inst, predicate);
+    if (relist) {
+        listed.clear();
+        listedTraits.clear();
+        ranges.clear();
+        for (const auto& block : program.Blocks()) ranges.insert_or_assign(block.get(), listBlock(*block));
     }
 
     const auto order = ReversePostOrder(*program.BlockOrder().front());
@@ -410,14 +487,16 @@ RedundantValueEliminationStats RedundantValueEliminator::Eliminate(IrProgram& pr
     std::uint64_t nextClobberEpoch = order.size() + 2u;
     std::vector<std::uint64_t> firstClobber(order.size(), 0u);
     std::vector<std::uint64_t> lastClobber(order.size(), 0u);
+    std::vector<BlockRange> blockRanges(order.size());
     bool hasClobber = false;
     for (std::size_t position = 0; position < order.size(); ++position) {
+        const auto found = ranges.find(order[position]);
+        blockRanges[position] = found != ranges.end() ? found->second : listBlock(*order[position]);
         firstClobber[position] = nextClobberEpoch;
-        for (const auto* inst : order[position]->Instructions()) {
-            if (ClobbersReadConst(inst->Opcode())) {
-                lastClobber[position] = nextClobberEpoch++;
-                hasClobber = true;
-            }
+        if (blockRanges[position].clobbers != 0u) {
+            nextClobberEpoch += blockRanges[position].clobbers;
+            lastClobber[position] = nextClobberEpoch - 1u;
+            hasClobber = true;
         }
     }
     std::vector<std::uint64_t> entryEpoch(order.size(), hasClobber ? 0u : 1u);
@@ -450,17 +529,27 @@ RedundantValueEliminationStats RedundantValueEliminator::Eliminate(IrProgram& pr
     const auto visit = [&](std::size_t position) {
         std::uint64_t epoch = entryEpoch[position];
         std::uint64_t nextClobber = firstClobber[position];
-        for (auto* inst : order[position]->Instructions()) {
-            if (ClobbersReadConst(inst->Opcode())) {
+        const BlockRange range = blockRanges[position];
+        for (std::size_t at = range.begin; at < range.end; ++at) {
+            if (at + ValuesAhead < range.end && (listedTraits[at + ValuesAhead] & RecomputableTrait) != 0u) PrefetchValue(listed[at + ValuesAhead]);
+            if (at + OperandsAhead < range.end && (listedTraits[at + OperandsAhead] & RecomputableTrait) != 0u) {
+                for (const IrValue* argument : listed[at + OperandsAhead]->Arguments()) {
+                    if (argument != nullptr) PrefetchValue(argument);
+                }
+            }
+            const std::uint8_t trait = listedTraits[at];
+            if ((trait & ClobberTrait) != 0u) {
                 epoch = nextClobber++;
                 continue;
             }
-            if (!Recomputable(inst->Opcode()) || inst->HasImmediate() || !inst->HasUses()) continue;
-            if (IrValue* predicate = NormalProductNanPredicate(inst)) {
-                inst->ReplaceAllUsesWith(predicate);
-                replacements.emplace(inst, predicate);
-                ++stats.replacedValues;
-                continue;
+            if ((trait & RecomputableTrait) == 0u) continue;
+            IrValue* inst = listed[at];
+            if (inst->HasImmediate() || !inst->HasUses()) continue;
+            if (inst->Opcode() == IrOpcode::UGreaterThan32) {
+                if (IrValue* predicate = NormalProductNanPredicate(inst)) {
+                    replace(inst, predicate);
+                    continue;
+                }
             }
             ValueKey key{inst->Opcode(), inst->Type(), inst->Flags<std::uint64_t>(), inst->Opcode() == IrOpcode::ReadConst ? epoch : 0u};
             key.operandCount = inst->ArgumentCount();
@@ -468,9 +557,7 @@ RedundantValueEliminationStats RedundantValueEliminator::Eliminate(IrProgram& pr
             for (std::size_t index = 0; index < key.operandCount; ++index) key.operands[index] = inst->Argument(index)->Resolve();
             const auto [existing, inserted] = available.TryEmplace(key, inst);
             if (inserted) continue;
-            inst->ReplaceAllUsesWith(existing);
-            replacements.emplace(inst, existing);
-            ++stats.replacedValues;
+            replace(inst, existing);
         }
     };
     std::vector<std::pair<std::size_t, std::size_t>> stack{{0u, 0u}};
@@ -491,8 +578,8 @@ RedundantValueEliminationStats RedundantValueEliminator::Eliminate(IrProgram& pr
     }
     const auto replaced = [&](IrValue*& value) {
         if (value == nullptr) return;
-        for (auto found = replacements.find(value->Resolve()); found != replacements.end(); found = replacements.find(value->Resolve())) {
-            value = found->second;
+        for (IrValue** found = replacements.Find(value->Resolve()); found != nullptr; found = replacements.Find(value->Resolve())) {
+            value = *found;
         }
     };
     for (auto& info : program.Metadata().blockInfo) {
