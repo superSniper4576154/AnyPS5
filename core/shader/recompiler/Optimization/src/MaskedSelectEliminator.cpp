@@ -538,7 +538,7 @@ private:
         pending.push_back(node);
         const std::size_t begin = edges.size();
         successors(node, edges);
-        frames.push_back(Frame{node, begin, begin, edges.size(), false});
+        frames.emplace_back(node, begin, begin, edges.size(), false);
     }
 
     std::vector<std::uint32_t> order;
@@ -1315,6 +1315,8 @@ private:
     bool solving = false;
 };
 
+constexpr std::size_t WalkLookahead = 32;
+
 std::uint32_t removeFullWaveSelects(IrProgram& program, const std::vector<Region>& regions, WalkedProgram& walked, std::uint32_t& immediate, std::vector<IrValue*>& released) {
     std::uint32_t removed = 0;
     std::size_t instructionCount = 0;
@@ -1325,7 +1327,10 @@ std::uint32_t removeFullWaveSelects(IrProgram& program, const std::vector<Region
         const bool single = regionOf(regions, block) == Region::Once;
         auto& instructions = block->Instructions();
         auto it = instructions.end();
+        auto ahead = it;
+        for (std::size_t step = 0; step < WalkLookahead && ahead != instructions.begin(); ++step) __builtin_prefetch(*--ahead);
         while (it != instructions.begin()) {
+            if (ahead != instructions.begin()) __builtin_prefetch(*--ahead);
             --it;
             IrValue* inst = *it;
             if (!isSelect(inst->Opcode()) || inst->ArgumentCount() != 3u) {
