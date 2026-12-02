@@ -196,6 +196,125 @@ bool HardwareFloat32Flush(const RecompileRequest& request) {
 
 std::atomic<std::uint64_t> frontEndBuilds{0};
 
+enum class TranslationStage : std::size_t {
+    Prepare,
+    Decode,
+    ControlFlow,
+    Translate,
+    Ssa,
+    Simplify,
+    Lower,
+    SrtPlan,
+    Resources,
+    ResourcePlan,
+    PlanLoad,
+    PlanStore,
+    VariantLoad,
+    Interface,
+    Bindings,
+    Emit,
+    Finish,
+    VariantStore,
+    Specialize,
+    Count,
+};
+
+constexpr std::size_t TranslationStageCount = static_cast<std::size_t>(TranslationStage::Count);
+
+constexpr std::array<std::string_view, TranslationStageCount> TranslationStageNames{
+    "prepare", "decode", "control flow", "translate", "ssa", "simplify", "lower", "srt plan", "resources", "resource plan",
+    "plan load", "plan store", "variant load", "interface", "bindings", "emit", "finish", "variant store", "specialize",
+};
+
+struct TranslationStageCounters {
+    std::array<std::atomic<std::uint64_t>, TranslationStageCount> calls{};
+    std::array<std::atomic<std::uint64_t>, TranslationStageCount> nanoseconds{};
+    std::array<std::uint64_t, TranslationStageCount> reportedCalls{};
+    std::array<std::uint64_t, TranslationStageCount> reportedNanoseconds{};
+    std::atomic<bool> pending{false};
+    std::atomic<long long> lastReport{0};
+    std::mutex reportMutex;
+};
+
+TranslationStageCounters& translationStageCounters() {
+    static TranslationStageCounters counters;
+    return counters;
+}
+
+class StageClock {
+public:
+    explicit StageClock(TranslationStage first) : stage(first), started(std::chrono::steady_clock::now()) {}
+    StageClock(const StageClock&) = delete;
+    StageClock& operator=(const StageClock&) = delete;
+
+    ~StageClock() {
+        Record(std::chrono::steady_clock::now());
+    }
+
+    void Next(TranslationStage next) {
+        const auto now = std::chrono::steady_clock::now();
+        Record(now);
+        stage = next;
+        started = now;
+    }
+
+private:
+    void Record(std::chrono::steady_clock::time_point now) const {
+        auto& counters = translationStageCounters();
+        const auto index = static_cast<std::size_t>(stage);
+        counters.calls[index].fetch_add(1, std::memory_order_relaxed);
+        counters.nanoseconds[index].fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - started).count()), std::memory_order_relaxed);
+        counters.pending.store(true, std::memory_order_relaxed);
+    }
+
+    TranslationStage stage;
+    std::chrono::steady_clock::time_point started;
+};
+
+template<typename TStep>
+auto timedStage(TranslationStage stage, TStep&& step) -> decltype(step()) {
+    const StageClock clock(stage);
+    return step();
+}
+
+void reportTranslationStages(bool force) {
+    auto& counters = translationStageCounters();
+    if (!counters.pending.load(std::memory_order_relaxed)) return;
+    const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    auto last = counters.lastReport.load(std::memory_order_relaxed);
+    if (force) {
+        counters.lastReport.store(now, std::memory_order_relaxed);
+    } else {
+        if (last == 0) {
+            counters.lastReport.compare_exchange_strong(last, now, std::memory_order_relaxed);
+            return;
+        }
+        if (now - last < 10'000'000'000ll || !counters.lastReport.compare_exchange_strong(last, now, std::memory_order_relaxed)) return;
+    }
+    std::lock_guard lock(counters.reportMutex);
+    counters.pending.store(false, std::memory_order_relaxed);
+    std::string stages;
+    std::uint64_t prepared = 0;
+    std::uint64_t prepareNanoseconds = 0;
+    for (std::size_t index = 0; index < TranslationStageCount; ++index) {
+        const auto calls = counters.calls[index].load(std::memory_order_relaxed);
+        const auto nanoseconds = counters.nanoseconds[index].load(std::memory_order_relaxed);
+        const auto intervalCalls = calls - counters.reportedCalls[index];
+        const auto intervalNanoseconds = nanoseconds - counters.reportedNanoseconds[index];
+        counters.reportedCalls[index] = calls;
+        counters.reportedNanoseconds[index] = nanoseconds;
+        if (static_cast<TranslationStage>(index) == TranslationStage::Prepare) {
+            prepared = intervalCalls;
+            prepareNanoseconds = intervalNanoseconds;
+            continue;
+        }
+        char item[96];
+        std::snprintf(item, sizeof(item), "%s%.*s %llu in %.1f ms", stages.empty() ? "" : ", ", static_cast<int>(TranslationStageNames[index].size()), TranslationStageNames[index].data(), static_cast<unsigned long long>(intervalCalls), static_cast<double>(intervalNanoseconds) / 1e6);
+        stages += item;
+    }
+    ProfileLine("[recompile] translation stages (10 s, thread time): %llu shaders prepared in %.1f ms; stages, each as calls in ms: %s (totals: %llu prepared in %.1f ms)\n", static_cast<unsigned long long>(prepared), static_cast<double>(prepareNanoseconds) / 1e6, stages.c_str(), static_cast<unsigned long long>(counters.reportedCalls[static_cast<std::size_t>(TranslationStage::Prepare)]), static_cast<double>(counters.reportedNanoseconds[static_cast<std::size_t>(TranslationStage::Prepare)]) / 1e6);
+}
+
 }
 
 SharedVectorRegisters GuestSharedVectorRegisters(const GuestContext& context) {
@@ -209,7 +328,8 @@ SharedVectorRegisters GuestSharedVectorRegisters(const GuestContext& context) {
 struct PreparedControlFlow {
     PreparedControlFlow(const RecompileRequest& request, const SwappcInfo& swappcInfo)
         : stage(request.shader.stage), mergedHull(MergedHullStage(request)), fallbacks(swappcInfo.linkedCallFallbacks.begin(), swappcInfo.linkedCallFallbacks.end()), swappc(WithFallbacks(swappcInfo, fallbacks)), code(request.shader.code.begin(), request.shader.code.end()),
-          vertexHalf(CapturesGeometryInput(request)), decoded(DecodeStageProgram(toShaderStageKind(request.shader.stage), code, mergedHull, vertexHalf)), cfg(GraphBuilder{}.Build(decoded, &swappc)) {
+          vertexHalf(CapturesGeometryInput(request)), decoded(timedStage(TranslationStage::Decode, [&] { return DecodeStageProgram(toShaderStageKind(request.shader.stage), code, mergedHull, vertexHalf); })), cfg(timedStage(TranslationStage::ControlFlow, [&] { return GraphBuilder{}.Build(decoded, &swappc); })) {
+        const StageClock clock(TranslationStage::ControlFlow);
         Structurizer{}.Structurize(cfg);
     }
 
@@ -321,6 +441,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
         splitState.plan.assumed = splitState.assumed;
         translateOptions.splitState = &splitState.plan;
     }
+    StageClock clock(TranslationStage::Translate);
     auto program = translator.Translate(decoded, cfg, translateOptions);
     if (emulatedBarycentrics) program.Metadata().barycentricEmulation = true;
     // Debug aid: APS5_DUMP_IR=<hex code address> (or "all") prints the program after each front-end pass.
@@ -342,7 +463,9 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     constexpr VectorWindowStoreEliminator vectorWindowStoreEliminator;
     const auto simplify = [&] {
         dumpIr("translate");
+        clock.Next(TranslationStage::Ssa);
         ssaBuilder.Rewrite(program);
+        clock.Next(TranslationStage::Simplify);
         dumpIr("ssa");
 
         constantFolder.Fold(program);
@@ -390,12 +513,15 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
         }
     };
     simplify();
+    clock.Next(TranslationStage::Lower);
     if (stageKind == ShaderStageKind::Pixel && !translateOptions.fragmentShaderBarycentricEnabled) program.Metadata().barycentricBuiltinsUnnormalized = request.target.fragmentBarycentricBuiltins && !hostInterpolationFirst;
     if (stageKind == ShaderStageKind::Pixel && !translateOptions.fragmentShaderBarycentricEnabled && !HostInterpolationChecker{}.Lower(program, *inputInfo.pixel, request.target.fragmentBarycentricBuiltins && !hostInterpolationFirst, !hostInterpolationFirst)) {
         translateOptions.fragmentShaderBarycentricEnabled = true;
+        clock.Next(TranslationStage::Translate);
         program = translator.Translate(decoded, cfg, translateOptions);
         program.Metadata().barycentricEmulation = !hostInterpolationFirst;
         simplify();
+        clock.Next(TranslationStage::Lower);
     }
 
     if (NanSpeculation().enabled) {
@@ -426,11 +552,13 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     if (gotoPhiRefiner.Refine(program).replacedOperands != 0u) {
         deadCodeEliminator.Eliminate(program);
     }
+    clock.Next(TranslationStage::SrtPlan);
     constexpr SrtWalker srtWalker;
     srtWalker.BuildPlan(program);
     deadCodeEliminator.Eliminate(program);
     dumpIr("srt");
 
+    clock.Next(TranslationStage::Resources);
     constexpr ResourceTracker resourceTracker;
     resourceTracker.Track(program, BindlessLowering(request));
     deadCodeEliminator.Eliminate(program);
@@ -566,6 +694,7 @@ struct ResourceProgram {
                 block->ssaScalarMaskTags.fill(nullptr);
             }
         };
+        const StageClock clock(TranslationStage::ResourcePlan);
         clearRegisterState(program->Blocks());
         clearRegisterState(program->Resources().blockStorage);
         if (reclaim) program->ReclaimUnusedValues();
@@ -877,6 +1006,7 @@ std::shared_ptr<SourceEntry> getSource(const RecompileRequest& request, ShaderPr
                 if (reload) planKey = source->planKey;
                 else ShaderDiskCache::BuildPlanKey(request, HostSubgroupSize(request), planKey);
                 const auto shaderHash = reload ? source->planShaderHash : request.shader.codeAddress;
+                const StageClock clock(TranslationStage::PlanLoad);
                 if (reload) source->plan = loadCompactPlan(*source);
                 if (source->plan == nullptr) {
                     source->plan = ShaderDiskCache::LoadSharedPlan(planKey, shaderHash);
@@ -904,6 +1034,7 @@ std::shared_ptr<SourceEntry> getSource(const RecompileRequest& request, ShaderPr
                         source->planKey = planKey;
                         source->planShaderHash = request.shader.codeAddress;
                     }
+                    const StageClock clock(TranslationStage::PlanStore);
                     ShaderDiskCache::StorePlan(std::move(planKey), source->plan);
                 }
             }
@@ -956,6 +1087,7 @@ auto recordEmissionFailure(std::exception_ptr* emissionFailure, TStep&& step) ->
 }
 
 void prepareInterface(const RecompileRequest& request, IrProgram& program) {
+    const StageClock clock(TranslationStage::Interface);
     const auto inputInfo = RequestInputInfo(request);
     constexpr DeadCodeEliminator deadCodeEliminator;
     constexpr ResourceMaterializer resourceMaterializer;
@@ -986,7 +1118,9 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     bool registration = request.target.registrationModules && request.shader.stage == ShaderStage::Fragment;
     program.Metadata().bindingLayoutComplete = false;
     const bool stencilReplay = request.shader.stage == ShaderStage::Fragment && std::ranges::any_of(program.Info().outputs, [](const StageOutput& output) { return output.kind == StageOutputKind::StencilRef; }) && std::ranges::find(request.target.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityStencilExportEXT)) == request.target.supportedCapabilities.end();
+    StageClock clock(TranslationStage::Bindings);
     auto bindings = bindingAllocator.Allocate(program, request.layout, registration, stencilReplay);
+    clock.Next(TranslationStage::Finish);
 
     SpirvTargetOptions targetOptions {};
     targetOptions.vulkanVersion = request.target.vulkanVersion;
@@ -1063,6 +1197,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     CompiledShaderArtifact result;
     result.variantId = nextVariantId();
     SpirvEmitInfo emitted;
+    clock.Next(TranslationStage::Emit);
     try {
         result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
     } catch (const SpannedWaveUnsupported& error) {
@@ -1073,10 +1208,13 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     if (registration && result.spirv.size() > request.target.registrationWordLimit) {
         registration = false;
         program.Metadata().bindingLayoutComplete = false;
+        clock.Next(TranslationStage::Bindings);
         bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay);
         targetOptions.registrationModules = false;
+        clock.Next(TranslationStage::Emit);
         result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
     }
+    clock.Next(TranslationStage::Finish);
     if (!emitted.keptPastUnreachable.empty()) std::fprintf(stderr, "[spanned-wave] 0x%llx keeps spanned waves past an OpUnreachable (APS5_SPANNED_UNREACHABLE_STAYS%s); counting it as an exit would refuse: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), targetOptions.spannedUnreachableVerify ? ", verified as specialization-switch defaults" : "", emitted.keptPastUnreachable.c_str());
     result.registrationModule = registration;
     if (request.shader.stage == ShaderStage::Mesh && request.graphics) result.meshBarycentrics = request.graphics->meshBarycentrics;
@@ -1230,6 +1368,7 @@ struct SpecializedSpirv {
 };
 
 std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
+    const StageClock clock(TranslationStage::Specialize);
     auto source = SpecializeVertexInputTypes(artifact, classes);
     std::map<std::uint32_t, std::uint32_t> supplied;
     for (const auto& constant : constants) {
@@ -2204,6 +2343,7 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
     std::vector<std::byte> diskKey;
     std::shared_ptr<const CompiledVariant> variant;
     if (disk) {
+        const StageClock clock(TranslationStage::VariantLoad);
         ShaderDiskCache::BuildKey(request, HostSubgroupSize(request), diskKey);
         CompiledVariant loaded;
         if (ShaderDiskCache::Load(diskKey, loaded)) {
@@ -2238,6 +2378,7 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
         }
         if (NanSpeculationApplied(request.shader.codeAddress)) source.nanSpeculated = true;
         if (disk) {
+            const StageClock clock(TranslationStage::VariantStore);
             if (auto persisted = ShaderDiskCache::Persist(diskKey, *variant)) variant = std::move(persisted);
             else ShaderDiskCache::Store(std::move(diskKey), variant);
         }
@@ -2728,6 +2869,7 @@ void verifyPatchedResult(const RecompileResult& patched, const RecompileResult& 
 }
 
 void reportResultMemo() {
+    reportTranslationStages(false);
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     if (!profile) return;
     auto& counters = resultMemoCounters();
@@ -3311,18 +3453,23 @@ std::shared_ptr<const SourceHandle> PrepareShader(const RecompileRequest& reques
 }
 
 std::shared_ptr<const SourceHandle> PrepareShader(const RecompileRequest& request, ShaderPreparationContext* preparation) {
-    auto prepared = recompileReporting(request, [&] { return withNanSpeculationFallback(request, [&]() -> std::shared_ptr<const SourceHandle> {
-        static_cast<void>(RequestInputInfo(request));
-        auto handle = std::make_shared<SourceHandle>();
-        handle->source = getSource(request, preparation, false);
-        RecompileCacheKey::BuildInterface(request, handle->staticKey);
-        handle->staticKey.push_back(HostSubgroupSize(request));
-        bool cacheHit = false;
-        std::lock_guard lock(handle->source->mutex);
-        handle->artifact = findOrCompileVariant(*handle->source, request, cacheHit, preparation);
-        return handle;
-    }); });
+    std::shared_ptr<const SourceHandle> prepared;
+    {
+        const StageClock clock(TranslationStage::Prepare);
+        prepared = recompileReporting(request, [&] { return withNanSpeculationFallback(request, [&]() -> std::shared_ptr<const SourceHandle> {
+            static_cast<void>(RequestInputInfo(request));
+            auto handle = std::make_shared<SourceHandle>();
+            handle->source = getSource(request, preparation, false);
+            RecompileCacheKey::BuildInterface(request, handle->staticKey);
+            handle->staticKey.push_back(HostSubgroupSize(request));
+            bool cacheHit = false;
+            std::lock_guard lock(handle->source->mutex);
+            handle->artifact = findOrCompileVariant(*handle->source, request, cacheHit, preparation);
+            return handle;
+        }); });
+    }
     trimResourcePlansOverBudget();
+    reportTranslationStages(false);
     return prepared;
 }
 
@@ -3560,6 +3707,18 @@ void SetResourcePlanReportHook(std::function<void()> hook) {
 ResourcePlanCounters ResourcePlanTotals() {
     auto& plans = resourcePlans();
     return {plans.heldBytes.load(std::memory_order_relaxed), plans.heldPlans.load(std::memory_order_relaxed), plans.evictions.load(std::memory_order_relaxed), plans.reloads.load(std::memory_order_relaxed), compactPlanImageBytes().load(std::memory_order_relaxed), compactPlanImages().load(std::memory_order_relaxed), plans.compactReloads.load(std::memory_order_relaxed)};
+}
+
+std::vector<TranslationStageTotal> TranslationStageTotals() {
+    auto& counters = translationStageCounters();
+    std::vector<TranslationStageTotal> totals;
+    totals.reserve(TranslationStageCount);
+    for (std::size_t index = 0; index < TranslationStageCount; ++index) totals.push_back({TranslationStageNames[index], counters.calls[index].load(std::memory_order_relaxed), counters.nanoseconds[index].load(std::memory_order_relaxed)});
+    return totals;
+}
+
+void ReportTranslationStages() {
+    reportTranslationStages(true);
 }
 
 }

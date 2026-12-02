@@ -3071,10 +3071,32 @@ void verifyPlanAcrossProcesses(const std::filesystem::path& self) {
     auto fixtures = planFixtures();
     const auto builds = FrontEndBuilds();
     const auto before = ShaderDiskCache::Totals();
+    const auto stagesBefore = TranslationStageTotals();
     const auto outputs = preparedOutputs(fixtures);
     ShaderDiskCache::Flush();
     const auto after = ShaderDiskCache::Totals();
     require(FrontEndBuilds() - builds == fixtures.size() && after.planMisses - before.planMisses == fixtures.size() && after.planWrites - before.planWrites == fixtures.size(), "the first process did not build and store every plan");
+    const auto stagesAfter = TranslationStageTotals();
+    require(stagesAfter.size() == stagesBefore.size() && !stagesAfter.empty(), "the translation stage totals changed their stages between two reads");
+    std::uint64_t prepareNanoseconds = 0;
+    std::uint64_t stageNanoseconds = 0;
+    std::string stageText;
+    for (std::size_t index = 0; index < stagesAfter.size(); ++index) {
+        const auto name = stagesAfter[index].name;
+        const auto calls = stagesAfter[index].calls - stagesBefore[index].calls;
+        const auto nanoseconds = stagesAfter[index].nanoseconds - stagesBefore[index].nanoseconds;
+        stageText += (stageText.empty() ? "" : ", ") + std::string(name) + " " + std::to_string(calls) + " in " + std::to_string(nanoseconds) + " ns";
+        if (name == "prepare") {
+            require(calls == fixtures.size(), "the translation stage totals did not count one preparation per shader");
+            prepareNanoseconds = nanoseconds;
+        } else if (name != "specialize") {
+            stageNanoseconds += nanoseconds;
+        }
+        if (name == "decode" || name == "translate" || name == "ssa" || name == "emit" || name == "variant store") require(calls >= fixtures.size() && nanoseconds != 0u, "the translation stage totals missed the " + std::string(name) + " stage of a first preparation");
+    }
+    require(prepareNanoseconds != 0u && stageNanoseconds <= prepareNanoseconds, "the translation stages of " + std::to_string(fixtures.size()) + " preparations sum to more than the preparations took (" + stageText + ")");
+    ReportTranslationStages();
+    std::cout << "translation stages of " << fixtures.size() << " first preparations: " << stageText << '\n';
     std::filesystem::create_directories(planOutputPath(0).parent_path());
     for (std::size_t index = 0; index < outputs.size(); ++index) require(WriteFileAtomically(planOutputPath(index), outputs[index]), "cannot write the first process's output");
     auto refused = fixtures[1];
