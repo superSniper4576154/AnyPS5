@@ -343,33 +343,57 @@ std::uint32_t SharedAccessDwords(IrOpcode opcode) {
     }
 }
 
+class FunctionLdsExtent {
+public:
+    explicit FunctionLdsExtent(const IrProgram& program) : program(program) {}
+
+    [[nodiscard]] bool Add(const IrValue* inst, IrOpcode opcode) {
+        const auto access = SharedAccessOf(opcode);
+        if (access == SharedAccess::None) return true;
+        const auto index = inst->Flags<MemoryFlags>().index;
+        if (index >= program.Resources().memoryInfo.size()) return false;
+        const auto& memory = program.Resources().memoryInfo[index];
+        if (memory.kind != ResourceKind::Lds) return true;
+        if (access == SharedAccess::Append || access == SharedAccess::Consume) {
+            needed = std::max<std::uint64_t>(needed, (std::uint64_t{memory.offset} >> 2u) + 1u);
+            return needed < FunctionLdsDwordLimit;
+        }
+        const auto dwords = SharedAccessDwords(opcode);
+        if (dwords == 0u || inst->ArgumentCount() == 0) return false;
+        const auto address = bound.OfWhere(inst->Argument(0), inst->Argument(inst->ArgumentCount() - 1u));
+        if (!address || *address + memory.offset > 0xffffffffull) return false;
+        needed = std::max(needed, ((*address + memory.offset) >> 2u) + dwords);
+        return needed < FunctionLdsDwordLimit;
+    }
+
+    [[nodiscard]] std::uint32_t Dwords() const {
+        return static_cast<std::uint32_t>(std::min<std::uint64_t>(std::max<std::uint64_t>((needed + 63u) & ~63ull, 64u), FunctionLdsDwordLimit));
+    }
+
+private:
+    const IrProgram& program;
+    AddressBound bound;
+    std::uint64_t needed = 0;
+};
+
+std::uint32_t FunctionLdsDwords(const IrProgram& program, const SpirvInstructionIndex& instructions) {
+    FunctionLdsExtent extent(program);
+    for (std::size_t position = 0; position < instructions.values.size(); ++position) {
+        if (!extent.Add(instructions.values[position], instructions.opcodes[position])) return FunctionLdsDwordLimit;
+    }
+    return extent.Dwords();
+}
+
 }
 
 std::uint32_t FunctionLdsDwords(const IrProgram& program) {
-    AddressBound bound;
-    std::uint64_t needed = 0;
+    FunctionLdsExtent extent(program);
     for (const IrBlock* block : program.BlockOrder()) {
         for (const IrValue* inst : block->Instructions()) {
-            const auto access = SharedAccessOf(inst->Opcode());
-            if (access == SharedAccess::None) continue;
-            const auto index = inst->Flags<MemoryFlags>().index;
-            if (index >= program.Resources().memoryInfo.size()) return FunctionLdsDwordLimit;
-            const auto& memory = program.Resources().memoryInfo[index];
-            if (memory.kind != ResourceKind::Lds) continue;
-            if (access == SharedAccess::Append || access == SharedAccess::Consume) {
-                needed = std::max<std::uint64_t>(needed, (std::uint64_t{memory.offset} >> 2u) + 1u);
-                if (needed >= FunctionLdsDwordLimit) return FunctionLdsDwordLimit;
-                continue;
-            }
-            const auto dwords = SharedAccessDwords(inst->Opcode());
-            if (dwords == 0u || inst->ArgumentCount() == 0) return FunctionLdsDwordLimit;
-            const auto address = bound.OfWhere(inst->Argument(0), inst->Argument(inst->ArgumentCount() - 1u));
-            if (!address || *address + memory.offset > 0xffffffffull) return FunctionLdsDwordLimit;
-            needed = std::max(needed, ((*address + memory.offset) >> 2u) + dwords);
-            if (needed >= FunctionLdsDwordLimit) return FunctionLdsDwordLimit;
+            if (!extent.Add(inst, inst->Opcode())) return FunctionLdsDwordLimit;
         }
     }
-    return static_cast<std::uint32_t>(std::min<std::uint64_t>(std::max<std::uint64_t>((needed + 63u) & ~63ull, 64u), FunctionLdsDwordLimit));
+    return extent.Dwords();
 }
 
 namespace {
@@ -411,26 +435,53 @@ std::optional<LaneAffine> LaneAffineOf(const IrValue* value, std::uint32_t depth
     }
 }
 
+class FunctionLdsLanes {
+public:
+    explicit FunctionLdsLanes(const IrProgram& program) : program(program) {}
+
+    [[nodiscard]] bool Add(const IrValue* inst, IrOpcode opcode) {
+        if (SharedAccessOf(opcode) == SharedAccess::None) return true;
+        const auto& memory = program.Resources().memoryInfo[inst->Flags<MemoryFlags>().index];
+        if (memory.kind != ResourceKind::Lds) return true;
+        const auto affine = LaneAffineOf(inst->Argument(0));
+        if (!affine || affine->stride % 4u != 0u || (stride && *stride != affine->stride)) return false;
+        stride = affine->stride;
+        if (affine->constant + memory.offset > 0xffffffffull) return false;
+        addresses.emplace(inst, static_cast<std::uint32_t>(affine->constant));
+        return true;
+    }
+
+    [[nodiscard]] std::unordered_map<const IrValue*, std::uint32_t> Addresses() {
+        if (!stride || *stride == 0u) return {};
+        return std::move(addresses);
+    }
+
+private:
+    const IrProgram& program;
+    std::unordered_map<const IrValue*, std::uint32_t> addresses;
+    std::optional<std::uint64_t> stride;
+};
+
+std::unordered_map<const IrValue*, std::uint32_t> FunctionLdsLaneAddresses(const IrProgram& program, const SpirvInstructionIndex& instructions, std::uint32_t dwords) {
+    if (dwords >= FunctionLdsDwordLimit) return {};
+    FunctionLdsLanes lanes(program);
+    for (std::size_t position = 0; position < instructions.values.size(); ++position) {
+        if (!lanes.Add(instructions.values[position], instructions.opcodes[position])) return {};
+    }
+    return lanes.Addresses();
+}
+
 }
 
 std::unordered_map<const IrValue*, std::uint32_t> FunctionLdsLaneAddresses(const IrProgram& program, std::uint32_t dwords) {
-    std::unordered_map<const IrValue*, std::uint32_t> addresses;
     if (dwords >= FunctionLdsDwordLimit) return {};
-    std::optional<std::uint64_t> stride;
+    FunctionLdsLanes lanes(program);
     for (const IrBlock* block : program.BlockOrder()) {
         for (const IrValue* inst : block->Instructions()) {
-            if (SharedAccessOf(inst->Opcode()) == SharedAccess::None) continue;
-            const auto& memory = program.Resources().memoryInfo[inst->Flags<MemoryFlags>().index];
-            if (memory.kind != ResourceKind::Lds) continue;
-            const auto affine = LaneAffineOf(inst->Argument(0));
-            if (!affine || affine->stride % 4u != 0u || (stride && *stride != affine->stride)) return {};
-            stride = affine->stride;
-            if (affine->constant + memory.offset > 0xffffffffull) return {};
-            addresses.emplace(inst, static_cast<std::uint32_t>(affine->constant));
+            if (!lanes.Add(inst, inst->Opcode())) return {};
         }
     }
-    if (!stride || *stride == 0u) return {};
-    return addresses;
+    return lanes.Addresses();
 }
 
 bool IsSplittableBufferAtomic64(const IrValue* inst) {
@@ -645,8 +696,8 @@ SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program, const Spi
         }
     }
     if (requirements.functionLds) {
-        requirements.functionLdsDwords = FunctionLdsDwords(program);
-        requirements.functionLdsAddresses = FunctionLdsLaneAddresses(program, requirements.functionLdsDwords);
+        requirements.functionLdsDwords = FunctionLdsDwords(program, instructions);
+        requirements.functionLdsAddresses = FunctionLdsLaneAddresses(program, instructions, requirements.functionLdsDwords);
         if (!requirements.functionLdsAddresses.empty()) {
             std::uint64_t needed = 0;
             for (const auto& [inst, address] : requirements.functionLdsAddresses) {
