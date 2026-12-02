@@ -373,8 +373,21 @@ void TestSharedBases() {
                 if (!Has(*store, name, metaOf(name), moduleOf(name))) ++wrong;
             }
         });
+    std::atomic<bool> reading{true};
+    std::thread trimmer([&] {
+        while (reading.load()) store->FlushFilledSegments();
+    });
     for (auto& worker : workers) worker.join();
+    reading.store(false);
+    trimmer.join();
     CHECK(wrong.load() == 0);
+    StoredEntry held;
+    CHECK(store->Find(Name(1), held) && held.module);
+    const auto view = held.module->Load();
+    for (int pass = 0; pass < 3; ++pass) store->FlushFilledSegments();
+    const auto module = moduleOf(1);
+    CHECK(std::ranges::equal(view.bytes, module));
+    for (std::uint64_t name = 0; name < groups * variants; ++name) CHECK(Has(*store, name, metaOf(name), moduleOf(name)));
 }
 
 }

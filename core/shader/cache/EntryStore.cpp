@@ -1,9 +1,12 @@
 #include "EntryStore.hpp"
+#include "SpirvTransform.hpp"
 #include <algorithm>
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <new>
@@ -793,11 +796,28 @@ LoadedSegment LoadSegment(const std::filesystem::path& directory, std::uint64_t 
     return loaded;
 }
 
+struct HeldModules {
+    std::atomic<std::uint64_t> count{0};
+    std::atomic<std::uint64_t> bytes{0};
+};
+
 struct DecodedBuffer {
-    explicit DecodedBuffer(std::uint64_t size) : bytes(static_cast<std::size_t>(size)), data(new std::byte[bytes]) {}
+    explicit DecodedBuffer(std::uint64_t size, std::shared_ptr<HeldModules> counted = nullptr) : bytes(static_cast<std::size_t>(size)), data(new std::byte[bytes]), held(std::move(counted)) {
+        if (!held) return;
+        held->count.fetch_add(1, std::memory_order_relaxed);
+        held->bytes.fetch_add(bytes, std::memory_order_relaxed);
+    }
+    ~DecodedBuffer() {
+        if (!held) return;
+        held->count.fetch_sub(1, std::memory_order_relaxed);
+        held->bytes.fetch_sub(bytes, std::memory_order_relaxed);
+    }
+    DecodedBuffer(const DecodedBuffer&) = delete;
+    DecodedBuffer& operator=(const DecodedBuffer&) = delete;
     [[nodiscard]] std::span<std::byte> Span() const { return {data.get(), bytes}; }
     std::size_t bytes;
     std::unique_ptr<std::byte[]> data;
+    std::shared_ptr<HeldModules> held;
 };
 
 class BaseCache {
@@ -816,9 +836,19 @@ public:
         return slot->base;
     }
 
+    void Trim() {
+        std::vector<std::shared_ptr<Slot>> dropped;
+        std::lock_guard lock(mutex);
+        const auto idle = std::stable_partition(recent.begin(), recent.end(), [](const auto& slot) { return slot->used; });
+        dropped.assign(std::make_move_iterator(idle), std::make_move_iterator(recent.end()));
+        recent.erase(idle, recent.end());
+        for (const auto& slot : recent) slot->used = false;
+    }
+
 private:
     struct Slot {
         const PackReader* pack = nullptr;
+        bool used = true;
         std::uint32_t blob = NoBlob;
         std::mutex mutex;
         std::shared_ptr<const DecodedBase> base;
@@ -830,6 +860,7 @@ private:
         const auto found = std::find_if(recent.begin(), recent.end(), [&](const auto& slot) { return slot->pack == &pack && slot->blob == blob; });
         if (found != recent.end()) {
             std::rotate(recent.begin(), found, found + 1);
+            recent.front()->used = true;
             return recent.front();
         }
         if (!create) return nullptr;
@@ -861,16 +892,42 @@ public:
         return read;
     }
 
+    void Trim() {
+        {
+            std::vector<std::unique_ptr<Decompressor>> dropped;
+            std::lock_guard lock(mutex);
+            const auto end = idle.begin() + static_cast<std::ptrdiff_t>(untouched);
+            dropped.assign(std::make_move_iterator(idle.begin()), std::make_move_iterator(end));
+            idle.erase(idle.begin(), end);
+            untouched = idle.size();
+        }
+        bases.Trim();
+        TrimSpirvBuffers();
+    }
+
+    void Report() {
+        const auto bytes = held->bytes.load(std::memory_order_relaxed);
+        auto last = reported.load(std::memory_order_relaxed);
+        if ((bytes > last ? bytes - last : last - bytes) < ReportStep || !reported.compare_exchange_strong(last, bytes, std::memory_order_relaxed)) return;
+        std::fprintf(stderr, "[shader-disk-cache] modules decoded from packs: %llu held (%.1f MiB), %llu decoded in total (%.1f MiB)\n",
+                     static_cast<unsigned long long>(held->count.load(std::memory_order_relaxed)), static_cast<double>(bytes) / (1024.0 * 1024.0),
+                     static_cast<unsigned long long>(modulesDecoded.load(std::memory_order_relaxed)), static_cast<double>(modulesDecodedBytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0));
+    }
+
+    const std::shared_ptr<HeldModules> held = std::make_shared<HeldModules>();
     std::atomic<std::uint64_t> modulesDecoded{0};
     std::atomic<std::uint64_t> modulesDecodedBytes{0};
 
 private:
+    static constexpr std::uint64_t ReportStep = 16ull << 20u;
+
     std::unique_ptr<Decompressor> Take() {
         {
             std::lock_guard lock(mutex);
             if (!idle.empty()) {
                 auto decoder = std::move(idle.back());
                 idle.pop_back();
+                untouched = std::min(untouched, idle.size());
                 return decoder;
             }
         }
@@ -885,6 +942,8 @@ private:
     BaseCache bases;
     std::mutex mutex;
     std::vector<std::unique_ptr<Decompressor>> idle;
+    std::size_t untouched = 0;
+    std::atomic<std::uint64_t> reported{0};
 };
 
 class PackFile : public std::enable_shared_from_this<PackFile> {
@@ -914,7 +973,7 @@ public:
         const auto slot = SlotOf(blob);
         std::lock_guard decoding(slot->mutex);
         if (auto alive = slot->buffer.lock()) return alive;
-        auto buffer = std::make_shared<DecodedBuffer>(reader.Blob(blob).rawBytes);
+        auto buffer = std::make_shared<DecodedBuffer>(reader.Blob(blob).rawBytes, decoders->held);
         if (!decoders->Read(reader, blob, buffer->Span())) {
             MarkDamaged(blob);
             throw std::runtime_error("cannot decode module " + std::to_string(blob) + " of " + Display(path));
@@ -1312,6 +1371,8 @@ bool EntryStore::Append(const EntryParts& parts, StoredEntry& entry) {
 
 void EntryStore::FlushFilledSegments() {
     state->writer.SealFilled();
+    state->decoders->Trim();
+    state->decoders->Report();
 }
 
 void EntryStore::Seal() {
