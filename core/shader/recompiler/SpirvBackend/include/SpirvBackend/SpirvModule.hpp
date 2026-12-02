@@ -49,6 +49,7 @@ public:
     [[nodiscard]] std::vector<std::uint32_t> Finalize() const;
 
     void RequireVersion(std::uint32_t version);
+    void ExpectFunctionWords(std::size_t words);
     [[nodiscard]] std::uint32_t Import(const std::string& name);
     [[nodiscard]] std::uint32_t DefineGlobalVariable(std::uint32_t pointerType, std::uint32_t storageClass);
     void DefineGlobalVariable(std::uint32_t id, std::uint32_t pointerType, std::uint32_t storageClass);
@@ -66,7 +67,11 @@ public:
 
     template<typename... TOperands>
     std::uint32_t Type(std::uint32_t opcode, const TOperands&... operands) {
-        return declareType(opcode, makeTypeKey(opcode, operands...));
+        const auto operandCount = static_cast<std::uint32_t>((0u + ... + operandWordCount(operands)));
+        auto& key = declarationKey;
+        key.clear();
+        appendOperands(key, opcode, operandCount, operands...);
+        return interned(key.data(), static_cast<std::uint32_t>(key.size()), [this, opcode, &key]() { return declareType(opcode, key); });
     }
 
     std::uint32_t Type(std::uint32_t opcode) {
@@ -98,10 +103,10 @@ public:
 
     template<typename... TOperands>
     std::uint32_t Constant(std::uint32_t opcode, std::uint32_t type, const TOperands&... operands) {
-        std::vector<std::uint32_t> key;
-        key.reserve(2u + (0u + ... + operandWordCount(operands)));
+        auto& key = declarationKey;
+        key.clear();
         appendOperands(key, opcode, type, operands...);
-        return declareConstant(opcode, std::move(key));
+        return interned(key.data(), static_cast<std::uint32_t>(key.size()), [this, opcode, &key]() { return declareConstant(opcode, key); });
     }
 
     std::uint32_t Constant(std::uint32_t opcode, std::uint32_t type) {
@@ -144,10 +149,9 @@ public:
 
 private:
     static constexpr std::size_t InitialDeclarationCacheSize = 512;
-    static constexpr std::size_t MaxCachedDeclarationWords = 4;
 
     struct DeclarationSlot {
-        std::array<std::uint32_t, MaxCachedDeclarationWords> words = {};
+        std::uint32_t offset = 0;
         std::uint32_t length = 0;
         std::uint32_t id = 0;
     };
@@ -167,7 +171,7 @@ private:
         const auto mask = declarationCache.size() - 1u;
         for (const DeclarationSlot& slot : previous) {
             if (slot.id == 0) continue;
-            auto index = declarationCacheHash(slot.words.data(), slot.length) & mask;
+            auto index = declarationCacheHash(declarationKeys.data() + slot.offset, slot.length) & mask;
             while (declarationCache[index].id != 0) index = (index + 1u) & mask;
             declarationCache[index] = slot;
         }
@@ -181,13 +185,14 @@ private:
         for (;; index = (index + 1u) & mask) {
             const auto& slot = declarationCache[index];
             if (slot.id == 0) break;
-            if (slot.length == length && std::equal(words, words + length, slot.words.begin())) {
+            if (slot.length == length && std::equal(words, words + length, declarationKeys.begin() + slot.offset)) {
                 return slot.id;
             }
         }
         const auto id = declare();
         auto& slot = declarationCache[index];
-        std::copy(words, words + length, slot.words.begin());
+        slot.offset = static_cast<std::uint32_t>(declarationKeys.size());
+        declarationKeys.insert(declarationKeys.end(), words, words + length);
         slot.length = length;
         slot.id = id;
         ++declarationCacheCount;
@@ -267,6 +272,8 @@ private:
     std::map<std::vector<std::uint32_t>, std::uint32_t> declarationIds;
     std::vector<DeclarationSlot> declarationCache = std::vector<DeclarationSlot>(InitialDeclarationCacheSize);
     std::size_t declarationCacheCount = 0;
+    std::vector<std::uint32_t> declarationKeys;
+    std::vector<std::uint32_t> declarationKey;
     std::size_t unpatchedPhiIncomings = 0;
     std::map<std::size_t, std::pair<std::size_t, std::size_t>> pendingDeferredPhis;
     std::vector<std::uint32_t> capabilities;
