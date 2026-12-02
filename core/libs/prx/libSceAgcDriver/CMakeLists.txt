@@ -1205,6 +1205,18 @@ target_compile_definitions(agc_recipe_replay PRIVATE ANYPS5_RECIPE_REPLAY_VALIDA
 set_target_properties(agc_recipe_replay PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_recipe_replay)
 
+add_executable(agc_precompile EXCLUDE_FROM_ALL tools/PipelinePrecompile.cpp)
+target_include_directories(agc_precompile PRIVATE
+        ${LIBS_INCLUDE_DIR}
+        $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>
+        ${CMAKE_SOURCE_DIR}/core/shader/recompiler
+        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
+)
+target_link_libraries(agc_precompile PRIVATE libSceAgcDriver SDL2-static libc)
+set_target_properties(agc_precompile PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_precompile)
+
 add_library(agc_oracle_support STATIC tools/OracleCodeObject.cpp tools/OracleDispatch.cpp)
 target_include_directories(agc_oracle_support PUBLIC
         ${LIBS_INCLUDE_DIR}

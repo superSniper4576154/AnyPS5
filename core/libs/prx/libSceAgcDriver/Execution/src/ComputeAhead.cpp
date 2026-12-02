@@ -22,6 +22,7 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <system_error>
@@ -211,9 +212,12 @@ private:
 class ReplayImpl final : public Replay {
 public:
     ReplayImpl(VulkanDevice& device, Settings settings, std::filesystem::path directory, bool journalCovers) : device(device), settings(settings), directory(std::move(directory)), journalCovers(journalCovers), budget(settings.budgetBytes), active(settings.threads) {
-        started = std::chrono::steady_clock::now();
-        workers.reserve(settings.threads);
-        for (unsigned index = 0; index < settings.threads; ++index) workers.push_back(Libc::StartHostThread([this, index] { run(index); }));
+        start();
+    }
+
+    ReplayImpl(VulkanDevice& device, Work given) : device(device), journalCovers(false), budget(settings.budgetBytes), active(given.threads), work(std::move(given)) {
+        settings.threads = work->threads;
+        start();
     }
 
     ~ReplayImpl() override {
@@ -249,6 +253,12 @@ public:
     }
 
 private:
+    void start() {
+        started = std::chrono::steady_clock::now();
+        workers.reserve(settings.threads);
+        for (unsigned index = 0; index < settings.threads; ++index) workers.push_back(Libc::StartHostThread([this, index] { run(index); }));
+    }
+
     void lowerPriority() {
 #ifdef _WIN32
         if (!SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL)) std::fprintf(stderr, "[compute-ahead] thread priority not lowered (error %lu)\n", GetLastError());
@@ -287,6 +297,16 @@ private:
     }
 
     void run(unsigned index) {
+        if (work) {
+            while (!cancelled.load(std::memory_order_relaxed)) {
+                const auto file = work->next();
+                if (!file) break;
+                recipes.fetch_add(1, std::memory_order_relaxed);
+                carryOut(*file);
+            }
+            if (active.fetch_sub(1, std::memory_order_acq_rel) == 1) finish();
+            return;
+        }
         lowerPriority();
         std::call_once(prepared, [&] { prepare(); });
         const auto version = ShaderRecompiler::ShaderDiskCache::SourceVersion();
@@ -369,6 +389,40 @@ private:
         built.fetch_add(1, std::memory_order_relaxed);
     }
 
+    void carryOut(const RecipeFile& file) {
+        WorkResult result;
+        const auto begun = std::chrono::steady_clock::now();
+        const auto since = [](std::chrono::steady_clock::time_point from) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count(); };
+        try {
+            std::vector<std::byte> bytes;
+            Recipe recipe;
+            if (!ReadFile(file.path, bytes) || !DecodeRecipe(bytes, recipe)) throw std::runtime_error("the recipe file cannot be read");
+            bytes = {};
+            const auto rebuilt = Rebuild(device, recipe);
+            if (rebuilt.result == nullptr) throw std::runtime_error("the recompiler returned no result");
+            if (rebuilt.identityKnown) (rebuilt.identityMatches ? identityMatched : identityDiffered).fetch_add(1, std::memory_order_relaxed);
+            const auto& shader = *rebuilt.result;
+            result.words = shader.spirv.size();
+            result.identity = Graphics::DescribedPipelineIdentity(shader);
+            result.pipelines = device.StoreComputePipelines(shader, false);
+            result.rebuildMs = since(begun);
+            const bool compile = work->compile && result.pipelines.present != result.pipelines.wanted;
+            result.avoided = compile && work->mayCompile && !work->mayCompile(file, result.identity);
+            if (compile && !result.avoided) {
+                const Held noted(*this, shader.spirv.size() * sizeof(std::uint32_t));
+                const auto compiling = std::chrono::steady_clock::now();
+                result.pipelines = device.StoreComputePipelines(shader, true);
+                result.compileMs = since(compiling);
+            }
+            (result.pipelines.present == result.pipelines.wanted ? present : built).fetch_add(1, std::memory_order_relaxed);
+        } catch (const std::exception& error) {
+            failed.fetch_add(1, std::memory_order_relaxed);
+            result.error = error.what();
+            if (result.error.empty()) result.error = "unknown error";
+        }
+        if (work->finished) work->finished(file, result);
+    }
+
     VulkanDevice& device;
     Settings settings;
     std::filesystem::path directory;
@@ -385,6 +439,7 @@ private:
     std::atomic<std::uint64_t> recipes{0}, sameVersion{0}, undecodable{0}, failed{0}, present{0}, built{0}, identityMatched{0}, identityDiffered{0}, pruned{0};
     std::atomic<std::uint64_t> held{0}, heldPeak{0};
     std::atomic<double> ms{0};
+    std::optional<Work> work;
 };
 
 }
@@ -585,6 +640,11 @@ std::shared_ptr<Replay> StartReplay(VulkanDevice& device, const Settings& settin
     std::error_code error;
     if (!std::filesystem::is_directory(directory, error)) return nullptr;
     return std::make_shared<ReplayImpl>(device, settings, directory, journalCovers);
+}
+
+std::shared_ptr<Replay> StartWork(VulkanDevice& device, Work work) {
+    if (work.threads == 0) throw std::runtime_error("compute ahead: work needs at least one thread");
+    return std::make_shared<ReplayImpl>(device, std::move(work));
 }
 
 }

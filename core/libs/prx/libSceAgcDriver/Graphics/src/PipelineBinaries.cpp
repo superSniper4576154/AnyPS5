@@ -13,6 +13,7 @@
 #include <optional>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -153,6 +154,80 @@ private:
     PFN_vkDestroyPipelineBinaryKHR destroy;
 };
 
+class PipelineBinaries::SharedObjects {
+public:
+    using Identity = ShaderCachePack::Hash128;
+
+    class Object {
+    public:
+        Object(VkDevice device, PFN_vkDestroyPipelineBinaryKHR destroy) : device(device), destroy(destroy) {}
+        ~Object() {
+            if (binary != VK_NULL_HANDLE) destroy(device, binary, nullptr);
+        }
+        Object(const Object&) = delete;
+        Object& operator=(const Object&) = delete;
+        VkPipelineBinaryKHR binary = VK_NULL_HANDLE;
+
+    private:
+        VkDevice device;
+        PFN_vkDestroyPipelineBinaryKHR destroy;
+    };
+
+    [[nodiscard]] std::shared_ptr<const Object> Find(const Identity& identity) {
+        std::lock_guard lock(mutex);
+        const auto found = std::ranges::find(held, identity, &Held::identity);
+        if (found == held.end()) return nullptr;
+        std::rotate(held.begin(), found, found + 1);
+        return held.front().object;
+    }
+
+    void Offer(const Identity& identity, std::size_t size, std::shared_ptr<const Object> object) noexcept try {
+        if (size > MaximumBytes) return;
+        std::vector<Held> dropped;
+        std::lock_guard lock(mutex);
+        auto& last = seen[identity[0] % seen.size()];
+        if (std::exchange(last, identity) != identity || std::ranges::find(held, identity, &Held::identity) != held.end()) return;
+        dropped.reserve(held.size());
+        held.reserve(MaximumObjects);
+        while (held.size() >= MaximumObjects || heldBytes + size > MaximumBytes) {
+            heldBytes -= held.back().size;
+            dropped.push_back(std::move(held.back()));
+            held.pop_back();
+        }
+        held.insert(held.begin(), Held{identity, size, std::move(object)});
+        heldBytes += size;
+    } catch (const std::exception&) {
+        return;
+    }
+
+    void Drop(std::span<const Identity> identities) {
+        std::vector<Held> dropped;
+        std::lock_guard lock(mutex);
+        for (const auto& identity : identities) {
+            const auto found = std::ranges::find(held, identity, &Held::identity);
+            if (found == held.end()) continue;
+            heldBytes -= found->size;
+            dropped.push_back(std::move(*found));
+            held.erase(found);
+        }
+    }
+
+private:
+    static constexpr std::size_t MaximumObjects = 32;
+    static constexpr std::size_t MaximumBytes = std::size_t{64} << 20u;
+
+    struct Held {
+        Identity identity{};
+        std::size_t size = 0;
+        std::shared_ptr<const Object> object;
+    };
+
+    std::mutex mutex;
+    std::vector<Held> held;
+    std::size_t heldBytes = 0;
+    std::array<Identity, 4096> seen{};
+};
+
 bool PipelineBinaries::Requested() {
     return std::getenv("APS5_PIPELINE_BINARIES") != nullptr && !ShaderRecompiler::ShaderCacheDirectory().empty();
 }
@@ -165,6 +240,7 @@ PipelineBinaries::PipelineBinaries(const Context& context, bool driverCache, boo
     releaseCaptured = context.Function<PFN_vkReleaseCapturedPipelineDataKHR>("vkReleaseCapturedPipelineDataKHR");
     createComputePipelines = context.Function<PFN_vkCreateComputePipelines>("vkCreateComputePipelines");
     createGraphicsPipelines = context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines");
+    sharedObjects = std::make_unique<SharedObjects>();
 }
 
 std::unique_ptr<PipelineBinaries> PipelineBinaries::Open(const Context& context, const VkPhysicalDeviceProperties& properties, bool driverCache, bool creationCacheControl) try {
@@ -197,7 +273,7 @@ std::unique_ptr<PipelineBinaries> PipelineBinaries::Open(const Context& context,
     binaries->folder = folder;
     static_cast<void>(ShaderRecompiler::WriteFileAtomically(WithSuffix(folder, UsedSuffix), {}));
     const auto stats = binaries->binaryStore->Stats();
-    std::fprintf(stderr, "[pipeline-binaries] %s: %llu pipelines, %.1f MiB, %llu generations, limit %.0f MiB\n", folder.string().c_str(), static_cast<unsigned long long>(stats.pipelines), Mebibytes(stats.bytes), static_cast<unsigned long long>(stats.generations), Mebibytes(options.maximumBytes));
+    std::fprintf(stderr, "[pipeline-binaries] %s: %llu pipelines, %.1f MiB, %llu generations, limit %.0f MiB, %llu parts\n", folder.string().c_str(), static_cast<unsigned long long>(stats.pipelines), Mebibytes(stats.bytes), static_cast<unsigned long long>(stats.generations), Mebibytes(options.maximumBytes), static_cast<unsigned long long>(stats.parts));
     binaries->openOldFile(properties);
     binaries->worker = Libc::StartHostThread([self = binaries.get()] { self->run(); });
     return binaries;
@@ -270,6 +346,21 @@ VkResult PipelineBinaries::Create(VkPipelineCache cache, PipelineCacheSynchroniz
 }
 
 template<typename TInfo>
+bool PipelineBinaries::readKey(const TInfo& info, VkPipelineBinaryKeyKHR& key) const {
+    auto described = info;
+    const VkPipelineCreateInfoKHR keyInfo{VK_STRUCTURE_TYPE_PIPELINE_CREATE_INFO_KHR, &described};
+    return getKey(context.device, &keyInfo, &key) == VK_SUCCESS && key.keySize != 0 && key.keySize <= VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR;
+}
+
+bool PipelineBinaries::CreateFromStore(const VkComputePipelineCreateInfo& info, VkPipeline* pipeline) {
+    auto described = info;
+    described.flags &= ~ReturnEarlyFlags;
+    VkPipelineBinaryKeyKHR driverKey{VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
+    if (!readKey(described, driverKey)) return false;
+    return createFromStore(described, std::as_bytes(std::span(driverKey.key, driverKey.keySize)), pipeline);
+}
+
+template<typename TInfo>
 VkResult PipelineBinaries::create(VkPipelineCache cache, PipelineCacheSynchronization* synchronization, const TInfo& info, VkPipeline* pipeline) {
     const auto createWithoutStore = [&] {
         const auto lock = synchronization != nullptr ? synchronization->LockForPipelineUse() : PipelineCacheSynchronization::PipelineUseLock{};
@@ -278,9 +369,8 @@ VkResult PipelineBinaries::create(VkPipelineCache cache, PipelineCacheSynchroniz
     if (cache == VK_NULL_HANDLE || !HasOwnStages(info) || SetsFlagsOrBinaries(info.pNext)) return createWithoutStore();
     auto described = info;
     described.flags &= ~ReturnEarlyFlags;
-    const VkPipelineCreateInfoKHR keyInfo{VK_STRUCTURE_TYPE_PIPELINE_CREATE_INFO_KHR, &described};
     VkPipelineBinaryKeyKHR driverKey{VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
-    if (getKey(context.device, &keyInfo, &driverKey) != VK_SUCCESS || driverKey.keySize == 0 || driverKey.keySize > VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR) {
+    if (!readKey(described, driverKey)) {
         failures.fetch_add(1, std::memory_order_relaxed);
         return createWithoutStore();
     }
@@ -297,8 +387,8 @@ VkResult PipelineBinaries::create(VkPipelineCache cache, PipelineCacheSynchroniz
 }
 
 template<typename TInfo>
-VkResult PipelineBinaries::createFrom(const TInfo& info, const Handles& binaries, VkPipeline* pipeline) const {
-    const VkPipelineBinaryInfoKHR binaryInfo{VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR, info.pNext, static_cast<std::uint32_t>(binaries.values.size()), binaries.values.data()};
+VkResult PipelineBinaries::createFrom(const TInfo& info, std::span<const VkPipelineBinaryKHR> binaries, VkPipeline* pipeline) const {
+    const VkPipelineBinaryInfoKHR binaryInfo{VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR, info.pNext, static_cast<std::uint32_t>(binaries.size()), binaries.data()};
     auto create = info;
     create.pNext = &binaryInfo;
     return createPipeline(VK_NULL_HANDLE, create, pipeline);
@@ -312,20 +402,42 @@ bool PipelineBinaries::createFromStore(const TInfo& info, Key key, VkPipeline* p
     VkResult result = VK_ERROR_UNKNOWN;
     const auto usable = [](const ShaderCachePack::PipelineBinaryPart& part) { return !part.key.empty() && part.key.size() <= VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR && !part.data.empty(); };
     if (!found.parts.empty() && std::ranges::all_of(found.parts, usable)) {
+        std::vector<std::shared_ptr<const SharedObjects::Object>> objects(found.parts.size());
+        std::vector<std::size_t> missing;
         std::vector<VkPipelineBinaryKeyKHR> keys;
         std::vector<VkPipelineBinaryDataKHR> data;
-        for (const auto& part : found.parts) {
+        for (std::size_t index = 0; index < found.parts.size(); ++index) {
+            objects[index] = sharedObjects->Find(found.identities[index]);
+            if (objects[index] != nullptr) continue;
+            missing.push_back(index);
+            const auto& part = found.parts[index];
             auto& partKey = keys.emplace_back(VkPipelineBinaryKeyKHR{VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR});
             partKey.keySize = static_cast<std::uint32_t>(part.key.size());
             std::memcpy(partKey.key, part.key.data(), part.key.size());
             data.push_back({part.data.size(), const_cast<std::byte*>(part.data.data())});
         }
-        const VkPipelineBinaryKeysAndDataKHR keysAndData{static_cast<std::uint32_t>(keys.size()), keys.data(), data.data()};
-        VkPipelineBinaryCreateInfoKHR create{VK_STRUCTURE_TYPE_PIPELINE_BINARY_CREATE_INFO_KHR};
-        create.pKeysAndDataInfo = &keysAndData;
-        Handles binaries(context.device, destroyBinary);
-        result = acquire(create, binaries);
-        if (result == VK_SUCCESS) result = createFrom(info, binaries, pipeline);
+        result = VK_SUCCESS;
+        if (!missing.empty()) {
+            const VkPipelineBinaryKeysAndDataKHR keysAndData{static_cast<std::uint32_t>(keys.size()), keys.data(), data.data()};
+            VkPipelineBinaryCreateInfoKHR create{VK_STRUCTURE_TYPE_PIPELINE_BINARY_CREATE_INFO_KHR};
+            create.pKeysAndDataInfo = &keysAndData;
+            Handles created(context.device, destroyBinary);
+            result = acquire(create, created);
+            for (std::size_t at = 0; at < created.values.size(); ++at) {
+                auto object = std::make_shared<SharedObjects::Object>(context.device, destroyBinary);
+                object->binary = std::exchange(created.values[at], VK_NULL_HANDLE);
+                objects[missing[at]] = std::move(object);
+            }
+        }
+        if (result == VK_SUCCESS) {
+            std::vector<VkPipelineBinaryKHR> binaries;
+            for (const auto& object : objects) binaries.push_back(object->binary);
+            result = createFrom(info, binaries, pipeline);
+        }
+        if (result == VK_SUCCESS) {
+            reused.fetch_add(objects.size() - missing.size(), std::memory_order_relaxed);
+            for (const auto index : missing) sharedObjects->Offer(found.identities[index], found.parts[index].data.size(), objects[index]);
+        } else sharedObjects->Drop(found.identities);
     }
     if (result == VK_SUCCESS) {
         hits.fetch_add(1, std::memory_order_relaxed);
@@ -349,7 +461,7 @@ bool PipelineBinaries::createFromDriverCache(const TInfo& info, Key key, VkPipel
     if (!driverCache) return false;
     const auto started = Clock::now();
     Handles binaries(context.device, destroyBinary);
-    if (acquireFromDriverCache(&info, binaries) != VK_SUCCESS || createFrom(info, binaries, pipeline) != VK_SUCCESS) return false;
+    if (acquireFromDriverCache(&info, binaries) != VK_SUCCESS || createFrom(info, binaries.values, pipeline) != VK_SUCCESS) return false;
     fromDriverCache.fetch_add(1, std::memory_order_relaxed);
     createNanoseconds.fetch_add(NanosecondsSince(started), std::memory_order_relaxed);
     keep(key, binaries);
@@ -400,7 +512,9 @@ VkResult PipelineBinaries::compile(const TInfo& info, Key key, VkPipeline* pipel
         VkPipelineBinaryCreateInfoKHR captured{VK_STRUCTURE_TYPE_PIPELINE_BINARY_CREATE_INFO_KHR};
         captured.pipeline = *pipeline;
         Handles binaries(context.device, destroyBinary);
-        if (acquire(captured, binaries) == VK_SUCCESS) keep(key, binaries);
+        const auto acquired = acquire(captured, binaries);
+        if (std::is_same_v<TInfo, VkComputePipelineCreateInfo> && binaries.values.size() > 1) severalParts.fetch_add(1, std::memory_order_relaxed);
+        if (acquired == VK_SUCCESS) keep(key, binaries);
         else failures.fetch_add(1, std::memory_order_relaxed);
     } catch (const std::exception&) {
         failures.fetch_add(1, std::memory_order_relaxed);
@@ -439,7 +553,6 @@ void PipelineBinaries::keep(Key key, const Handles& binaries) noexcept try {
         std::size_t size = 0;
     };
     std::vector<Captured> captured(binaries.values.size());
-    std::uint64_t bytes = 0;
     for (std::size_t index = 0; index < captured.size(); ++index) {
         auto& item = captured[index];
         const VkPipelineBinaryDataInfoKHR info{VK_STRUCTURE_TYPE_PIPELINE_BINARY_DATA_INFO_KHR, nullptr, binaries.values[index]};
@@ -452,18 +565,18 @@ void PipelineBinaries::keep(Key key, const Handles& binaries) noexcept try {
             failures.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        bytes += item.size;
     }
     readNanoseconds.fetch_add(NanosecondsSince(started), std::memory_order_relaxed);
     std::vector<ShaderCachePack::PipelineBinaryPart> parts;
     parts.reserve(captured.size());
     for (const auto& item : captured) parts.push_back({std::as_bytes(std::span(item.key.key, item.key.keySize)), {item.data.get(), item.size}});
-    if (!binaryStore->Store(key, parts)) {
+    std::uint64_t written = 0;
+    if (!binaryStore->Store(key, parts, &written)) {
         notStored.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     stored.fetch_add(1, std::memory_order_relaxed);
-    storedBytes.fetch_add(bytes, std::memory_order_relaxed);
+    storedBytes.fetch_add(written, std::memory_order_relaxed);
     unflushed.fetch_add(1, std::memory_order_relaxed);
 } catch (const std::exception&) {
     failures.fetch_add(1, std::memory_order_relaxed);
@@ -509,7 +622,7 @@ void PipelineBinaries::Flush() {
 
 PipelineBinaryCounters PipelineBinaries::Counters() const {
     const auto read = [](const std::atomic<std::uint64_t>& value) { return value.load(std::memory_order_relaxed); };
-    return {read(hits), read(misses), read(compiled), read(fromDriverCache), read(fromOldFile), read(stored), read(storedBytes), read(notStored), read(rejected), read(failures), read(createNanoseconds), read(compileNanoseconds), read(readNanoseconds)};
+    return {read(hits), read(misses), read(compiled), read(fromDriverCache), read(fromOldFile), read(stored), read(storedBytes), read(notStored), read(rejected), read(failures), read(createNanoseconds), read(compileNanoseconds), read(readNanoseconds), read(reused), read(severalParts)};
 }
 
 void PipelineBinaries::report(bool final) {
@@ -519,10 +632,10 @@ void PipelineBinaries::report(bool final) {
     const auto delta = [&](std::uint64_t PipelineBinaryCounters::*member) { return static_cast<unsigned long long>(totals.*member - from.*member); };
     const auto milliseconds = [&](std::uint64_t PipelineBinaryCounters::*member) { return static_cast<double>(totals.*member - from.*member) / 1e6; };
     using Counts = PipelineBinaryCounters;
-    std::fprintf(stderr, "[pipeline-binaries] %s: %llu hits, %llu misses (%llu compiled in %.0f ms, %llu from the driver's cache, %llu from the old file), %llu stored (%.1f MiB, read in %.1f ms), %llu not stored, %llu rejected, %llu failures; created from binaries or a cache in %.1f ms (totals: %llu hits, %llu misses)\n",
+    std::fprintf(stderr, "[pipeline-binaries] %s: %llu hits, %llu misses (%llu compiled in %.0f ms, %llu from the driver's cache, %llu from the old file), %llu stored (%.1f MiB, read in %.1f ms), %llu not stored, %llu rejected, %llu failures; created from binaries or a cache in %.1f ms (totals: %llu hits, %llu misses), %llu binary objects reused\n",
                  final ? "run" : "10 s", delta(&Counts::hits), delta(&Counts::misses), delta(&Counts::compiled), milliseconds(&Counts::compileNanoseconds), delta(&Counts::fromDriverCache), delta(&Counts::fromOldFile),
                  delta(&Counts::stored), Mebibytes(totals.storedBytes - from.storedBytes), milliseconds(&Counts::readNanoseconds), delta(&Counts::notStored), delta(&Counts::rejected), delta(&Counts::failures), milliseconds(&Counts::createNanoseconds),
-                 static_cast<unsigned long long>(totals.hits), static_cast<unsigned long long>(totals.misses));
+                 static_cast<unsigned long long>(totals.hits), static_cast<unsigned long long>(totals.misses), delta(&Counts::reused));
     reported = totals;
 }
 

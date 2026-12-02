@@ -1,6 +1,7 @@
 #include "EntryStore.hpp"
 #include "PipelineBinaryStore.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -8,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <latch>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -74,10 +76,10 @@ std::unique_ptr<PipelineBinaryStore> Open(const Path& path, std::uint64_t maximu
     return store;
 }
 
-bool Put(PipelineBinaryStore& store, const Bytes& key, const std::vector<Part>& parts) {
+bool Put(PipelineBinaryStore& store, const Bytes& key, const std::vector<Part>& parts, std::uint64_t* writtenBytes = nullptr) {
     std::vector<PipelineBinaryPart> views;
     for (const auto& part : parts) views.push_back({part.key, part.data});
-    return store.Store(key, views);
+    return store.Store(key, views, writtenBytes);
 }
 
 bool Same(const StoredPipelineBinaries& found, const std::vector<Part>& parts) {
@@ -105,8 +107,8 @@ void Fill(PipelineBinaryStore& store, std::uint64_t first, std::uint64_t count) 
 }
 
 Path Generation(const Path& root, int id) {
-    char name[32];
-    std::snprintf(name, sizeof(name), "generation-%016x", static_cast<unsigned>(id));
+    char name[40];
+    std::snprintf(name, sizeof(name), "generation-v2-%016x", static_cast<unsigned>(id));
     return root / name;
 }
 
@@ -135,6 +137,20 @@ void FlipByte(const Path& path, const Bytes& inside) {
     file.seekp(at - bytes.begin() + 70);
     file.put(static_cast<char>(at[70] ^ 1));
     CHECK(file.good());
+}
+
+Part SharedPart(std::uint64_t seed = 500, std::size_t size = Large) {
+    return {Key(500), Pattern(size, seed)};
+}
+
+std::vector<Part> Sharing(std::uint64_t key, const Part& shared) {
+    const Part own{Key(key + 1000), Pattern(300, key)};
+    if (key % 2 == 0) return {own, shared};
+    return {shared, own};
+}
+
+void CheckSharing(PipelineBinaryStore& store, std::uint64_t first, std::uint64_t last, const Part& shared) {
+    for (auto key = first; key < last; ++key) CHECK(Has(store, Key(key), Sharing(key, shared)));
 }
 
 void TestRoundTrip() {
@@ -178,8 +194,7 @@ void TestReject() {
         CHECK(Put(*store, Key(1), Single(3)) && Has(*store, Key(1), Single(3)));
         store->Reject(Key(2));
         const auto bytes = store->Stats().bytes;
-        CHECK(Put(*store, Key(2), Single(2)) && Has(*store, Key(2), Single(2)) && store->Stats().bytes > bytes + Large);
-        CHECK(Put(*store, Key(2), Single(2)) && store->Stats().bytes < bytes + 2 * Large);
+        CHECK(Put(*store, Key(2), Single(2)) && Has(*store, Key(2), Single(2)) && store->Stats().bytes < bytes + 1000);
     }
     const auto store = Open(dir.path);
     CHECK(Has(*store, Key(1), Single(3)) && Has(*store, Key(2), Single(2)));
@@ -202,25 +217,23 @@ void TestDamage() {
     }
     CHECK(Has(*Open(dir.path), Key(1), Single(1)));
 
-    std::vector<Hash128> names(3);
     {
         std::string error;
         const auto snapshot = JournalSnapshot::OpenExclusive(folder, error);
-        CHECK(snapshot && snapshot->Entries().size() == 3);
+        CHECK(snapshot && snapshot->Entries().size() == 6);
         if (!snapshot) return;
         const auto entries = EntryStore::Open(dir.path / "copy", {1ull << 20u}, error);
         CHECK(entries);
         if (!entries) return;
         for (const auto& entry : snapshot->Entries()) {
             Bytes meta(entry.meta.begin(), entry.meta.end());
-            for (std::uint64_t at = 0; at < names.size(); ++at) {
+            for (std::uint64_t at = 0; at < 3; ++at) {
                 const auto key = Key(at + 1);
                 const auto found = std::search(meta.begin(), meta.end(), key.begin(), key.end());
                 if (found == meta.end()) continue;
-                names[at] = entry.name;
                 if (at == 0) *found ^= std::byte{1};
                 if (at == 1) meta.resize(meta.size() - 1);
-                if (at == 2) std::memset(meta.data() + 88 + 8, 0xff, 8);
+                if (at == 2) std::memset(meta.data() + 56 + 24, 0xff, 4);
                 break;
             }
             StoredEntry stored;
@@ -236,20 +249,138 @@ void TestDamage() {
         CHECK(Misses(*store, Key(2)) && Misses(*store, Key(3)) && store->Stats().rejected == 2);
         Fill(*store, 1, 3);
         for (std::uint64_t at = 1; at <= 3; ++at) CHECK(Has(*store, Key(at), Single(at)));
+    }
+
+    const auto cut = dir.path / "cut";
+    {
+        const auto store = Open(cut);
+        Fill(*store, 1, 3);
         store->Seal();
     }
-    for (const auto& item : std::filesystem::directory_iterator(folder))
-        if (item.path().extension() == ".data") std::filesystem::resize_file(item.path(), 150000);
-    const auto store = Open(dir.path);
+    std::filesystem::resize_file(DataFile(Generation(cut, 1)), 150000);
+    const auto store = Open(cut);
     CHECK(Has(*store, Key(1), Single(1)) && Misses(*store, Key(2)) && Misses(*store, Key(3)));
+    Fill(*store, 1, 3);
+    CHECK(Has(*store, Key(2), Single(2)) && Has(*store, Key(3), Single(3)));
+}
+
+void TestSharedParts() {
+    TempDir dir;
+    constexpr std::uint64_t pipelines = 20;
+    const auto shared = SharedPart();
+    {
+        const auto store = Open(dir.path);
+        for (std::uint64_t key = 0; key < pipelines; ++key) {
+            std::uint64_t written = 0;
+            CHECK(Put(*store, Key(key), Sharing(key, shared), &written) && written == (key == 0 ? Large + 300 : 300));
+        }
+        const auto stats = store->Stats();
+        CHECK(stats.pipelines == pipelines && stats.parts == pipelines + 1 && stats.bytes < 2 * Large);
+        CheckSharing(*store, 0, pipelines, shared);
+        store->Seal();
+    }
+    FlipByte(DataFile(Generation(dir.path, 1)), shared.data);
+    {
+        const auto store = Open(dir.path);
+        CHECK(store->Stats().pipelines == pipelines && store->Stats().parts == pipelines + 1);
+        for (std::uint64_t key = 0; key < pipelines; ++key) CHECK(Misses(*store, Key(key)));
+        CHECK(store->Stats().rejected == 1);
+        const auto bytes = store->Stats().bytes;
+        CHECK(Put(*store, Key(0), Sharing(0, shared)));
+        CheckSharing(*store, 0, pipelines, shared);
+        store->Reject(Key(3));
+        CHECK(Misses(*store, Key(3)) && store->Stats().rejected == 2);
+        CheckSharing(*store, 4, pipelines, shared);
+        CHECK(Put(*store, Key(3), Sharing(3, shared)));
+        CHECK(store->Stats().bytes > bytes + Large && store->Stats().bytes < bytes + 2 * Large);
+    }
+    const auto store = Open(dir.path);
+    const auto other = SharedPart(501);
+    CHECK(Put(*store, Key(40), Sharing(40, other)) && Has(*store, Key(40), Sharing(40, other)));
+    CheckSharing(*store, 0, pipelines, shared);
+    CHECK(store->Stats().rejected == 0);
+}
+
+void TestSharedRotations() {
+    TempDir dir;
+    const auto shared = SharedPart();
+    {
+        const auto store = Open(dir.path, Limit);
+        for (std::uint64_t key = 0; key < 4; ++key) CHECK(Put(*store, Key(key), Sharing(key, shared)));
+        Fill(*store, 100, 12);
+    }
+    for (int rotation = 1; rotation <= 2; ++rotation) {
+        const auto store = Open(dir.path, Limit);
+        CHECK(Exists(Generation(dir.path, rotation)) && Exists(Generation(dir.path, rotation + 1)) && !Exists(Generation(dir.path, rotation - 1)));
+        CheckSharing(*store, 0, 2, shared);
+        CheckSharing(*store, 0, 2, shared);
+        CHECK(store->Stats().carriedForward == 2 && store->Stats().carriedParts == 3);
+        if (rotation == 2) CHECK(Misses(*store, Key(2)));
+        Fill(*store, 100u + 100u * static_cast<unsigned>(rotation), 12);
+    }
+    const auto store = Open(dir.path, Limit);
+    std::uint64_t written = 0;
+    CHECK(Misses(*store, Key(3)) && Put(*store, Key(3), Sharing(3, shared), &written) && written == Large + 300);
+    CheckSharing(*store, 0, 2, shared);
+    CHECK(Has(*store, Key(3), Sharing(3, shared)) && store->Stats().carriedParts == 2);
+}
+
+void TestOldVersion() {
+    TempDir dir;
+    const auto key = Key(1);
+    const std::string domain = "pipeline-binaries-by-key";
+    Bytes name(domain.size() + key.size());
+    std::memcpy(name.data(), domain.data(), domain.size());
+    std::ranges::copy(key, name.begin() + static_cast<std::ptrdiff_t>(domain.size()));
+    Bytes meta(56 + 64);
+    const std::uint32_t header[]{0x45504950u, 0x1a4e4942u, 1, 1, 32};
+    std::memcpy(meta.data(), header, sizeof(header));
+    std::ranges::copy(key, meta.begin() + 24);
+    const auto old = dir.path / "generation-0000000000000001";
+    for (const auto& folder : {old, Generation(dir.path, 1)}) {
+        std::string error;
+        const auto entries = EntryStore::Open(folder, {1ull << 20u}, error);
+        StoredEntry stored;
+        CHECK(entries && entries->Append({ContentHash(name), meta, Pattern(Large, 1), 0}, stored));
+    }
+    const auto store = Open(dir.path);
+    CHECK(!Exists(old) && store->Stats().generations == 1);
+    CHECK(Misses(*store, key) && store->Stats().rejected == 1);
+    CHECK(Put(*store, key, Single(1)) && Has(*store, key, Single(1)));
+}
+
+void TestSharedThreads() {
+    TempDir dir;
+    constexpr std::uint64_t threadCount = 8;
+    constexpr std::uint64_t perThread = 8;
+    const auto shared = SharedPart(500, 3000000);
+    std::atomic<std::uint64_t> total{0};
+    {
+        const std::array stores{Open(dir.path), Open(dir.path)};
+        std::latch start(threadCount);
+        std::vector<std::thread> threads;
+        for (std::uint64_t thread = 0; thread < threadCount; ++thread)
+            threads.emplace_back([&, thread] {
+                auto& store = *stores[thread % stores.size()];
+                start.arrive_and_wait();
+                for (auto key = thread * perThread; key < (thread + 1) * perThread; ++key) {
+                    std::uint64_t written = 0;
+                    CHECK(Put(store, Key(key), Sharing(key, shared), &written) && Has(store, Key(key), Sharing(key, shared)));
+                    total += written;
+                }
+            });
+        for (auto& thread : threads) thread.join();
+    }
+    CHECK(total == 2 * shared.data.size() + 300 * threadCount * perThread);
+    CheckSharing(*Open(dir.path), 0, threadCount * perThread, shared);
 }
 
 void TestGenerations() {
     TempDir dir;
     TempDir outside;
     WriteText(dir.path / "notes.txt");
-    std::filesystem::create_directories(dir.path / "generation-000000000000000x");
-    WriteText(dir.path / "generation-000000000000000x" / "journal-0000000000000001.data");
+    std::filesystem::create_directories(dir.path / "generation-v2-000000000000000x");
+    WriteText(dir.path / "generation-v2-000000000000000x" / "journal-0000000000000001.data");
     WriteText(Generation(dir.path, 1));
     WriteText(outside.path / "journal-0000000000000001.data");
 #ifdef _WIN32
@@ -289,7 +420,7 @@ void TestGenerations() {
         CHECK(store->Stats().generations == 2 && !Exists(Generation(dir.path, 3)) && !Exists(Generation(dir.path, 4)) && Exists(Generation(dir.path, 6)));
         CHECK(Has(*store, Key(1), Single(1)) && Has(*store, Key(2), Single(50)) && Misses(*store, Key(22)));
     }
-    CHECK(Exists(dir.path / "notes.txt") && Exists(dir.path / "generation-000000000000000x" / "journal-0000000000000001.data"));
+    CHECK(Exists(dir.path / "notes.txt") && Exists(dir.path / "generation-v2-000000000000000x" / "journal-0000000000000001.data"));
     CHECK(Exists(Generation(dir.path, 1)) && Exists(Generation(dir.path, 2)) && Exists(outside.path / "journal-0000000000000001.data"));
 }
 
@@ -356,6 +487,10 @@ int main() {
         TestGenerations();
         TestTinyLimit();
         TestThreads();
+        TestSharedParts();
+        TestSharedRotations();
+        TestOldVersion();
+        TestSharedThreads();
     } catch (const std::exception& exception) {
         std::printf("FAILED: %s\n", exception.what());
         return 1;

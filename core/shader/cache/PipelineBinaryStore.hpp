@@ -1,4 +1,5 @@
 #pragma once
+#include "ShaderCacheStore.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -17,6 +18,7 @@ struct PipelineBinaryPart {
 struct StoredPipelineBinaries {
     std::shared_ptr<const void> owner;
     std::vector<PipelineBinaryPart> parts;
+    std::vector<Hash128> identities;
 };
 
 struct PipelineBinaryStoreOptions {
@@ -26,9 +28,11 @@ struct PipelineBinaryStoreOptions {
 
 struct PipelineBinaryStoreStats {
     std::uint64_t pipelines = 0;
+    std::uint64_t parts = 0;
     std::uint64_t bytes = 0;
     std::uint64_t generations = 0;
     std::uint64_t carriedForward = 0;
+    std::uint64_t carriedParts = 0;
     std::uint64_t rejected = 0;
 };
 
@@ -39,7 +43,7 @@ public:
     PipelineBinaryStore(const PipelineBinaryStore&) = delete;
     PipelineBinaryStore& operator=(const PipelineBinaryStore&) = delete;
     [[nodiscard]] bool Find(std::span<const std::byte> pipelineKey, StoredPipelineBinaries& binaries);
-    [[nodiscard]] bool Store(std::span<const std::byte> pipelineKey, std::span<const PipelineBinaryPart> parts);
+    [[nodiscard]] bool Store(std::span<const std::byte> pipelineKey, std::span<const PipelineBinaryPart> parts, std::uint64_t* writtenBytes = nullptr);
     void Reject(std::span<const std::byte> pipelineKey);
     void Flush();
     void Seal();

@@ -10,10 +10,12 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string_view>
 #include <system_error>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #ifdef _WIN32
@@ -38,17 +40,19 @@ namespace {
 
 static_assert(std::endian::native == std::endian::little);
 
-constexpr std::string_view NameDomain = "pipeline-binaries-by-key";
+constexpr std::string_view PipelineDomain = "pipeline-binaries-by-key";
+constexpr std::string_view PartDomain = "pipeline-binary-part";
 constexpr std::array<unsigned char, 8> RecordMagic{'P', 'I', 'P', 'E', 'B', 'I', 'N', 0x1a};
-constexpr std::uint32_t RecordVersion = 1;
+constexpr std::array<unsigned char, 8> PartMagic{'P', 'I', 'P', 'E', 'P', 'R', 'T', 0x1a};
+constexpr std::uint32_t RecordVersion = 2;
 constexpr std::size_t MaxKeyBytes = 32;
-constexpr std::uint64_t PartAlignment = 16;
 constexpr std::uint64_t SegmentsPerLimit = 16;
 constexpr std::uint64_t SmallestSegmentBytes = 64ull << 10u;
 constexpr std::size_t StripeCount = 64;
 constexpr int OpenAttempts = 8;
 constexpr std::chrono::milliseconds OpenDelay{25};
-constexpr std::string_view GenerationPrefix = "generation-";
+constexpr std::string_view GenerationPrefix = "generation-v2-";
+constexpr std::string_view UnsharedGenerationPrefix = "generation-";
 constexpr const char* LockName = "store.lock";
 constexpr auto LastGeneration = std::numeric_limits<std::uint64_t>::max();
 
@@ -56,79 +60,93 @@ struct RecordHeader {
     std::array<unsigned char, 8> magic{};
     std::uint32_t version = 0;
     std::uint32_t partCount = 0;
-    std::uint64_t revision = 0;
-    std::uint64_t dataBytes = 0;
-    Hash128 dataHash{};
     std::uint32_t keyBytes = 0;
     std::uint32_t unused = 0;
     std::array<std::byte, MaxKeyBytes> key{};
 };
 
 struct PartRecord {
-    std::uint64_t offset = 0;
     std::uint64_t bytes = 0;
+    Hash128 hash{};
     std::uint32_t keyBytes = 0;
     std::uint32_t unused = 0;
     std::array<std::byte, MaxKeyBytes> key{};
 };
 
-static_assert(sizeof(RecordHeader) == 88 && std::is_trivially_copyable_v<RecordHeader>);
-static_assert(sizeof(PartRecord) == 56 && std::is_trivially_copyable_v<PartRecord>);
+struct PartHeader {
+    std::array<unsigned char, 8> magic{};
+    std::uint32_t version = 0;
+    std::uint32_t unused = 0;
+    std::uint64_t revision = 0;
+};
 
-std::uint64_t AlignPart(std::uint64_t offset) {
-    return (offset + PartAlignment - 1) / PartAlignment * PartAlignment;
-}
+static_assert(sizeof(RecordHeader) == 56 && std::is_trivially_copyable_v<RecordHeader>);
+static_assert(sizeof(PartRecord) == 64 && std::is_trivially_copyable_v<PartRecord>);
+static_assert(sizeof(PartHeader) == 24 && std::is_trivially_copyable_v<PartHeader>);
 
 bool ValidPipelineKey(std::span<const std::byte> key) {
     return !key.empty() && key.size() <= MaxKeyBytes;
 }
 
-Hash128 NameOf(std::span<const std::byte> key) {
-    std::array<std::byte, NameDomain.size() + MaxKeyBytes> text{};
-    std::memcpy(text.data(), NameDomain.data(), NameDomain.size());
-    std::memcpy(text.data() + NameDomain.size(), key.data(), key.size());
-    return ContentHash({text.data(), NameDomain.size() + key.size()});
+Hash128 PipelineName(std::span<const std::byte> key) {
+    std::array<std::byte, PipelineDomain.size() + MaxKeyBytes> text{};
+    std::memcpy(text.data(), PipelineDomain.data(), PipelineDomain.size());
+    std::memcpy(text.data() + PipelineDomain.size(), key.data(), key.size());
+    return ContentHash({text.data(), PipelineDomain.size() + key.size()});
 }
 
-Hash128 DataHash(std::span<const std::byte> data) {
-    return data.empty() ? Hash128{} : ContentHash(data);
+Hash128 PartName(const PartRecord& part) {
+    std::array<std::byte, PartDomain.size() + sizeof(PartRecord)> text{};
+    std::memcpy(text.data(), PartDomain.data(), PartDomain.size());
+    std::memcpy(text.data() + PartDomain.size(), &part, sizeof(part));
+    return ContentHash(text);
 }
 
-std::optional<RecordHeader> ReadHeader(std::span<const std::byte> meta) {
+enum class Verdict { Good, OtherKey, Damaged };
+
+Verdict ReadRecord(std::span<const std::byte> meta, std::span<const std::byte> key, std::vector<PartRecord>& parts) {
     RecordHeader header;
-    if (meta.size() < sizeof(header)) return std::nullopt;
+    if (meta.size() < sizeof(header)) return Verdict::Damaged;
     std::memcpy(&header, meta.data(), sizeof(header));
-    if (header.magic != RecordMagic || header.version != RecordVersion || header.keyBytes > MaxKeyBytes || header.partCount == 0) return std::nullopt;
-    if (meta.size() - sizeof(header) != std::uint64_t{header.partCount} * sizeof(PartRecord)) return std::nullopt;
-    return header;
+    if (header.magic != RecordMagic || header.version != RecordVersion || header.keyBytes > MaxKeyBytes || header.partCount == 0) return Verdict::Damaged;
+    if (meta.size() - sizeof(header) != std::uint64_t{header.partCount} * sizeof(PartRecord)) return Verdict::Damaged;
+    if (!std::ranges::equal(std::span(header.key).first(header.keyBytes), key)) return Verdict::OtherKey;
+    parts.resize(header.partCount);
+    std::memcpy(parts.data(), meta.data() + sizeof(header), parts.size() * sizeof(PartRecord));
+    return std::ranges::all_of(parts, [](const PartRecord& part) { return part.keyBytes <= MaxKeyBytes; }) ? Verdict::Good : Verdict::Damaged;
 }
 
 struct Owners {
     std::shared_ptr<const void> meta;
-    std::shared_ptr<const void> module;
+    std::vector<std::shared_ptr<const void>> parts;
 };
 
-enum class Verdict { Good, OtherKey, Damaged };
+struct HeldPart {
+    std::shared_ptr<const void> owner;
+    std::span<const std::byte> data;
+    std::uint64_t revision = 0;
+    bool mapped = false;
+    bool newest = false;
+};
 
-Verdict ReadEntry(const StoredEntry& entry, std::span<const std::byte> key, StoredPipelineBinaries& binaries, std::span<const std::byte>& data) {
-    const auto header = ReadHeader(entry.meta);
-    if (!header) return Verdict::Damaged;
-    if (!std::ranges::equal(std::span(header->key).first(header->keyBytes), key)) return Verdict::OtherKey;
-    if (header->dataBytes != (entry.module ? entry.module->Bytes() : 0)) return Verdict::Damaged;
-    ModuleView module;
-    if (entry.module) module = entry.module->Load();
-    data = module.bytes;
-    if (data.size() != header->dataBytes) return Verdict::Damaged;
-    binaries.parts.reserve(header->partCount);
-    for (std::size_t at = sizeof(RecordHeader); at < entry.meta.size(); at += sizeof(PartRecord)) {
-        PartRecord part;
-        std::memcpy(&part, entry.meta.data() + at, sizeof(part));
-        if (part.keyBytes > MaxKeyBytes || part.offset > data.size() || part.bytes > data.size() - part.offset) return Verdict::Damaged;
-        binaries.parts.push_back({entry.meta.subspan(at + offsetof(PartRecord, key), part.keyBytes), data.subspan(static_cast<std::size_t>(part.offset), static_cast<std::size_t>(part.bytes))});
+HeldPart ReadPart(const EntryStore& store, const Hash128& name, const PartRecord& record) {
+    HeldPart part;
+    StoredEntry entry;
+    if (!store.Find(name, entry)) return part;
+    PartHeader header;
+    if (entry.meta.size() == sizeof(header)) std::memcpy(&header, entry.meta.data(), sizeof(header));
+    part.revision = header.revision + 1;
+    if (!entry.module || entry.module->Bytes() != record.bytes) return part;
+    try {
+        auto module = entry.module->Load();
+        if (ContentHash(module.bytes) != record.hash) return part;
+        part.mapped = entry.module->Mapped();
+        part.data = module.bytes;
+        part.owner = std::move(module.owner);
+    } catch (const std::runtime_error&) {
+        return part;
     }
-    if (DataHash(data) != header->dataHash) return Verdict::Damaged;
-    binaries.owner = std::make_shared<const Owners>(Owners{entry.metaOwner, std::move(module.owner)});
-    return Verdict::Good;
+    return part;
 }
 
 std::optional<std::uint64_t> ParseName(std::string_view name, std::string_view prefix, std::string_view suffix) {
@@ -382,6 +400,26 @@ private:
     std::unordered_set<Hash128, NameHash> rejected;
 };
 
+class alignas(64) PartStripe {
+public:
+    std::mutex writing;
+
+    [[nodiscard]] std::optional<HeldPart> Known(const Hash128& name) {
+        std::lock_guard lock(mutex);
+        const auto found = parts.find(name);
+        return found == parts.end() ? std::nullopt : std::optional(found->second);
+    }
+    void Remember(const Hash128& name, const HeldPart& part) {
+        std::lock_guard lock(mutex);
+        if (part.owner && !part.mapped) parts.erase(name);
+        else parts.insert_or_assign(name, part);
+    }
+
+private:
+    std::mutex mutex;
+    std::unordered_map<Hash128, HeldPart, NameHash> parts;
+};
+
 }
 
 struct PipelineBinaryStore::State {
@@ -394,8 +432,10 @@ struct PipelineBinaryStore::State {
     std::uint64_t bytesAtOpen = 0;
     std::uint64_t journalBytesAtOpen = 0;
     std::atomic<std::uint64_t> carriedForward{0};
+    std::atomic<std::uint64_t> carriedParts{0};
     std::atomic<std::uint64_t> rejections{0};
     std::array<Stripe, StripeCount> stripes;
+    std::array<PartStripe, StripeCount> partStripes;
 
     [[nodiscard]] std::unique_ptr<EntryStore> OpenGeneration(std::uint64_t id, std::string& error) const {
         return EntryStore::Open(root / GenerationName(id), entryOptions, error);
@@ -421,6 +461,14 @@ struct PipelineBinaryStore::State {
         return true;
     }
 
+    void RemoveUnsharedGenerations() const {
+        std::vector<FolderItem> items;
+        std::string ignored;
+        (void)ListFolder(root, items, ignored);
+        for (const auto& item : items)
+            if (item.folder && ParseName(item.name, UnsharedGenerationPrefix, "")) (void)RemoveGeneration(root / item.name);
+    }
+
     [[nodiscard]] bool Open(const std::filesystem::path& directory, const PipelineBinaryStoreOptions& options, std::string& error) {
         root = NativePath(directory);
         if (root.empty()) {
@@ -429,6 +477,7 @@ struct PipelineBinaryStore::State {
         }
         entryOptions.segmentBytes = options.segmentBytes;
         if (options.maximumBytes != 0) entryOptions.segmentBytes = std::min(options.segmentBytes, std::max(options.maximumBytes / SegmentsPerLimit, SmallestSegmentBytes));
+        RemoveUnsharedGenerations();
         Generations found;
         for (int attempt = 1;; ++attempt) {
             newest.reset();
@@ -453,6 +502,7 @@ struct PipelineBinaryStore::State {
     }
 
     [[nodiscard]] Stripe& StripeOf(const Hash128& name) { return stripes[NameHash{}(name) % StripeCount]; }
+    [[nodiscard]] PartStripe& PartStripeOf(const Hash128& name) { return partStripes[NameHash{}(name) % StripeCount]; }
 
     [[nodiscard]] bool FindEntry(const Hash128& name, StoredEntry& entry, bool& older) const {
         older = false;
@@ -476,33 +526,120 @@ struct PipelineBinaryStore::State {
         if (stripe.Reject(name)) rejections.fetch_add(1, std::memory_order_relaxed);
     }
 
-    [[nodiscard]] bool CarryForward(const Hash128& name, const StoredEntry& entry, std::span<const std::byte> data) {
+    [[nodiscard]] bool CarryForward(const Hash128& name, const StoredEntry& entry) {
         auto& stripe = StripeOf(name);
         std::lock_guard writing(stripe.writing);
         if (stripe.Rejected(name)) return false;
         StoredEntry carried;
         if (newest->Find(name, carried)) return true;
-        if (newest->Append({name, entry.meta, data, entry.moduleOffset}, carried)) carriedForward.fetch_add(1, std::memory_order_relaxed);
+        if (newest->Append({name, entry.meta, {}, 0}, carried)) carriedForward.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    [[nodiscard]] HeldPart ReadNewestPart(const Hash128& name, const PartRecord& record) {
+        auto part = ReadPart(*newest, name, record);
+        part.newest = part.owner != nullptr;
+        if (!part.owner && part.revision != 0) rejections.fetch_add(1, std::memory_order_relaxed);
+        return part;
+    }
+
+    [[nodiscard]] HeldPart ReadAnyPart(const Hash128& name, const PartRecord& record) {
+        auto part = ReadNewestPart(name, record);
+        if (part.owner || !previous) return part;
+        auto older = ReadPart(*previous, name, record);
+        if (older.owner) {
+            older.revision = part.revision;
+            return older;
+        }
+        if (part.revision != 0 || older.revision == 0) return part;
+        rejections.fetch_add(1, std::memory_order_relaxed);
+        return older;
+    }
+
+    [[nodiscard]] HeldPart WritePart(const Hash128& name, std::uint64_t revision, std::span<const std::byte> data) {
+        const PartHeader header{PartMagic, RecordVersion, 0, revision};
+        StoredEntry entry;
+        if (!newest->Append({name, std::as_bytes(std::span(&header, 1)), data, 0}, entry) || !entry.module) return {};
+        auto module = entry.module->Load();
+        return {std::move(module.owner), module.bytes, revision, entry.module->Mapped(), true};
+    }
+
+    [[nodiscard]] HeldPart FindPart(const Hash128& name, const PartRecord& record) {
+        auto& stripe = PartStripeOf(name);
+        const auto settled = [](const std::optional<HeldPart>& part) { return part && (part->newest || !part->owner); };
+        auto known = stripe.Known(name);
+        if (settled(known)) return *known;
+        std::lock_guard writing(stripe.writing);
+        known = stripe.Known(name);
+        if (settled(known)) return *known;
+        auto part = known ? *known : ReadAnyPart(name, record);
+        if (!part.owner && part.revision == 0) return part;
+        if (part.owner && !part.newest) {
+            if (auto carried = WritePart(name, part.revision, part.data); carried.owner) {
+                part = std::move(carried);
+                carriedParts.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        stripe.Remember(name, part);
+        return part;
+    }
+
+    [[nodiscard]] bool StorePart(const PartRecord& record, std::span<const std::byte> data, std::uint64_t& writtenBytes) {
+        const auto name = PartName(record);
+        auto& stripe = PartStripeOf(name);
+        if (const auto known = stripe.Known(name); known && known->newest) return true;
+        std::lock_guard writing(stripe.writing);
+        const auto known = stripe.Known(name);
+        auto part = known ? *known : ReadNewestPart(name, record);
+        if (!part.newest) {
+            auto written = WritePart(name, part.revision, data);
+            if (!written.owner) {
+                if (!known && part.revision != 0) stripe.Remember(name, part);
+                return false;
+            }
+            part = std::move(written);
+            writtenBytes += data.size();
+        }
+        stripe.Remember(name, part);
         return true;
     }
 
     [[nodiscard]] bool Find(std::span<const std::byte> key, StoredPipelineBinaries& binaries) {
         if (!ValidPipelineKey(key)) return false;
-        const auto name = NameOf(key);
+        const auto name = PipelineName(key);
         StoredEntry entry;
         bool older = false;
         if (StripeOf(name).Rejected(name) || !FindEntry(name, entry, older)) return false;
-        StoredPipelineBinaries read;
-        std::span<const std::byte> data;
-        const auto verdict = ReadEntry(entry, key, read, data);
+        std::vector<PartRecord> records;
+        const auto verdict = ReadRecord(entry.meta, key, records);
         if (verdict == Verdict::Damaged) RejectDamaged(name, entry);
-        if (verdict != Verdict::Good || (older && !CarryForward(name, entry, data))) return false;
+        if (verdict != Verdict::Good) return false;
+        auto owners = std::make_shared<Owners>();
+        owners->meta = entry.metaOwner;
+        StoredPipelineBinaries read;
+        bool allNewest = true;
+        for (std::size_t at = 0; at < records.size(); ++at) {
+            const auto& record = records[at];
+            const auto identity = PartName(record);
+            HeldPart part;
+            if (record.bytes != 0) {
+                part = FindPart(identity, record);
+                if (!part.owner) return false;
+                allNewest = allNewest && part.newest;
+                owners->parts.push_back(std::move(part.owner));
+            }
+            read.parts.push_back({entry.meta.subspan(sizeof(RecordHeader) + at * sizeof(PartRecord) + offsetof(PartRecord, key), record.keyBytes), part.data});
+            read.identities.push_back(identity);
+        }
+        if (older && allNewest && !CarryForward(name, entry)) return false;
+        read.owner = std::move(owners);
         binaries = std::move(read);
         return true;
     }
 
-    [[nodiscard]] bool Store(std::span<const std::byte> key, std::span<const PipelineBinaryPart> parts) {
+    [[nodiscard]] bool Store(std::span<const std::byte> key, std::span<const PipelineBinaryPart> parts, std::uint64_t& writtenBytes) {
         if (!ValidPipelineKey(key) || parts.empty() || parts.size() > std::numeric_limits<std::uint32_t>::max()) return false;
+        if (std::ranges::any_of(parts, [](const PipelineBinaryPart& part) { return part.key.size() > MaxKeyBytes; })) return false;
         RecordHeader header;
         header.magic = RecordMagic;
         header.version = RecordVersion;
@@ -510,38 +647,24 @@ struct PipelineBinaryStore::State {
         header.keyBytes = static_cast<std::uint32_t>(key.size());
         std::ranges::copy(key, header.key.begin());
         std::vector<std::byte> meta(sizeof(RecordHeader) + parts.size() * sizeof(PartRecord));
+        std::memcpy(meta.data(), &header, sizeof(header));
         auto* out = meta.data() + sizeof(RecordHeader);
         for (const auto& part : parts) {
-            if (part.key.size() > MaxKeyBytes) return false;
             PartRecord record;
-            record.offset = AlignPart(header.dataBytes);
             record.bytes = part.data.size();
+            if (!part.data.empty()) record.hash = ContentHash(part.data);
             record.keyBytes = static_cast<std::uint32_t>(part.key.size());
             std::ranges::copy(part.key, record.key.begin());
             std::memcpy(out, &record, sizeof(record));
             out += sizeof(record);
-            header.dataBytes = record.offset + record.bytes;
+            if (!part.data.empty() && !StorePart(record, part.data, writtenBytes)) return false;
         }
-        std::vector<std::byte> joined;
-        auto data = parts.front().data;
-        if (parts.size() > 1) {
-            joined.reserve(static_cast<std::size_t>(header.dataBytes));
-            for (const auto& part : parts) {
-                joined.resize(static_cast<std::size_t>(AlignPart(joined.size())));
-                joined.insert(joined.end(), part.data.begin(), part.data.end());
-            }
-            data = joined;
-        }
-        header.dataHash = DataHash(data);
 
-        const auto name = NameOf(key);
+        const auto name = PipelineName(key);
         auto& stripe = StripeOf(name);
         std::lock_guard writing(stripe.writing);
         StoredEntry entry;
-        if (newest->Find(name, entry))
-            if (const auto current = ReadHeader(entry.meta)) header.revision = current->revision + (stripe.Rejected(name) ? 1 : 0);
-        std::memcpy(meta.data(), &header, sizeof(header));
-        if (!newest->Append({name, meta, data, 0}, entry)) return false;
+        if (!newest->Append({name, meta, {}, 0}, entry)) return false;
         stripe.Accept(name);
         return true;
     }
@@ -572,16 +695,20 @@ bool PipelineBinaryStore::Find(std::span<const std::byte> pipelineKey, StoredPip
     }
 }
 
-bool PipelineBinaryStore::Store(std::span<const std::byte> pipelineKey, std::span<const PipelineBinaryPart> parts) {
+bool PipelineBinaryStore::Store(std::span<const std::byte> pipelineKey, std::span<const PipelineBinaryPart> parts, std::uint64_t* writtenBytes) {
+    std::uint64_t written = 0;
+    bool stored = false;
     try {
-        return state->Store(pipelineKey, parts);
+        stored = state->Store(pipelineKey, parts, written);
     } catch (const std::exception&) {
-        return false;
+        stored = false;
     }
+    if (writtenBytes) *writtenBytes = written;
+    return stored;
 }
 
 void PipelineBinaryStore::Reject(std::span<const std::byte> pipelineKey) {
-    if (ValidPipelineKey(pipelineKey)) state->Reject(NameOf(pipelineKey));
+    if (ValidPipelineKey(pipelineKey)) state->Reject(PipelineName(pipelineKey));
 }
 
 void PipelineBinaryStore::Flush() {
@@ -600,11 +727,18 @@ PipelineBinaryStoreStats PipelineBinaryStore::Stats() const {
     stats.rejected = state->rejections.load(std::memory_order_relaxed);
     stats.generations = state->generationCount;
     stats.bytes = state->bytesAtOpen + (newest.journalBytes - state->journalBytesAtOpen);
-    stats.pipelines = newest.journalEntries + newest.packEntries;
+    const auto modules = [](const EntryStoreStats& entries) { return entries.journalModules + entries.packModules; };
+    const auto records = [&](const EntryStoreStats& entries) {
+        const auto all = entries.journalEntries + entries.packEntries;
+        return all - std::min(all, modules(entries));
+    };
+    stats.carriedParts = state->carriedParts.load(std::memory_order_relaxed);
+    stats.pipelines = records(newest);
+    stats.parts = modules(newest);
     if (state->previous) {
         const auto previous = state->previous->Stats();
-        const auto older = previous.journalEntries + previous.packEntries;
-        stats.pipelines += older - std::min(older, stats.carriedForward);
+        stats.pipelines += records(previous) - std::min(records(previous), stats.carriedForward);
+        stats.parts += modules(previous) - std::min(modules(previous), stats.carriedParts);
     }
     return stats;
 }
