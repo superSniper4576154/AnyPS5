@@ -1717,14 +1717,17 @@ const IrValue* NanQuerySource(const IrValue* value) {
 
 class NormalizedSampleValues {
 public:
-    explicit NormalizedSampleValues(SpirvEmitterState& state) : program(state.program), known(state.normalizedSampleImages) {}
+    explicit NormalizedSampleValues(SpirvEmitterState& state) : program(state.program), known(state.normalizedSampleImages), sets(state.normalizedSampleImageSets) {}
 
     std::optional<std::vector<std::uint32_t>> Images(const IrValue* value) {
         value = value->Resolve();
-        if (const auto found = known.find(value); found != known.end()) return found->second;
-        known.emplace(value, std::nullopt);
-        const auto result = compute(value);
-        known[value] = result;
+        if (const std::uint32_t* found = known.Find(value)) return *found != 0u ? std::optional(sets[*found - 1u]) : std::nullopt;
+        static_cast<void>(known.At(value));
+        auto result = compute(value);
+        if (result) {
+            sets.push_back(*result);
+            known.At(value) = static_cast<std::uint32_t>(sets.size());
+        }
         return result;
     }
 
@@ -1778,7 +1781,8 @@ private:
     }
 
     const IrProgram& program;
-    std::unordered_map<const IrValue*, std::optional<std::vector<std::uint32_t>>>& known;
+    SpirvValueMap<std::uint32_t>& known;
+    std::vector<std::vector<std::uint32_t>>& sets;
 };
 
 std::uint32_t SampleNanQuery(SpirvValueEmitContext& ctx, const IrValue* source, std::uint32_t fallback) {

@@ -9,13 +9,16 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <memory_resource>
+#include <new>
 #include <ranges>
 #include <span>
 #include <stdexcept>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace ShaderRecompiler {
@@ -49,7 +52,87 @@ private:
     std::pmr::memory_resource* arena = nullptr;
 };
 
-using IrUseList = std::vector<IrUse, IrUseAllocator<IrUse>>;
+inline constexpr std::size_t IrMemoryBlockBytes = std::size_t{1} << 19u;
+inline constexpr std::size_t IrMemoryBlockAlignment = 64;
+
+[[nodiscard]] void* AcquireIrMemoryBlock();
+void ReleaseIrMemoryBlock(void* block) noexcept;
+
+class IrBumpResource final : public std::pmr::memory_resource {
+public:
+    IrBumpResource() = default;
+    IrBumpResource(const IrBumpResource&) = delete;
+    IrBumpResource& operator=(const IrBumpResource&) = delete;
+    ~IrBumpResource() override;
+
+private:
+    struct Block {
+        void* memory = nullptr;
+        std::size_t alignment = 0;
+        bool shared = false;
+    };
+
+    void* do_allocate(std::size_t bytes, std::size_t alignment) override {
+        const auto address = reinterpret_cast<std::uintptr_t>(next);
+        const auto aligned = (address + alignment - 1u) & ~(static_cast<std::uintptr_t>(alignment) - 1u);
+        if (aligned + bytes > reinterpret_cast<std::uintptr_t>(end) || aligned + bytes < aligned) return refill(bytes, alignment);
+        next = reinterpret_cast<std::byte*>(aligned + bytes);
+        return reinterpret_cast<void*>(aligned);
+    }
+    void do_deallocate(void*, std::size_t, std::size_t) override {}
+    bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override { return this == &other; }
+    void* refill(std::size_t bytes, std::size_t alignment);
+
+    std::vector<Block> blocks;
+    std::byte* next = nullptr;
+    std::byte* end = nullptr;
+    std::size_t blockBytes = 0;
+};
+
+class IrNodeResource final : public std::pmr::memory_resource {
+public:
+    IrNodeResource() = default;
+    IrNodeResource(const IrNodeResource&) = delete;
+    IrNodeResource& operator=(const IrNodeResource&) = delete;
+    ~IrNodeResource() override;
+
+    static constexpr std::size_t NodeBytes = 3u * sizeof(void*);
+
+private:
+    struct Block {
+        void* memory = nullptr;
+        bool shared = false;
+    };
+
+    void* do_allocate(std::size_t bytes, std::size_t alignment) override {
+        if (bytes != NodeBytes || alignment > alignof(void*)) return ::operator new(bytes, std::align_val_t{alignment});
+        if (freeNodes != nullptr) {
+            void* node = freeNodes;
+            freeNodes = *static_cast<void**>(node);
+            return node;
+        }
+        if (next == end) refill();
+        void* node = next;
+        next += NodeBytes;
+        return node;
+    }
+    void do_deallocate(void* pointer, std::size_t bytes, std::size_t alignment) override {
+        if (bytes != NodeBytes || alignment > alignof(void*)) {
+            ::operator delete(pointer, std::align_val_t{alignment});
+            return;
+        }
+        *static_cast<void**>(pointer) = freeNodes;
+        freeNodes = pointer;
+    }
+    bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override { return this == &other; }
+    void refill();
+
+    std::vector<Block> blocks;
+    void* freeNodes = nullptr;
+    std::byte* next = nullptr;
+    std::byte* end = nullptr;
+    std::size_t blockBytes = 0;
+};
 
 class IrUseArena {
 public:
@@ -60,20 +143,137 @@ public:
         return *this;
     }
     std::pmr::memory_resource* Resource() {
-        if (resource == nullptr) resource = std::make_unique<std::pmr::monotonic_buffer_resource>();
+        if (resource == nullptr) resource = std::make_unique<IrBumpResource>();
         return resource.get();
     }
     [[nodiscard]] bool Empty() const noexcept { return resource == nullptr; }
 
 private:
-    std::unique_ptr<std::pmr::monotonic_buffer_resource> resource;
+    std::unique_ptr<IrBumpResource> resource;
 };
 
 struct IrUse {
     IrValue* user = nullptr;
     std::size_t operand = 0;
 
-    bool operator==(const IrUse& other) const;
+    bool operator==(const IrUse& other) const { return user == other.user && operand == other.operand; }
+};
+
+class IrUseList {
+public:
+    using value_type = IrUse;
+    using size_type = std::size_t;
+    using const_iterator = const IrUse*;
+    using iterator = const IrUse*;
+
+    static constexpr std::uint32_t InlineCapacity = 1;
+
+    IrUseList() noexcept = default;
+    explicit IrUseList(const IrUseAllocator<IrUse>& allocator) noexcept : arena(allocator.Arena()) {}
+    IrUseList(std::initializer_list<IrUse> uses) {
+        Reserve(uses.size());
+        for (const IrUse& use : uses) slots()[count++] = use;
+    }
+    IrUseList(const IrUseList& other) {
+        Reserve(other.count);
+        for (const IrUse& use : other) slots()[count++] = use;
+    }
+    IrUseList(IrUseList&& other) noexcept : storage(other.storage), count(other.count), allocated(other.allocated), arena(other.arena) {
+        other.count = 0;
+        other.allocated = InlineCapacity;
+    }
+    IrUseList& operator=(const IrUseList& other) {
+        if (this != &other) {
+            IrUseList copy(other);
+            swap(copy);
+        }
+        return *this;
+    }
+    IrUseList& operator=(IrUseList&& other) noexcept {
+        swap(other);
+        return *this;
+    }
+    ~IrUseList() {
+        if (allocated > InlineCapacity && arena == nullptr) ::operator delete(storage.heap);
+    }
+
+    void swap(IrUseList& other) noexcept {
+        std::swap(storage, other.storage);
+        std::swap(count, other.count);
+        std::swap(allocated, other.allocated);
+        std::swap(arena, other.arena);
+    }
+
+    [[nodiscard]] const IrUse* begin() const { return data(); }
+    [[nodiscard]] const IrUse* end() const { return data() + count; }
+    [[nodiscard]] const IrUse* data() const { return allocated > InlineCapacity ? storage.heap : &storage.local; }
+    [[nodiscard]] std::size_t size() const { return count; }
+    [[nodiscard]] bool empty() const { return count == 0; }
+    [[nodiscard]] std::size_t capacity() const { return allocated > InlineCapacity ? allocated : 0; }
+    [[nodiscard]] const IrUse& operator[](std::size_t index) const { return data()[index]; }
+    [[nodiscard]] const IrUse& front() const { return data()[0]; }
+    [[nodiscard]] const IrUse& back() const { return data()[count - 1]; }
+    [[nodiscard]] IrUseAllocator<IrUse> get_allocator() const noexcept { return IrUseAllocator<IrUse>(arena); }
+
+    friend bool operator==(const IrUseList& left, const IrUseList& right) {
+        return left.count == right.count && std::equal(left.begin(), left.end(), right.begin());
+    }
+
+private:
+    friend class IrValue;
+
+    union Storage {
+        constexpr Storage() noexcept : local() {}
+        IrUse local;
+        IrUse* heap;
+    };
+
+    [[nodiscard]] IrUse* slots() { return allocated > InlineCapacity ? storage.heap : &storage.local; }
+
+    void Reserve(std::size_t size) {
+        if (size > allocated) grow(std::max<std::size_t>(size, allocated == InlineCapacity ? 4u : std::size_t{allocated} * 2u));
+    }
+    void ReserveAdditional(std::size_t additional) {
+        if (additional > std::size_t{UINT32_MAX} - count) throw std::length_error("IrValue use list is too large");
+        Reserve(count + additional);
+    }
+    void Push(const IrUse& use) {
+        if (count == allocated) ReserveAdditional(1);
+        slots()[count++] = use;
+    }
+    void EraseAt(std::uint32_t position) {
+        --count;
+        if (position == count) return;
+        IrUse* uses = slots();
+        std::memmove(uses + position, uses + position + 1, (count - position) * sizeof(IrUse));
+    }
+    void MoveToHeap(IrUse* owned) noexcept {
+        if (allocated > InlineCapacity) {
+            if (owned != nullptr) {
+                std::memcpy(owned, storage.heap, count * sizeof(IrUse));
+                storage.heap = owned;
+                allocated = count;
+            } else {
+                const IrUse only = count != 0 ? storage.heap[0] : IrUse{};
+                std::construct_at(&storage.local, only);
+                allocated = InlineCapacity;
+            }
+        }
+        arena = nullptr;
+    }
+    void grow(std::size_t size) {
+        if (size > UINT32_MAX) throw std::length_error("IrValue use list is too large");
+        auto* grown = static_cast<IrUse*>(arena != nullptr ? arena->allocate(size * sizeof(IrUse), alignof(IrUse)) : ::operator new(size * sizeof(IrUse)));
+        std::memcpy(grown, slots(), count * sizeof(IrUse));
+        if (allocated > InlineCapacity && arena == nullptr) ::operator delete(storage.heap);
+        storage.heap = grown;
+        allocated = static_cast<std::uint32_t>(size);
+    }
+
+    Storage storage;
+    std::uint32_t count = 0;
+    std::uint32_t allocated = InlineCapacity;
+    std::pmr::memory_resource* arena = nullptr;
 };
 
 template<typename TPointer, std::size_t TInline>
@@ -234,8 +434,12 @@ public:
     [[nodiscard]] bool operator==(const IrValue& other) const;
 
 private:
+    void addUse(const IrUse& use);
+    void removeUse(const IrValue* user, std::size_t operand);
+
     IrOpcode opcode;
-    bool hasImmediate;
+    bool hasImmediate : 1;
+    bool used : 1;
     std::uint8_t registerBank = 0;
     IrType type;
     std::uint32_t id;
@@ -253,9 +457,30 @@ inline auto IrValue::Uses() const {
 }
 
 inline IrValue::~IrValue() {
-    if (operandUses.get_allocator().Arena() == nullptr) return;
+    if (operandUses.arena == nullptr) return;
     arguments.Abandon();
     phiBlocks.Abandon();
+}
+
+inline void IrValue::AddArgument(IrValue* argument) {
+    arguments.push_back(argument, operandUses.arena);
+    if (argument == nullptr) {
+        return;
+    }
+    argument->addUse(IrUse{this, arguments.size() - 1});
+}
+
+inline void IrValue::addUse(const IrUse& use) {
+    if (operandUses.count == 0) used = true;
+    operandUses.Push(use);
+}
+
+inline void IrValue::SetParent(IrBlock* parent) {
+    this->parent = parent;
+}
+
+inline void IrValue::ReplaceOpcode(IrOpcode opcode) {
+    this->opcode = opcode;
 }
 
 inline std::uint32_t IrValue::Id() const {
@@ -287,7 +512,7 @@ inline bool IrValue::IsPhi() const {
 }
 
 inline bool IrValue::HasUses() const {
-    return !operandUses.empty();
+    return used;
 }
 
 inline std::size_t IrValue::UseCount() const {

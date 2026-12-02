@@ -1,20 +1,94 @@
 #include "IntermediateRepresentation/IrValue.hpp"
 #include <algorithm>
 #include <bit>
+#include <array>
+#include <mutex>
 #include <stdexcept>
 
 namespace ShaderRecompiler {
 
-IrValue::IrValue(IrOpcode opcode, IrType type, std::uint32_t id, std::pmr::memory_resource* useArena) : opcode(opcode), hasImmediate(false), type(type), id(id), parent(nullptr), operandUses(IrUseAllocator<IrUse>(useArena)) {
-    if (const auto count = IrOpcodeOperandCount(opcode); count > IrOperands::InlineCapacity) arguments.reserve(count, useArena);
+namespace {
+
+struct MemoryBlockCache {
+    static constexpr std::size_t Limit = 128;
+    std::mutex mutex;
+    std::array<void*, Limit> blocks{};
+    std::size_t count = 0;
+};
+
+MemoryBlockCache& memoryBlockCache() {
+    static MemoryBlockCache& cache = *new MemoryBlockCache();
+    return cache;
 }
 
-void IrValue::AddArgument(IrValue* argument) {
-    arguments.push_back(argument, operandUses.get_allocator().Arena());
-    if (argument == nullptr) {
-        return;
+}
+
+void* AcquireIrMemoryBlock() {
+    auto& cache = memoryBlockCache();
+    {
+        const std::lock_guard lock(cache.mutex);
+        if (cache.count != 0) return cache.blocks[--cache.count];
     }
-    argument->operandUses.push_back(IrUse{this, arguments.size() - 1});
+    return ::operator new(IrMemoryBlockBytes, std::align_val_t{IrMemoryBlockAlignment});
+}
+
+void ReleaseIrMemoryBlock(void* block) noexcept {
+    auto& cache = memoryBlockCache();
+    {
+        const std::lock_guard lock(cache.mutex);
+        if (cache.count != MemoryBlockCache::Limit) {
+            cache.blocks[cache.count++] = block;
+            return;
+        }
+    }
+    ::operator delete(block, std::align_val_t{IrMemoryBlockAlignment});
+}
+
+IrBumpResource::~IrBumpResource() {
+    for (const Block& block : blocks) {
+        if (block.shared) ReleaseIrMemoryBlock(block.memory);
+        else ::operator delete(block.memory, std::align_val_t{block.alignment});
+    }
+}
+
+void* IrBumpResource::refill(std::size_t bytes, std::size_t alignment) {
+    blocks.reserve(blocks.size() + 1u);
+    if (bytes > IrMemoryBlockBytes / 8u || alignment > IrMemoryBlockAlignment) {
+        void* memory = ::operator new(bytes, std::align_val_t{alignment});
+        blocks.push_back({memory, alignment, false});
+        return memory;
+    }
+    std::size_t size = blockBytes == 0 ? 2048u : std::min(blockBytes * 2u, IrMemoryBlockBytes);
+    while (size < bytes) size *= 2u;
+    const bool shared = size == IrMemoryBlockBytes;
+    void* memory = shared ? AcquireIrMemoryBlock() : ::operator new(size, std::align_val_t{IrMemoryBlockAlignment});
+    blocks.push_back({memory, IrMemoryBlockAlignment, shared});
+    blockBytes = size;
+    next = static_cast<std::byte*>(memory) + bytes;
+    end = static_cast<std::byte*>(memory) + size;
+    return memory;
+}
+
+IrNodeResource::~IrNodeResource() {
+    for (const Block& block : blocks) {
+        if (block.shared) ReleaseIrMemoryBlock(block.memory);
+        else ::operator delete(block.memory, std::align_val_t{IrMemoryBlockAlignment});
+    }
+}
+
+void IrNodeResource::refill() {
+    blocks.reserve(blocks.size() + 1u);
+    const std::size_t size = blockBytes == 0 ? 2048u : std::min(blockBytes * 2u, IrMemoryBlockBytes);
+    const bool shared = size == IrMemoryBlockBytes;
+    void* memory = shared ? AcquireIrMemoryBlock() : ::operator new(size, std::align_val_t{IrMemoryBlockAlignment});
+    blocks.push_back({memory, shared});
+    blockBytes = size;
+    next = static_cast<std::byte*>(memory);
+    end = next + size / NodeBytes * NodeBytes;
+}
+
+IrValue::IrValue(IrOpcode opcode, IrType type, std::uint32_t id, std::pmr::memory_resource* useArena) : opcode(opcode), hasImmediate(false), used(false), type(type), id(id), parent(nullptr), operandUses(IrUseAllocator<IrUse>(useArena)) {
+    if (const auto count = IrOpcodeOperandCount(opcode); count > IrOperands::InlineCapacity) arguments.reserve(count, useArena);
 }
 
 void IrValue::ReplaceArgument(std::size_t index, IrValue* argument) {
@@ -23,46 +97,49 @@ void IrValue::ReplaceArgument(std::size_t index, IrValue* argument) {
     }
     IrValue* previous = arguments[index];
     if (previous != nullptr) {
-        const auto operandIt = !previous->operandUses.empty() && previous->operandUses.back() == IrUse{this, index}
-            ? previous->operandUses.end() - 1
-            : std::find_if(previous->operandUses.begin(), previous->operandUses.end(), [this, index](const IrUse& use) {
-                return use.user == this && use.operand == index;
-            });
-        if (operandIt != previous->operandUses.end()) {
-            previous->operandUses.erase(operandIt);
-        }
+        previous->removeUse(this, index);
     }
     arguments[index] = argument;
     if (argument != nullptr) {
-        argument->operandUses.push_back(IrUse{this, index});
+        argument->addUse(IrUse{this, index});
+    }
+}
+
+void IrValue::removeUse(const IrValue* user, std::size_t operand) {
+    const IrUse* uses = operandUses.data();
+    for (std::uint32_t position = operandUses.count; position > 0; --position) {
+        const IrUse& use = uses[position - 1u];
+        if (use.user != user || use.operand != operand) continue;
+        operandUses.EraseAt(position - 1u);
+        if (operandUses.count == 0) used = false;
+        return;
     }
 }
 
 void IrValue::ReplaceAllUsesWith(IrValue* replacement) {
-    if (replacement == this) {
+    if (replacement == this || !used) {
         return;
     }
+    const std::uint32_t count = operandUses.count;
+    const IrUse* uses = operandUses.data();
     if (replacement != nullptr) {
-        const auto reserveAdditional = [count = operandUses.size()](auto& list) {
-            const auto maximum = list.max_size();
-            if (count > maximum - list.size()) {
-                throw std::length_error("IrValue::ReplaceAllUsesWith use list is too large");
-            }
-            const auto required = list.size() + count;
-            if (required > list.capacity()) {
-                const auto grown = list.capacity() > maximum / 2 ? maximum : list.capacity() * 2;
-                list.reserve(std::max(required, grown));
-            }
-        };
-        reserveAdditional(replacement->operandUses);
-    }
-    for (auto use = operandUses.rbegin(); use != operandUses.rend(); ++use) {
-        use->user->arguments[use->operand] = replacement;
-        if (replacement != nullptr) {
-            replacement->operandUses.push_back(*use);
+        replacement->operandUses.ReserveAdditional(count);
+        IrUse* moved = replacement->operandUses.slots() + replacement->operandUses.count;
+        for (std::uint32_t index = count; index > 0; --index) {
+            const IrUse& use = uses[index - 1u];
+            use.user->arguments[use.operand] = replacement;
+            *moved++ = use;
+        }
+        if (replacement->operandUses.count == 0) replacement->used = true;
+        replacement->operandUses.count += count;
+    } else {
+        for (std::uint32_t index = count; index > 0; --index) {
+            const IrUse& use = uses[index - 1u];
+            use.user->arguments[use.operand] = nullptr;
         }
     }
-    operandUses.clear();
+    operandUses.count = 0;
+    used = false;
 }
 
 void IrValue::SetImmediateU32(std::uint32_t value) {
@@ -70,22 +147,18 @@ void IrValue::SetImmediateU32(std::uint32_t value) {
     hasImmediate = true;
 }
 
-void IrValue::SetParent(IrBlock* parent) {
-    this->parent = parent;
-}
-
 bool IrValue::MayHaveSideEffects() const {
     return IrOpcodeHasSideEffects(opcode);
 }
 
 void IrValue::MoveUsesToHeap() {
-    if (operandUses.get_allocator().Arena() == nullptr) return;
-    IrUseList moved(operandUses.begin(), operandUses.end(), IrUseAllocator<IrUse>{});
+    if (operandUses.arena == nullptr) return;
     auto operands = arguments.HeapCopy();
     auto blocks = phiBlocks.HeapCopy();
+    IrUse* uses = operandUses.count > IrUseList::InlineCapacity ? static_cast<IrUse*>(::operator new(operandUses.count * sizeof(IrUse))) : nullptr;
     arguments.Adopt(std::move(operands));
     phiBlocks.Adopt(std::move(blocks));
-    operandUses = std::move(moved);
+    operandUses.MoveToHeap(uses);
 }
 
 void IrValue::SetImmediateU64(std::uint64_t value) {
@@ -134,13 +207,13 @@ void IrValue::AddPhiOperand(IrBlock* predecessor, IrValue* value) {
     if (predecessor == nullptr) {
         throw std::invalid_argument("IrValue::AddPhiOperand predecessor cannot be null");
     }
-    phiBlocks.push_back(predecessor, operandUses.get_allocator().Arena());
+    phiBlocks.push_back(predecessor, operandUses.arena);
     AddArgument(value);
 }
 
 void IrValue::ReservePhiOperands(std::size_t count) {
-    phiBlocks.reserve(count, operandUses.get_allocator().Arena());
-    arguments.reserve(count, operandUses.get_allocator().Arena());
+    phiBlocks.reserve(count, operandUses.arena);
+    arguments.reserve(count, operandUses.arena);
 }
 
 void IrValue::SetDetachedOperands(std::vector<IrValue*> arguments, std::vector<IrBlock*> phiBlocks) {
@@ -150,8 +223,8 @@ void IrValue::SetDetachedOperands(std::vector<IrValue*> arguments, std::vector<I
     if (IsPhi() ? phiBlocks.size() != arguments.size() : !phiBlocks.empty()) {
         throw std::runtime_error("IrValue::SetDetachedOperands phi blocks do not match the arguments");
     }
-    this->arguments.assign(arguments, operandUses.get_allocator().Arena());
-    this->phiBlocks.assign(phiBlocks, operandUses.get_allocator().Arena());
+    this->arguments.assign(arguments, operandUses.arena);
+    this->phiBlocks.assign(phiBlocks, operandUses.arena);
 }
 
 void IrValue::SetDetachedOperands(std::span<IrValue* const> arguments) {
@@ -161,8 +234,8 @@ void IrValue::SetDetachedOperands(std::span<IrValue* const> arguments) {
     if (IsPhi() && !arguments.empty()) {
         throw std::runtime_error("IrValue::SetDetachedOperands phi blocks do not match the arguments");
     }
-    this->arguments.reserve(arguments.size(), operandUses.get_allocator().Arena());
-    for (IrValue* argument : arguments) this->arguments.push_back(argument, operandUses.get_allocator().Arena());
+    this->arguments.reserve(arguments.size(), operandUses.arena);
+    for (IrValue* argument : arguments) this->arguments.push_back(argument, operandUses.arena);
 }
 
 void IrValue::AssignDetachedOperands(std::span<IrValue* const> arguments, std::span<IrBlock* const> phiBlocks) {
@@ -172,16 +245,12 @@ void IrValue::AssignDetachedOperands(std::span<IrValue* const> arguments, std::s
     if (IsPhi() ? phiBlocks.size() != arguments.size() : !phiBlocks.empty()) {
         throw std::runtime_error("IrValue::AssignDetachedOperands phi blocks do not match the arguments");
     }
-    this->arguments.assign(arguments, operandUses.get_allocator().Arena());
-    this->phiBlocks.assign(phiBlocks, operandUses.get_allocator().Arena());
-}
-
-void IrValue::ReplaceOpcode(IrOpcode opcode) {
-    this->opcode = opcode;
+    this->arguments.assign(arguments, operandUses.arena);
+    this->phiBlocks.assign(phiBlocks, operandUses.arena);
 }
 
 void IrValue::Invalidate() {
-    if (!operandUses.empty()) {
+    if (used) {
         throw std::runtime_error("IrValue::Invalidate called on a value that still has uses");
     }
     for (std::size_t index = 0; index < arguments.size(); index++) {
@@ -231,10 +300,6 @@ bool IrValue::operator==(const IrValue& other) const {
         }
     }
     return true;
-}
-
-bool IrUse::operator==(const IrUse& other) const {
-    return user == other.user && operand == other.operand;
 }
 
 }

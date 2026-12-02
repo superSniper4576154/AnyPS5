@@ -266,7 +266,8 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     IrInstructionSequence sequence;
     if (!target.programValidated) ValidateProgram(program, true, sequence);
     ValidateBdaTarget(program, target);
-    SpirvEmitterState state(program, inputInfo, target.programValidated ? SpirvInstructionIndex(program) : SpirvInstructionIndex(program, std::move(sequence)));
+    const bool indexed = target.instructionsIndexed && target.programValidated && info != nullptr;
+    SpirvEmitterState state(program, inputInfo, indexed ? std::move(info->instructions) : target.programValidated ? SpirvInstructionIndex(program) : SpirvInstructionIndex(program, std::move(sequence)));
     state.module.RequireVersion(target.spirvVersion);
     state.module.ExpectFunctionWords(state.instructions.values.size() * ExpectedWordsPerInstruction);
     state.spirvVersion = target.spirvVersion;
@@ -364,8 +365,13 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     EmitModuleHeader(state, bindings);
     EmitProgram(state);
     state.module.EmitEntryPoint(ExecutionModelForStage(state.program.Resources().stage), state.mainFunc, "main", state.interfaceVariables);
-    auto words = state.module.Finalize();
-    if (info != nullptr) info->keptPastUnreachable.clear();
+    const std::size_t wordCount = state.module.FinalizedWords();
+    const bool returned = info == nullptr || wordCount <= target.wordLimit || state.spannedWave || ScratchPoolActive(state);
+    auto words = returned ? state.module.Finalize() : std::vector<std::uint32_t>();
+    if (info != nullptr) {
+        info->keptPastUnreachable.clear();
+        info->words = wordCount;
+    }
     if (state.spannedWave) {
         static const bool snapshotLoads = SpannedSnapshotLoadsEnabled(std::getenv("APS5_NO_SPANNED_SNAPSHOT_LOADS"));
         const std::uint32_t snapshotVariables[] = {state.flattenedSrtVariable};

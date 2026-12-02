@@ -11,7 +11,7 @@ namespace ShaderRecompiler {
 namespace {
 
 bool isRemovable(const IrValue* value) {
-    return value->Parent() != nullptr && !value->HasUses() && !value->MayHaveSideEffects();
+    return !value->HasUses() && value->Parent() != nullptr && !value->MayHaveSideEffects();
 }
 
 void sweep(IrBlock& block, std::vector<IrValue*>& released) {

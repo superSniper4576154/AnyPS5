@@ -1254,6 +1254,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
     targetOptions.spannedUnreachableVerify = request.target.spannedUnreachableVerify;
     targetOptions.bindlessImages = BindlessLowering(request);
     targetOptions.programValidated = program.EmitValidated();
+    if (registration) targetOptions.wordLimit = request.target.registrationWordLimit;
 
     constexpr SpirvEmitter spirvEmitter;
     CompiledShaderArtifact result;
@@ -1283,10 +1284,10 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
         program.SetEmitValidated(true);
     }
     if (record) record->twoLanes = twoLanes;
-    if (registration && (discarded != nullptr || result.spirv.size() > request.target.registrationWordLimit)) {
+    if (registration && (discarded != nullptr || emitted.words > request.target.registrationWordLimit)) {
         registration = false;
         if (record) {
-            record->discardedWords = discarded != nullptr ? discarded->discardedWords : result.spirv.size();
+            record->discardedWords = discarded != nullptr ? discarded->discardedWords : emitted.words;
             record->discarded = bindings;
         }
         program.Metadata().bindingLayoutComplete = false;
@@ -1298,6 +1299,8 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
         }
         targetOptions.registrationModules = false;
         targetOptions.programValidated = true;
+        targetOptions.instructionsIndexed = discarded == nullptr;
+        targetOptions.wordLimit = std::numeric_limits<std::size_t>::max();
         clock.Next(TranslationStage::Emit);
         result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
     }

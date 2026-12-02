@@ -18,7 +18,7 @@ public:
     IrValuePool() = default;
     IrValuePool(const IrValuePool&) = delete;
     IrValuePool& operator=(const IrValuePool&) = delete;
-    IrValuePool(IrValuePool&& other) noexcept : live(std::exchange(other.live, {})), freeSlots(std::exchange(other.freeSlots, {})), chunks(std::exchange(other.chunks, {})), chunkUsed(std::exchange(other.chunkUsed, 0)), chunkCapacity(std::exchange(other.chunkCapacity, 0)) {}
+    IrValuePool(IrValuePool&& other) noexcept : live(std::exchange(other.live, {})), freeSlots(std::exchange(other.freeSlots, {})), chunks(std::exchange(other.chunks, {})), chunkUsed(std::exchange(other.chunkUsed, 0)), chunkCapacity(std::exchange(other.chunkCapacity, 0)), heapValues(std::exchange(other.heapValues, false)) {}
     IrValuePool& operator=(IrValuePool&& other) noexcept {
         if (this != &other) {
             release();
@@ -27,6 +27,7 @@ public:
             chunks = std::exchange(other.chunks, {});
             chunkUsed = std::exchange(other.chunkUsed, 0);
             chunkCapacity = std::exchange(other.chunkCapacity, 0);
+            heapValues = std::exchange(other.heapValues, false);
         }
         return *this;
     }
@@ -53,9 +54,11 @@ public:
         }
         if (reuse) freeSlots.pop_back();
         else ++chunkUsed;
+        if (useArena == nullptr) heapValues = true;
         live.back() = value;
         return *value;
     }
+    void NoteHeapValues() noexcept { heapValues = true; }
     template<typename TPredicate>
     std::size_t EraseIf(TPredicate predicate) {
         const auto dead = std::count_if(live.begin(), live.end(), [&](IrValue* value) { return predicate(*value); });
@@ -75,26 +78,38 @@ public:
 
 private:
     void grow() {
-        const std::size_t size = chunkCapacity == 0 ? 64 : std::min<std::size_t>(chunkCapacity * 2, 4096);
+        const std::size_t size = chunkCapacity == 0 ? FirstChunk : std::min<std::size_t>(chunkCapacity * 2, SharedChunk);
         chunks.reserve(chunks.size() + 1);
-        chunks.push_back(static_cast<IrValue*>(::operator new(size * sizeof(IrValue), std::align_val_t{alignof(IrValue)})));
+        chunks.push_back(static_cast<IrValue*>(size == SharedChunk ? AcquireIrMemoryBlock() : ::operator new(size * sizeof(IrValue), std::align_val_t{alignof(IrValue)})));
         chunkUsed = 0;
         chunkCapacity = size;
     }
     void release() {
-        for (IrValue* value : live) value->~IrValue();
-        for (IrValue* chunk : chunks) ::operator delete(chunk, std::align_val_t{alignof(IrValue)});
+        if (heapValues) {
+            for (IrValue* value : live) value->~IrValue();
+        }
+        std::size_t size = FirstChunk;
+        for (IrValue* chunk : chunks) {
+            if (size == SharedChunk) ReleaseIrMemoryBlock(chunk);
+            else ::operator delete(chunk, std::align_val_t{alignof(IrValue)});
+            size = std::min<std::size_t>(size * 2, SharedChunk);
+        }
         live.clear();
         freeSlots.clear();
         chunks.clear();
         chunkUsed = 0;
         chunkCapacity = 0;
+        heapValues = false;
     }
+    static constexpr std::size_t FirstChunk = 64;
+    static constexpr std::size_t SharedChunk = IrMemoryBlockBytes / sizeof(IrValue);
+    static_assert(alignof(IrValue) <= IrMemoryBlockAlignment && IrMemoryBlockBytes % sizeof(IrValue) == 0 && SharedChunk > FirstChunk);
     std::vector<IrValue*> live;
     std::vector<IrValue*> freeSlots;
     std::vector<IrValue*> chunks;
     std::size_t chunkUsed = 0;
     std::size_t chunkCapacity = 0;
+    bool heapValues = false;
 };
 
 class IrProgram {
