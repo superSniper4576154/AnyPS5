@@ -23,14 +23,4 @@ bool IsRegisterStateWrite(IrOpcode opcode) {
     }
 }
 
-void RemoveRegisterStatePseudos(std::span<const RegisterStatePseudo> pseudos) {
-    for (const RegisterStatePseudo& pseudo : pseudos) {
-        IrValue* inst = *pseudo.position;
-        if (!IsRegisterStateWrite(inst->Opcode())) continue;
-        inst->Invalidate();
-        pseudo.block->Instructions().erase(pseudo.position);
-        inst->SetParent(nullptr);
-    }
-}
-
 }
