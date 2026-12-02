@@ -7,7 +7,9 @@ namespace ShaderRecompiler {
 void DeadCodeEliminator::RemoveIdentities(std::span<IrBlock* const> blocks) const {
     for (IrBlock* block : blocks) {
         auto& instructions = block->Instructions();
+        IrInstructionLookahead lookahead(instructions);
         for (auto it = instructions.begin(); it != instructions.end();) {
+            lookahead.Advance();
             IrValue* inst = *it;
             if (inst->Opcode() != IrOpcode::Identity) {
                 ++it;

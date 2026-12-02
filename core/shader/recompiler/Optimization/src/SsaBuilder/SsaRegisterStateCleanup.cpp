@@ -26,7 +26,9 @@ bool IsRegisterStateWrite(IrOpcode opcode) {
 void RemoveRegisterStatePseudos(std::span<IrBlock* const> blocks) {
     for (IrBlock* block : blocks) {
         auto& instructions = block->Instructions();
+        IrInstructionLookahead lookahead(instructions);
         for (auto it = instructions.begin(); it != instructions.end();) {
+            lookahead.Advance();
             IrValue* inst = *it;
             if (!IsRegisterStateWrite(inst->Opcode())) {
                 ++it;

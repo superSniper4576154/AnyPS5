@@ -484,7 +484,9 @@ void ValidateProgram(const IrProgram& program, bool requireSsa) {
             fail("value IR block id is duplicated");
         }
         std::size_t position = 0;
+        IrInstructionLookahead lookahead(block->Instructions());
         for (const auto* inst : block->Instructions()) {
+            lookahead.Advance();
             if (!instructionPositions.emplace(inst, position++)) {
                 fail("value IR instruction is duplicated");
             }
@@ -588,7 +590,9 @@ void ValidateProgram(const IrProgram& program, bool requireSsa) {
         }
 
         bool sawNonPhi = false;
+        IrInstructionLookahead lookahead(block->Instructions());
         for (const auto* inst : block->Instructions()) {
+            lookahead.Advance();
             if (inst->Parent() != block) {
                 fail("value IR instruction has the wrong parent block");
             }
@@ -863,7 +867,9 @@ void ValidateProgram(const IrProgram& program, bool requireSsa) {
 
     for (std::size_t blockIndex = 0; blockIndex < blockOrder.size(); blockIndex++) {
         const auto* block = blockOrder[blockIndex];
+        IrInstructionLookahead lookahead(block->Instructions());
         for (const auto* inst : block->Instructions()) {
+            lookahead.Advance();
             for (std::size_t argIndex = 0; argIndex < inst->ArgumentCount(); argIndex++) {
                 const auto* definition = inst->Argument(argIndex);
                 if (definition == nullptr || definition->Parent() == nullptr) {
