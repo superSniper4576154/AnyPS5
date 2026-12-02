@@ -1,3 +1,6 @@
+#if defined(_WIN32) && !defined(_WIN32_WINNT)
+#define _WIN32_WINNT 0x0602
+#endif
 #include "ShaderCacheStore.hpp"
 #include <algorithm>
 #include <atomic>
@@ -134,6 +137,19 @@ bool NameLess(const EntryRecord& left, const EntryRecord& right) {
     return left.name < right.name;
 }
 
+void ReadAhead(const std::byte* data, std::size_t size) {
+    if (size == 0) return;
+#ifdef _WIN32
+    WIN32_MEMORY_RANGE_ENTRY range{const_cast<std::byte*>(data), size};
+    PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0);
+#else
+    static const auto page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
+    const auto address = reinterpret_cast<std::uintptr_t>(data);
+    const auto begin = address / page * page;
+    madvise(reinterpret_cast<void*>(begin), address + size - begin, MADV_WILLNEED);
+#endif
+}
+
 template <typename T>
 T LoadRecord(const std::byte* table, std::size_t index) {
     T record;
@@ -166,10 +182,18 @@ struct PackView {
     std::uint64_t blobCount = 0;
     const std::byte* dictionaryTable = nullptr;
     std::uint64_t dictionaryCount = 0;
+    std::vector<const ZSTD_DDict*> digestedDictionaries;
     std::uint64_t serial = 0;
 };
 
 }
+
+struct DecodedBase {
+    std::uint64_t pack = 0;
+    std::uint32_t blob = NoBlob;
+    std::size_t bytes = 0;
+    std::unique_ptr<std::byte[]> data;
+};
 
 Hash128 ContentHash(std::span<const std::byte> bytes) {
     return HashBytes(bytes.data(), bytes.size());
@@ -537,66 +561,57 @@ std::optional<PackSummary> PackWriter::Finish() {
 
 struct Decompressor::State {
     ZSTD_DCtx* context = nullptr;
-    std::uint64_t readerSerial = 0;
-    std::vector<ZSTD_DDict*> ddicts;
-    std::uint32_t keyframeId = NoBlob;
-    std::vector<std::byte> keyframe;
+    std::shared_ptr<const DecodedBase> base;
     std::vector<std::byte> metaScratch;
 
-    ~State() {
-        Reset();
-        ZSTD_freeDCtx(context);
-    }
+    ~State() { ZSTD_freeDCtx(context); }
 
-    void Reset() {
-        for (auto* ddict : ddicts) ZSTD_freeDDict(ddict);
-        ddicts.clear();
-        keyframeId = NoBlob;
-        keyframe.clear();
-    }
+    [[nodiscard]] bool Holds(const PackView& view, std::uint32_t id) const { return base && base->pack == view.serial && base->blob == id; }
 
-    void Bind(const PackView& view) {
-        if (readerSerial == view.serial) return;
-        Reset();
-        ddicts.assign(view.dictionaryCount, nullptr);
-        readerSerial = view.serial;
-    }
-
-    const ZSTD_DDict* Dictionary(const PackView& view, std::uint32_t id) {
-        if (!ddicts[id]) {
-            const auto record = LoadRecord<DictionaryRecord>(view.dictionaryTable, id);
-            ddicts[id] = ZSTD_createDDict_byReference(view.file + record.offset, record.bytes);
+    bool Expand(const PackView& view, const BlobRecord& record, std::byte* dst) {
+        const auto* src = view.file + record.offset;
+        const auto stored = static_cast<std::size_t>(record.storedBytes);
+        const auto size = static_cast<std::size_t>(record.rawBytes);
+        ReadAhead(src, stored);
+        if ((record.flags & StoredUncompressed) != 0) {
+            if (size != 0) std::memcpy(dst, src, size);
+            return true;
         }
-        return ddicts[id];
+        std::size_t produced = 0;
+        if (record.base != NoBlob) {
+            if (!Holds(view, record.base) && !LoadBase(view, record.base)) return false;
+            if (ZSTD_isError(ZSTD_DCtx_refPrefix(context, base->data.get(), base->bytes))) return false;
+            produced = ZSTD_decompressDCtx(context, dst, size, src, stored);
+        } else if (record.dictionary != NoBlob) {
+            const auto* dictionary = view.digestedDictionaries[record.dictionary];
+            if (!dictionary) return false;
+            produced = ZSTD_decompress_usingDDict(context, dst, size, src, stored, dictionary);
+        } else {
+            produced = ZSTD_decompress_usingDict(context, dst, size, src, stored, nullptr, 0);
+        }
+        return !ZSTD_isError(produced) && produced == size;
+    }
+
+    bool LoadBase(const PackView& view, std::uint32_t id) {
+        base.reset();
+        const auto record = LoadRecord<BlobRecord>(view.blobTable, id);
+        auto loaded = std::make_shared<DecodedBase>();
+        loaded->pack = view.serial;
+        loaded->blob = id;
+        loaded->bytes = static_cast<std::size_t>(record.rawBytes);
+        loaded->data.reset(new std::byte[loaded->bytes]);
+        if (!Expand(view, record, loaded->data.get())) return false;
+        base = std::move(loaded);
+        return true;
     }
 
     bool Decode(const PackView& view, std::uint32_t id, std::byte* dst) {
         const auto record = LoadRecord<BlobRecord>(view.blobTable, id);
-        const auto* src = view.file + record.offset;
-        const auto stored = static_cast<std::size_t>(record.storedBytes);
         const auto raw = static_cast<std::size_t>(record.rawBytes);
-        if ((record.flags & StoredUncompressed) != 0) {
-            if (raw != 0) std::memcpy(dst, src, raw);
-        } else {
-            std::size_t produced = 0;
-            if (record.base != NoBlob) {
-                if (keyframeId != record.base) {
-                    keyframeId = NoBlob;
-                    const auto baseRecord = LoadRecord<BlobRecord>(view.blobTable, record.base);
-                    keyframe.resize(static_cast<std::size_t>(baseRecord.rawBytes));
-                    if (!Decode(view, record.base, keyframe.data())) return false;
-                    keyframeId = record.base;
-                }
-                if (ZSTD_isError(ZSTD_DCtx_refPrefix(context, keyframe.data(), keyframe.size()))) return false;
-                produced = ZSTD_decompressDCtx(context, dst, raw, src, stored);
-            } else if (record.dictionary != NoBlob) {
-                const auto* ddict = Dictionary(view, record.dictionary);
-                if (!ddict) return false;
-                produced = ZSTD_decompress_usingDDict(context, dst, raw, src, stored, ddict);
-            } else {
-                produced = ZSTD_decompress_usingDict(context, dst, raw, src, stored, nullptr, 0);
-            }
-            if (ZSTD_isError(produced) || produced != raw) return false;
+        if (Holds(view, id)) {
+            if (raw != 0) std::memcpy(dst, base->data.get(), raw);
+        } else if (!Expand(view, record, dst)) {
+            return false;
         }
         return HashBytes(dst, raw) == record.rawHash;
     }
@@ -609,6 +624,15 @@ Decompressor::Decompressor() : state(std::make_unique<State>()) {
 }
 
 Decompressor::~Decompressor() = default;
+
+void Decompressor::UseBase(std::shared_ptr<const DecodedBase> base) {
+    state->base = std::move(base);
+}
+
+void Decompressor::ReleaseBuffers() {
+    state->base.reset();
+    std::vector<std::byte>().swap(state->metaScratch);
+}
 
 struct PackReader::State {
     std::string error;
@@ -625,6 +649,7 @@ struct PackReader::State {
     std::uint64_t dictionaryBytes = 0;
 
     ~State() {
+        for (const auto* dictionary : pack.digestedDictionaries) ZSTD_freeDDict(const_cast<ZSTD_DDict*>(dictionary));
 #ifdef _WIN32
         if (view) UnmapViewOfFile(view);
 #else
@@ -710,6 +735,11 @@ struct PackReader::State {
             if (!inData(record.offset, record.bytes)) return Fail("dictionary " + std::to_string(id) + " out of bounds");
             if (HashBytes(data + record.offset, static_cast<std::size_t>(record.bytes)) != record.hash) return Fail("dictionary " + std::to_string(id) + " hash mismatch");
             dictionaryBytes += record.bytes;
+        }
+        pack.digestedDictionaries.assign(static_cast<std::size_t>(header.dictionaryCount), nullptr);
+        for (std::size_t id = 0; id < pack.digestedDictionaries.size(); ++id) {
+            const auto record = LoadRecord<DictionaryRecord>(pack.dictionaryTable, id);
+            pack.digestedDictionaries[id] = ZSTD_createDDict_byReference(data + record.offset, static_cast<std::size_t>(record.bytes));
         }
 
         for (std::uint64_t id = 0; id < header.blobCount; ++id) {
@@ -801,16 +831,33 @@ std::uint64_t PackReader::FileBytes() const {
 
 bool PackReader::ReadBlob(std::uint32_t id, std::vector<std::byte>& out, Decompressor& decompressor) const {
     if (!state->valid || id >= state->pack.blobCount) return false;
-    const auto record = LoadRecord<BlobRecord>(state->pack.blobTable, id);
-    auto& decoder = *decompressor.state;
-    decoder.Bind(state->pack);
     try {
-        out.resize(static_cast<std::size_t>(record.rawBytes));
-        return decoder.Decode(state->pack, id, out.data());
+        out.resize(static_cast<std::size_t>(LoadRecord<BlobRecord>(state->pack.blobTable, id).rawBytes));
     } catch (const std::bad_alloc&) {
         return false;
     } catch (const std::length_error&) {
         return false;
+    }
+    return ReadBlob(id, std::span<std::byte>(out), decompressor);
+}
+
+bool PackReader::ReadBlob(std::uint32_t id, std::span<std::byte> out, Decompressor& decompressor) const {
+    if (!state->valid || id >= state->pack.blobCount || out.size() != LoadRecord<BlobRecord>(state->pack.blobTable, id).rawBytes) return false;
+    try {
+        return decompressor.state->Decode(state->pack, id, out.data());
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+}
+
+std::shared_ptr<const DecodedBase> PackReader::ReadBase(std::uint32_t id, Decompressor& decompressor) const {
+    if (!state->valid || id >= state->pack.blobCount) return nullptr;
+    auto& decoder = *decompressor.state;
+    try {
+        if (!decoder.Holds(state->pack, id) && !decoder.LoadBase(state->pack, id)) return nullptr;
+        return decoder.base;
+    } catch (const std::bad_alloc&) {
+        return nullptr;
     }
 }
 
@@ -821,7 +868,6 @@ bool PackReader::Reconstruct(const EntryRecord& entry, std::vector<std::byte>& f
     const auto meta = LoadRecord<BlobRecord>(state->pack.blobTable, entry.metaBlob);
     if (entry.moduleOffset > meta.rawBytes) return false;
     auto& decoder = *decompressor.state;
-    decoder.Bind(state->pack);
     auto& scratch = decoder.metaScratch;
     try {
         if (entry.moduleBlob == NoBlob) {

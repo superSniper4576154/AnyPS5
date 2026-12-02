@@ -53,7 +53,7 @@ constexpr std::uint64_t MinIndexRecords = 64;
 constexpr std::uint64_t MaxIndexRecords = 1ull << 24u;
 constexpr std::uint64_t TrimSlackBytes = 1ull << 20u;
 constexpr std::size_t ShardCount = 128;
-constexpr std::size_t RetainedDecoders = 8;
+constexpr std::size_t RetainedBases = 8;
 constexpr int CreateAttempts = 4096;
 constexpr std::chrono::seconds FirstCreateDelay{1};
 constexpr std::chrono::seconds LongestCreateDelay{60};
@@ -793,16 +793,70 @@ LoadedSegment LoadSegment(const std::filesystem::path& directory, std::uint64_t 
     return loaded;
 }
 
+struct DecodedBuffer {
+    explicit DecodedBuffer(std::uint64_t size) : bytes(static_cast<std::size_t>(size)), data(new std::byte[bytes]) {}
+    [[nodiscard]] std::span<std::byte> Span() const { return {data.get(), bytes}; }
+    std::size_t bytes;
+    std::unique_ptr<std::byte[]> data;
+};
+
+class BaseCache {
+public:
+    [[nodiscard]] std::shared_ptr<const DecodedBase> Get(const PackReader& reader, std::uint32_t blob, Decompressor& decompressor) {
+        const auto slot = SlotOf(reader, blob, true);
+        std::lock_guard decoding(slot->mutex);
+        if (!slot->base) slot->base = reader.ReadBase(blob, decompressor);
+        return slot->base;
+    }
+
+    [[nodiscard]] std::shared_ptr<const DecodedBase> Peek(const PackReader& reader, std::uint32_t blob) {
+        const auto slot = SlotOf(reader, blob, false);
+        if (!slot) return nullptr;
+        std::lock_guard decoding(slot->mutex);
+        return slot->base;
+    }
+
+private:
+    struct Slot {
+        const PackReader* pack = nullptr;
+        std::uint32_t blob = NoBlob;
+        std::mutex mutex;
+        std::shared_ptr<const DecodedBase> base;
+    };
+
+    std::shared_ptr<Slot> SlotOf(const PackReader& pack, std::uint32_t blob, bool create) {
+        std::shared_ptr<Slot> dropped;
+        std::lock_guard lock(mutex);
+        const auto found = std::find_if(recent.begin(), recent.end(), [&](const auto& slot) { return slot->pack == &pack && slot->blob == blob; });
+        if (found != recent.end()) {
+            std::rotate(recent.begin(), found, found + 1);
+            return recent.front();
+        }
+        if (!create) return nullptr;
+        auto slot = std::make_shared<Slot>();
+        slot->pack = &pack;
+        slot->blob = blob;
+        if (recent.size() >= RetainedBases) {
+            dropped = std::move(recent.back());
+            recent.pop_back();
+        }
+        recent.insert(recent.begin(), slot);
+        return slot;
+    }
+
+    std::mutex mutex;
+    std::vector<std::shared_ptr<Slot>> recent;
+};
+
 class DecoderPool {
 public:
-    [[nodiscard]] bool Read(const PackReader& reader, std::uint32_t blob, std::vector<std::byte>& out) {
-        const auto base = reader.Blob(blob).baseBlob;
-        auto decoder = Take(&reader, base);
-        if (!decoder.decompressor) decoder.decompressor = std::make_unique<Decompressor>();
-        if (decoder.pack != &reader) decoder.base = NoBlob;
-        decoder.pack = &reader;
-        if (base != NoBlob) decoder.base = base;
-        const bool read = reader.ReadBlob(blob, out, *decoder.decompressor);
+    [[nodiscard]] bool Read(const PackReader& reader, std::uint32_t blob, std::span<std::byte> out) {
+        const auto info = reader.Blob(blob);
+        const bool module = info.kind == BlobKind::Module;
+        auto decoder = Take();
+        if (module) decoder->UseBase(info.baseBlob != NoBlob ? bases.Get(reader, info.baseBlob, *decoder) : bases.Peek(reader, blob));
+        const bool read = reader.ReadBlob(blob, out, *decoder);
+        if (module) decoder->ReleaseBuffers();
         Return(std::move(decoder));
         return read;
     }
@@ -811,40 +865,30 @@ public:
     std::atomic<std::uint64_t> modulesDecodedBytes{0};
 
 private:
-    struct Decoder {
-        std::unique_ptr<Decompressor> decompressor;
-        const PackReader* pack = nullptr;
-        std::uint32_t base = NoBlob;
-    };
-
-    static int Affinity(const Decoder& decoder, const PackReader* pack, std::uint32_t base) {
-        if (decoder.pack != pack) return 0;
-        if (decoder.base == base) return 3;
-        return decoder.base == NoBlob || base == NoBlob ? 2 : 1;
+    std::unique_ptr<Decompressor> Take() {
+        {
+            std::lock_guard lock(mutex);
+            if (!idle.empty()) {
+                auto decoder = std::move(idle.back());
+                idle.pop_back();
+                return decoder;
+            }
+        }
+        return std::make_unique<Decompressor>();
     }
 
-    Decoder Take(const PackReader* pack, std::uint32_t base) {
+    void Return(std::unique_ptr<Decompressor> decoder) {
         std::lock_guard lock(mutex);
-        if (idle.empty()) return {};
-        const auto best = std::max_element(idle.begin(), idle.end(), [&](const Decoder& left, const Decoder& right) { return Affinity(left, pack, base) < Affinity(right, pack, base); });
-        auto taken = std::move(*best);
-        idle.erase(best);
-        return taken;
+        idle.push_back(std::move(decoder));
     }
 
-    void Return(Decoder decoder) {
-        std::lock_guard lock(mutex);
-        if (idle.size() < RetainedDecoders) idle.push_back(std::move(decoder));
-    }
-
+    BaseCache bases;
     std::mutex mutex;
-    std::vector<Decoder> idle;
+    std::vector<std::unique_ptr<Decompressor>> idle;
 };
 
 class PackFile : public std::enable_shared_from_this<PackFile> {
 public:
-    using Buffer = std::vector<std::byte>;
-
     PackFile(const std::filesystem::path& file, std::shared_ptr<DecoderPool> pool) : path(file), reader(file), decoders(std::move(pool)) {}
 
     [[nodiscard]] const PackReader& Reader() const { return reader; }
@@ -866,17 +910,17 @@ public:
 
     [[nodiscard]] bool Fill(const EntryRecord& record, StoredEntry& entry);
 
-    [[nodiscard]] std::shared_ptr<const Buffer> LoadModule(std::uint32_t blob) {
+    [[nodiscard]] std::shared_ptr<const DecodedBuffer> LoadModule(std::uint32_t blob) {
         const auto slot = SlotOf(blob);
         std::lock_guard decoding(slot->mutex);
         if (auto alive = slot->buffer.lock()) return alive;
-        auto buffer = std::make_shared<Buffer>();
-        if (!decoders->Read(reader, blob, *buffer)) {
+        auto buffer = std::make_shared<DecodedBuffer>(reader.Blob(blob).rawBytes);
+        if (!decoders->Read(reader, blob, buffer->Span())) {
             MarkDamaged(blob);
             throw std::runtime_error("cannot decode module " + std::to_string(blob) + " of " + Display(path));
         }
         decoders->modulesDecoded.fetch_add(1, std::memory_order_relaxed);
-        decoders->modulesDecodedBytes.fetch_add(buffer->size(), std::memory_order_relaxed);
+        decoders->modulesDecodedBytes.fetch_add(buffer->bytes, std::memory_order_relaxed);
         slot->buffer = buffer;
         return buffer;
     }
@@ -884,7 +928,7 @@ public:
 private:
     struct Slot {
         std::mutex mutex;
-        std::weak_ptr<const Buffer> buffer;
+        std::weak_ptr<const DecodedBuffer> buffer;
     };
 
     std::shared_ptr<Slot> SlotOf(std::uint32_t blob) {
@@ -916,7 +960,7 @@ public:
     [[nodiscard]] bool Mapped() const override { return false; }
     [[nodiscard]] ModuleView Load() const override {
         auto buffer = pack->LoadModule(blob);
-        const std::span<const std::byte> view(*buffer);
+        const std::span<const std::byte> view = buffer->Span();
         return {std::move(buffer), view};
     }
 
@@ -927,12 +971,12 @@ private:
 };
 
 bool PackFile::Fill(const EntryRecord& record, StoredEntry& entry) {
-    auto meta = std::make_shared<Buffer>();
-    if (!decoders->Read(reader, record.metaBlob, *meta)) return false;
+    auto meta = std::make_shared<DecodedBuffer>(reader.Blob(record.metaBlob).rawBytes);
+    if (!decoders->Read(reader, record.metaBlob, meta->Span())) return false;
     std::shared_ptr<const ModuleSource> module;
     const auto moduleBytes = record.moduleBlob != NoBlob ? reader.Blob(record.moduleBlob).rawBytes : 0;
     if (moduleBytes != 0) module = std::make_shared<PackModule>(shared_from_this(), record.moduleBlob, moduleBytes);
-    entry.meta = *meta;
+    entry.meta = meta->Span();
     entry.metaOwner = std::move(meta);
     entry.moduleOffset = record.moduleOffset;
     entry.module = std::move(module);

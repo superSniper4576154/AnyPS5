@@ -100,12 +100,16 @@ private:
     std::unique_ptr<State> state;
 };
 
+struct DecodedBase;
+
 class Decompressor {
 public:
     Decompressor();
     ~Decompressor();
     Decompressor(const Decompressor&) = delete;
     Decompressor& operator=(const Decompressor&) = delete;
+    void UseBase(std::shared_ptr<const DecodedBase> base);
+    void ReleaseBuffers();
 
 private:
     friend class PackReader;
@@ -129,6 +133,8 @@ public:
     [[nodiscard]] std::uint64_t DictionaryBytes() const;
     [[nodiscard]] std::uint64_t FileBytes() const;
     [[nodiscard]] bool ReadBlob(std::uint32_t id, std::vector<std::byte>& out, Decompressor& decompressor) const;
+    [[nodiscard]] bool ReadBlob(std::uint32_t id, std::span<std::byte> out, Decompressor& decompressor) const;
+    [[nodiscard]] std::shared_ptr<const DecodedBase> ReadBase(std::uint32_t id, Decompressor& decompressor) const;
     [[nodiscard]] bool Reconstruct(const EntryRecord& entry, std::vector<std::byte>& file, Decompressor& decompressor) const;
 
 private:

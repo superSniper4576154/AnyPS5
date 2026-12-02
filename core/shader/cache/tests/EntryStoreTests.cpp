@@ -335,6 +335,48 @@ void TestCompaction() {
     CHECK(Has(*store, 5, meta, newer, 1) && Has(*store, 6, meta, module, 6));
 }
 
+void TestSharedBases() {
+    const TempDir directory;
+    constexpr std::uint64_t groups = 12, variants = 5, threads = 8;
+    const auto metaOf = [](std::uint64_t name) { return Pattern(100 + name, name); };
+    const auto moduleOf = [](std::uint64_t name) {
+        auto module = Pattern(60000 + name / variants * 1000, name / variants + 500);
+        std::memcpy(module.data() + 4096, &name, sizeof(name));
+        return module;
+    };
+    {
+        Compressor compressor({3, false}, {});
+        PackWriter writer(directory.path / "entries-0000000000000001.pack");
+        for (std::uint64_t group = 0; group < groups; ++group) {
+            const auto base = moduleOf(group * variants);
+            std::uint32_t baseBlob = NoBlob;
+            for (auto name = group * variants; name < (group + 1) * variants; ++name) {
+                const auto meta = metaOf(name), module = moduleOf(name);
+                BlobRequest request{BlobKind::Module, module, baseBlob};
+                if (baseBlob != NoBlob) request.baseBytes = base;
+                const auto compressed = compressor.Compress(request);
+                CHECK(compressed.baseBlob == baseBlob);
+                const auto blob = writer.Append(compressed);
+                if (baseBlob == NoBlob) baseBlob = blob;
+                writer.AddEntry({Name(name), writer.Append(compressor.Compress({BlobKind::Meta, meta})), blob, 0});
+            }
+        }
+        CHECK(writer.Finish().has_value());
+    }
+    const auto store = Open(directory.path);
+    std::atomic<std::uint64_t> wrong{0};
+    std::vector<std::thread> workers;
+    for (std::uint64_t thread = 0; thread < threads; ++thread)
+        workers.emplace_back([&, thread] {
+            for (std::uint64_t at = 0; at < groups * variants; ++at) {
+                const auto name = (at * (2 * thread + 1) * 7 + thread) % (groups * variants);
+                if (!Has(*store, name, metaOf(name), moduleOf(name))) ++wrong;
+            }
+        });
+    for (auto& worker : workers) worker.join();
+    CHECK(wrong.load() == 0);
+}
+
 }
 
 int main() {
@@ -344,6 +386,7 @@ int main() {
         TestDamage();
         TestLocks();
         TestCompaction();
+        TestSharedBases();
     } catch (const std::exception& exception) {
         ++failures;
         std::printf("FAILED: %s\n", exception.what());
