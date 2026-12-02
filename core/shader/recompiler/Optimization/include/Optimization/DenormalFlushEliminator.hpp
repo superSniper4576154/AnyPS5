@@ -3,6 +3,7 @@
 
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include <cstdint>
+#include <vector>
 
 namespace ShaderRecompiler {
 
@@ -12,7 +13,7 @@ struct DenormalFlushEliminationStats {
 
 class DenormalFlushEliminator {
 public:
-    [[nodiscard]] DenormalFlushEliminationStats Eliminate(IrProgram& program) const;
+    [[nodiscard]] DenormalFlushEliminationStats Eliminate(IrProgram& program, std::vector<IrValue*>* released = nullptr) const;
 };
 
 }

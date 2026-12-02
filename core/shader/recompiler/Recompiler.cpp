@@ -461,6 +461,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     constexpr MaskedSelectEliminator maskedSelectEliminator;
     constexpr VectorWindowIndexNarrower vectorWindowIndexNarrower;
     constexpr VectorWindowStoreEliminator vectorWindowStoreEliminator;
+    std::vector<IrValue*> released;
     const auto simplify = [&] {
         dumpIr("translate");
         clock.Next(TranslationStage::Ssa);
@@ -489,11 +490,14 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
             deadCodeEliminator.Eliminate(program);
         }
 
-        if (vectorWindowStoreEliminator.Eliminate(program).removedStores != 0u) {
-            deadCodeEliminator.Eliminate(program);
+        released.clear();
+        if (vectorWindowStoreEliminator.Eliminate(program, &released).removedStores != 0u) {
+            deadCodeEliminator.EliminateReleased(program, released);
         }
 
-        if (const auto maskedSelects = maskedSelectEliminator.Eliminate(program); maskedSelects.removedSelects != 0u) {
+        released.clear();
+        if (const auto maskedSelects = maskedSelectEliminator.Eliminate(program, &released); maskedSelects.removedSelects != 0u) {
+            deadCodeEliminator.EliminateReleased(program, released);
             const bool liveAncillary = std::ranges::any_of(program.Blocks(), [](const auto& block) {
                 return std::ranges::any_of(block->Instructions(), [](const IrValue* value) {
                     return value->Opcode() == IrOpcode::GetBuiltin && value->HasUses() && value->Argument(0)->Resolve()->ImmediateU32() == static_cast<std::uint32_t>(StageInputKind::PackedAncillary);
@@ -511,14 +515,27 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     simplify();
     clock.Next(TranslationStage::Lower);
     if (stageKind == ShaderStageKind::Pixel && !translateOptions.fragmentShaderBarycentricEnabled) program.Metadata().barycentricBuiltinsUnnormalized = request.target.fragmentBarycentricBuiltins && !hostInterpolationFirst;
-    if (stageKind == ShaderStageKind::Pixel && !translateOptions.fragmentShaderBarycentricEnabled && !HostInterpolationChecker{}.Lower(program, *inputInfo.pixel, request.target.fragmentBarycentricBuiltins && !hostInterpolationFirst, !hostInterpolationFirst)) {
-        translateOptions.fragmentShaderBarycentricEnabled = true;
-        clock.Next(TranslationStage::Translate);
-        program = translator.Translate(decoded, cfg, translateOptions);
-        program.Metadata().barycentricEmulation = !hostInterpolationFirst;
-        simplify();
-        clock.Next(TranslationStage::Lower);
+    bool swept = true;
+    if (stageKind == ShaderStageKind::Pixel && !translateOptions.fragmentShaderBarycentricEnabled) {
+        if (HostInterpolationChecker{}.Lower(program, *inputInfo.pixel, request.target.fragmentBarycentricBuiltins && !hostInterpolationFirst, !hostInterpolationFirst)) {
+            swept = false;
+        } else {
+            translateOptions.fragmentShaderBarycentricEnabled = true;
+            clock.Next(TranslationStage::Translate);
+            program = translator.Translate(decoded, cfg, translateOptions);
+            program.Metadata().barycentricEmulation = !hostInterpolationFirst;
+            simplify();
+            clock.Next(TranslationStage::Lower);
+        }
     }
+    const auto eliminateReleased = [&] {
+        if (swept) {
+            deadCodeEliminator.EliminateReleased(program, released);
+        } else {
+            deadCodeEliminator.Eliminate(program);
+            swept = true;
+        }
+    };
 
     if (NanSpeculation().enabled) {
         const auto& metadata = program.Metadata();
@@ -527,23 +544,27 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     }
 
     constexpr DenormalFlushEliminator denormalFlushEliminator;
-    if (denormalFlushEliminator.Eliminate(program).removedFlushes != 0u) {
-        deadCodeEliminator.Eliminate(program);
+    released.clear();
+    if (denormalFlushEliminator.Eliminate(program, &released).removedFlushes != 0u) {
+        eliminateReleased();
     }
 
     static const bool nanPayloadElimination = std::getenv("APS5_NO_NAN_PAYLOAD_ELIMINATION") == nullptr;
     if (nanPayloadElimination && ExactF32Arithmetic()) {
         constexpr NanPayloadEliminator nanPayloadEliminator;
-        if (nanPayloadEliminator.Eliminate(program).removedSelects != 0u) deadCodeEliminator.Eliminate(program);
+        released.clear();
+        if (nanPayloadEliminator.Eliminate(program, &released).removedSelects != 0u) eliminateReleased();
     }
 
     if (inputInfo.vertex != nullptr) {
         constexpr TessellationLowering tessellationLowering;
         tessellationLowering.Lower(program, inputInfo.vertex->tess, request.target.tessellation ? &*request.target.tessellation : nullptr);
+        swept = false;
     }
 
-    deadCodeEliminator.EliminateUnobservedPhis(program);
-    deadCodeEliminator.Eliminate(program);
+    released.clear();
+    deadCodeEliminator.EliminateUnobservedPhis(program, &released);
+    eliminateReleased();
     constexpr GotoPhiRefiner gotoPhiRefiner;
     if (gotoPhiRefiner.Refine(program).replacedOperands != 0u) {
         deadCodeEliminator.Eliminate(program);

@@ -110,6 +110,10 @@ void DeadCodeEliminator::Eliminate(std::span<IrBlock* const> blocks) const {
     sweepReleased(blocks, released);
 }
 
+void DeadCodeEliminator::EliminateReleased(IrProgram& program, std::vector<IrValue*>& released) const {
+    sweepReleased(program.BlockOrder(), released);
+}
+
 void DeadCodeEliminator::Eliminate(IrProgram& program) const {
     Eliminate(program.BlockOrder());
 }
