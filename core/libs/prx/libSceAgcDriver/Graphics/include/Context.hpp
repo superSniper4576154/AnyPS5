@@ -32,6 +32,7 @@ class TextureCache;
 class RenderCache;
 class DrawQueue;
 class GraphicsPipelineCache;
+class PipelineBinaries;
 class Recorder;
 class CommandState;
 class DescriptorCache;
@@ -363,6 +364,7 @@ struct Context {
     std::array<VkExtent2D, 4> sampleLocationGridSizes{};
     bool shaderStencilExport = false;
     PipelineCacheSynchronization* pipelineCacheSynchronization = nullptr;
+    PipelineBinaries* pipelineBinaries = nullptr;
     bool shaderTerminateInvocation = false;
 
     PipelineCacheSynchronization::PipelineUseLock LockPipelineCacheForUse() const {

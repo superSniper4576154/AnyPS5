@@ -1,0 +1,6 @@
+if(TARGET agc_driver_pipeline_binaries_tests)
+    target_link_libraries(agc_driver_pipeline_binaries_tests PRIVATE shader_cache_store)
+    if(BUILD_TESTING)
+        set_tests_properties(agc_driver_pipeline_binaries PROPERTIES TIMEOUT 120)
+    endif()
+endif()

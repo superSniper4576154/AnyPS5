@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
 #include "prx/libc/include/HostThread.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineBinaries.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -247,11 +248,7 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
         // another thread's build, and builds from several threads (the registration prebuild, the
         // journal replay) run at once; a part another thread built meanwhile is kept, this one dropped.
         lock.unlock();
-        VkResult created;
-        {
-            auto pipelineCacheLock = context.LockPipelineCacheForUse();
-            created = context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, context.pipelineCache, 1, &create, nullptr, &handle);
-        }
+        const auto created = CreatePipeline(context, context.pipelineCache, create, &handle);
         lock.lock();
         Check(created, "vkCreateGraphicsPipelines library");
         if (const auto raced = cache.find(key); raced != cache.end()) {

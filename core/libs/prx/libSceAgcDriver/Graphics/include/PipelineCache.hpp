@@ -12,22 +12,26 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <vector>
 
 namespace AgcDriver::Graphics {
+
+enum class PipelineCacheRole { Whole, BesideBinaries, ReadOnly };
 
 class PipelineCache {
 public:
     static constexpr int SaveIntervalSeconds = 10;
     static constexpr int SkippedSaveRetryMilliseconds = 100;
 
-    PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile = true);
+    PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile = true, PipelineCacheRole role = PipelineCacheRole::Whole);
     ~PipelineCache();
 
     PipelineCache(const PipelineCache&) = delete;
     PipelineCache& operator=(const PipelineCache&) = delete;
     VkPipelineCache Handle() const { return cache; }
+    std::size_t LoadedBytes() const { return loadedBytes; }
     PipelineCacheSynchronization& Synchronization() { return synchronization; }
     void SaveNow();
     void SaveUnlessBusy();
@@ -57,6 +61,7 @@ private:
 
     File readFile() const;
     File readFile(const std::filesystem::path& from) const;
+    std::filesystem::path newestSibling(bool& unsure, std::error_code& error) const;
     void seedFromSibling();
     void markSeeded(const std::string& note) const;
     std::optional<FileHeader> readHeader() const;
