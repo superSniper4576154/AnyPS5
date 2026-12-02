@@ -14,7 +14,8 @@ find_package(Threads REQUIRED)
 add_library(shader_cache_store STATIC EXCLUDE_FROM_ALL
         ShaderCacheStore.cpp
         EntryStore.cpp
-        SpirvTransform.cpp)
+        SpirvTransform.cpp
+        PipelineBinaryStore.cpp)
 target_include_directories(shader_cache_store PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(shader_cache_store SYSTEM PRIVATE ${SHADER_CACHE_PACK_ZSTD_DIR}/lib ${SHADER_CACHE_PACK_ZSTD_DIR}/lib/common ${SHADER_CACHE_PACK_ZSTD_DIR}/lib/dictBuilder)
 target_link_libraries(shader_cache_store PUBLIC libzstd_static Threads::Threads)
@@ -40,4 +41,5 @@ if(BUILD_TESTING)
     add_shader_cache_test(shader_cache_store_tests shader_cache_store tests/StoreTests.cpp)
     add_shader_cache_test(shader_cache_entry_store_tests shader_cache_store tests/EntryStoreTests.cpp)
     add_shader_cache_test(shader_cache_spirv_tests shader_cache_store tests/SpirvTransformTests.cpp)
+    add_shader_cache_test(shader_cache_binary_store_tests shader_cache_store tests/PipelineBinaryStoreTests.cpp)
 endif()

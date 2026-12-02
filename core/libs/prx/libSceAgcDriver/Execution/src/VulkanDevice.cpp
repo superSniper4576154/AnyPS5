@@ -74,6 +74,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/BindlessResolvers.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureCache.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineBinaries.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
@@ -352,7 +353,7 @@ bool CoreVulkanCapability(std::uint32_t capability) {
     }
 }
 
-void CreateComputePipeline(VkDevice device, PFN_vkCreateComputePipelines create, VkPipelineCache cache, VkShaderModule module, VkPipelineLayout layout, VkPipelineCreateFlags flags, VkPipelineShaderStageCreateFlags stageFlags, const VkSpecializationInfo* specialization, std::uint32_t subgroupSize, VkPipeline* pipeline, Graphics::PipelineCacheSynchronization* synchronization = nullptr) {
+void CreateComputePipeline(VkDevice device, PFN_vkCreateComputePipelines create, VkPipelineCache cache, VkShaderModule module, VkPipelineLayout layout, VkPipelineCreateFlags flags, VkPipelineShaderStageCreateFlags stageFlags, const VkSpecializationInfo* specialization, std::uint32_t subgroupSize, VkPipeline* pipeline, const Graphics::Context* context = nullptr) {
     VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     info.flags = flags;
     info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -365,8 +366,7 @@ void CreateComputePipeline(VkDevice device, PFN_vkCreateComputePipelines create,
     subgroup.requiredSubgroupSize = subgroupSize;
     if (subgroupSize != 0) info.stage.pNext = &subgroup;
     info.layout = layout;
-    auto cacheLock = synchronization != nullptr ? synchronization->LockForPipelineUse() : Graphics::PipelineCacheSynchronization::PipelineUseLock{};
-    check(create(device, cache, 1, &info, nullptr, pipeline), "vkCreateComputePipelines");
+    check(context != nullptr ? Graphics::CreatePipeline(*context, cache, info, pipeline) : create(device, cache, 1, &info, nullptr, pipeline), "vkCreateComputePipelines");
     PerformanceCounters::CountPipeline();
 }
 
@@ -687,6 +687,9 @@ struct VulkanDevice::State {
     bool pushDescriptors = false;
     bool depthUploadImage = false;
     bool maintenance5 = false;
+    bool pipelineBinary = false;
+    bool pipelineBinaryInternalCache = false;
+    bool pipelineCreationCacheControl = false;
     bool fillModeNonSolid = false;
     bool wideLines = false;
     std::uint32_t srgbDecodeFormats = 0;
@@ -816,6 +819,7 @@ struct VulkanDevice::State {
     std::unique_ptr<Graphics::PlaceholderImages> placeholderImages;
     std::unique_ptr<Graphics::TextureCache> textureCache;
     std::unique_ptr<Graphics::PipelineCache> pipelineCache;
+    std::unique_ptr<Graphics::PipelineBinaries> pipelineBinaries;
     std::unique_ptr<Graphics::DescriptorCache> descriptorCache;
     std::unique_ptr<Graphics::VertexInputCache> vertexInputs;
     Graphics::VertexBufferFormats vertexFormats;
@@ -1359,6 +1363,7 @@ struct VulkanDevice::State {
             presentation.reset();
             scaler.reset();
             hdrScaler.reset();
+            pipelineBinaries.reset();
             pipelineCache.reset();
             context.bufferPool.reset();
             bufferPool.reset();
@@ -2235,8 +2240,43 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
             state->pipelineLinkTimeOptimization = PipelineLinkTimeOptimizationUsable(driverId);
         }
     }
+    static const bool headlessPipelineCache = std::getenv("APS5_HEADLESS_PIPELINE_CACHE") != nullptr;
+    const bool loadPipelines = window != nullptr || headlessPipelineCache;
+    VkPhysicalDevicePipelineBinaryFeaturesKHR pipelineBinaryFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR};
+    VkPhysicalDevicePipelineCreationCacheControlFeaturesEXT creationCacheControlFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES_EXT};
+    if (!compileOnly && loadPipelines && Graphics::PipelineBinaries::Requested()) {
+        constexpr std::array<const char*, 3> renderingExtensions{VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME, VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME};
+        if (!hasExtension(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME) || !hasExtension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME) || !std::all_of(renderingExtensions.begin(), renderingExtensions.end(), hasExtension)) {
+            std::fputs("[pipeline-binaries] off: the device does not offer VK_KHR_pipeline_binary\n", stderr);
+        } else {
+            VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR, &pipelineBinaryFeatures};
+            VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &maintenance5};
+            state->InstanceFunction<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(selected, &features);
+            VkPhysicalDevicePipelineBinaryPropertiesKHR binaryProperties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_PROPERTIES_KHR};
+            VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &binaryProperties};
+            state->InstanceFunction<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2")(selected, &properties);
+            std::fprintf(stderr, "[pipeline-binaries] driver cache %u, control %u, preferred %u, precompiled %u; compressed data %u\n", binaryProperties.pipelineBinaryInternalCache, binaryProperties.pipelineBinaryInternalCacheControl, binaryProperties.pipelineBinaryPrefersInternalCache, binaryProperties.pipelineBinaryPrecompiledInternalCache, binaryProperties.pipelineBinaryCompressedData);
+            state->pipelineBinary = maintenance5.maintenance5 == VK_TRUE && pipelineBinaryFeatures.pipelineBinaries == VK_TRUE && binaryProperties.pipelineBinaryPrefersInternalCache == VK_FALSE;
+            state->pipelineBinaryInternalCache = binaryProperties.pipelineBinaryInternalCache == VK_TRUE;
+            if (!state->pipelineBinary) std::fputs("[pipeline-binaries] off: the driver lacks the feature or prefers its own cache\n", stderr);
+        }
+        if (state->pipelineBinary) {
+            deviceExtensions.push_back(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
+            if (!libraryDevice) deviceExtensions.insert(deviceExtensions.end(), renderingExtensions.begin(), renderingExtensions.end());
+        }
+        if (state->pipelineBinary && hasExtension(VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME)) {
+            VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &creationCacheControlFeatures};
+            state->InstanceFunction<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(selected, &features);
+            state->pipelineCreationCacheControl = creationCacheControlFeatures.pipelineCreationCacheControl == VK_TRUE;
+            if (state->pipelineCreationCacheControl) deviceExtensions.push_back(VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME);
+        }
+    }
+    pipelineBinaryFeatures = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR};
+    pipelineBinaryFeatures.pipelineBinaries = VK_TRUE;
+    creationCacheControlFeatures = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES_EXT};
+    creationCacheControlFeatures.pipelineCreationCacheControl = VK_TRUE;
     VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5Features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
-    if (state->graphicsPipelineLibrary && hasExtension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)) {
+    if ((state->graphicsPipelineLibrary || state->pipelineBinary) && hasExtension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &maintenance5Features};
         state->InstanceFunction<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(selected, &features);
         state->maintenance5 = maintenance5Features.maintenance5 == VK_TRUE;
@@ -2501,6 +2541,14 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     if (state->maintenance5) {
         maintenance5Features.pNext = const_cast<void*>(deviceInfo.pNext);
         deviceInfo.pNext = &maintenance5Features;
+    }
+    if (state->pipelineBinary) {
+        pipelineBinaryFeatures.pNext = const_cast<void*>(deviceInfo.pNext);
+        deviceInfo.pNext = &pipelineBinaryFeatures;
+    }
+    if (state->pipelineCreationCacheControl) {
+        creationCacheControlFeatures.pNext = const_cast<void*>(deviceInfo.pNext);
+        deviceInfo.pNext = &creationCacheControlFeatures;
     }
     if (state->dynamicColorWriteMask) {
         dynamicState3Features.pNext = const_cast<void*>(deviceInfo.pNext);
@@ -2928,8 +2976,8 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         const auto words = state->atomicLockTable->Bytes();
         std::memset(words.data(), 0, words.size());
     }
-    static const bool headlessPipelineCache = std::getenv("APS5_HEADLESS_PIPELINE_CACHE") != nullptr;
-    state->pipelineCache = std::make_unique<Graphics::PipelineCache>(graphicsContext(), state->properties, window != nullptr || compileOnly || headlessPipelineCache);
+    if (state->pipelineBinary) state->pipelineBinaries = Graphics::PipelineBinaries::Open(graphicsContext(), state->properties, state->pipelineBinaryInternalCache, state->pipelineCreationCacheControl);
+    state->pipelineCache = std::make_unique<Graphics::PipelineCache>(graphicsContext(), state->properties, loadPipelines || compileOnly, state->pipelineBinaries ? Graphics::PipelineCacheRole::BesideBinaries : Graphics::PipelineCacheRole::Whole);
     if (!compileOnly) {
         std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
         if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
@@ -3159,6 +3207,7 @@ ComputeAhead::ReplayCounters VulkanDevice::ComputeAheadCounters() const {
 }
 
 void VulkanDevice::SavePipelineCache() {
+    if (state->pipelineBinaries) state->pipelineBinaries->Flush();
     if (state->pipelineCache) state->pipelineCache->SaveNow();
 }
 
@@ -5380,6 +5429,7 @@ Graphics::Context VulkanDevice::buildContext() const {
         state->hostImportAlignment
     };
     context.pipelineCacheSynchronization = state->pipelineCache ? &state->pipelineCache->Synchronization() : nullptr;
+    context.pipelineBinaries = state->pipelineBinaries.get();
     context.individuallyFreeDescriptorSets = state->individuallyFreeDescriptorSets;
     context.detileWordGroupsFaulty = state->detileWordGroupsFaulty;
     context.hostImportsInHeapUsage = Graphics::HostImportsInHeapUsage(state->driverId);
@@ -7004,7 +7054,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
         for (const auto& constant : shader.specialization) constants = (constants ^ (constant.id | (static_cast<std::uint64_t>(constant.value) << 32u))) * 0x100000001b3ull;
         std::fprintf(stderr, "[dispatch] pipeline key of program 0x%llx: SPIR-V %016llx%016llx, %zu specialization constants %016llx, %zu bindings, subgroup %u, workgroup memory %u dwords\n", static_cast<unsigned long long>(programAddress), static_cast<unsigned long long>(content.high), static_cast<unsigned long long>(content.low), shader.specialization.size(), static_cast<unsigned long long>(constants), shader.bindings.size(), shader.hostSubgroupSize, shader.workgroupMemoryDwords);
     }
-    CreateComputePipeline(state->device, state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines"), context.pipelineCache, objects->module, objects->layout, pipelineFlags, stageFlags, specialization.Info(), subgroupSize, &objects->pipeline, context.pipelineCacheSynchronization);
+    CreateComputePipeline(state->device, state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines"), context.pipelineCache, objects->module, objects->layout, pipelineFlags, stageFlags, specialization.Info(), subgroupSize, &objects->pipeline, &context);
     objects->destroyModule(objects->device, objects->module, nullptr);
     objects->module = VK_NULL_HANDLE;
     if (!state->probingFloatControls) {
@@ -7069,7 +7119,7 @@ VkPipeline VulkanDevice::specializedComputePipeline(const Graphics::Context& con
     VkShaderModule module = Graphics::CreateShaderModule(state->DeviceFunction<PFN_vkCreateShaderModule>("vkCreateShaderModule"), state->device, state->graphicsPipelineLibrary, shader.spirv.data(), shader.spirv.size() * sizeof(std::uint32_t), "vkCreateShaderModule");
     VkPipeline pipeline = VK_NULL_HANDLE;
     try {
-        CreateComputePipeline(state->device, state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines"), context.pipelineCache, module, objects.layout, computePipelineFlags(shader.spirv.size()), computeStageFlags(shader), specialization.Info(), computeSubgroupSize(shader), &pipeline, context.pipelineCacheSynchronization);
+        CreateComputePipeline(state->device, state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines"), context.pipelineCache, module, objects.layout, computePipelineFlags(shader.spirv.size()), computeStageFlags(shader), specialization.Info(), computeSubgroupSize(shader), &pipeline, &context);
     } catch (...) {
         objects.destroyModule(objects.device, module, nullptr);
         throw;

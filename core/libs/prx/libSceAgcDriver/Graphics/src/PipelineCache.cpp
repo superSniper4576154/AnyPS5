@@ -120,7 +120,7 @@ std::mutex& pathMutex(const std::filesystem::path& path) {
 
 }
 
-PipelineCache::PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile) : context(context), properties(properties) {
+PipelineCache::PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile, PipelineCacheRole role) : context(context), properties(properties) {
     static_assert(sizeof(FileHeader) == 24);
     const auto directory = ShaderRecompiler::ShaderCacheDirectory();
     if (!directory.empty()) {
@@ -133,13 +133,19 @@ PipelineCache::PipelineCache(const Context& context, const VkPhysicalDevicePrope
         char version[17];
         std::snprintf(version, sizeof(version), "%016llx", static_cast<unsigned long long>(ShaderRecompiler::ShaderDiskCache::SourceVersion()));
         char name[160];
-        std::snprintf(name, sizeof(name), "vk-pipelines-%04x-%04x-%08x-%s.bin", properties.vendorID, properties.deviceID, properties.driverVersion, uuid.c_str());
+        std::snprintf(name, sizeof(name), "vk-pipelines-%s%04x-%04x-%08x-%s.bin", role == PipelineCacheRole::BesideBinaries ? "beside-binaries-" : "", properties.vendorID, properties.deviceID, properties.driverVersion, uuid.c_str());
         path = directory / version / name;
     }
     std::vector<std::byte> initialData;
     if (!path.empty()) {
         std::lock_guard pathLock(pathMutex(path));
         if (loadFromFile) load(initialData);
+        if (role == PipelineCacheRole::ReadOnly && initialData.empty() && std::getenv("APS5_NO_PIPELINE_CACHE_SEED") == nullptr) {
+            bool unsure = false;
+            std::error_code error;
+            path = newestSibling(unsure, error);
+            load(initialData);
+        }
     }
     VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     info.initialDataSize = initialData.size();
@@ -156,6 +162,10 @@ PipelineCache::PipelineCache(const Context& context, const VkPhysicalDevicePrope
         result = create(context.device, &info, nullptr, &cache);
     }
     Check(result, "vkCreatePipelineCache");
+    if (role == PipelineCacheRole::ReadOnly) {
+        path.clear();
+        return;
+    }
     try {
         if (loadFromFile) seedFromSibling();
         if (!path.empty()) saver = Libc::StartHostThread([this] { run(); });
@@ -265,20 +275,13 @@ std::optional<PipelineCache::FileHeader> PipelineCache::readHeader() const {
     return header;
 }
 
-void PipelineCache::seedFromSibling() try {
-    if (path.empty() || std::getenv("APS5_NO_PIPELINE_CACHE_SEED") != nullptr) return;
-    std::error_code error;
-    auto marker = path;
-    marker += ".seeded";
-    const auto nativeMarker = hostPath(marker, error);
-    if (error || std::filesystem::exists(nativeMarker, error) || error) return;
+std::filesystem::path PipelineCache::newestSibling(bool& unsure, std::error_code& error) const {
     const auto own = path.parent_path();
     const auto root = own.parent_path();
     const auto nativeRoot = hostPath(root, error);
-    if (error) return;
+    if (error) return {};
     std::filesystem::path newest;
     std::filesystem::file_time_type newestTime{};
-    bool unsure = false;
     for (std::filesystem::directory_iterator it(nativeRoot, error), end; !error && it != end; it.increment(error)) {
         std::error_code entryError;
         const bool folder = it->is_directory(entryError);
@@ -303,6 +306,21 @@ void PipelineCache::seedFromSibling() try {
             newestTime = time;
         }
     }
+    return newest;
+}
+
+void PipelineCache::seedFromSibling() try {
+    if (path.empty() || std::getenv("APS5_NO_PIPELINE_CACHE_SEED") != nullptr) return;
+    std::error_code error;
+    auto marker = path;
+    marker += ".seeded";
+    const auto nativeMarker = hostPath(marker, error);
+    if (error || std::filesystem::exists(nativeMarker, error) || error) return;
+    const auto root = path.parent_path().parent_path();
+    static_cast<void>(hostPath(root, error));
+    if (error) return;
+    bool unsure = false;
+    const auto newest = newestSibling(unsure, error);
     if (error) {
         std::fprintf(stderr, "[pipeline-cache] seeding skipped: cannot list %s: %s\n", root.string().c_str(), error.message().c_str());
         return;

@@ -949,6 +949,7 @@ public:
             if (!idle.empty()) {
                 auto coder = std::move(idle.back());
                 idle.pop_back();
+                untouched = std::min(untouched, idle.size());
                 return coder;
             }
         }
@@ -960,10 +961,20 @@ public:
         if (idle.size() < MaximumIdle) idle.push_back(std::move(coder));
     }
 
+    void Trim() {
+        std::vector<std::unique_ptr<TCoder>> dropped;
+        std::lock_guard lock(mutex);
+        const auto end = idle.begin() + static_cast<std::ptrdiff_t>(untouched);
+        dropped.assign(std::make_move_iterator(idle.begin()), std::make_move_iterator(end));
+        idle.erase(idle.begin(), end);
+        untouched = idle.size();
+    }
+
 private:
     static constexpr std::size_t MaximumIdle = 48;
     std::mutex mutex;
     std::vector<std::unique_ptr<TCoder>> idle;
+    std::size_t untouched = 0;
 };
 
 template<typename TCoder>
@@ -990,6 +1001,11 @@ bool EncodeSpirv(std::span<const std::byte> module, std::vector<std::byte>& enco
     if (done) encoder->Finish(encoded);
     Coders<Encoder>().Return(std::move(encoder));
     return done;
+}
+
+void TrimSpirvBuffers() {
+    Coders<Encoder>().Trim();
+    Coders<Decoder>().Trim();
 }
 
 bool DecodeSpirv(std::span<const std::byte> encoded, std::span<std::byte> module) {
