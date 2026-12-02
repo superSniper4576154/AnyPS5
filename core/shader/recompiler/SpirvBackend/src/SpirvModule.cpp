@@ -30,7 +30,7 @@ SpirvModule::SpirvModule(std::uint32_t version) : version(version) {
     debug.reserve(InitialSpirvSectionReserve);
     annotations.reserve(InitialSpirvSectionReserve);
     declarations.reserve(InitialSpirvSectionReserve);
-    functionInstructions.reserve(InitialSpirvFunctionSectionReserve);
+    functionInstructions.Expect(InitialSpirvFunctionSectionReserve);
 }
 
 std::uint32_t SpirvModule::AllocateId() {
@@ -84,7 +84,7 @@ void SpirvModule::EmitGlobalVariable(std::vector<std::uint32_t> words) {
 }
 
 void SpirvModule::EmitFunctionInstruction(std::vector<std::uint32_t> words) {
-    AppendInstructionWords(functionInstructions, words);
+    AddFunction(std::span<const std::uint32_t>(words));
 }
 
 std::vector<std::uint32_t> SpirvModule::Finalize() const {
@@ -93,7 +93,7 @@ std::vector<std::uint32_t> SpirvModule::Finalize() const {
     }
     if (inHelperFunction) throw std::runtime_error("SpirvModule::Finalize called inside a helper function");
     std::vector<std::uint32_t> module;
-    module.reserve(5u + capabilities.size() + extensions.size() + extInstImports.size() + memoryModel.size() + entryPoints.size() + executionModes.size() + debug.size() + annotations.size() + typeDeclarations.size() + declarations.size() + globalVariables.size() + functionInstructions.size() + helperFunctionInstructions.size());
+    module.reserve(5u + capabilities.size() + extensions.size() + extInstImports.size() + memoryModel.size() + entryPoints.size() + executionModes.size() + debug.size() + annotations.size() + typeDeclarations.size() + declarations.size() + globalVariables.size() + functionInstructions.Size() + helperFunctionInstructions.Size());
     module.push_back(spv::MagicNumber);
     module.push_back(version);
     module.push_back(0u);
@@ -111,8 +111,8 @@ std::vector<std::uint32_t> SpirvModule::Finalize() const {
     module.insert(module.end(), declarations.begin(), declarations.end());
     module.insert(module.end(), globalVariables.begin(), globalVariables.end());
     const auto functionsStart = module.size();
-    module.insert(module.end(), functionInstructions.begin(), functionInstructions.end());
-    module.insert(module.end(), helperFunctionInstructions.begin(), helperFunctionInstructions.end());
+    functionInstructions.AppendTo(module);
+    helperFunctionInstructions.AppendTo(module);
     if (inlineFunctions) {
         std::vector<std::uint32_t> entryIds;
         for (std::size_t offset = 0; offset < entryPoints.size(); offset += entryPoints[offset] >> spv::WordCountShift) entryIds.push_back(entryPoints[offset + 2u]);
@@ -143,7 +143,7 @@ void SpirvModule::InlineFunctions() {
 }
 
 void SpirvModule::ExpectFunctionWords(std::size_t words) {
-    functionInstructions.reserve(std::min(words, MaxExpectedFunctionWords));
+    functionInstructions.Expect(std::max(InitialSpirvFunctionSectionReserve, std::min(words, MaxExpectedFunctionWords)));
 }
 
 void SpirvModule::RequireVersion(std::uint32_t version) {
@@ -230,34 +230,44 @@ void SpirvModule::AddName(std::uint32_t target, const std::string& name) {
 }
 
 void SpirvModule::AddFunction(std::span<const std::uint32_t> words) {
-    AppendInstructionWords(functionInstructions, words);
+    if (words.empty()) {
+        return;
+    }
+    if (words.size() > 0xffffu) {
+        throw std::runtime_error("SpirvModule instruction length exceeds maximum SPIR-V word count");
+    }
+    std::uint32_t* target = functionInstructions.Extend(words.size());
+    target[0] = (static_cast<std::uint32_t>(words.size()) << spv::WordCountShift) | words[0];
+    std::copy(words.begin() + 1, words.end(), target + 1);
 }
 
 void SpirvModule::AddSubgroupBallot(std::uint32_t type, std::uint32_t result, std::uint32_t scope, std::uint32_t predicate) {
-    if (ballots.scanned > functionInstructions.size()) throw std::runtime_error("SpirvModule function instructions shrank under a subgroup ballot");
-    for (auto offset = ballots.scanned; offset < functionInstructions.size();) {
-        const auto wordCount = functionInstructions[offset] >> spv::WordCountShift;
-        if (wordCount == 0u || wordCount > functionInstructions.size() - offset) throw std::runtime_error("SpirvModule malformed function instruction before a subgroup ballot");
-        switch (functionInstructions[offset] & spv::OpCodeMask) {
-        case spv::OpLabel:
-        case spv::OpFunction:
-        case spv::OpFunctionEnd:
-        case spv::OpFunctionCall:
-        case spv::OpDemoteToHelperInvocation:
-            ballots.results.clear();
-            break;
-        default:
-            break;
+    if (ballots.scanned > functionInstructions.Size()) throw std::runtime_error("SpirvModule function instructions shrank under a subgroup ballot");
+    functionInstructions.ForEachFrom(ballots.scanned, [&](std::span<const std::uint32_t> words) {
+        for (std::size_t offset = 0; offset < words.size();) {
+            const auto wordCount = words[offset] >> spv::WordCountShift;
+            if (wordCount == 0u || wordCount > words.size() - offset) throw std::runtime_error("SpirvModule malformed function instruction before a subgroup ballot");
+            switch (words[offset] & spv::OpCodeMask) {
+            case spv::OpLabel:
+            case spv::OpFunction:
+            case spv::OpFunctionEnd:
+            case spv::OpFunctionCall:
+            case spv::OpDemoteToHelperInvocation:
+                ballots.results.clear();
+                break;
+            default:
+                break;
+            }
+            offset += wordCount;
         }
-        offset += wordCount;
-    }
+    });
     const auto [found, inserted] = ballots.results.try_emplace({type, scope, predicate}, result);
     if (inserted) {
-        appendInstruction(functionInstructions, spv::OpGroupNonUniformBallot, type, result, scope, predicate);
+        AddFunction(spv::OpGroupNonUniformBallot, type, result, scope, predicate);
     } else {
-        appendInstruction(functionInstructions, spv::OpCopyObject, type, result, found->second);
+        AddFunction(spv::OpCopyObject, type, result, found->second);
     }
-    ballots.scanned = functionInstructions.size();
+    ballots.scanned = functionInstructions.Size();
 }
 
 void SpirvModule::appendString(std::vector<std::uint32_t>& words, const std::string& text) {
@@ -276,10 +286,16 @@ void SpirvModule::appendString(std::vector<std::uint32_t>& words, const std::str
 }
 
 SpirvDeferredPhi SpirvModule::AddDeferredPhi(std::uint32_t type, std::uint32_t result, std::size_t incomingCount) {
-    std::vector<std::uint32_t> words = {spv::OpPhi, type, result};
-    words.resize(words.size() + incomingCount * 2u);
-    const SpirvDeferredPhi phi {functionInstructions.size()};
-    AddFunction(std::span<const std::uint32_t>(words));
+    const std::size_t wordCount = 3u + incomingCount * 2u;
+    if (wordCount > 0xffffu) {
+        throw std::runtime_error("SpirvModule instruction length exceeds maximum SPIR-V word count");
+    }
+    const SpirvDeferredPhi phi {functionInstructions.Size()};
+    std::uint32_t* words = functionInstructions.Extend(wordCount);
+    words[0] = (static_cast<std::uint32_t>(wordCount) << spv::WordCountShift) | spv::OpPhi;
+    words[1] = type;
+    words[2] = result;
+    std::fill(words + 3, words + wordCount, 0u);
     unpatchedPhiIncomings += incomingCount;
     pendingDeferredPhis[phi.wordOffset] = {incomingCount, incomingCount};
     return phi;
@@ -295,12 +311,13 @@ void SpirvModule::PatchDeferredPhi(SpirvDeferredPhi phi, std::size_t incoming, s
         throw std::runtime_error("SpirvModule::PatchDeferredPhi received an invalid incoming index or a zero id");
     }
     const auto valueWord = phi.wordOffset + 3u + incoming * 2u;
-    const auto parentWord = valueWord + 1u;
-    if (functionInstructions.at(valueWord) != 0u || functionInstructions.at(parentWord) != 0u) {
+    std::uint32_t& valueSlot = functionInstructions.At(valueWord);
+    std::uint32_t& parentSlot = functionInstructions.At(valueWord + 1u);
+    if (valueSlot != 0u || parentSlot != 0u) {
         throw std::runtime_error("SpirvModule::PatchDeferredPhi target incoming pair is already patched");
     }
-    functionInstructions[valueWord] = value;
-    functionInstructions[parentWord] = parent;
+    valueSlot = value;
+    parentSlot = parent;
     unpatchedPhiIncomings--;
     if (--it->second.second == 0) {
         pendingDeferredPhis.erase(it);
