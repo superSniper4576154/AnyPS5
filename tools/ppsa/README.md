@@ -97,3 +97,24 @@ Build (`ninja -j 12`: only `agc_recipe_replay` for the replay; every target with
 offline replay, then with `-Smoke` the smoke run with this build's libs. The first failing stage
 stops the gate. `-SaveBaseline` stores both references from the current build. `-Env` passes
 settings to both stages.
+
+## Comparing two archived runs (`run_diff.py`)
+
+Where two runs in `E:\raw_dump-pc\runs` part ways, from their archived files only (no game, no GPU):
+
+```powershell
+python tools\ppsa\run_diff.py 20261201-071409 20261201-073453   # folder names or paths
+python tools\ppsa\run_diff.py --last                            # the two newest runs
+python tools\ppsa\run_diff.py --last --json                     # machine-readable
+```
+
+run.log lines have no time stamps, so times come from the `[memory] working set` report the game prints
+every 10 s (about ±5 s), counted from the first `[trophy]` line. The report gives each run's ending, boot
+time, highest queue-0 submission and when queue 0 last advanced, when presents fell below 5 fps,
+`Vulkan.ComputePipeline` seconds, skipped dispatches, lookahead hits and misses, and peak RAM. It shows
+queue-0 submissions every `--interval` seconds, absolute and counted from `[trophy]`, with the first
+interval where the runs differ by more than `max(--threshold, --rel × the larger)`. For each run it shows
+the first fault (FATAL, guest assert, exception, Vulkan device lost, `[device-fault]`), or the point
+where queue 0 stopped advancing, with the builds still running, the last builds, the skipped dispatches
+and the queue-0 stalls over `--stall` seconds before it. It ends with the slowest builds matched by
+program address (or by word count when the log names program `0x0`) and the env and commit differences.
