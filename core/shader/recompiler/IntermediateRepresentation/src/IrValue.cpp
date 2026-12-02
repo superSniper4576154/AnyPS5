@@ -5,12 +5,12 @@
 
 namespace ShaderRecompiler {
 
-IrValue::IrValue(IrOpcode opcode, IrType type, std::uint32_t id, std::pmr::memory_resource* useArena) : opcode(opcode), type(type), id(id), hasImmediate(false), parent(nullptr), operandUses(IrUseAllocator<IrUse>(useArena)) {
-    arguments.reserve(IrOpcodeOperandCount(opcode));
+IrValue::IrValue(IrOpcode opcode, IrType type, std::uint32_t id, std::pmr::memory_resource* useArena) : opcode(opcode), hasImmediate(false), type(type), id(id), parent(nullptr), operandUses(IrUseAllocator<IrUse>(useArena)) {
+    if (const auto count = IrOpcodeOperandCount(opcode); count > IrOperands::InlineCapacity) arguments.reserve(count, useArena);
 }
 
 void IrValue::AddArgument(IrValue* argument) {
-    arguments.push_back(argument);
+    arguments.push_back(argument, operandUses.get_allocator().Arena());
     if (argument == nullptr) {
         return;
     }
@@ -74,56 +74,18 @@ void IrValue::SetParent(IrBlock* parent) {
     this->parent = parent;
 }
 
-bool IrValue::IsEmpty() const {
-    return opcode == IrOpcode::Void;
-}
-
 bool IrValue::MayHaveSideEffects() const {
     return IrOpcodeHasSideEffects(opcode);
 }
 
-std::size_t IrValue::PhiBlockCount() const {
-    return phiBlocks.size();
-}
-
-IrBlock* IrValue::PhiBlock(std::size_t index) const {
-    if (index >= phiBlocks.size()) {
-        throw std::out_of_range("IrValue::PhiBlock index is out of range");
-    }
-    return phiBlocks[index];
-}
-
 void IrValue::MoveUsesToHeap() {
     if (operandUses.get_allocator().Arena() == nullptr) return;
-    operandUses = IrUseList(operandUses.begin(), operandUses.end(), IrUseAllocator<IrUse>{});
-}
-
-std::uint64_t IrValue::ImmediateU64() const {
-    return immediateBits;
-}
-
-std::uint16_t IrValue::ImmediateF16Bits() const {
-    return static_cast<std::uint16_t>(immediateBits);
-}
-
-float IrValue::ImmediateF32() const {
-    return std::bit_cast<float>(static_cast<std::uint32_t>(immediateBits));
-}
-
-bool IrValue::ImmediateBool() const {
-    return immediateBits != 0u;
-}
-
-std::uint8_t IrValue::ImmediateU8() const {
-    return static_cast<std::uint8_t>(immediateBits);
-}
-
-std::uint16_t IrValue::ImmediateU16() const {
-    return static_cast<std::uint16_t>(immediateBits);
-}
-
-GuestRegister IrValue::Register() const {
-    return registerValue;
+    IrUseList moved(operandUses.begin(), operandUses.end(), IrUseAllocator<IrUse>{});
+    auto operands = arguments.HeapCopy();
+    auto blocks = phiBlocks.HeapCopy();
+    arguments.Adopt(std::move(operands));
+    phiBlocks.Adopt(std::move(blocks));
+    operandUses = std::move(moved);
 }
 
 void IrValue::SetImmediateU64(std::uint64_t value) {
@@ -157,7 +119,12 @@ void IrValue::SetImmediateU16(std::uint16_t value) {
 }
 
 void IrValue::SetRegister(const GuestRegister& reg) {
-    registerValue = reg;
+    const auto bank = static_cast<std::uint32_t>(reg.bank);
+    if (bank > 0xffu) {
+        throw std::out_of_range("IrValue::SetRegister bank is out of range");
+    }
+    registerBank = static_cast<std::uint8_t>(bank);
+    registerIndex = reg.index;
 }
 
 void IrValue::AddPhiOperand(IrBlock* predecessor, IrValue* value) {
@@ -167,13 +134,13 @@ void IrValue::AddPhiOperand(IrBlock* predecessor, IrValue* value) {
     if (predecessor == nullptr) {
         throw std::invalid_argument("IrValue::AddPhiOperand predecessor cannot be null");
     }
-    phiBlocks.push_back(predecessor);
+    phiBlocks.push_back(predecessor, operandUses.get_allocator().Arena());
     AddArgument(value);
 }
 
 void IrValue::ReservePhiOperands(std::size_t count) {
-    phiBlocks.reserve(count);
-    arguments.reserve(count);
+    phiBlocks.reserve(count, operandUses.get_allocator().Arena());
+    arguments.reserve(count, operandUses.get_allocator().Arena());
 }
 
 void IrValue::SetDetachedOperands(std::vector<IrValue*> arguments, std::vector<IrBlock*> phiBlocks) {
@@ -183,8 +150,8 @@ void IrValue::SetDetachedOperands(std::vector<IrValue*> arguments, std::vector<I
     if (IsPhi() ? phiBlocks.size() != arguments.size() : !phiBlocks.empty()) {
         throw std::runtime_error("IrValue::SetDetachedOperands phi blocks do not match the arguments");
     }
-    this->arguments = std::move(arguments);
-    this->phiBlocks = std::move(phiBlocks);
+    this->arguments.assign(arguments, operandUses.get_allocator().Arena());
+    this->phiBlocks.assign(phiBlocks, operandUses.get_allocator().Arena());
 }
 
 void IrValue::SetDetachedOperands(std::span<IrValue* const> arguments) {
@@ -194,8 +161,8 @@ void IrValue::SetDetachedOperands(std::span<IrValue* const> arguments) {
     if (IsPhi() && !arguments.empty()) {
         throw std::runtime_error("IrValue::SetDetachedOperands phi blocks do not match the arguments");
     }
-    this->arguments.reserve(arguments.size());
-    for (IrValue* argument : arguments) this->arguments.push_back(argument);
+    this->arguments.reserve(arguments.size(), operandUses.get_allocator().Arena());
+    for (IrValue* argument : arguments) this->arguments.push_back(argument, operandUses.get_allocator().Arena());
 }
 
 void IrValue::AssignDetachedOperands(std::span<IrValue* const> arguments, std::span<IrBlock* const> phiBlocks) {
@@ -205,8 +172,8 @@ void IrValue::AssignDetachedOperands(std::span<IrValue* const> arguments, std::s
     if (IsPhi() ? phiBlocks.size() != arguments.size() : !phiBlocks.empty()) {
         throw std::runtime_error("IrValue::AssignDetachedOperands phi blocks do not match the arguments");
     }
-    this->arguments.assign(arguments);
-    this->phiBlocks.assign(phiBlocks.begin(), phiBlocks.end());
+    this->arguments.assign(arguments, operandUses.get_allocator().Arena());
+    this->phiBlocks.assign(phiBlocks, operandUses.get_allocator().Arena());
 }
 
 void IrValue::ReplaceOpcode(IrOpcode opcode) {
@@ -252,7 +219,7 @@ bool IrValue::operator==(const IrValue& other) const {
     if (hasImmediate && immediateBits != other.immediateBits) {
         return false;
     }
-    if (!(registerValue == other.registerValue)) {
+    if (registerBank != other.registerBank || registerIndex != other.registerIndex) {
         return false;
     }
     if (arguments.size() != other.arguments.size()) {

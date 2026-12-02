@@ -904,7 +904,7 @@ void ValidateProgram(const IrProgram& program, bool requireSsa, IrInstructionSeq
                     if (sawNonPhi) {
                         fail("value IR Phi appears after a non-Phi instruction");
                     }
-                    const std::vector<IrBlock*>& phiBlocks = inst->PhiBlocks();
+                    const IrPhiBlocks& phiBlocks = inst->PhiBlocks();
                     if (phiBlocks.size() != argumentCount) {
                         fail("value IR Phi parent table is inconsistent");
                     }
