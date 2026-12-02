@@ -6,7 +6,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -109,7 +111,33 @@ public:
     [[nodiscard]] virtual ReplayCounters Counters() const = 0;
 };
 
+struct StoredPipelines {
+    unsigned wanted = 0;
+    unsigned present = 0;
+    unsigned stored = 0;
+    bool deviceAddress = false;
+};
+
+struct WorkResult {
+    StoredPipelines pipelines;
+    ShaderRecompiler::PipelineIdentity identity;
+    std::uint64_t words = 0;
+    double rebuildMs = 0;
+    double compileMs = 0;
+    bool avoided = false;
+    std::string error;
+};
+
+struct Work {
+    unsigned threads = 1;
+    bool compile = true;
+    std::function<std::optional<RecipeFile>()> next;
+    std::function<bool(const RecipeFile& file, const ShaderRecompiler::PipelineIdentity& identity)> mayCompile;
+    std::function<void(const RecipeFile& file, const WorkResult& result)> finished;
+};
+
 [[nodiscard]] std::shared_ptr<Replay> StartReplay(VulkanDevice& device, const Settings& settings, const std::filesystem::path& directory, bool journalCovers);
+[[nodiscard]] std::shared_ptr<Replay> StartWork(VulkanDevice& device, Work work);
 
 }
 

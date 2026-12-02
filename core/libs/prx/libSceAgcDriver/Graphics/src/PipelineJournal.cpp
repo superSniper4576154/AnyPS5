@@ -577,6 +577,7 @@ bool expandModule(std::span<const std::byte> payload, std::vector<std::byte>& mo
 
 struct LoadedEntry {
     std::uint32_t kind;
+    std::uint64_t key = 0;
     GraphicsPipelineRecipe graphics;
     ShaderRecompiler::PipelineIdentity compute;
     bool pushConstants = false;
@@ -980,6 +981,7 @@ private:
                     if (decode && !loaded.indexRecords.contains(record.payloadHash)) {
                         LoadedEntry entry{};
                         entry.kind = record.kind;
+                        entry.key = record.payloadHash;
                         bool decoded = false;
                         if (record.kind == GraphicsRecord) {
                             Reader reader(payload);
@@ -1380,7 +1382,7 @@ public:
     // The context keeps the device's buffer pool: a store entry is alive for a draw only while its
     // pool is the draw's (the pool tells device instances apart), so the entries built here must
     // name it. The pool is released with the replay, before the device's teardown resets it.
-    Replay(Context context, PipelineJournalHooks hooks, unsigned threads) : context(std::move(context)), hooks(std::move(hooks)), active(threads) {
+    Replay(Context context, PipelineJournalHooks hooks, unsigned threads, std::optional<PipelineJournalWork> given) : context(std::move(context)), hooks(std::move(hooks)), active(threads), work(std::move(given)) {
         started = std::chrono::steady_clock::now();
         replayCounters().threads.store(threads, std::memory_order_relaxed);
         replayCounters().heldPeak.store(0, std::memory_order_relaxed);
@@ -1405,15 +1407,56 @@ public:
     [[nodiscard]] bool Done() const override { return finished.load(std::memory_order_acquire); }
 
 private:
-    void run() {
+    static void lowerPriority() {
 #ifdef _WIN32
         if (!SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL)) std::fprintf(stderr, "[pipeline-journal] replay thread priority not lowered (error %lu)\n", GetLastError());
 #elif defined(__APPLE__)
         if (const int error = pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0); error != 0) std::fprintf(stderr, "[pipeline-journal] replay thread priority not lowered (error %d)\n", error);
 #endif
+    }
+
+    PipelineJournalItem describe(const LoadedEntry& entry) const {
+        PipelineJournalItem item{entry.key, entry.kind == ComputeRecord, 0};
+        const auto add = [&](const ShaderRecompiler::PipelineIdentity& identity) {
+            if (const auto module = loaded.modules.find(identity); module != loaded.modules.end()) item.moduleBytes += module->second.moduleBytes;
+        };
+        if (item.compute) add(entry.compute);
+        else for (const auto& stage : entry.graphics.stages) add(stage.identity);
+        return item;
+    }
+
+    void list(LoadedJournal journal) {
+        loaded = std::move(journal);
+        for (const auto& entry : loaded.entries) items.push_back(describe(entry));
+        work->listed(items);
+    }
+
+    void carryOut(std::size_t index) {
+        const auto& item = items[index];
+        std::string failure;
+        bool refused = false;
+        try {
+            if (const char* reason = replay(loaded.entries[index]); reason != nullptr) {
+                failure = reason;
+                refused = true;
+            }
+        } catch (const std::exception& error) {
+            replayCounters().failed.fetch_add(1, std::memory_order_relaxed);
+            failure = error.what();
+            if (failure.empty()) failure = "unknown error";
+        }
+        if (work->finished) work->finished(item, failure, refused);
+    }
+
+    void run() {
+        if (!work) lowerPriority();
         std::call_once(loadOnce, [&] {
             try {
                 auto journal = Journal::Instance().Load();
+                if (work) {
+                    list(std::move(journal));
+                    return;
+                }
                 const auto graphicsLimit = configured("APS5_PIPELINE_JOURNAL_ENTRIES", 4096u);
                 const auto computeLimit = configured("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", 1024u);
                 const auto compute = static_cast<std::uint64_t>(std::ranges::count_if(journal.entries, [](const LoadedEntry& entry) { return entry.kind == ComputeRecord; }));
@@ -1441,10 +1484,16 @@ private:
         });
         for (;;) {
             if (cancelled.load(std::memory_order_relaxed)) break;
+            if (work) {
+                const auto given = work->next();
+                if (!given || *given >= items.size()) break;
+                carryOut(*given);
+                continue;
+            }
             const auto index = cursor.fetch_add(1, std::memory_order_relaxed);
             if (index >= loaded.entries.size()) break;
             try {
-                replay(loaded.entries[index]);
+                static_cast<void>(replay(loaded.entries[index]));
             } catch (const std::exception& error) {
                 replayCounters().failed.fetch_add(1, std::memory_order_relaxed);
                 static std::atomic<std::uint64_t> reported{0};
@@ -1487,7 +1536,7 @@ private:
         std::uint64_t bytes;
     };
 
-    void replay(const LoadedEntry& entry) {
+    const char* replay(const LoadedEntry& entry) {
         struct Replaying {
             Replaying() { replayingHere = true; }
             ~Replaying() { replayingHere = false; }
@@ -1497,16 +1546,16 @@ private:
             const auto module = loaded.modules.find(entry.compute);
             if (module == loaded.modules.end() || module->second.stage != ShaderRecompiler::ShaderStage::Compute || !hooks.compute) {
                 counters.rejected.fetch_add(1, std::memory_order_relaxed);
-                return;
+                return "the module is missing";
             }
             const Held held(module->second.moduleBytes);
             const auto result = readModule(module->first, module->second);
             if (result == nullptr || !servesHeap(*result)) {
                 counters.rejected.fetch_add(1, std::memory_order_relaxed);
-                return;
+                return "the module cannot be read for this device";
             }
             (hooks.compute(*result, entry.pushConstants) ? counters.compute : counters.present).fetch_add(1, std::memory_order_relaxed);
-            return;
+            return nullptr;
         }
         std::vector<const std::pair<const ShaderRecompiler::PipelineIdentity, LoadedModule>*> modules;
         std::uint64_t bytes = 0;
@@ -1514,19 +1563,19 @@ private:
             const auto module = loaded.modules.find(stage.identity);
             if (module == loaded.modules.end() || module->second.stage != stage.stage) {
                 counters.rejected.fetch_add(1, std::memory_order_relaxed);
-                return;
+                return "a module is missing";
             }
             modules.push_back(&*module);
             bytes += module->second.moduleBytes;
         }
         if (modules.empty() || context.descriptorCache == nullptr) {
             counters.rejected.fetch_add(1, std::memory_order_relaxed);
-            return;
+            return "the pipeline has no modules";
         }
         const auto store = PipelineStoreTotals();
         if (store.cached >= store.bound && !PipelineStoreCanGrow()) {
             counters.skipped.fetch_add(1, std::memory_order_relaxed);
-            return;
+            return "the pipeline store is full";
         }
         const Held held(bytes);
         std::vector<std::shared_ptr<const ShaderRecompiler::RecompileResult>> results;
@@ -1535,7 +1584,7 @@ private:
             auto result = readModule(modules[index]->first, modules[index]->second);
             if (result == nullptr || !servesHeap(*result)) {
                 counters.rejected.fetch_add(1, std::memory_order_relaxed);
-                return;
+                return "a module cannot be read for this device";
             }
             shaders.push_back({entry.graphics.stages[index].stage, result.get(), entry.graphics.stages[index].pushConstantOffset});
             results.push_back(std::move(result));
@@ -1543,11 +1592,12 @@ private:
         const auto layouts = DescribeSetLayouts(context, shaders);
         if (!std::ranges::equal(layouts.mainKey, entry.graphics.mainLayoutKey) || !std::ranges::equal(layouts.fragmentKey, entry.graphics.fragmentLayoutKey) || layouts.layouts.split != entry.graphics.splitSets) {
             counters.rejected.fetch_add(1, std::memory_order_relaxed);
-            return;
+            return "the set layouts differ from the recorded ones";
         }
         bool created = false;
         static_cast<void>(CachedPipeline(context, entry.graphics.state, entry.graphics.vertexInput, layouts.View(), shaders, entry.graphics.attachmentLayout, &created));
         (created ? counters.graphics : counters.present).fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
     }
 
     Context context;
@@ -1560,6 +1610,8 @@ private:
     std::atomic<bool> finished{false};
     std::atomic<bool> cancelled{false};
     std::chrono::steady_clock::time_point started;
+    std::optional<PipelineJournalWork> work;
+    std::vector<PipelineJournalItem> items;
 };
 
 }
@@ -1728,11 +1780,11 @@ std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties&
     return ShaderRecompiler::HashSpirvWords(words, 0x6a6f75726e616c01ull);
 }
 
-std::shared_ptr<PipelineJournalReplay> StartPipelineJournalReplay(const Context& context, std::uint64_t deviceFingerprint, PipelineJournalHooks hooks) {
+std::shared_ptr<PipelineJournalReplay> StartPipelineJournalReplay(const Context& context, std::uint64_t deviceFingerprint, PipelineJournalHooks hooks, std::optional<PipelineJournalWork> work) {
     if (!Journal::Instance().Enabled() || !Journal::Instance().Bind(deviceFingerprint)) return nullptr;
-    const auto threads = static_cast<unsigned>(configured("APS5_PIPELINE_JOURNAL_THREADS", std::max(1u, std::thread::hardware_concurrency() / 2u), std::numeric_limits<unsigned>::max()));
+    const auto threads = work ? work->threads : static_cast<unsigned>(configured("APS5_PIPELINE_JOURNAL_THREADS", std::max(1u, std::thread::hardware_concurrency() / 2u), std::numeric_limits<unsigned>::max()));
     if (threads == 0) return nullptr;
-    return std::make_shared<Replay>(context, std::move(hooks), threads);
+    return std::make_shared<Replay>(context, std::move(hooks), threads, std::move(work));
 }
 
 }
