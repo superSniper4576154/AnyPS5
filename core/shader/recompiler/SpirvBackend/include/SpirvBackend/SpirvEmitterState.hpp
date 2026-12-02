@@ -432,6 +432,12 @@ struct SpirvEmitterState {
         std::unordered_set<std::uint32_t> continueTargets;
     };
     BlockLookup blockLookup;
+    struct ConstantU32Entry {
+        std::uint32_t value = 0;
+        std::uint32_t id = 0;
+    };
+    std::array<ConstantU32Entry, 1024> constantsU32 {};
+    std::uint32_t typeU32 = 0;
     SpirvValueMap<std::uint32_t> signExtensionMarks;
     std::uint32_t signExtensionQuery = 0;
     std::vector<const IrValue*> signExtensionWork;
@@ -477,7 +483,7 @@ public:
         if (Find(value) != nullptr) return;
         if (added != nullptr) added->push_back(value);
         const std::uint32_t index = value->Id();
-        if (index >= slots.size()) slots.resize(std::max<std::size_t>(std::size_t{index} + 1u, slots.size() * 2u));
+        if (index >= slots.size()) slots.resize(std::max({std::size_t{index} + 1u, slots.size() * 2u, expected}));
         if (slots[index].key == nullptr) {
             slots[index] = Slot{value, id};
             return;
@@ -487,6 +493,10 @@ public:
 
     void RecordAdded(std::vector<const IrValue*>* values) {
         added = values;
+    }
+
+    void Expect(std::size_t ids) {
+        expected = ids;
     }
 
     void Erase(const IrValue* value) {
@@ -507,6 +517,7 @@ private:
     std::vector<Slot> slots;
     std::unordered_map<const IrValue*, std::uint32_t> overflow;
     std::vector<const IrValue*>* added = nullptr;
+    std::size_t expected = 0;
 };
 
 struct SpirvValueEmitContext {

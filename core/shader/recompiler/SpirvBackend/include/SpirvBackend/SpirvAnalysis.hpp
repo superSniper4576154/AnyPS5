@@ -98,6 +98,7 @@ struct SpirvInstructionIndex {
     std::vector<const IrValue*> values;
     std::vector<IrOpcode> opcodes;
     std::array<std::uint32_t, static_cast<std::size_t>(IrOpcode::Count)> counts {};
+    std::size_t valueIds = 0;
     bool storageOrder = false;
 };
 

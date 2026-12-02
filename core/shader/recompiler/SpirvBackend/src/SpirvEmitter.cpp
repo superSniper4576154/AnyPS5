@@ -22,6 +22,7 @@ namespace ShaderRecompiler {
 namespace {
 
 constexpr std::uint32_t SplitLoopGuardLimit = 1u << 12u;
+constexpr std::size_t ExpectedWordsPerInstruction = 48;
 
 std::string FailureText(const IrProgram& program) {
     char hash[24];
@@ -83,6 +84,7 @@ SpirvEmitterState::SpirvEmitterState(const IrProgram& program, const ShaderStage
 }
 
 SpirvValueEmitContext::SpirvValueEmitContext(SpirvEmitterState& state) : state(state) {
+    definitions.Expect(state.instructions.valueIds);
 }
 
 std::uint32_t SpirvValueEmitContext::Def(const IrValue* value) {
@@ -261,6 +263,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     ValidateBdaTarget(program, target);
     SpirvEmitterState state(program, inputInfo);
     state.module.RequireVersion(target.spirvVersion);
+    state.module.ExpectFunctionWords(state.instructions.values.size() * ExpectedWordsPerInstruction);
     state.spirvVersion = target.spirvVersion;
     state.supportedCapabilities = target.supportedCapabilities;
     state.supportedExtensions = target.supportedExtensions;

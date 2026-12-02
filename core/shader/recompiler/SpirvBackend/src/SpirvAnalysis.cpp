@@ -454,6 +454,7 @@ SpirvInstructionIndex::SpirvInstructionIndex(const IrProgram& program) {
             if (static_cast<std::size_t>(opcode) >= counts.size()) throw std::runtime_error("SPIR-V instruction index met an opcode outside the IR opcode range");
             values.push_back(inst);
             opcodes.push_back(opcode);
+            valueIds = std::max(valueIds, std::size_t{inst->Id()} + 1u);
             ++counts[static_cast<std::size_t>(opcode)];
         }
     }
