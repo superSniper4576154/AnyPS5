@@ -58,6 +58,25 @@ private:
     IrInstructionList::const_iterator end;
 };
 
+class IrInstructionScanLookahead {
+public:
+    explicit IrInstructionScanLookahead(const IrInstructionList& instructions) : next(instructions.begin()), end(instructions.end()) {
+        for (std::size_t step = 0; step < Distance; ++step) Advance();
+    }
+
+    void Advance() {
+        if (next == end) return;
+        __builtin_prefetch(*next);
+        ++next;
+    }
+
+private:
+    static constexpr std::size_t Distance = 32;
+
+    IrInstructionList::const_iterator next;
+    IrInstructionList::const_iterator end;
+};
+
 class IrBlock {
 public:
     explicit IrBlock(std::uint32_t id);
