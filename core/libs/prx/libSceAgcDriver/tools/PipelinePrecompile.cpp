@@ -79,9 +79,9 @@ constexpr std::size_t MaximumIsolated = 4;
 constexpr unsigned MaximumFruitlessDeaths = 3;
 constexpr unsigned MaximumUnkept = 3;
 constexpr unsigned MaximumChecks = 4;
-constexpr unsigned MaximumSilentPolls = 1200;
 constexpr std::chrono::milliseconds PollInterval{250};
 constexpr std::chrono::seconds ProgressInterval{5};
+constexpr std::chrono::minutes MaximumSilence{5};
 constexpr const char* JournalPrefix = "journal-";
 constexpr const char* JournalFileName = "pipelines.journal";
 constexpr const char* RecipeFolderName = "compute-ahead";
@@ -1037,7 +1037,7 @@ struct RunningWorker {
     std::uint64_t share = 0;
     std::uint64_t pending = 0;
     std::uint64_t memory = 0;
-    unsigned silentPolls = 0;
+    Clock::time_point lastHeard = Clock::now();
     StoreCounts counts;
 };
 
@@ -1208,10 +1208,10 @@ private:
             if (workers.empty()) return;
             for (const auto& event : events.Take(PollInterval)) handle(event);
             for (auto& [id, worker] : workers) {
-                if (++worker.silentPolls <= MaximumSilentPolls) continue;
+                if (Clock::now() - worker.lastHeard <= MaximumSilence) continue;
                 std::printf("A compile process has not answered for minutes; ending it\n");
                 worker.process->Kill();
-                worker.silentPolls = 0;
+                worker.lastHeard = Clock::now();
             }
             peakMemory = std::max(peakMemory, memoryInUse());
             if (Clock::now() < nextProgress) continue;
@@ -1394,7 +1394,7 @@ private:
         const auto found = workers.find(event.worker);
         if (found == workers.end()) return;
         auto& worker = found->second;
-        worker.silentPolls = 0;
+        worker.lastHeard = Clock::now();
         if (event.closed) {
             close(found->first);
             return;
