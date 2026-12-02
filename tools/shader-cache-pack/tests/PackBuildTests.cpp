@@ -1,6 +1,7 @@
 #include "EntryAnalysis.hpp"
 #include "PackBuild.hpp"
 #include "ShaderCacheStore.hpp"
+#include "SpirvTransform.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -8,7 +9,9 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
+#include <map>
 #include <span>
 #include <string>
 #include <system_error>
@@ -66,6 +69,22 @@ Words MakeModule(std::uint64_t seed, std::size_t instructions) {
     Words words = Preamble();
     Random random(seed);
     for (std::size_t i = 0; i < instructions; ++i) AppendInstruction(words, random, 2);
+    return words;
+}
+
+Words ValidModule(std::uint64_t seed, std::uint32_t shift, std::uint32_t instructions) {
+    Random random(seed);
+    Words words;
+    words.insert(words.end(), {0x07230203u, 0x00010300u, 0u, 0u, 0u, (2u << 16u) | 17u, 1u, (3u << 16u) | 14u, 0u, 1u});
+    words.insert(words.end(), {(5u << 16u) | 15u, 5u, 4u, 0x6e69616du, 0u, (6u << 16u) | 16u, 4u, 17u, 1u, 1u, 1u});
+    words.insert(words.end(), {(2u << 16u) | 19u, 1u, (3u << 16u) | 33u, 2u, 1u, (4u << 16u) | 21u, 3u, 32u, 0u});
+    std::uint32_t id = 6;
+    for (std::uint32_t i = 0; i < 16 + shift; ++i) words.insert(words.end(), {(4u << 16u) | 43u, 3u, id++, i * 17u + 3u});
+    words.insert(words.end(), {(5u << 16u) | 54u, 1u, 4u, 0u, 2u, (2u << 16u) | 248u, 5u});
+    static constexpr std::uint32_t opcodes[] = {128, 130, 132, 197, 198, 199};
+    for (std::uint32_t i = 0; i < instructions; ++i, ++id) words.insert(words.end(), {(5u << 16u) | opcodes[random.Below(6)], 3u, id, id - 1 - random.Below(8), id - 1 - random.Below(14)});
+    words.insert(words.end(), {(1u << 16u) | 253u, (1u << 16u) | 56u});
+    words[3] = id;
     return words;
 }
 
@@ -628,6 +647,138 @@ void TestImport() {
     Require(again.ok && !again.build.packWritten && again.build.alreadyPacked.size() == rich.entries, "importing twice writes nothing new");
 }
 
+void TestTransform() {
+    TempDir dir("transform");
+    Folder cache(dir.Cache(), 5555);
+    for (std::uint64_t group = 0; group < 3; ++group) {
+        for (std::uint32_t i = 0; i < 4; ++i) cache.Add(Wrap(MakeKey(group * 10 + i, 100), VariantPayload(ValidModule(9100 + group, i * 3, 3000), i)));
+    }
+    for (std::uint64_t i = 0; i < 4; ++i) cache.Add(Wrap(MakeKey(100 + i, 100), VariantPayload(MakeModule(9200 + i, 300), i)));
+    const auto large = ValidModule(9300, 0, 100000);
+    constexpr std::size_t firstConstant = 33;
+    for (std::uint32_t i = 0; i < 20; ++i) {
+        auto variant = large;
+        variant[firstConstant] = 1000 + i;
+        cache.Add(Wrap(MakeKey(200 + i, 100), VariantPayload(variant, i)));
+    }
+    Bytes encoded;
+    const bool transforms = EncodeSpirv(AsBytes(large), encoded);
+    BuildOptions options;
+    options.level = 1;
+    options.threads = 1;
+    const auto one = BuildPack(dir.Cache(), dir.Pack("one.pack"), options);
+    options.threads = 8;
+    const auto eight = BuildPack(dir.Cache(), dir.Pack("eight.pack"), options);
+    options.transform = false;
+    const auto plain = BuildPack(dir.Cache(), dir.Pack("plain.pack"), options);
+    Require(one.ok && eight.ok && plain.ok, "transform builds succeed: " + one.error + eight.error + plain.error);
+    Require(ReadFile(dir.Pack("one.pack")) == ReadFile(dir.Pack("eight.pack")), "one and eight threads give the same transformed pack");
+    Require(one.units > one.keyframes && one.deltas >= 19, "a keyframe is shared by the deltas of several units");
+    Require(one.transformedModules.blobs + one.untransformedModules.blobs == one.distinctModules, "every module is counted as transformed or not");
+    Require((one.transformedModules.blobs >= 32) == transforms, "representable modules are transformed, got " + std::to_string(one.transformedModules.blobs));
+    Require(one.transformMismatched == 0 && (one.encodedModuleBytes != 0) == transforms, "every encoded module decodes back");
+    Require(plain.transformedModules.blobs == 0 && plain.transformRefused == 0, "--no-transform leaves every module as it is");
+    for (const auto* name : {"one.pack", "plain.pack"}) {
+        const auto verify = VerifyPack(dir.Cache(), dir.Pack(name), VerifyOptions{});
+        Require(verify.ok && verify.matched == cache.entries.size(), std::string(name) + " verifies: " + verify.error);
+    }
+    const auto stats = ReadPackStats(dir.Pack("one.pack"));
+    Require(stats.ok && stats.version == 2 && stats.transformedModules.blobs == one.transformedModules.blobs && stats.encodedModuleBytes == one.encodedModuleBytes, "stats see the transformed modules");
+}
+
+void TestRepack() {
+    TempDir dir("repack");
+    FillRich(dir.Cache(), false);
+    Folder cache(dir.Cache(), 6666);
+    for (std::uint32_t i = 0; i < 8; ++i) cache.Add(Wrap(MakeKey(800 + i, 100), VariantPayload(ValidModule(9400 + i / 4, i * 3, 2000), i)));
+    const auto store = dir.path / "store";
+    fs::create_directories(store);
+    const auto pack = [&](int number) { return store / ("entries-000000000000000" + std::to_string(number) + ".pack"); };
+    Parts parts(dir.Cache());
+    std::map<Hash128, EntryParts> expected;
+    const auto add = [&](std::span<const EntryParts> entries) {
+        for (const auto& entry : entries) expected[entry.name] = entry;
+    };
+    const auto third = parts.entries.size() / 3;
+    const std::vector<EntryParts> older(parts.entries.begin(), parts.entries.begin() + static_cast<std::ptrdiff_t>(2 * third));
+    const std::vector<Hash128> replaced{parts.entries[third].name, parts.entries[third + 1].name, parts.entries[0].name};
+    std::vector<EntryParts> newer(parts.entries.begin() + static_cast<std::ptrdiff_t>(third + 2), parts.entries.end());
+    Parts changes(dir.path);
+    for (std::uint64_t i = 0; i < 5; ++i) changes.Add(i < 3 ? replaced[i] : i == 3 ? replaced[0] : Hash128{7, 7}, Wrap(MakeKey(900 + i, 80), i % 2 ? PlanPayload(900 + i) : VariantPayload(ValidModule(9500, static_cast<std::uint32_t>(i), 500), i)));
+    newer.insert(newer.end(), changes.entries.begin(), changes.entries.begin() + 2);
+    const auto journaled = std::span<const EntryParts>(changes.entries).subspan(2);
+    BuildOptions build;
+    build.transform = false;
+    build.level = 1;
+    Require(BuildPackFromParts(older, pack(1), build).ok && BuildPackFromParts(newer, pack(2), build).ok, "the old packs build");
+    std::string error;
+    {
+        const auto journal = EntryStore::Open(store, {}, error);
+        Require(journal != nullptr, "the journal opens: " + error);
+        StoredEntry stored;
+        for (const auto& entry : journaled) Require(journal->Append(entry, stored), "a journal entry is appended");
+    }
+    add(older);
+    add(newer);
+    add(journaled);
+
+    const auto files = [&] {
+        std::vector<fs::path> names;
+        for (const auto& item : fs::directory_iterator(store)) {
+            if (item.path().extension() == ".pack" || item.path().extension() == ".data" || item.path().extension() == ".index") names.push_back(item.path());
+        }
+        std::sort(names.begin(), names.end());
+        return names;
+    };
+    const auto before = files();
+    const auto repack = [&](const std::function<void(const fs::path&)>& afterBuild) {
+        const auto snapshot = JournalSnapshot::OpenExclusive(store, error);
+        Require(snapshot != nullptr, "the folder opens exclusively: " + error);
+        Journal journal;
+        journal.entries = snapshot->Entries();
+        journal.bytes = snapshot->Bytes();
+        journal.packPath = snapshot->NextPackPath();
+        journal.remove = [&](std::string& removeError) {
+            Require(!fs::exists(pack(1)) && !fs::exists(pack(2)) && fs::exists(pack(3)), "the old packs are removed before the journal");
+            return snapshot->RemoveJournal(removeError);
+        };
+        PublishOptions options;
+        options.build.threads = 4;
+        options.build.level = CompactLevel;
+        options.afterBuild = afterBuild;
+        return RepackFolder(ListPacks(store), journal, false, options);
+    };
+    const auto damage = [](const fs::path& path) {
+        auto bytes = ReadFile(path);
+        for (std::size_t at = bytes.size() / 8; at < bytes.size() / 2; at += 5000) bytes[at] ^= std::byte{0x5a};
+        WriteFile(path, bytes);
+    };
+    const auto failed = repack(damage);
+    Require(!failed.ok && failed.pack.build.packWritten && failed.packsRemoved == 0 && !failed.journalRemoved && files() == before, "a failed verification removes only the new pack");
+    const auto intact = ReadFile(pack(1));
+    damage(pack(1));
+    const auto unreadable = repack(nullptr);
+    Require(!unreadable.ok && unreadable.packsRemoved == 0 && files() == before, "a damaged old pack keeps every old file");
+    WriteFile(pack(1), intact);
+
+    const auto done = repack(nullptr);
+    Require(done.ok && done.packsRemoved == 2 && done.journalRemoved, "the folder is repacked: " + done.error);
+    Require(done.pack.verify.matched == expected.size() && done.pack.build.entriesWritten == expected.size(), "every entry is written and verified once");
+    Require(done.supersededEntries == older.size() + newer.size() + journaled.size() - expected.size(), "older entries of the same name are counted");
+    Require(files() == std::vector<fs::path>{pack(3)}, "only the new pack is left");
+    Require(FormatRepackReport(done).find("old packs removed") != std::string::npos, "the repack report formats");
+    const auto result = EntryStore::Open(store, {}, error);
+    Require(result != nullptr && result->Stats().packs == 1 && result->Stats().journalEntries == 0, "the repacked folder opens");
+    for (int pass = 0; result && pass < 2; ++pass) {
+        for (const auto& [name, entry] : expected) {
+            StoredEntry found;
+            const bool present = result->Find(name, found) && std::ranges::equal(found.meta, entry.meta) && found.moduleOffset == entry.moduleOffset;
+            Require(present && (found.module != nullptr) == !entry.module.empty(), "the newest entry of each name is found");
+            if (present && found.module) Require(std::ranges::equal(found.module->Load().bytes, entry.module), "the newest module of each name is found");
+        }
+    }
+}
+
 }
 
 int main() {
@@ -645,6 +796,8 @@ int main() {
     TestParts();
     TestCompact();
     TestImport();
+    TestTransform();
+    TestRepack();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

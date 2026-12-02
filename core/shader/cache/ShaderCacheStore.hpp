@@ -29,8 +29,9 @@ struct BlobRequest {
     BlobKind kind = BlobKind::Raw;
     std::span<const std::byte> bytes;
     std::uint32_t baseBlob = NoBlob;
-    std::span<const std::byte> baseBytes;
+    std::span<const std::byte> baseBytes{};
     std::uint32_t dictionary = NoBlob;
+    std::span<const std::byte> encoded{};
 };
 
 struct CompressedBlob {
@@ -38,6 +39,7 @@ struct CompressedBlob {
     std::uint32_t baseBlob = NoBlob;
     std::uint32_t dictionary = NoBlob;
     std::uint64_t rawBytes = 0;
+    std::uint64_t encodedBytes = 0;
     Hash128 rawHash{};
     std::vector<std::byte> data;
 };
@@ -69,6 +71,7 @@ struct BlobInfo {
     std::uint32_t baseBlob = NoBlob;
     std::uint32_t dictionary = NoBlob;
     std::uint64_t rawBytes = 0;
+    std::uint64_t encodedBytes = 0;
     std::uint64_t storedBytes = 0;
     Hash128 rawHash{};
 };
@@ -100,12 +103,16 @@ private:
     std::unique_ptr<State> state;
 };
 
+struct DecodedBase;
+
 class Decompressor {
 public:
     Decompressor();
     ~Decompressor();
     Decompressor(const Decompressor&) = delete;
     Decompressor& operator=(const Decompressor&) = delete;
+    void UseBase(std::shared_ptr<const DecodedBase> base);
+    void ReleaseBuffers();
 
 private:
     friend class PackReader;
@@ -121,6 +128,7 @@ public:
     PackReader& operator=(const PackReader&) = delete;
     [[nodiscard]] bool Valid() const;
     [[nodiscard]] const std::string& Error() const;
+    [[nodiscard]] std::uint32_t Version() const;
     [[nodiscard]] std::span<const EntryRecord> Entries() const;
     [[nodiscard]] const EntryRecord* Find(const Hash128& name) const;
     [[nodiscard]] std::size_t BlobCount() const;
@@ -129,6 +137,8 @@ public:
     [[nodiscard]] std::uint64_t DictionaryBytes() const;
     [[nodiscard]] std::uint64_t FileBytes() const;
     [[nodiscard]] bool ReadBlob(std::uint32_t id, std::vector<std::byte>& out, Decompressor& decompressor) const;
+    [[nodiscard]] bool ReadBlob(std::uint32_t id, std::span<std::byte> out, Decompressor& decompressor) const;
+    [[nodiscard]] std::shared_ptr<const DecodedBase> ReadBase(std::uint32_t id, Decompressor& decompressor) const;
     [[nodiscard]] bool Reconstruct(const EntryRecord& entry, std::vector<std::byte>& file, Decompressor& decompressor) const;
 
 private:

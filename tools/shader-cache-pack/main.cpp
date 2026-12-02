@@ -17,9 +17,10 @@ namespace {
 
 constexpr const char* UsageText =
     "usage:\n"
-    "  shader_cache_pack build  <cache-folder> <out.pack> [--threads N] [--level L] [--limit N] [--no-delta] [--no-dictionary] [--min-similarity X] [--memory-mib M]\n"
-    "  shader_cache_pack compact <cache-folder> [--threads N] [--level L] [--memory-mib M] [--no-delta] [--no-dictionary] [--min-similarity X] [--keep-journal]\n"
-    "  shader_cache_pack import <folder of entry files> <cache-folder> [--threads N] [--level L] [--memory-mib M] [--no-delta] [--no-dictionary] [--min-similarity X]\n"
+    "  shader_cache_pack build  <cache-folder> <out.pack> [--threads N] [--level L] [--limit N] [--no-delta] [--no-dictionary] [--no-transform] [--min-similarity X] [--memory-mib M]\n"
+    "  shader_cache_pack compact <cache-folder> [--threads N] [--level L] [--memory-mib M] [--no-delta] [--no-dictionary] [--no-transform] [--min-similarity X] [--keep-journal]\n"
+    "  shader_cache_pack repack  <cache-folder> [--threads N] [--level L] [--memory-mib M] [--no-delta] [--no-dictionary] [--no-transform] [--min-similarity X] [--keep-journal]\n"
+    "  shader_cache_pack import <folder of entry files> <cache-folder> [--threads N] [--level L] [--memory-mib M] [--no-delta] [--no-dictionary] [--no-transform] [--min-similarity X]\n"
     "  shader_cache_pack verify <cache-folder> <pack> [--threads N] [--limit N]\n"
     "  shader_cache_pack stats  <pack>\n";
 
@@ -116,7 +117,9 @@ bool BuildArguments(const Arguments& arguments, ShaderCachePack::BuildOptions& o
         } else if (name == "--limit") {
             if (!ParseUnsigned(value, options.limit)) problem = "--limit takes an entry count";
         } else if (name == "--min-similarity") {
-            if (!ParseFraction(value, options.minimumSimilarity) || !(options.minimumSimilarity > 0.0 && options.minimumSimilarity <= 1.0)) problem = "--min-similarity takes a fraction above 0 and at most 1";
+            double similarity = 0.0;
+            if (!ParseFraction(value, similarity) || !(similarity > 0.0 && similarity <= 1.0)) problem = "--min-similarity takes a fraction above 0 and at most 1";
+            options.minimumSimilarity = similarity;
         } else if (name == "--memory-mib") {
             if (!ParseUnsigned(value, options.memoryMiB) || options.memoryMiB == 0) problem = "--memory-mib takes a positive size in MiB";
         }
@@ -125,6 +128,7 @@ bool BuildArguments(const Arguments& arguments, ShaderCachePack::BuildOptions& o
     for (const auto& flag : arguments.flags) {
         if (flag == "--no-delta") options.delta = false;
         if (flag == "--no-dictionary") options.dictionary = false;
+        if (flag == "--no-transform") options.transform = false;
     }
     options.progress = stderr;
     return true;
@@ -133,7 +137,7 @@ bool BuildArguments(const Arguments& arguments, ShaderCachePack::BuildOptions& o
 int Build(int argc, char** argv) {
     Arguments arguments;
     std::string problem;
-    if (!Split(argc, argv, {"--threads", "--level", "--limit", "--min-similarity", "--memory-mib"}, {"--no-delta", "--no-dictionary"}, arguments, problem)) return Usage(problem);
+    if (!Split(argc, argv, {"--threads", "--level", "--limit", "--min-similarity", "--memory-mib"}, {"--no-delta", "--no-dictionary", "--no-transform"}, arguments, problem)) return Usage(problem);
     if (arguments.positional.size() != 2) return Usage("build takes a cache folder and an output pack");
     ShaderCachePack::BuildOptions options;
     if (!BuildArguments(arguments, options, problem)) return Usage(problem);
@@ -151,45 +155,76 @@ std::unique_ptr<ShaderCachePack::JournalSnapshot> OpenCache(const std::filesyste
     return snapshot;
 }
 
-int Compact(int argc, char** argv) {
-    Arguments arguments;
-    std::string problem;
-    if (!Split(argc, argv, {"--threads", "--level", "--min-similarity", "--memory-mib"}, {"--no-delta", "--no-dictionary", "--keep-journal"}, arguments, problem)) return Usage(problem);
-    if (arguments.positional.size() != 1) return Usage("compact takes a cache folder");
+struct CacheCommand {
+    std::filesystem::path folder;
+    bool keepJournal = false;
     ShaderCachePack::PublishOptions options;
-    options.build.level = ShaderCachePack::CompactLevel;
-    if (!BuildArguments(arguments, options.build, problem)) return Usage(problem);
-    const bool keepJournal = std::find(arguments.flags.begin(), arguments.flags.end(), "--keep-journal") != arguments.flags.end();
-    const std::filesystem::path folder = arguments.positional[0];
-    std::error_code error;
-    if (!std::filesystem::is_directory(folder, error)) {
-        std::fprintf(stderr, "shader_cache_pack: %s is not a folder\n", folder.string().c_str());
-        return 1;
-    }
-    const auto snapshot = OpenCache(folder);
-    if (!snapshot) return 1;
+    std::unique_ptr<ShaderCachePack::JournalSnapshot> snapshot;
     ShaderCachePack::Journal journal;
-    journal.entries = snapshot->Entries();
-    journal.bytes = snapshot->Bytes();
-    journal.dropped = snapshot->Dropped();
-    if (journal.entries.empty() && (journal.bytes == 0 || keepJournal)) {
-        std::printf("nothing to compact in %s\n", folder.string().c_str());
+    std::vector<std::filesystem::path> packs;
+
+    int Open(int argc, char** argv, const std::string& name) {
+        Arguments arguments;
+        std::string problem;
+        if (!Split(argc, argv, {"--threads", "--level", "--min-similarity", "--memory-mib"}, {"--no-delta", "--no-dictionary", "--no-transform", "--keep-journal"}, arguments, problem)) return Usage(problem);
+        if (arguments.positional.size() != 1) return Usage(name + " takes a cache folder");
+        options.build.level = ShaderCachePack::CompactLevel;
+        if (!BuildArguments(arguments, options.build, problem)) return Usage(problem);
+        keepJournal = std::find(arguments.flags.begin(), arguments.flags.end(), "--keep-journal") != arguments.flags.end();
+        folder = arguments.positional[0];
+        std::error_code error;
+        if (!std::filesystem::is_directory(folder, error)) {
+            std::fprintf(stderr, "shader_cache_pack: %s is not a folder\n", folder.string().c_str());
+            return 1;
+        }
+        snapshot = OpenCache(folder);
+        if (!snapshot) return 1;
+        journal.entries = snapshot->Entries();
+        journal.bytes = snapshot->Bytes();
+        journal.dropped = snapshot->Dropped();
+        journal.remove = [this](std::string& removeError) { return snapshot->RemoveJournal(removeError); };
+        packs = ShaderCachePack::ListPacks(folder);
         return 0;
     }
-    journal.packPath = snapshot->NextPackPath();
-    journal.remove = [&](std::string& removeError) { return snapshot->RemoveJournal(removeError); };
-    options.build.existingPacks = ShaderCachePack::ListPacks(folder);
-    const auto report = ShaderCachePack::CompactJournal(journal, keepJournal, options);
+};
+
+int Compact(int argc, char** argv) {
+    CacheCommand command;
+    if (const auto status = command.Open(argc, argv, "compact"); status != 0) return status;
+    auto& journal = command.journal;
+    if (journal.entries.empty() && (journal.bytes == 0 || command.keepJournal)) {
+        std::printf("nothing to compact in %s\n", command.folder.string().c_str());
+        return 0;
+    }
+    journal.packPath = command.snapshot->NextPackPath();
+    command.options.build.existingPacks = command.packs;
+    const auto report = ShaderCachePack::CompactJournal(journal, command.keepJournal, command.options);
     std::fputs(ShaderCachePack::FormatCompactReport(report).c_str(), stdout);
     std::fflush(stdout);
     if (!report.ok) std::fprintf(stderr, "shader_cache_pack: compact failed: %s\n", report.error.c_str());
     return report.ok ? 0 : 1;
 }
 
+int Repack(int argc, char** argv) {
+    CacheCommand command;
+    if (const auto status = command.Open(argc, argv, "repack"); status != 0) return status;
+    auto& journal = command.journal;
+    if (command.packs.empty() && journal.entries.empty()) {
+        std::printf("nothing to repack in %s\n", command.folder.string().c_str());
+        return 0;
+    }
+    journal.packPath = command.snapshot->NextPackPath();
+    const auto report = ShaderCachePack::RepackFolder(command.packs, journal, command.keepJournal, command.options);
+    std::fputs(ShaderCachePack::FormatRepackReport(report).c_str(), stdout);
+    std::fflush(stdout);
+    if (!report.ok) std::fprintf(stderr, "shader_cache_pack: repack failed: %s\n", report.error.c_str());
+    return report.ok ? 0 : 1;
+}
+
 int Import(int argc, char** argv) {
     Arguments arguments;
     std::string problem;
-    if (!Split(argc, argv, {"--threads", "--level", "--min-similarity", "--memory-mib"}, {"--no-delta", "--no-dictionary"}, arguments, problem)) return Usage(problem);
+    if (!Split(argc, argv, {"--threads", "--level", "--min-similarity", "--memory-mib"}, {"--no-delta", "--no-dictionary", "--no-transform"}, arguments, problem)) return Usage(problem);
     if (arguments.positional.size() != 2) return Usage("import takes a folder of entry files and a cache folder");
     ShaderCachePack::PublishOptions options;
     if (!BuildArguments(arguments, options.build, problem)) return Usage(problem);
@@ -251,6 +286,7 @@ int main(int argc, char** argv) try {
     const std::string command = argv[1];
     if (command == "build") return Build(argc, argv);
     if (command == "compact") return Compact(argc, argv);
+    if (command == "repack") return Repack(argc, argv);
     if (command == "import") return Import(argc, argv);
     if (command == "verify") return Verify(argc, argv);
     if (command == "stats") return Stats(argc, argv);
