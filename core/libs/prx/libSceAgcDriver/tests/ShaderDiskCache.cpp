@@ -2,6 +2,7 @@
 #include "ImageTableAbi.hpp"
 #include "CacheKey.hpp"
 #include "ShaderCachePack.hpp"
+#include "EntryStore.hpp"
 #include "VertexInputSpecialization.hpp"
 #include "SpirvBackend/SpirvSpecialization.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
@@ -15,6 +16,7 @@
 #include "tests/CommandLineArgument.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -186,6 +188,7 @@ void requireSameArtifact(const CompiledShaderArtifact& left, const CompiledShade
     require(left.stencilReferences == right.stencilReferences, prefix + "stencil reference set differs");
     require(left.stencilReplaySafe == right.stencilReplaySafe, prefix + "stencil replay proof differs");
     require(left.bdaWrites == right.bdaWrites, prefix + "BDA write flag differs");
+    require(left.atomicLockTable == right.atomicLockTable, prefix + "atomic lock table flag differs");
     require(left.layerReplaySafe == right.layerReplaySafe, prefix + "layer replay proof differs");
     require(left.stencilReferenceDword == right.stencilReferenceDword, prefix + "stencil replay push offset differs");
     require(left.fragmentParameters.size() == right.fragmentParameters.size(), prefix + "fragment parameter count differs");
@@ -303,6 +306,7 @@ RecompileResult sampleResult() {
     result.stencilReferences = {0u, 17u, 255u};
     result.stencilReplaySafe = true;
     result.bdaWrites = true;
+    result.atomicLockTable = true;
     result.layerReplaySafe = true;
     result.stencilReferenceDword = 23u;
     result.poisonedSrtReads = 3;
@@ -1315,12 +1319,13 @@ void verifyPersist() {
     SampleRequest sample;
     const auto key = sample.Key();
     const auto variant = sampleVariant();
-    const auto persisted = ShaderDiskCache::Persist(key, variant);
-    require(persisted != nullptr, "a persisted entry was not read back");
+    const auto persisted = std::make_shared<CompiledVariant>(variant);
+    require(ShaderDiskCache::Persist(key, *persisted), "a persisted entry was not read back");
+    require(persisted->artifact.variantId == variant.artifact.variantId, "persisting a variant changed its per-process id");
     const auto path = ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(key);
 #ifdef _WIN32
     MEMORY_BASIC_INFORMATION region{};
-    require(VirtualQuery(persisted->artifact.spirv.data(), &region, sizeof(region)) == sizeof(region) && region.Type == MEM_MAPPED, "persisted SPIR-V is not a mapped cache entry");
+    require(VirtualQuery(std::as_const(persisted->artifact.spirv).data(), &region, sizeof(region)) == sizeof(region) && region.Type == MEM_MAPPED, "persisted SPIR-V is not a mapped cache entry");
     const auto close = [](void* handle) { CloseHandle(handle); };
     std::unique_ptr<void, decltype(close)> writer(CreateFileW(path.c_str(), GENERIC_WRITE | DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr), close);
     require(writer.get() != INVALID_HANDLE_VALUE, "cannot retain the published cache writer");
@@ -1333,7 +1338,7 @@ void verifyPersist() {
     requireSameVariant(variant, *persisted, "persist round trip");
     auto detached = persisted->artifact.spirv;
     detached[0] ^= 1u;
-    require(detached[0] != persisted->artifact.spirv[0], "changing a copied mapped module changed its owner");
+    require(detached[0] != std::as_const(persisted->artifact.spirv)[0], "changing a copied mapped module changed its owner");
 #ifdef _WIN32
     if (PosixReplaceUnsupported(path.parent_path())) {
         std::fprintf(stderr, "shader disk cache: %s has no POSIX rename (ERROR_INVALID_PARAMETER), so a mapped persisted entry cannot be replaced there; skipping that check\n", path.parent_path().string().c_str());
@@ -1355,8 +1360,8 @@ void verifyReleaseMapped() {
     SampleRequest sample;
     const auto key = sample.Key();
     const auto variant = sampleVariant();
-    const auto persisted = ShaderDiskCache::Persist(key, variant);
-    require(persisted != nullptr, "a persisted entry was not read back");
+    const auto persisted = std::make_shared<CompiledVariant>(variant);
+    require(ShaderDiskCache::Persist(key, *persisted), "a persisted entry was not read back");
 #ifdef _WIN32
     require(persisted->artifact.spirv.Mapped(), "persisted SPIR-V is not a mapped cache entry");
 #endif
@@ -1396,13 +1401,14 @@ void verifyLongHostPaths() {
     files.push_back(entries / EntryName(key));
     files.push_back(entries / "last-used");
     require(files.front().native().size() >= MAX_PATH, "the cache persistence control did not cross MAX_PATH");
-    const auto persisted = ShaderDiskCache::Persist(key, variant);
+    const auto persisted = std::make_shared<CompiledVariant>(variant);
+    const bool mapped = ShaderDiskCache::Persist(key, *persisted);
     std::vector<std::byte> published;
     require(ReadWholeFile(files.front(), published) && published == EncodeEntry(key, variant),
             "the long-path cache entry was not correctly published before mapping");
-    require(persisted != nullptr, "a long-path cache entry was not persisted and mapped");
+    require(mapped, "a long-path cache entry was not persisted and mapped");
     MEMORY_BASIC_INFORMATION region{};
-    require(VirtualQuery(persisted->artifact.spirv.data(), &region, sizeof(region)) == sizeof(region) && region.Type == MEM_MAPPED,
+    require(VirtualQuery(std::as_const(persisted->artifact.spirv).data(), &region, sizeof(region)) == sizeof(region) && region.Type == MEM_MAPPED,
             "long-path persisted SPIR-V is not mapped");
     requireSameVariant(variant, *persisted, "long-path persist round trip");
     CompiledVariant loaded;
@@ -3133,6 +3139,198 @@ void verifyPlanAcrossProcesses(const std::filesystem::path& self) {
     run("--load-plan-switch");
 }
 
+class CountedModule final : public ShaderCachePack::ModuleSource {
+public:
+    CountedModule(std::span<const std::byte> bytes, bool damaged) : bytes(bytes.begin(), bytes.end()), damaged(damaged) {}
+    [[nodiscard]] std::size_t Bytes() const override { return bytes.size(); }
+    [[nodiscard]] bool Mapped() const override { return false; }
+    [[nodiscard]] ShaderCachePack::ModuleView Load() const override {
+        loads.fetch_add(1);
+        if (damaged) throw std::runtime_error("damaged module");
+        auto copy = std::make_shared<std::vector<std::byte>>(bytes);
+        const std::span<const std::byte> view(*copy);
+        return {std::move(copy), view};
+    }
+    mutable std::atomic<unsigned> loads{0};
+
+private:
+    std::vector<std::byte> bytes;
+    bool damaged;
+};
+
+void verifyStoredEntryCodec() {
+    using namespace ShaderRecompiler::ShaderDiskCache;
+    SampleRequest sample;
+    const auto key = sample.Key();
+    const auto variant = sampleVariant();
+    const auto module = std::as_bytes(variant.artifact.spirv.Words());
+    const auto file = EncodeEntry(key, variant);
+    std::vector<std::byte> meta;
+    const auto offset = EncodeStoredEntry(key, variant, meta);
+    require(offset <= meta.size() && meta.size() + module.size() == file.size() + 32u, "a stored variant's meta holds its module");
+    auto joined = meta;
+    joined.insert(joined.begin() + static_cast<std::ptrdiff_t>(offset), module.begin(), module.end());
+    require(joined.size() > file.size() && std::equal(file.begin() + 48, file.end(), joined.begin() + 48), "putting the module back into a stored variant does not give the per-entry file's layout");
+
+    const auto entryOf = [offset](std::span<const std::byte> bytes, std::shared_ptr<const ShaderCachePack::ModuleSource> source) {
+        ShaderCachePack::StoredEntry entry;
+        auto owner = std::make_shared<std::vector<std::byte>>(bytes.begin(), bytes.end());
+        entry.meta = *owner;
+        entry.metaOwner = std::move(owner);
+        entry.moduleOffset = offset;
+        entry.module = std::move(source);
+        return entry;
+    };
+    const auto source = std::make_shared<CountedModule>(module, false);
+    CompiledVariant decoded;
+    require(DecodeStoredEntry(entryOf(meta, source), key, decoded) == LoadStatus::Loaded, "a stored variant does not decode");
+    const auto& spirv = decoded.artifact.spirv;
+    require(spirv.size() == variant.artifact.spirv.size() && !spirv.empty() && spirv.ContentHash() == variant.artifact.spirv.ContentHash() && !spirv.Mapped(), "a stored variant does not know its module's size and hash");
+    ReleaseMapped(spirv);
+    const auto weak = spirv.Weaken();
+    require(source->loads == 0u && !weak.Expired(), "a stored variant's module was loaded before its words were read");
+    std::array<std::future<const std::uint32_t*>, 8> readers;
+    for (auto& reader : readers) reader = std::async(std::launch::async, [copy = spirv] { return copy.data(); });
+    for (auto& reader : readers) require(reader.get() == spirv.data(), "two readers of one stored module see different words");
+    require(source->loads == 1u, "a stored module was loaded " + std::to_string(source->loads.load()) + " times");
+    requireSameVariant(variant, decoded, "stored variant round trip");
+    auto changed = spirv;
+    changed[0] ^= 1u;
+    require(changed != spirv && spirv == variant.artifact.spirv && changed.size() == spirv.size(), "writing to a copy of a stored module changed the module");
+
+    auto converted = file;
+    converted.erase(converted.begin() + static_cast<std::ptrdiff_t>(offset), converted.begin() + static_cast<std::ptrdiff_t>(offset + module.size()));
+    const auto convertedSource = std::make_shared<CountedModule>(module, false);
+    CompiledVariant legacy;
+    require(DecodeStoredEntry(entryOf(converted, convertedSource), key, legacy) == LoadStatus::Loaded, "a per-entry file cut by the pack tool does not decode");
+    require(std::as_const(legacy.artifact.spirv).size() == variant.artifact.spirv.size() && convertedSource->loads == 0u, "a cut per-entry file loads its module to tell its size");
+    require(legacy.artifact.spirv.ContentHash() == variant.artifact.spirv.ContentHash() && convertedSource->loads == 1u, "a cut per-entry file does not hash its module on demand");
+    requireSameVariant(variant, legacy, "cut per-entry file round trip");
+    CompiledVariant whole;
+    require(DecodeStoredEntry(entryOf(file, nullptr), key, whole) == LoadStatus::Loaded, "a per-entry file stored whole does not decode");
+    requireSameVariant(variant, whole, "whole per-entry file round trip");
+
+    const auto damaged = std::make_shared<CountedModule>(module, true);
+    CompiledVariant unreadable;
+    require(DecodeStoredEntry(entryOf(meta, damaged), key, unreadable) == LoadStatus::Loaded && std::as_const(unreadable.artifact.spirv).size() == variant.artifact.spirv.size(), "a variant with a damaged module does not decode");
+    for (unsigned attempt = 1; attempt <= 2u; ++attempt) {
+        bool threw = false;
+        try {
+            static_cast<void>(unreadable.artifact.spirv.Words());
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        require(threw && damaged->loads == attempt, "a damaged stored module did not surface as an exception");
+    }
+
+    auto otherKey = key;
+    otherKey.back() ^= std::byte{1};
+    require(DecodeStoredEntry(entryOf(meta, source), otherKey, decoded) == LoadStatus::KeyMismatch, "a stored variant loads for another key");
+    require(DecodeStoredEntry(entryOf(meta, nullptr), key, decoded) == LoadStatus::Rejected, "a stored variant loads without its module");
+    require(DecodeStoredEntry(entryOf(meta, std::make_shared<CountedModule>(module.first(module.size() - 4u), false)), key, decoded) == LoadStatus::Rejected, "a stored variant loads with a shorter module");
+    require(DecodeStoredEntry(entryOf(std::span(meta).first(meta.size() - 1u), source), key, decoded) == LoadStatus::Rejected, "a truncated stored variant loads");
+    auto moved = entryOf(meta, source);
+    moved.moduleOffset += 4u;
+    require(DecodeStoredEntry(moved, key, decoded) == LoadStatus::Rejected, "a stored variant loads with its module in another place");
+}
+
+struct StoredSamples {
+    std::vector<std::byte> persistedKey;
+    std::vector<std::byte> queuedKey;
+    std::vector<std::byte> fileKey;
+    std::vector<std::byte> planKey{std::byte{0x70}, std::byte{0x6c}, std::byte{0x61}, std::byte{0x6e}, std::byte{0x01}};
+    std::vector<std::byte> wordsKey{std::byte{0x73}, std::byte{0x70}, std::byte{0x65}, std::byte{0x63}, std::byte{0x04}};
+    std::vector<std::byte> tableKey{std::byte{0x74}, std::byte{0x61}, std::byte{0x62}, std::byte{0x6c}, std::byte{0x01}};
+    std::vector<std::uint32_t> words{0x07230203u, 0x00010600u, 0u, 16u, 0u, 0x00020011u, 1u};
+    std::vector<std::uint32_t> table{1u, 2u, 3u, 4u, 5u, 1u};
+
+    StoredSamples() {
+        SampleRequest sample;
+        persistedKey = sample.Key();
+        sample.code[3] ^= 0x10u;
+        queuedKey = sample.Key();
+        sample.code[3] ^= 0x20u;
+        fileKey = sample.Key();
+    }
+};
+
+int runEntryStoreWriter() {
+    using namespace ShaderRecompiler::ShaderDiskCache;
+    clearEnvironment("APS5_NO_SHADER_JOURNAL");
+    const StoredSamples samples;
+    const auto variant = sampleVariant();
+    CompiledVariant loaded;
+    require(!Load(samples.persistedKey, loaded), "a variant loads from an empty entry store");
+    auto persisted = sampleVariant();
+    require(Persist(samples.persistedKey, persisted), "the entry store did not take a variant");
+    require(persisted.artifact.variantId == variant.artifact.variantId && std::as_const(persisted.artifact.spirv).size() == variant.artifact.spirv.size(), "persisting a variant changed it");
+    require(std::as_const(persisted.artifact.spirv).data() != variant.artifact.spirv.data() && persisted.artifact.spirv.Mapped(), "a persisted variant does not view the journal");
+    requireSameVariant(variant, persisted, "entry store persist round trip");
+    auto stale = samples.table;
+    stale.back() = 0u;
+    Store(samples.queuedKey, std::make_shared<const CompiledVariant>(variant));
+    StorePlan(samples.planKey, std::make_shared<const IrResourcePlan>(handBuiltPlan()));
+    StoreSpecialized(samples.wordsKey, samples.words);
+    StoreSpecialized(samples.tableKey, stale);
+    StoreSpecialized(samples.tableKey, samples.table);
+    Flush();
+    const auto written = Totals();
+    require(written.writes == 2u && written.planWrites == 1u && written.specializedWrites == 3u && written.writeFailures == 0u && written.bytesWritten > 2u * variant.artifact.spirv.size() * sizeof(std::uint32_t), "the appended entries were not counted");
+    for (const auto* key : {&samples.persistedKey, &samples.queuedKey, &samples.planKey}) require(!std::filesystem::exists(EntryDirectory() / EntryName(*key)), "an open entry store wrote a per-entry file");
+    require(Load(samples.queuedKey, loaded), "a queued variant does not load from the entry store");
+    requireSameVariant(variant, loaded, "queued entry store round trip");
+    require(WriteFileAtomically(EntryDirectory() / EntryName(samples.fileKey), EncodeEntry(samples.fileKey, variant)), "cannot write the per-entry file");
+    require(!Load(samples.fileKey, loaded), "a folder that held no per-entry file at open was searched for one on a miss");
+    Shutdown();
+    require(Writers() == 0u && Load(samples.persistedKey, loaded), "a sealed entry store does not load");
+    return 0;
+}
+
+int runEntryStoreReader() {
+    using namespace ShaderRecompiler::ShaderDiskCache;
+    clearEnvironment("APS5_NO_SHADER_JOURNAL");
+    const StoredSamples samples;
+    const auto variant = sampleVariant();
+    const auto moduleBytes = variant.artifact.spirv.size() * sizeof(std::uint32_t);
+    for (const auto* key : {&samples.persistedKey, &samples.queuedKey}) {
+        const auto before = Totals();
+        CompiledVariant loaded;
+        require(Load(*key, loaded), "a stored variant does not load after the entry store was reopened");
+        const auto& spirv = loaded.artifact.spirv;
+        require(spirv.size() == variant.artifact.spirv.size() && spirv.ContentHash() == variant.artifact.spirv.ContentHash(), "a reopened variant does not know its module's size and hash");
+        const auto after = Totals();
+        require(after.hits == before.hits + 1u && after.bytesRead > before.bytesRead, "loading a variant was not counted");
+        requireSameVariant(variant, loaded, "reopened entry store round trip");
+        require(Totals().bytesRead == after.bytesRead + moduleBytes, "loading a variant, or its size and hash, loaded its module");
+    }
+    IrResourcePlan plan;
+    require(LoadPlan(samples.planKey, plan) && samePlan(handBuiltPlan(), plan), "a stored plan changed across a reopen");
+    require(LoadSharedPlan(samples.planKey, 7u) != nullptr, "a stored plan does not load shared");
+    std::vector<std::uint32_t> words;
+    require(LoadSpecialized(samples.wordsKey, words) && words == samples.words, "a stored word list changed across a reopen");
+    require(LoadSpecialized(samples.tableKey, words) && words == samples.table, "an entry stored again does not load its newest content");
+    CompiledVariant loaded;
+    require(Load(samples.fileKey, loaded), "a per-entry file beside the entry store does not load");
+    requireSameVariant(variant, loaded, "per-entry file beside the entry store");
+    auto missing = samples.fileKey;
+    missing.back() ^= std::byte{1};
+    const auto before = Totals();
+    require(!Load(missing, loaded) && Totals().misses == before.misses + 1u && Totals().loadFailures == 0u, "an absent entry was not a miss");
+    Shutdown();
+    std::cout << "the entry store served variants, plans and word lists after a reopen\n";
+    return 0;
+}
+
+void verifyEntryStoreAcrossProcesses(const std::filesystem::path& self, const std::filesystem::path& directory) {
+    const auto folder = directory / "entry-store";
+    setPathEnvironment("ANYPS5_SHADER_CACHE_DIR", folder);
+    const bool written = RunSelf(self, "--entry-store-write") == 0;
+    const bool read = written && RunSelf(self, "--entry-store-read") == 0;
+    setPathEnvironment("ANYPS5_SHADER_CACHE_DIR", directory);
+    require(written, "the process that fills the entry store failed");
+    require(read, "the process that reopens the entry store failed");
+}
+
 void verifyDefaultDirectory(const std::filesystem::path& self) {
     setEnvironment("ANYPS5_SHADER_CACHE_DIR", "");
     setEnvironment("ANYPS5_NO_SHADER_CACHE", "1");
@@ -3173,6 +3371,9 @@ void verifyNanSpeculationKey() {
 
 int main(int argc, char** argv) {
     try {
+        setEnvironment("APS5_NO_SHADER_JOURNAL", "1");
+        if (argc == 2 && std::string_view(argv[1]) == "--entry-store-write") return runEntryStoreWriter();
+        if (argc == 2 && std::string_view(argv[1]) == "--entry-store-read") return runEntryStoreReader();
         if (argc == 2 && std::string_view(argv[1]) == "--housekeeping-safety") {
             const auto directory = ShaderDiskCache::EntryDirectory();
             require(!directory.empty(), "the housekeeping fixture cache is disabled");
@@ -3231,6 +3432,8 @@ int main(int argc, char** argv) {
         verifyResultRoundTrip();
         verifyElementFlags();
         verifyEntryRoundTrip();
+        verifyStoredEntryCodec();
+        verifyEntryStoreAcrossProcesses(ArgumentPath(argv, 0), directory);
         verifyPrebuiltPack(directory / "packs");
         verifyArtifactStorageIsolation();
         verifyHashBytes();

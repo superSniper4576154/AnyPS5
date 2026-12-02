@@ -613,6 +613,7 @@ int main(int argc, char** argv) {
             SetEnvironment("ANYPS5_SHADER_CACHE_DIR", cache.string());
 #endif
             SetEnvironment("APS5_NO_PIPELINE_JOURNAL", "1");
+            SetEnvironment("APS5_NO_SHADER_JOURNAL", "1");
             ClearEnvironment("APS5_LAZY_SHADER_PREPARE");
 #ifdef _WIN32
             const int status = _wsystem((L"\"" + ArgumentPath(argv, 0).native() + L"\" --eager-reference").c_str());

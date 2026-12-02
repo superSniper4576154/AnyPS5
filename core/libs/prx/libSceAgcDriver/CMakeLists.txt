@@ -685,7 +685,9 @@ if(APS5_ENABLE_TRACY)
     target_link_libraries(libSceAgcDriver PUBLIC TracyClient)
 endif()
 if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_options(libSceAgcDriver PRIVATE LINKER:--exclude-libs,$<TARGET_FILE_NAME:decoder_png>)
+    target_link_options(libSceAgcDriver PRIVATE
+            LINKER:--exclude-libs,$<TARGET_FILE_NAME:decoder_png>
+            LINKER:--exclude-libs,$<TARGET_FILE_NAME:shader_recompiler_agc_driver_store>)
 endif()
 
 set_target_properties(libSceAgcDriver PROPERTIES CXX_EXTENSIONS OFF)
