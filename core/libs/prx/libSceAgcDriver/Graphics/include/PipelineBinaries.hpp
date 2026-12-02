@@ -36,6 +36,7 @@ struct PipelineBinaryCounters {
     std::uint64_t createNanoseconds = 0;
     std::uint64_t compileNanoseconds = 0;
     std::uint64_t readNanoseconds = 0;
+    std::uint64_t reused = 0;
     bool operator==(const PipelineBinaryCounters&) const = default;
 };
 
@@ -61,6 +62,7 @@ public:
 
 private:
     class Handles;
+    class SharedObjects;
     using Key = std::span<const std::byte>;
 
     PipelineBinaries(const Context& context, bool driverCache, bool creationCacheControl);
@@ -69,7 +71,7 @@ private:
     template<typename TInfo>
     VkResult create(VkPipelineCache cache, PipelineCacheSynchronization* synchronization, const TInfo& info, VkPipeline* pipeline);
     template<typename TInfo>
-    VkResult createFrom(const TInfo& info, const Handles& binaries, VkPipeline* pipeline) const;
+    VkResult createFrom(const TInfo& info, std::span<const VkPipelineBinaryKHR> binaries, VkPipeline* pipeline) const;
     template<typename TInfo>
     bool createFromStore(const TInfo& info, Key key, VkPipeline* pipeline);
     template<typename TInfo>
@@ -98,12 +100,13 @@ private:
     bool creationCacheControl = false;
     std::filesystem::path folder;
     std::unique_ptr<ShaderCachePack::PipelineBinaryStore> binaryStore;
+    std::unique_ptr<SharedObjects> sharedObjects;
     std::mutex oldFileMutex;
     std::shared_ptr<PipelineCache> oldFile;
     std::atomic<bool> oldFileOpen{false};
     std::atomic<std::int64_t> oldFileUsed{0};
     std::atomic<std::uint64_t> hits{0}, misses{0}, compiled{0}, fromDriverCache{0}, fromOldFile{0}, stored{0}, storedBytes{0}, notStored{0}, rejected{0}, failures{0};
-    std::atomic<std::uint64_t> createNanoseconds{0}, compileNanoseconds{0}, readNanoseconds{0};
+    std::atomic<std::uint64_t> createNanoseconds{0}, compileNanoseconds{0}, readNanoseconds{0}, reused{0};
     std::atomic<std::uint64_t> unflushed{0};
     PipelineBinaryCounters reported;
     std::mutex mutex;
