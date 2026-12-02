@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -54,6 +55,7 @@ struct SpirvRequirements {
 struct SpirvInstructionIndex {
     SpirvInstructionIndex() = default;
     explicit SpirvInstructionIndex(const IrProgram& program);
+    SpirvInstructionIndex(const IrProgram& program, IrInstructionSequence&& sequence);
 
     [[nodiscard]] bool Uses(IrOpcode opcode) const {
         return counts[static_cast<std::size_t>(opcode)] != 0u;
@@ -95,8 +97,19 @@ struct SpirvInstructionIndex {
         }
     }
 
+    [[nodiscard]] std::span<const IrValue* const> InBlock(std::size_t position, const IrBlock& block, std::vector<const IrValue*>& fallback) const {
+        if (position < blockEnds.size()) {
+            const std::size_t begin = position == 0u ? 0u : blockEnds[position - 1u];
+            const std::size_t end = blockEnds[position];
+            if (begin <= end && end <= values.size() && end - begin == block.Instructions().size()) return {values.data() + begin, end - begin};
+        }
+        fallback.assign(block.Instructions().begin(), block.Instructions().end());
+        return fallback;
+    }
+
     std::vector<const IrValue*> values;
     std::vector<IrOpcode> opcodes;
+    std::vector<std::size_t> blockEnds;
     std::array<std::uint32_t, static_cast<std::size_t>(IrOpcode::Count)> counts {};
     std::size_t valueIds = 0;
     bool storageOrder = false;

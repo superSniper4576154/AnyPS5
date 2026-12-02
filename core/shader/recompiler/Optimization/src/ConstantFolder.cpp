@@ -1367,60 +1367,79 @@ bool tryFoldValue(IrProgram& program, IrValue& value, OperandFacts& facts) {
     }
 }
 
-} // namespace
+struct FoldSite {
+    IrBlock* block = nullptr;
+    IrInstructionList::iterator position;
+};
 
-void ConstantFolder::Fold(IrProgram& program, std::span<IrBlock* const> blocks) const {
-    const auto foldValues = [&] {
-        OperandFacts facts;
-        for (IrBlock* block : blocks) {
-            IrInstructionLookahead lookahead(block->Instructions());
-            for (IrValue* inst : block->Instructions()) {
-                lookahead.Advance();
-                const auto success = tryFoldValue(program, *inst, facts);
-            }
-        }
-        std::vector<IrValue*> phis;
-        for (IrBlock* block : blocks) {
-            IrInstructionLookahead lookahead(block->Instructions());
-            for (IrValue* inst : block->Instructions()) {
-                lookahead.Advance();
-                if (inst->Opcode() == IrOpcode::Phi) {
-                    phis.push_back(inst);
-                }
-            }
-        }
-        bool folded = true;
-        while (folded) {
-            folded = false;
-            for (IrValue* phi : phis) {
-                if (phi->Opcode() == IrOpcode::Phi && foldPhi(*phi)) {
-                    folded = true;
-                }
-            }
-        }
-    };
-    foldValues();
-    std::vector<IrValue*> words;
+void foldValues(IrProgram& program, std::span<IrBlock* const> blocks, std::vector<IrValue*>* words, std::vector<FoldSite>* sites) {
+    OperandFacts facts;
+    std::vector<IrValue*> phis;
     for (IrBlock* block : blocks) {
-        IrInstructionLookahead lookahead(block->Instructions());
-        for (IrValue* inst : block->Instructions()) {
+        auto& instructions = block->Instructions();
+        IrInstructionLookahead lookahead(instructions);
+        for (auto position = instructions.begin(); position != instructions.end(); ++position) {
             lookahead.Advance();
-            if (inst->Opcode() == IrOpcode::GetBuiltin) {
-                words.push_back(inst);
+            IrValue* inst = *position;
+            const auto success = tryFoldValue(program, *inst, facts);
+            const IrOpcode opcode = inst->Opcode();
+            if (opcode == IrOpcode::Phi) {
+                phis.push_back(inst);
+                if (sites != nullptr) sites->push_back({block, position});
+            } else if (opcode == IrOpcode::Identity) {
+                if (sites != nullptr) sites->push_back({block, position});
+            } else if (opcode == IrOpcode::GetBuiltin && words != nullptr) {
+                words->push_back(inst);
             }
         }
     }
+    bool folded = true;
+    while (folded) {
+        folded = false;
+        for (IrValue* phi : phis) {
+            if (phi->Opcode() == IrOpcode::Phi && foldPhi(*phi)) {
+                folded = true;
+            }
+        }
+    }
+}
+
+void foldBlocks(IrProgram& program, std::span<IrBlock* const> blocks, std::vector<FoldSite>* sites) {
+    std::vector<IrValue*> words;
+    foldValues(program, blocks, &words, sites);
     IrBuilder builder(program);
     bool lowered = false;
     for (IrValue* word : words) {
         lowered = lowerPackedAncillary(program, builder, *word) || lowered;
     }
-    if (lowered) foldValues();
+    if (lowered) {
+        if (sites != nullptr) sites->clear();
+        foldValues(program, blocks, nullptr, sites);
+    }
+}
+
+} // namespace
+
+void ConstantFolder::Fold(IrProgram& program, std::span<IrBlock* const> blocks) const {
+    foldBlocks(program, blocks, nullptr);
 }
 
 void ConstantFolder::Fold(IrProgram& program) const {
     Fold(program, program.BlockOrder());
     ResolveControlFlowIdentities(program);
+}
+
+void ConstantFolder::FoldAndRemoveIdentities(IrProgram& program) const {
+    std::vector<FoldSite> sites;
+    foldBlocks(program, program.BlockOrder(), &sites);
+    ResolveControlFlowIdentities(program);
+    for (const FoldSite& site : sites) {
+        IrValue* inst = *site.position;
+        if (inst->Opcode() != IrOpcode::Identity) continue;
+        inst->ReplaceUsesWith(inst->Argument(0), false);
+        site.block->Instructions().erase(site.position);
+        inst->SetParent(nullptr);
+    }
 }
 
 bool ConstantFolder::FoldVertexLaneBounds(IrProgram& program, std::uint32_t hostSubgroupSize, std::uint32_t spirvVersion) const {

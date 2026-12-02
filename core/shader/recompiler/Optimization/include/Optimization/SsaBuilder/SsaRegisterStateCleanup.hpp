@@ -9,7 +9,12 @@ namespace ShaderRecompiler::Detail {
 
 [[nodiscard]] bool IsRegisterStateWrite(IrOpcode opcode);
 
-void RemoveRegisterStatePseudos(std::span<IrBlock* const> blocks);
+struct RegisterStatePseudo {
+    IrBlock* block = nullptr;
+    IrInstructionList::iterator position;
+};
+
+void RemoveRegisterStatePseudos(std::span<const RegisterStatePseudo> pseudos);
 
 }
 

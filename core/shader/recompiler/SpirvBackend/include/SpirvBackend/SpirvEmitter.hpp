@@ -4,6 +4,7 @@
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include "Optimization/BindingAllocator.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
+#include "SpirvBackend/SpirvAnalysis.hpp"
 #include <cstdint>
 #include <stdexcept>
 #include <vector>
@@ -57,6 +58,7 @@ struct SpirvTargetOptions {
     bool spannedUnreachableStays = false;
     bool spannedUnreachableVerify = false;
     bool bindlessImages = false;
+    bool programValidated = false;
 };
 
 struct SpirvEmitInfo {
@@ -67,6 +69,7 @@ struct SpirvEmitInfo {
     std::uint32_t scratchPoolSlotDwords = 0;
     bool anySubgroupSize = false;
     std::string keptPastUnreachable;
+    SpirvInstructionIndex instructions;
 };
 
 struct SpannedWaveUnsupported : std::runtime_error {

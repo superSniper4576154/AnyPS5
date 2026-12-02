@@ -93,10 +93,6 @@ IrBlock* IrValue::PhiBlock(std::size_t index) const {
     return phiBlocks[index];
 }
 
-const IrUseList& IrValue::OperandUses() const {
-    return operandUses;
-}
-
 void IrValue::MoveUsesToHeap() {
     if (operandUses.get_allocator().Arena() == nullptr) return;
     operandUses = IrUseList(operandUses.begin(), operandUses.end(), IrUseAllocator<IrUse>{});

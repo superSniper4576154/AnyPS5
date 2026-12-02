@@ -459,78 +459,354 @@ std::string ProgramToString(const IrProgram& program) {
     return text;
 }
 
+namespace {
+
+struct OpcodeChecks {
+    std::array<IrType, 6> arguments{};
+    std::uint8_t argumentCount = 0;
+    bool plain = false;
+};
+
+using OpcodeCheckTable = std::array<OpcodeChecks, static_cast<std::size_t>(IrOpcode::Count)>;
+
+const OpcodeCheckTable& opcodeChecks() {
+    static const OpcodeCheckTable table = [] {
+        OpcodeCheckTable built{};
+        for (std::size_t index = 0; index < built.size(); ++index) {
+            const auto opcode = static_cast<IrOpcode>(index);
+            OpcodeChecks& entry = built[index];
+            const std::size_t count = IrOpcodeOperandCount(opcode);
+            if (count > entry.arguments.size()) {
+                continue;
+            }
+            entry.argumentCount = static_cast<std::uint8_t>(count);
+            for (std::size_t argument = 0; argument < count; ++argument) {
+                entry.arguments[argument] = IrOpcodeArgumentType(opcode, argument);
+            }
+            const bool composite = opcode == IrOpcode::CompositeExtractU64 || opcode == IrOpcode::CompositeExtractU32x2 || opcode == IrOpcode::CompositeExtractU32x3 || opcode == IrOpcode::CompositeExtractU32x4;
+            entry.plain = opcode != IrOpcode::Phi && opcode != IrOpcode::Identity && opcode != IrOpcode::ReadConstBuffer && opcode != IrOpcode::SetAttribute && !composite && !isRegisterStatePseudo(opcode) && !carriesMemoryInfo(opcode) && AddressOpcodeInfoOf(opcode).access == AddressAccess::None && BufferComponentCount(opcode) == 0u && SharedComponentCount(opcode) == 0u && ImageOpcodeInfoOf(opcode).access == ImageAccess::None;
+        }
+        return built;
+    }();
+    return table;
+}
+
+class InstructionSlots {
+public:
+    static constexpr std::uint32_t Missing = 0xffffffffu;
+
+    InstructionSlots(std::vector<const IrValue*>& flat, std::size_t ids) : flat(flat), positions(ids, 0u) {}
+
+    bool emplace(const IrValue* node, std::uint32_t block) {
+        const auto id = static_cast<std::size_t>(node->Id());
+        if (id >= positions.size()) {
+            positions.resize(id + 1u, 0u);
+        }
+        std::uint32_t& slot = positions[id];
+        const auto position = static_cast<std::uint32_t>(flat.size());
+        if (slot == 0u) {
+            slot = position + 1u;
+        } else if (flat[slot - 1u] == node) {
+            return false;
+        } else if (!others.emplace(node, position).second) {
+            return false;
+        }
+        flat.push_back(node);
+        blocks.push_back(block);
+        return true;
+    }
+
+    [[nodiscard]] std::uint32_t find(const IrValue* node) const {
+        const auto id = static_cast<std::size_t>(node->Id());
+        if (id < positions.size()) {
+            const std::uint32_t slot = positions[id];
+            if (slot != 0u && flat[slot - 1u] == node) {
+                return slot - 1u;
+            }
+        }
+        if (others.empty()) {
+            return Missing;
+        }
+        const auto found = others.find(node);
+        return found == others.end() ? Missing : found->second;
+    }
+
+    [[nodiscard]] std::uint32_t blockOf(std::uint32_t position) const {
+        return blocks[position];
+    }
+
+    void reserve(std::size_t instructions) {
+        flat.reserve(instructions);
+        blocks.reserve(instructions);
+    }
+
+private:
+    std::vector<const IrValue*>& flat;
+    std::vector<std::uint32_t> positions;
+    std::vector<std::uint32_t> blocks;
+    std::unordered_map<const IrValue*, std::uint32_t> others;
+};
+
+class ControlFlowIds {
+public:
+    static constexpr std::size_t Missing = std::numeric_limits<std::size_t>::max();
+
+    bool emplace(std::uint32_t id, std::size_t index) {
+        if (id >= DenseLimit) {
+            return sparse.emplace(id, index).second;
+        }
+        if (id >= dense.size()) {
+            dense.resize(std::size_t{id} + 1u, Missing);
+        }
+        if (dense[id] != Missing) {
+            return false;
+        }
+        dense[id] = index;
+        return true;
+    }
+
+    [[nodiscard]] std::size_t find(std::uint32_t id) const {
+        if (id >= DenseLimit) {
+            const auto found = sparse.find(id);
+            return found == sparse.end() ? Missing : found->second;
+        }
+        return id < dense.size() ? dense[id] : Missing;
+    }
+
+private:
+    static constexpr std::uint32_t DenseLimit = 1u << 16u;
+
+    std::vector<std::size_t> dense;
+    std::unordered_map<std::uint32_t, std::size_t> sparse;
+};
+
+class ReverseUseIndex {
+public:
+    [[nodiscard]] bool Covers(const IrValue* value, const IrValue* user, std::size_t operand) {
+        const IrUseList& uses = value->OperandUses();
+        if (uses.size() <= ScanLimit) {
+            for (const IrUse& use : uses) {
+                if (use.user == user && use.operand == operand) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (!contains(value, nullptr, 0u)) {
+            reserve(uses.size() + 1u);
+            insert(value, nullptr, 0u);
+            for (const IrUse& use : uses) {
+                insert(value, use.user, use.operand);
+            }
+        }
+        return contains(value, user, operand);
+    }
+
+private:
+    struct Entry {
+        const IrValue* value = nullptr;
+        const IrValue* user = nullptr;
+        std::size_t operand = 0;
+    };
+
+    static constexpr std::size_t ScanLimit = 64;
+
+    [[nodiscard]] static std::size_t hash(const IrValue* value, const IrValue* user, std::size_t operand) {
+        std::uint64_t mixed = reinterpret_cast<std::uintptr_t>(value) * 0x9e3779b97f4a7c15ull;
+        mixed ^= (reinterpret_cast<std::uintptr_t>(user) + operand * 0x100000001b3ull) * 0xc2b2ae3d27d4eb4full;
+        mixed ^= mixed >> 29u;
+        mixed *= 0xbf58476d1ce4e5b9ull;
+        mixed ^= mixed >> 32u;
+        return static_cast<std::size_t>(mixed);
+    }
+
+    [[nodiscard]] bool contains(const IrValue* value, const IrValue* user, std::size_t operand) const {
+        if (entries.empty()) {
+            return false;
+        }
+        const std::size_t mask = entries.size() - 1u;
+        for (std::size_t at = hash(value, user, operand) & mask;; at = (at + 1u) & mask) {
+            const Entry& entry = entries[at];
+            if (entry.value == nullptr) {
+                return false;
+            }
+            if (entry.value == value && entry.user == user && entry.operand == operand) {
+                return true;
+            }
+        }
+    }
+
+    void place(std::vector<Entry>& into, const Entry& added) {
+        const std::size_t mask = into.size() - 1u;
+        for (std::size_t at = hash(added.value, added.user, added.operand) & mask;; at = (at + 1u) & mask) {
+            Entry& entry = into[at];
+            if (entry.value == nullptr) {
+                entry = added;
+                ++count;
+                return;
+            }
+            if (entry.value == added.value && entry.user == added.user && entry.operand == added.operand) {
+                return;
+            }
+        }
+    }
+
+    void reserve(std::size_t added) {
+        const std::size_t wanted = (count + added) * 2u;
+        if (wanted <= entries.size()) {
+            return;
+        }
+        std::size_t capacity = std::max<std::size_t>(entries.size(), 256u);
+        while (capacity < wanted) {
+            capacity *= 2u;
+        }
+        std::vector<Entry> grown(capacity);
+        count = 0;
+        for (const Entry& entry : entries) {
+            if (entry.value != nullptr) {
+                place(grown, entry);
+            }
+        }
+        entries = std::move(grown);
+    }
+
+    void insert(const IrValue* value, const IrValue* user, std::size_t operand) {
+        place(entries, Entry{value, user, operand});
+    }
+
+    std::vector<Entry> entries;
+    std::size_t count = 0;
+};
+
+enum class DominanceCheck : std::uint32_t {
+    PhiEdge,
+    SameBlockOrder,
+    CrossBlock,
+    BlockControl,
+    Pending,
+};
+
+struct DominanceRecord {
+    DominanceCheck check;
+    std::uint32_t definition;
+    std::uint32_t use;
+};
+
+struct DeferredLookup {
+    const IrValue* value;
+    const char* message;
+};
+
+struct PendingUse {
+    const IrValue* value;
+    std::uint32_t position;
+    std::uint32_t predecessor;
+    bool phi;
+};
+
+}
+
 void ValidateProgram(const IrProgram& program, bool requireSsa) {
+    IrInstructionSequence sequence;
+    ValidateProgram(program, requireSsa, sequence);
+}
+
+void ValidateProgram(const IrProgram& program, bool requireSsa, IrInstructionSequence& sequence) {
     const auto& blockOrder = program.BlockOrder();
     const auto& blockStorage = program.Blocks();
     const auto& blockInfo = program.Metadata().blockInfo;
     if (blockOrder.size() != blockInfo.size() || blockOrder.size() != blockStorage.size()) {
         fail("value IR block storage is inconsistent");
     }
+    const std::size_t blockCount = blockOrder.size();
     IdIndex<IrBlock> blockIndices;
-    std::unordered_map<std::uint32_t, const IrBlock*> blocksById;
-    IdIndex<IrValue> instructionPositions;
-    for (std::size_t blockIndex = 0; blockIndex < blockOrder.size(); blockIndex++) {
+    ControlFlowIds blocksById;
+    std::vector<const IrValue*>& flat = sequence.values;
+    std::vector<IrOpcode>& flatOpcodes = sequence.opcodes;
+    flat.clear();
+    flatOpcodes.clear();
+    sequence.valueIds = 0;
+    std::vector<std::size_t>& blockEnds = sequence.blockEnds;
+    blockEnds.assign(blockCount, 0u);
+    const char* blockFailure = nullptr;
+    std::size_t registeredBlocks = blockCount;
+    std::size_t expectedInstructions = 0;
+    for (std::size_t blockIndex = 0; blockIndex < blockCount; blockIndex++) {
         const auto* block = blockOrder[blockIndex];
         if (block == nullptr || blockStorage[blockIndex] == nullptr || block != blockStorage[blockIndex].get()) {
-            fail("value IR block pointer is inconsistent");
+            blockFailure = "value IR block pointer is inconsistent";
+        } else if (!blockIndices.emplace(block, blockIndex)) {
+            blockFailure = "value IR block pointer is duplicated";
+        } else if (blockInfo[blockIndex].id == InvalidControlFlowId) {
+            blockFailure = "value IR block uses the reserved exit id";
+        } else if (!blocksById.emplace(blockInfo[blockIndex].id, blockIndex)) {
+            blockFailure = "value IR block id is duplicated";
         }
-        if (!blockIndices.emplace(block, blockIndex)) {
-            fail("value IR block pointer is duplicated");
+        if (blockFailure != nullptr) {
+            registeredBlocks = blockIndex;
+            break;
         }
-        if (blockInfo[blockIndex].id == InvalidControlFlowId) {
-            fail("value IR block uses the reserved exit id");
-        }
-        if (!blocksById.emplace(blockInfo[blockIndex].id, block).second) {
-            fail("value IR block id is duplicated");
-        }
-        std::size_t position = 0;
-        IrInstructionLookahead lookahead(block->Instructions());
-        for (const auto* inst : block->Instructions()) {
-            lookahead.Advance();
-            if (!instructionPositions.emplace(inst, position++)) {
-                fail("value IR instruction is duplicated");
-            }
-        }
-    }
-    if (!blockOrder.empty() && !blockOrder.front()->Predecessors().empty()) {
-        fail("value IR entry block has a predecessor");
+        expectedInstructions += block->Instructions().size();
     }
 
-    for (std::size_t blockIndex = 0; blockIndex < blockOrder.size(); blockIndex++) {
+    InstructionSlots instructionPositions(flat, program.ValueIdBound());
+    instructionPositions.reserve(expectedInstructions);
+    flatOpcodes.reserve(expectedInstructions);
+    const OpcodeCheckTable& checkTable = opcodeChecks();
+    const auto& memoryInfo = program.Resources().memoryInfo;
+    std::vector<std::uint32_t> predecessorMark(blockCount, 0u);
+    std::vector<std::uint32_t> successorMark(blockCount, 0u);
+    std::vector<std::uint32_t> expectedMark(blockCount, 0u);
+    std::vector<std::uint32_t> incomingMark(blockCount, 0u);
+    std::vector<std::uint32_t> incomingIndices;
+    std::uint32_t phiMark = 0;
+    ReverseUseIndex reverseUses;
+    std::vector<DominanceRecord> dominanceRecords;
+    dominanceRecords.reserve(blockCount + expectedInstructions / 4u);
+    std::vector<DeferredLookup> deferred;
+    std::vector<PendingUse> pendingUses;
+
+    const auto checkControlFlow = [&](std::size_t blockIndex) {
         const auto* block = blockOrder[blockIndex];
-        std::unordered_set<const IrBlock*> predecessors;
+        const std::uint32_t blockMark = static_cast<std::uint32_t>(blockIndex) + 1u;
         for (const auto* predecessor : block->Predecessors()) {
             if (predecessor == nullptr || !blockIndices.contains(predecessor)) {
                 fail("value IR block has a foreign predecessor");
             }
-            if (!predecessors.insert(predecessor).second) {
+            std::uint32_t& seen = predecessorMark[blockIndices.at(predecessor)];
+            if (seen == blockMark) {
                 fail("value IR block predecessor is duplicated");
             }
+            seen = blockMark;
             if (std::find(predecessor->Successors().begin(), predecessor->Successors().end(), block) == predecessor->Successors().end()) {
                 fail("value IR predecessor edge is not reciprocal");
             }
         }
 
-        std::unordered_set<const IrBlock*> successors;
         for (const auto* successor : block->Successors()) {
             if (successor == nullptr || !blockIndices.contains(successor)) {
                 fail("value IR block has a foreign successor");
             }
-            if (!successors.insert(successor).second) {
+            std::uint32_t& seen = successorMark[blockIndices.at(successor)];
+            if (seen == blockMark) {
                 fail("value IR block successor is duplicated");
             }
+            seen = blockMark;
             if (std::find(successor->Predecessors().begin(), successor->Predecessors().end(), block) == successor->Predecessors().end()) {
                 fail("value IR successor edge is not reciprocal");
             }
         }
 
-        std::unordered_set<const IrBlock*> expectedSuccessors;
+        std::size_t expectedSuccessors = 0;
         const auto addTarget = [&](std::uint32_t id) {
-            const auto found = blocksById.find(id);
-            if (found == blocksById.end()) {
+            const std::size_t found = blocksById.find(id);
+            if (found == ControlFlowIds::Missing) {
                 return false;
             }
-            expectedSuccessors.insert(found->second);
+            if (expectedMark[found] != blockMark) {
+                expectedMark[found] = blockMark;
+                ++expectedSuccessors;
+            }
             return true;
         };
         const auto& terminator = blockInfo[blockIndex].terminator;
@@ -538,7 +814,10 @@ void ValidateProgram(const IrProgram& program, bool requireSsa) {
             if (value == nullptr || value->Type() != type) {
                 return false;
             }
-            return value->Parent() == nullptr || instructionPositions.contains(value);
+            if (value->Parent() != nullptr && instructionPositions.find(value) == InstructionSlots::Missing) {
+                deferred.push_back({value, type == IrType::Bool ? "value IR conditional branch condition is invalid" : "value IR indirect branch selector is invalid"});
+            }
+            return true;
         };
         switch (terminator.kind) {
             case TerminatorKind::Branch:
@@ -571,8 +850,8 @@ void ValidateProgram(const IrProgram& program, bool requireSsa) {
                     fail("value IR indirect selector table is inconsistent");
                 }
                 for (const auto target : terminator.indirectSelectorTargets) {
-                    const auto found = blocksById.find(target);
-                    if (found == blocksById.end() || !expectedSuccessors.contains(found->second)) {
+                    const std::size_t found = blocksById.find(target);
+                    if (found == ControlFlowIds::Missing || expectedMark[found] != blockMark) {
                         fail("value IR indirect selector target is not a CFG successor");
                     }
                 }
@@ -582,176 +861,278 @@ void ValidateProgram(const IrProgram& program, bool requireSsa) {
             case TerminatorKind::Unsupported:
                 break;
         }
-        if ((terminator.mergeBlock != InvalidControlFlowId && !blocksById.contains(terminator.mergeBlock)) || (terminator.continueBlock != InvalidControlFlowId && !blocksById.contains(terminator.continueBlock))) {
+        if ((terminator.mergeBlock != InvalidControlFlowId && blocksById.find(terminator.mergeBlock) == ControlFlowIds::Missing) || (terminator.continueBlock != InvalidControlFlowId && blocksById.find(terminator.continueBlock) == ControlFlowIds::Missing)) {
             fail("value IR structured control target is missing");
         }
-        if (successors != expectedSuccessors) {
+        bool successorsExpected = expectedSuccessors == block->Successors().size();
+        for (const auto* successor : block->Successors()) {
+            successorsExpected = successorsExpected && expectedMark[blockIndices.at(successor)] == blockMark;
+        }
+        if (!successorsExpected) {
             fail("value IR terminator and successor graph disagree");
         }
+    };
 
-        bool sawNonPhi = false;
-        IrInstructionLookahead lookahead(block->Instructions());
-        for (const auto* inst : block->Instructions()) {
-            lookahead.Advance();
+    const auto checkInstructions = [&](std::size_t blockIndex, std::size_t position, std::size_t end, bool& sawNonPhi) {
+        const auto* block = blockOrder[blockIndex];
+        const auto blockNumber = static_cast<std::uint32_t>(blockIndex);
+        const std::uint32_t blockMark = blockNumber + 1u;
+        const std::size_t predecessorCount = block->Predecessors().size();
+        for (; position < end; ++position) {
+            const IrValue* inst = flat[position];
             if (inst->Parent() != block) {
                 fail("value IR instruction has the wrong parent block");
             }
-            if (inst->IsPhi()) {
-                if (sawNonPhi) {
-                    fail("value IR Phi appears after a non-Phi instruction");
+            const IrOpcode opcode = inst->Opcode();
+            const auto opcodeIndex = static_cast<std::size_t>(opcode);
+            const OpcodeChecks* plain = opcodeIndex < checkTable.size() && checkTable[opcodeIndex].plain ? &checkTable[opcodeIndex] : nullptr;
+            const IrOperands& arguments = inst->Arguments();
+            const std::size_t argumentCount = arguments.size();
+            const bool phi = opcode == IrOpcode::Phi;
+            bool fixedSignature = true;
+            if (plain != nullptr) {
+                sawNonPhi = true;
+                if (inst->Type() == IrType::Opaque) {
+                    fail("untyped opcode " + std::string(IrOpcodeName(opcode)) + " survived translation");
                 }
-                if (inst->PhiBlockCount() != inst->ArgumentCount()) {
-                    fail("value IR Phi parent table is inconsistent");
-                }
-                if (inst->ArgumentCount() == 0) {
-                    fail("value IR Phi has no incoming values");
-                }
-                std::unordered_set<const IrBlock*> incomingBlocks;
-                for (std::size_t argIndex = 0; argIndex < inst->ArgumentCount(); argIndex++) {
-                    const auto* predecessor = inst->PhiBlock(argIndex);
-                    if (predecessor == nullptr || !blockIndices.contains(predecessor) || !predecessors.contains(predecessor)) {
-                        fail("value IR Phi has a foreign or non-predecessor parent");
-                    }
-                    if (!incomingBlocks.insert(predecessor).second) {
-                        fail("value IR Phi parent is duplicated");
-                    }
-                    const auto* argument = inst->Argument(argIndex);
-                    if (argument == nullptr) {
-                        fail("value IR Phi has an empty argument");
-                    }
-                    if (argument->Type() != inst->Type()) {
-                        fail("value IR Phi incoming type does not match its result");
-                    }
-                }
-                if (incomingBlocks != predecessors) {
-                    fail("value IR Phi does not cover every predecessor");
+                if (argumentCount != plain->argumentCount) {
+                    fail(std::string(IrOpcodeName(opcode)) + " has " + std::to_string(argumentCount) + " arguments, expected " + std::to_string(IrOpcodeOperandCount(opcode)));
                 }
             } else {
-                sawNonPhi = true;
-            }
-            if (requireSsa && isRegisterStatePseudo(inst->Opcode())) {
-                fail("register-state pseudo " + std::string(IrOpcodeName(inst->Opcode())) + " survived SSA rewrite");
-            }
-            if (inst->Opcode() != IrOpcode::Phi && inst->Opcode() != IrOpcode::Identity && inst->Type() == IrType::Opaque) {
-                fail("untyped opcode " + std::string(IrOpcodeName(inst->Opcode())) + " survived translation");
-            }
-            const bool fixedSignature = inst->Opcode() != IrOpcode::Phi && inst->Opcode() != IrOpcode::Identity;
-            if (fixedSignature && inst->ArgumentCount() != IrOpcodeOperandCount(inst->Opcode())) {
-                fail(std::string(IrOpcodeName(inst->Opcode())) + " has " + std::to_string(inst->ArgumentCount()) + " arguments, expected " + std::to_string(IrOpcodeOperandCount(inst->Opcode())));
-            }
-            if (carriesMemoryInfo(inst->Opcode()) && inst->Flags<MemoryFlags>().index >= program.Resources().memoryInfo.size()) {
-                fail(std::string(IrOpcodeName(inst->Opcode())) + " has an invalid memory-info index");
-            }
-            if (inst->Opcode() == IrOpcode::ReadConstBuffer) {
-                const auto memoryIndex = inst->Flags<MemoryFlags>().index;
-                const auto& memory = program.Resources().memoryInfo[memoryIndex];
-                if (memory.kind != ResourceKind::ScalarBuffer) {
-                    fail(std::string(IrOpcodeName(inst->Opcode())) + " has an invalid scalar-memory resource kind");
+                if (phi) {
+                    if (sawNonPhi) {
+                        fail("value IR Phi appears after a non-Phi instruction");
+                    }
+                    const std::vector<IrBlock*>& phiBlocks = inst->PhiBlocks();
+                    if (phiBlocks.size() != argumentCount) {
+                        fail("value IR Phi parent table is inconsistent");
+                    }
+                    if (argumentCount == 0) {
+                        fail("value IR Phi has no incoming values");
+                    }
+                    ++phiMark;
+                    incomingIndices.clear();
+                    for (std::size_t argIndex = 0; argIndex < argumentCount; argIndex++) {
+                        const IrBlock* predecessor = phiBlocks[argIndex];
+                        if (predecessor == nullptr || !blockIndices.contains(predecessor)) {
+                            fail("value IR Phi has a foreign or non-predecessor parent");
+                        }
+                        const std::size_t predecessorIndex = blockIndices.at(predecessor);
+                        if (predecessorMark[predecessorIndex] != blockMark) {
+                            fail("value IR Phi has a foreign or non-predecessor parent");
+                        }
+                        if (incomingMark[predecessorIndex] == phiMark) {
+                            fail("value IR Phi parent is duplicated");
+                        }
+                        incomingMark[predecessorIndex] = phiMark;
+                        incomingIndices.push_back(static_cast<std::uint32_t>(predecessorIndex));
+                        const auto* argument = arguments[argIndex];
+                        if (argument == nullptr) {
+                            fail("value IR Phi has an empty argument");
+                        }
+                        if (argument->Type() != inst->Type()) {
+                            fail("value IR Phi incoming type does not match its result");
+                        }
+                    }
+                    if (argumentCount != predecessorCount) {
+                        fail("value IR Phi does not cover every predecessor");
+                    }
+                } else {
+                    sawNonPhi = true;
                 }
-                const bool validGroupWidth = memory.componentCount == 1u || memory.componentCount == 2u || memory.componentCount == 4u || memory.componentCount == 8u || memory.componentCount == 16u;
-                if (memory.dataBits != 32u || memory.dataDwords != 1u || !validGroupWidth || memory.componentIndex >= memory.componentCount) {
-                    fail(std::string(IrOpcodeName(inst->Opcode())) + " has inconsistent scalar-memory metadata");
+                if (requireSsa && isRegisterStatePseudo(opcode)) {
+                    fail("register-state pseudo " + std::string(IrOpcodeName(opcode)) + " survived SSA rewrite");
+                }
+                if (opcode != IrOpcode::Phi && opcode != IrOpcode::Identity && inst->Type() == IrType::Opaque) {
+                    fail("untyped opcode " + std::string(IrOpcodeName(opcode)) + " survived translation");
+                }
+                fixedSignature = opcode != IrOpcode::Phi && opcode != IrOpcode::Identity;
+                if (fixedSignature && argumentCount != IrOpcodeOperandCount(opcode)) {
+                    fail(std::string(IrOpcodeName(opcode)) + " has " + std::to_string(argumentCount) + " arguments, expected " + std::to_string(IrOpcodeOperandCount(opcode)));
+                }
+                if (carriesMemoryInfo(opcode) && inst->Flags<MemoryFlags>().index >= memoryInfo.size()) {
+                    fail(std::string(IrOpcodeName(opcode)) + " has an invalid memory-info index");
+                }
+                if (opcode == IrOpcode::ReadConstBuffer) {
+                    const auto memoryIndex = inst->Flags<MemoryFlags>().index;
+                    const auto& memory = memoryInfo[memoryIndex];
+                    if (memory.kind != ResourceKind::ScalarBuffer) {
+                        fail(std::string(IrOpcodeName(opcode)) + " has an invalid scalar-memory resource kind");
+                    }
+                    const bool validGroupWidth = memory.componentCount == 1u || memory.componentCount == 2u || memory.componentCount == 4u || memory.componentCount == 8u || memory.componentCount == 16u;
+                    if (memory.dataBits != 32u || memory.dataDwords != 1u || !validGroupWidth || memory.componentIndex >= memory.componentCount) {
+                        fail(std::string(IrOpcodeName(opcode)) + " has inconsistent scalar-memory metadata");
+                    }
+                }
+                const auto addressInfo = AddressOpcodeInfoOf(opcode);
+                if (addressInfo.access != AddressAccess::None) {
+                    const auto memoryIndex = inst->Flags<MemoryFlags>().index;
+                    const auto& memory = memoryInfo[memoryIndex];
+                    if (!IsAddressResourceKind(memory.kind) || (memory.kind == ResourceKind::ScalarAddress && opcode != IrOpcode::LoadAddressU32)) {
+                        fail(std::string(IrOpcodeName(opcode)) + " has an invalid address resource kind");
+                    }
+                    const bool scalarAddress = memory.kind == ResourceKind::ScalarAddress;
+                    const bool validGroupWidth = scalarAddress ? (memory.componentCount == 1u || memory.componentCount == 2u || memory.componentCount == 4u || memory.componentCount == 8u || memory.componentCount == 16u) : (memory.componentCount >= 1u && memory.componentCount <= 4u);
+                    const bool validWideLayout = addressInfo.components == 1u || (memory.componentIndex == 0u && memory.componentCount == addressInfo.components);
+                    if (memory.dataBits != addressInfo.dataBits || memory.dataDwords != addressInfo.components || !validGroupWidth || !validWideLayout || memory.componentIndex >= memory.componentCount || memory.sampler != 0u) {
+                        fail(std::string(IrOpcodeName(opcode)) + " has inconsistent address-memory metadata");
+                    }
+                }
+                const auto bufferComponents = BufferComponentCount(opcode);
+                if (bufferComponents != 0u) {
+                    const auto memoryIndex = inst->Flags<MemoryFlags>().index;
+                    const auto& memory = memoryInfo[memoryIndex];
+                    if (memory.kind != ResourceKind::Buffer && memory.kind != ResourceKind::ScalarBuffer) {
+                        fail(std::string(IrOpcodeName(opcode)) + " has a non-buffer resource kind");
+                    }
+                    if (bufferComponents > 1u && (memory.kind != ResourceKind::Buffer || memory.dataBits != 32u || memory.dataDwords != bufferComponents || memory.componentIndex != 0u)) {
+                        fail(std::string(IrOpcodeName(opcode)) + " has inconsistent native-wide metadata");
+                    }
+                    if (bufferComponents == 1u && (opcode == IrOpcode::LoadBufferU32 || opcode == IrOpcode::StoreBufferU32) && memory.dataDwords != 1u) {
+                        fail(std::string(IrOpcodeName(opcode)) + " retains scalar-sibling width metadata");
+                    }
+                }
+                const auto sharedComponents = SharedComponentCount(opcode);
+                if (sharedComponents != 0u) {
+                    const auto memoryIndex = inst->Flags<MemoryFlags>().index;
+                    const auto& memory = memoryInfo[memoryIndex];
+                    if ((memory.kind != ResourceKind::Lds && memory.kind != ResourceKind::Gds) || memory.resource != 0u || memory.sampler != 0u || memory.componentCount == 0u || memory.componentIndex >= memory.componentCount) {
+                        fail(std::string(IrOpcodeName(opcode)) + " has invalid shared-memory metadata");
+                    }
+                    std::uint32_t expectedBits = 32u;
+                    if (opcode == IrOpcode::LoadSharedU8 || opcode == IrOpcode::WriteSharedU8) {
+                        expectedBits = 8u;
+                    } else if (opcode == IrOpcode::LoadSharedU16 || opcode == IrOpcode::WriteSharedU16) {
+                        expectedBits = 16u;
+                    }
+                    if (memory.dataBits != expectedBits || memory.dataDwords != sharedComponents || (sharedComponents > 1u && memory.componentIndex != 0u)) {
+                        fail(std::string(IrOpcodeName(opcode)) + " has inconsistent shared-memory width");
+                    }
+                }
+                const auto imageInfo = ImageOpcodeInfoOf(opcode);
+                if (imageInfo.access != ImageAccess::None) {
+                    const auto memoryIndex = inst->Flags<MemoryFlags>().index;
+                    const auto& memory = memoryInfo[memoryIndex];
+                    if (memory.kind != ResourceKind::Image || imageInfo.resourceClass == ImageResourceClass::None) {
+                        fail(std::string(IrOpcodeName(opcode)) + " has invalid image-memory metadata");
+                    }
+                }
+                if (opcode == IrOpcode::SetAttribute && inst->Flags<ExportFlags>().index >= program.Metadata().exportInfo.size()) {
+                    fail("SetAttribute has an invalid export-info index");
+                }
+                std::uint32_t compositeComponents = 0u;
+                switch (opcode) {
+                    case IrOpcode::CompositeExtractU64:
+                        compositeComponents = 2u;
+                        break;
+                    case IrOpcode::CompositeExtractU32x2:
+                        compositeComponents = 2u;
+                        break;
+                    case IrOpcode::CompositeExtractU32x3:
+                        compositeComponents = 3u;
+                        break;
+                    case IrOpcode::CompositeExtractU32x4:
+                        compositeComponents = 4u;
+                        break;
+                    default:
+                        break;
+                }
+                if (compositeComponents != 0u) {
+                    const auto* index = inst->Argument(1);
+                    if (index == nullptr || !index->HasImmediate() || index->Type() != IrType::U32 || index->ImmediateU32() >= compositeComponents) {
+                        fail(std::string(IrOpcodeName(opcode)) + " has an invalid component index");
+                    }
                 }
             }
-            const auto addressInfo = AddressOpcodeInfoOf(inst->Opcode());
-            if (addressInfo.access != AddressAccess::None) {
-                const auto memoryIndex = inst->Flags<MemoryFlags>().index;
-                const auto& memory = program.Resources().memoryInfo[memoryIndex];
-                if (!IsAddressResourceKind(memory.kind) || (memory.kind == ResourceKind::ScalarAddress && inst->Opcode() != IrOpcode::LoadAddressU32)) {
-                    fail(std::string(IrOpcodeName(inst->Opcode())) + " has an invalid address resource kind");
-                }
-                const bool scalarAddress = memory.kind == ResourceKind::ScalarAddress;
-                const bool validGroupWidth = scalarAddress ? (memory.componentCount == 1u || memory.componentCount == 2u || memory.componentCount == 4u || memory.componentCount == 8u || memory.componentCount == 16u) : (memory.componentCount >= 1u && memory.componentCount <= 4u);
-                const bool validWideLayout = addressInfo.components == 1u || (memory.componentIndex == 0u && memory.componentCount == addressInfo.components);
-                if (memory.dataBits != addressInfo.dataBits || memory.dataDwords != addressInfo.components || !validGroupWidth || !validWideLayout || memory.componentIndex >= memory.componentCount || memory.sampler != 0u) {
-                    fail(std::string(IrOpcodeName(inst->Opcode())) + " has inconsistent address-memory metadata");
-                }
-            }
-            const auto bufferComponents = BufferComponentCount(inst->Opcode());
-            if (bufferComponents != 0u) {
-                const auto memoryIndex = inst->Flags<MemoryFlags>().index;
-                const auto& memory = program.Resources().memoryInfo[memoryIndex];
-                if (memory.kind != ResourceKind::Buffer && memory.kind != ResourceKind::ScalarBuffer) {
-                    fail(std::string(IrOpcodeName(inst->Opcode())) + " has a non-buffer resource kind");
-                }
-                if (bufferComponents > 1u && (memory.kind != ResourceKind::Buffer || memory.dataBits != 32u || memory.dataDwords != bufferComponents || memory.componentIndex != 0u)) {
-                    fail(std::string(IrOpcodeName(inst->Opcode())) + " has inconsistent native-wide metadata");
-                }
-                if (bufferComponents == 1u && (inst->Opcode() == IrOpcode::LoadBufferU32 || inst->Opcode() == IrOpcode::StoreBufferU32) && memory.dataDwords != 1u) {
-                    fail(std::string(IrOpcodeName(inst->Opcode())) + " retains scalar-sibling width metadata");
-                }
-            }
-            const auto sharedComponents = SharedComponentCount(inst->Opcode());
-            if (sharedComponents != 0u) {
-                const auto memoryIndex = inst->Flags<MemoryFlags>().index;
-                const auto& memory = program.Resources().memoryInfo[memoryIndex];
-                if ((memory.kind != ResourceKind::Lds && memory.kind != ResourceKind::Gds) || memory.resource != 0u || memory.sampler != 0u || memory.componentCount == 0u || memory.componentIndex >= memory.componentCount) {
-                    fail(std::string(IrOpcodeName(inst->Opcode())) + " has invalid shared-memory metadata");
-                }
-                std::uint32_t expectedBits = 32u;
-                if (inst->Opcode() == IrOpcode::LoadSharedU8 || inst->Opcode() == IrOpcode::WriteSharedU8) {
-                    expectedBits = 8u;
-                } else if (inst->Opcode() == IrOpcode::LoadSharedU16 || inst->Opcode() == IrOpcode::WriteSharedU16) {
-                    expectedBits = 16u;
-                }
-                if (memory.dataBits != expectedBits || memory.dataDwords != sharedComponents || (sharedComponents > 1u && memory.componentIndex != 0u)) {
-                    fail(std::string(IrOpcodeName(inst->Opcode())) + " has inconsistent shared-memory width");
-                }
-            }
-            const auto imageInfo = ImageOpcodeInfoOf(inst->Opcode());
-            if (imageInfo.access != ImageAccess::None) {
-                const auto memoryIndex = inst->Flags<MemoryFlags>().index;
-                const auto& memory = program.Resources().memoryInfo[memoryIndex];
-                if (memory.kind != ResourceKind::Image || imageInfo.resourceClass == ImageResourceClass::None) {
-                    fail(std::string(IrOpcodeName(inst->Opcode())) + " has invalid image-memory metadata");
-                }
-            }
-            if (inst->Opcode() == IrOpcode::SetAttribute && inst->Flags<ExportFlags>().index >= program.Metadata().exportInfo.size()) {
-                fail("SetAttribute has an invalid export-info index");
-            }
-            std::uint32_t compositeComponents = 0u;
-            switch (inst->Opcode()) {
-                case IrOpcode::CompositeExtractU64:
-                    compositeComponents = 2u;
-                    break;
-                case IrOpcode::CompositeExtractU32x2:
-                    compositeComponents = 2u;
-                    break;
-                case IrOpcode::CompositeExtractU32x3:
-                    compositeComponents = 3u;
-                    break;
-                case IrOpcode::CompositeExtractU32x4:
-                    compositeComponents = 4u;
-                    break;
-                default:
-                    break;
-            }
-            if (compositeComponents != 0u) {
-                const auto* index = inst->Argument(1);
-                if (index == nullptr || !index->HasImmediate() || index->Type() != IrType::U32 || index->ImmediateU32() >= compositeComponents) {
-                    fail(std::string(IrOpcodeName(inst->Opcode())) + " has an invalid component index");
-                }
-            }
-            for (std::size_t argIndex = 0; argIndex < inst->ArgumentCount(); argIndex++) {
-                const auto* arg = inst->Argument(argIndex);
+            for (std::size_t argIndex = 0; argIndex < argumentCount; argIndex++) {
+                const IrValue* arg = arguments[argIndex];
                 if (arg == nullptr) {
-                    fail(std::string(IrOpcodeName(inst->Opcode())) + " has an empty argument");
+                    fail(std::string(IrOpcodeName(opcode)) + " has an empty argument");
                 }
-                if (fixedSignature && arg->Type() != IrOpcodeArgumentType(inst->Opcode(), argIndex)) {
-                    fail(std::string(IrOpcodeName(inst->Opcode())) + " argument " + std::to_string(argIndex) + " has type " + TypeToString(arg->Type()) + ", expected " + TypeToString(IrOpcodeArgumentType(inst->Opcode(), argIndex)));
+                if (fixedSignature && arg->Type() != (plain != nullptr ? plain->arguments[argIndex] : IrOpcodeArgumentType(opcode, argIndex))) {
+                    fail(std::string(IrOpcodeName(opcode)) + " argument " + std::to_string(argIndex) + " has type " + TypeToString(arg->Type()) + ", expected " + TypeToString(IrOpcodeArgumentType(opcode, argIndex)));
                 }
-                if (arg->Parent() != nullptr && !instructionPositions.contains(arg)) {
-                    fail("value IR argument has a foreign definition");
+                const bool defined = arg->Parent() != nullptr;
+                const std::uint32_t definition = defined ? instructionPositions.find(arg) : InstructionSlots::Missing;
+                if (defined && definition == InstructionSlots::Missing) {
+                    deferred.push_back({arg, "value IR argument has a foreign definition"});
                 }
-                const auto& uses = arg->OperandUses();
-                const auto use = std::find_if(uses.begin(), uses.end(), [&](const IrUse& candidate) {
-                    return candidate.user == inst && candidate.operand == argIndex;
-                });
-                if (use == uses.end()) {
-                    fail(std::string(IrOpcodeName(inst->Opcode())) + " argument " + std::to_string(argIndex) + " is absent from " + std::string(IrOpcodeName(arg->Opcode())) + " reverse uses");
+                if (!reverseUses.Covers(arg, inst, argIndex)) {
+                    fail(std::string(IrOpcodeName(opcode)) + " argument " + std::to_string(argIndex) + " is absent from " + std::string(IrOpcodeName(arg->Opcode())) + " reverse uses");
+                }
+                if (!defined) {
+                    continue;
+                }
+                if (definition == InstructionSlots::Missing) {
+                    dominanceRecords.push_back({DominanceCheck::Pending, static_cast<std::uint32_t>(pendingUses.size()), blockNumber});
+                    pendingUses.push_back({arg, static_cast<std::uint32_t>(position), phi ? incomingIndices[argIndex] : 0u, phi});
+                    continue;
+                }
+                const std::uint32_t definitionBlock = instructionPositions.blockOf(definition);
+                if (phi) {
+                    if (definitionBlock != incomingIndices[argIndex]) {
+                        dominanceRecords.push_back({DominanceCheck::PhiEdge, definitionBlock, incomingIndices[argIndex]});
+                    }
+                } else if (definitionBlock == blockNumber) {
+                    if (definition >= position) {
+                        dominanceRecords.push_back({DominanceCheck::SameBlockOrder, definitionBlock, blockNumber});
+                    }
+                } else if (dominanceRecords.empty() || dominanceRecords.back().check != DominanceCheck::CrossBlock || dominanceRecords.back().definition != definitionBlock || dominanceRecords.back().use != blockNumber) {
+                    dominanceRecords.push_back({DominanceCheck::CrossBlock, definitionBlock, blockNumber});
                 }
             }
         }
+    };
+
+    constexpr std::size_t checkedTogether = 128;
+    std::exception_ptr detailFailure;
+    for (std::size_t blockIndex = 0; blockIndex < registeredBlocks; blockIndex++) {
+        const auto* block = blockOrder[blockIndex];
+        const auto& instructions = block->Instructions();
+        if (detailFailure == nullptr) {
+            try {
+                checkControlFlow(blockIndex);
+            } catch (...) {
+                detailFailure = std::current_exception();
+            }
+        }
+        bool sawNonPhi = false;
+        IrInstructionLookahead lookahead(instructions);
+        for (auto next = instructions.begin(); next != instructions.end();) {
+            const std::size_t first = flat.size();
+            for (std::size_t taken = 0; taken < checkedTogether && next != instructions.end(); ++taken, ++next) {
+                lookahead.Advance();
+                const IrValue* inst = *next;
+                if (!instructionPositions.emplace(inst, static_cast<std::uint32_t>(blockIndex))) {
+                    fail("value IR instruction is duplicated");
+                }
+                flatOpcodes.push_back(inst->Opcode());
+                sequence.valueIds = std::max(sequence.valueIds, std::size_t{inst->Id()} + 1u);
+            }
+            if (detailFailure == nullptr) {
+                try {
+                    checkInstructions(blockIndex, first, flat.size(), sawNonPhi);
+                } catch (...) {
+                    detailFailure = std::current_exception();
+                }
+            }
+        }
+        blockEnds[blockIndex] = flat.size();
+        dominanceRecords.push_back({DominanceCheck::BlockControl, static_cast<std::uint32_t>(blockIndex), static_cast<std::uint32_t>(blockIndex)});
+    }
+    if (blockFailure != nullptr) {
+        fail(blockFailure);
+    }
+    if (!blockOrder.empty() && !blockOrder.front()->Predecessors().empty()) {
+        fail("value IR entry block has a predecessor");
+    }
+    for (const DeferredLookup& lookup : deferred) {
+        if (instructionPositions.find(lookup.value) == InstructionSlots::Missing) {
+            fail(lookup.message);
+        }
+    }
+    if (detailFailure != nullptr) {
+        std::rethrow_exception(detailFailure);
     }
 
     if (blockOrder.empty()) {
@@ -775,7 +1156,6 @@ void ValidateProgram(const IrProgram& program, bool requireSsa) {
         fail("value IR contains an unreachable block");
     }
 
-    const auto blockCount = blockOrder.size();
     std::vector<std::size_t> postNumber(blockCount, 0);
     std::vector<std::size_t> reversePostOrder;
     reversePostOrder.reserve(blockCount);
@@ -856,45 +1236,58 @@ void ValidateProgram(const IrProgram& program, bool requireSsa) {
         }
     }
 
-    const auto dominates = [&](const IrBlock* definition, const IrBlock* use) {
-        const auto definitionIndex = blockIndices.at(definition);
-        const auto useIndex = blockIndices.at(use);
+    const auto dominatesIndex = [&](std::size_t definitionIndex, std::size_t useIndex) {
         return enterNumber[definitionIndex] <= enterNumber[useIndex] && leaveNumber[useIndex] <= leaveNumber[definitionIndex];
+    };
+    const auto dominates = [&](const IrBlock* definition, const IrBlock* use) {
+        return dominatesIndex(blockIndices.at(definition), blockIndices.at(use));
     };
     const auto controlDominates = [&](IrValue* value, const IrBlock* use) {
         return value == nullptr || value->Parent() == nullptr || value->Parent() == use || dominates(value->Parent(), use);
     };
 
-    for (std::size_t blockIndex = 0; blockIndex < blockOrder.size(); blockIndex++) {
-        const auto* block = blockOrder[blockIndex];
-        IrInstructionLookahead lookahead(block->Instructions());
-        for (const auto* inst : block->Instructions()) {
-            lookahead.Advance();
-            for (std::size_t argIndex = 0; argIndex < inst->ArgumentCount(); argIndex++) {
-                const auto* definition = inst->Argument(argIndex);
-                if (definition == nullptr || definition->Parent() == nullptr) {
-                    continue;
+    for (const DominanceRecord& record : dominanceRecords) {
+        switch (record.check) {
+            case DominanceCheck::PhiEdge:
+                if (!dominatesIndex(record.definition, record.use)) {
+                    fail("value IR Phi incoming definition does not dominate its edge");
                 }
-                if (inst->Opcode() == IrOpcode::Phi) {
-                    const auto* predecessor = inst->PhiBlock(argIndex);
-                    if (definition->Parent() != predecessor && !dominates(definition->Parent(), predecessor)) {
-                        fail("value IR Phi incoming definition does not dominate its edge");
-                    }
-                } else if (definition->Parent() == block) {
-                    if (instructionPositions.at(definition) >= instructionPositions.at(inst)) {
-                        fail("value IR instruction uses a same-block definition before it");
-                    }
-                } else if (!dominates(definition->Parent(), block)) {
+                break;
+            case DominanceCheck::SameBlockOrder:
+                fail("value IR instruction uses a same-block definition before it");
+            case DominanceCheck::CrossBlock:
+                if (!dominatesIndex(record.definition, record.use)) {
                     fail("value IR instruction definition does not dominate its use");
                 }
+                break;
+            case DominanceCheck::Pending: {
+                const PendingUse& pending = pendingUses[record.definition];
+                const std::uint32_t definition = instructionPositions.find(pending.value);
+                const std::uint32_t definitionBlock = instructionPositions.blockOf(definition);
+                if (pending.phi) {
+                    if (definitionBlock != pending.predecessor && !dominatesIndex(definitionBlock, pending.predecessor)) {
+                        fail("value IR Phi incoming definition does not dominate its edge");
+                    }
+                } else if (definitionBlock == record.use) {
+                    if (definition >= pending.position) {
+                        fail("value IR instruction uses a same-block definition before it");
+                    }
+                } else if (!dominatesIndex(definitionBlock, record.use)) {
+                    fail("value IR instruction definition does not dominate its use");
+                }
+                break;
             }
-        }
-        const auto& info = blockInfo[blockIndex];
-        if (info.condition != nullptr && !controlDominates(info.condition, block)) {
-            fail("value IR branch condition definition does not dominate its use");
-        }
-        if (info.indirectTarget != nullptr && !controlDominates(info.indirectTarget, block)) {
-            fail("value IR indirect selector definition does not dominate its use");
+            case DominanceCheck::BlockControl: {
+                const auto* block = blockOrder[record.use];
+                const auto& info = blockInfo[record.use];
+                if (info.condition != nullptr && !controlDominates(info.condition, block)) {
+                    fail("value IR branch condition definition does not dominate its use");
+                }
+                if (info.indirectTarget != nullptr && !controlDominates(info.indirectTarget, block)) {
+                    fail("value IR indirect selector definition does not dominate its use");
+                }
+                break;
+            }
         }
     }
 }

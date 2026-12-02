@@ -1288,8 +1288,12 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
     state.currentBlock = block;
     EmitLabel(state, ctx.Label(block));
     const auto selected = FindUniformSelectRegion(ctx, block);
+    const bool defers = !selected.deferred.empty();
     std::vector<std::vector<const IrValue*>> regions;
     const auto* info = BlockInfoFor(state, block);
+    std::vector<const IrValue*> listedInstructions;
+    const auto& blockInfos = state.program.Metadata().blockInfo;
+    const auto blockInstructions = state.instructions.InBlock(info != nullptr ? static_cast<std::size_t>(info - blockInfos.data()) : blockInfos.size(), *block, listedInstructions);
     if (state.laneCount == 1u && !state.continueTarget && info != nullptr && !info->terminator.loopHeader) {
         std::vector<const IrValue*> region;
         const auto finish = [&] {
@@ -1300,8 +1304,8 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
             }
             region.clear();
         };
-        for (const auto* value : block->Instructions()) {
-            if (selected.deferred.contains(value) || std::ranges::find(selected.outputs, value) != selected.outputs.end()) finish();
+        for (const auto* value : blockInstructions) {
+            if ((defers && selected.deferred.contains(value)) || std::ranges::find(selected.outputs, value) != selected.outputs.end()) finish();
             else if (RegionArithmetic(value)) region.push_back(value);
             else finish();
         }
@@ -1314,8 +1318,8 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
     // and a read from the next write. The block may be entered right after a write.
     bool ldsWritten = true;
     bool ldsRead = false;
-    for (const IrValue* inst : block->Instructions()) {
-        if (selected.deferred.contains(inst)) continue;
+    for (const IrValue* inst : blockInstructions) {
+        if (defers && selected.deferred.contains(inst)) continue;
         if (!selected.outputs.empty() && inst == selected.outputs.front()) EmitUniformSelectRegion(ctx, selected);
         if (std::ranges::find(selected.outputs, inst) != selected.outputs.end()) continue;
         if (nextRegion < regions.size() && inst == regions[nextRegion].front()) {

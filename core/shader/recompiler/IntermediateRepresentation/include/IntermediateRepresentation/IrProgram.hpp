@@ -122,6 +122,9 @@ public:
     void ReleaseUseArena();
     [[nodiscard]] std::vector<IrBlock*>& BlockOrder();
     [[nodiscard]] const std::vector<IrBlock*>& BlockOrder() const;
+    [[nodiscard]] std::uint32_t ValueIdBound() const { return nextValueId; }
+    [[nodiscard]] bool EmitValidated() const { return emitValidated; }
+    void SetEmitValidated(bool validated) { emitValidated = validated; }
 
 private:
     std::shared_ptr<std::pmr::memory_resource> instructionNodes;
@@ -135,10 +138,19 @@ private:
     std::uint32_t waveSize = 64;
     std::uint32_t nextValueId = 0;
     std::uint32_t nextBlockId = 0;
+    bool emitValidated = false;
 };
 
 std::string ProgramToString(const IrProgram& program);
+struct IrInstructionSequence {
+    std::vector<const IrValue*> values;
+    std::vector<IrOpcode> opcodes;
+    std::vector<std::size_t> blockEnds;
+    std::size_t valueIds = 0;
+};
+
 void ValidateProgram(const IrProgram& program, bool requireSsa);
+void ValidateProgram(const IrProgram& program, bool requireSsa, IrInstructionSequence& sequence);
 void ResolveControlFlowIdentities(IrProgram& program);
 bool EquivalentValue(const IrResourcePlan& program, const IrValue* left, const IrValue* right);
 IrValue* ResolveInvariantPhi(const IrResourcePlan& program, IrValue* value);

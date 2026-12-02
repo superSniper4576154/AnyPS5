@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace ShaderRecompiler {
@@ -447,6 +448,7 @@ SpirvInstructionIndex::SpirvInstructionIndex(const IrProgram& program) {
     const auto& order = program.BlockOrder();
     const auto& storage = program.Blocks();
     storageOrder = order.size() == storage.size();
+    blockEnds.reserve(order.size());
     for (std::size_t block = 0; block < order.size(); ++block) {
         storageOrder = storageOrder && storage[block].get() == order[block];
         for (const IrValue* inst : order[block]->Instructions()) {
@@ -457,6 +459,20 @@ SpirvInstructionIndex::SpirvInstructionIndex(const IrProgram& program) {
             valueIds = std::max(valueIds, std::size_t{inst->Id()} + 1u);
             ++counts[static_cast<std::size_t>(opcode)];
         }
+        blockEnds.push_back(values.size());
+    }
+}
+
+SpirvInstructionIndex::SpirvInstructionIndex(const IrProgram& program, IrInstructionSequence&& sequence) : values(std::move(sequence.values)), opcodes(std::move(sequence.opcodes)), blockEnds(std::move(sequence.blockEnds)), valueIds(sequence.valueIds) {
+    const auto& order = program.BlockOrder();
+    const auto& storage = program.Blocks();
+    storageOrder = order.size() == storage.size();
+    for (std::size_t block = 0; storageOrder && block < order.size(); ++block) {
+        storageOrder = storage[block].get() == order[block];
+    }
+    for (const IrOpcode opcode : opcodes) {
+        if (static_cast<std::size_t>(opcode) >= counts.size()) throw std::runtime_error("SPIR-V instruction index met an opcode outside the IR opcode range");
+        ++counts[static_cast<std::size_t>(opcode)];
     }
 }
 
