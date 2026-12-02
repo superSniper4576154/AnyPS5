@@ -1,22 +1,37 @@
 #include "Optimization/DeadCodeEliminator.hpp"
 #include <algorithm>
-#include <unordered_set>
 #include <vector>
 
 namespace ShaderRecompiler {
 
+namespace {
+
+struct PhiMark {
+    bool phi = false;
+    bool observed = false;
+};
+
+}
+
 void DeadCodeEliminator::EliminateUnobservedPhis(IrProgram& program, std::vector<IrValue*>* released) const {
-    std::unordered_set<IrValue*> phis;
+    std::vector<IrValue*> phis;
+    IrValueTable<PhiMark> marks;
     for (IrBlock* block : program.BlockOrder()) {
         for (IrValue* value : block->Instructions()) {
-            if (value->IsPhi()) phis.insert(value);
+            if (!value->IsPhi()) continue;
+            PhiMark& mark = marks[value];
+            if (!mark.phi) phis.push_back(value);
+            mark.phi = true;
         }
     }
-    std::unordered_set<IrValue*> observed;
+    const auto isPhi = [&](const IrValue* value) {
+        const PhiMark* mark = value != nullptr ? marks.Find(value) : nullptr;
+        return mark != nullptr && mark->phi;
+    };
     std::vector<IrValue*> pending;
     for (IrValue* phi : phis) {
-        if (std::ranges::any_of(phi->Uses(), [&](IrValue* user) { return !phis.contains(user); })) {
-            observed.insert(phi);
+        if (std::ranges::any_of(phi->Uses(), [&](IrValue* user) { return !isPhi(user); })) {
+            marks.Find(phi)->observed = true;
             pending.push_back(phi);
         }
     }
@@ -24,12 +39,15 @@ void DeadCodeEliminator::EliminateUnobservedPhis(IrProgram& program, std::vector
         IrValue* value = pending.back();
         pending.pop_back();
         for (IrValue* argument : value->Arguments()) {
-            if (phis.contains(argument) && observed.insert(argument).second) pending.push_back(argument);
+            PhiMark* mark = argument != nullptr ? marks.Find(argument) : nullptr;
+            if (mark == nullptr || !mark->phi || mark->observed) continue;
+            mark->observed = true;
+            pending.push_back(argument);
         }
     }
     std::vector<IrValue*> unobserved;
     for (IrValue* phi : phis) {
-        if (observed.contains(phi)) continue;
+        if (marks.Find(phi)->observed) continue;
         unobserved.push_back(phi);
         for (std::size_t index = 0; index < phi->ArgumentCount(); ++index) {
             if (released != nullptr && phi->Argument(index) != nullptr) released->push_back(phi->Argument(index));

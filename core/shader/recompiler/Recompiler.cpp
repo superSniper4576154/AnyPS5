@@ -663,6 +663,15 @@ struct CompactPlanImage {
     std::uint64_t bytes = 0;
 };
 
+struct EmittedLayout {
+    const IrProgram* program = nullptr;
+    std::uint64_t variantId = 0;
+    CompiledBindingLayout bindings;
+    CompiledBindingLayout discarded;
+    std::size_t discardedWords = 0;
+    bool twoLanes = false;
+};
+
 struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
     std::mutex mutex;
     // The code the entry was built for: the key carries only a hash of it, so a candidate entry is
@@ -685,6 +694,7 @@ struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
     std::exception_ptr planFailure;
     std::unique_ptr<IrProgram> program;
     std::vector<std::shared_ptr<const CompiledVariant>> variants;
+    std::vector<EmittedLayout> emitted;
     std::vector<EmissionFailure> emissionFailures;
     std::unique_ptr<ResultMemoTable> memo;
     std::unique_ptr<ResultMemoTable> maskedMemo;
@@ -1131,7 +1141,33 @@ void prepareInterface(const RecompileRequest& request, IrProgram& program) {
     }
 }
 
-CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program) {
+bool sameBindings(const CompiledBindingLayout& left, const CompiledBindingLayout& right) {
+    return left.pushConstantOffsetBytes == right.pushConstantOffsetBytes && left.pushConstantSizeBytes == right.pushConstantSizeBytes && left.layout == right.layout;
+}
+
+const CompiledVariant* emittedVariant(const SourceEntry& source, const IrProgram& program, const CompiledBindingLayout& bindings, bool registration, std::optional<bool> discardedTwoLanes = std::nullopt) {
+    for (const auto& emitted : source.emitted) {
+        const auto twoLanes = emitted.discardedWords != 0u ? std::optional<bool>(emitted.twoLanes) : std::nullopt;
+        if (emitted.program != &program || twoLanes != discardedTwoLanes || !sameBindings(emitted.bindings, bindings)) continue;
+        for (const auto& variant : source.variants) {
+            if (variant->artifact.variantId == emitted.variantId && variant->artifact.registrationModule == registration) return variant.get();
+        }
+    }
+    return nullptr;
+}
+
+const EmittedLayout* discardedRegistration(const SourceEntry& source, const IrProgram& program, const CompiledBindingLayout& bindings, std::size_t limit) {
+    const auto found = std::ranges::find_if(source.emitted, [&](const EmittedLayout& emitted) { return emitted.program == &program && emitted.discardedWords > limit && sameBindings(emitted.discarded, bindings); });
+    return found != source.emitted.end() ? &*found : nullptr;
+}
+
+CompiledVariant reusedVariant(const RecompileRequest& request, const CompiledVariant& emitted, std::uint64_t variantId) {
+    CompiledVariant reused{request.layout, {}, emitted.bindings, emitted.artifact, {}};
+    reused.artifact.variantId = variantId;
+    return reused;
+}
+
+CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program, SourceEntry* source = nullptr) {
     const auto inputInfo = RequestInputInfo(request);
     constexpr BindingAllocator bindingAllocator;
     bool registration = request.target.registrationModules && request.shader.stage == ShaderStage::Fragment;
@@ -1139,6 +1175,12 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     const bool stencilReplay = request.shader.stage == ShaderStage::Fragment && std::ranges::any_of(program.Info().outputs, [](const StageOutput& output) { return output.kind == StageOutputKind::StencilRef; }) && std::ranges::find(request.target.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityStencilExportEXT)) == request.target.supportedCapabilities.end();
     StageClock clock(TranslationStage::Bindings);
     auto bindings = bindingAllocator.Allocate(program, request.layout, registration, stencilReplay);
+    std::optional<EmittedLayout> record;
+    if (source != nullptr) {
+        if (const auto* emitted = emittedVariant(*source, program, bindings, registration)) return reusedVariant(request, *emitted, nextVariantId());
+        record.emplace();
+        record->program = &program;
+    }
     clock.Next(TranslationStage::Finish);
 
     SpirvTargetOptions targetOptions {};
@@ -1217,21 +1259,43 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     CompiledShaderArtifact result;
     result.variantId = nextVariantId();
     SpirvEmitInfo emitted;
-    clock.Next(TranslationStage::Emit);
-    try {
-        result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
-    } catch (const SpannedWaveUnsupported& error) {
-        std::fprintf(stderr, "[spanned-wave] 0x%llx falls back to two lanes per invocation: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), error.what());
-        targetOptions.spannedWaves = false;
-        targetOptions.programValidated = true;
-        result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
+    const auto recordEmitted = [&] {
+        if (!record) return;
+        record->variantId = result.variantId;
+        record->bindings = bindings;
+        source->emitted.push_back(std::move(*record));
+    };
+    const EmittedLayout* discarded = record && registration && program.EmitValidated() ? discardedRegistration(*source, program, bindings, request.target.registrationWordLimit) : nullptr;
+    bool twoLanes = discarded != nullptr && discarded->twoLanes;
+    if (discarded != nullptr) {
+        if (twoLanes) targetOptions.spannedWaves = false;
+    } else {
+        clock.Next(TranslationStage::Emit);
+        try {
+            result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
+        } catch (const SpannedWaveUnsupported& error) {
+            std::fprintf(stderr, "[spanned-wave] 0x%llx falls back to two lanes per invocation: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), error.what());
+            twoLanes = true;
+            targetOptions.spannedWaves = false;
+            targetOptions.programValidated = true;
+            result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
+        }
+        program.SetEmitValidated(true);
     }
-    program.SetEmitValidated(true);
-    if (registration && result.spirv.size() > request.target.registrationWordLimit) {
+    if (record) record->twoLanes = twoLanes;
+    if (registration && (discarded != nullptr || result.spirv.size() > request.target.registrationWordLimit)) {
         registration = false;
+        if (record) {
+            record->discardedWords = discarded != nullptr ? discarded->discardedWords : result.spirv.size();
+            record->discarded = bindings;
+        }
         program.Metadata().bindingLayoutComplete = false;
         clock.Next(TranslationStage::Bindings);
         bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay);
+        if (const auto* full = source != nullptr ? emittedVariant(*source, program, bindings, false, twoLanes) : nullptr) {
+            recordEmitted();
+            return reusedVariant(request, *full, result.variantId);
+        }
         targetOptions.registrationModules = false;
         targetOptions.programValidated = true;
         clock.Next(TranslationStage::Emit);
@@ -1241,7 +1305,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     if (!emitted.keptPastUnreachable.empty()) std::fprintf(stderr, "[spanned-wave] 0x%llx keeps spanned waves past an OpUnreachable (APS5_SPANNED_UNREACHABLE_STAYS%s); counting it as an exit would refuse: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), targetOptions.spannedUnreachableVerify ? ", verified as specialization-switch defaults" : "", emitted.keptPastUnreachable.c_str());
     result.registrationModule = registration;
     if (request.shader.stage == ShaderStage::Mesh && request.graphics) result.meshBarycentrics = request.graphics->meshBarycentrics;
-    result.layerReplaySafe = LayerReplaySafe(program);
+    result.layerReplaySafe = emitted.instructions.storageOrder ? LayerReplaySafe(program, emitted.instructions.values, emitted.instructions.counts) : LayerReplaySafe(program);
     result.bindlessHeap = BindlessLowering(request) && ResourceMaterializer::UsesBindlessImages(program.Info(), program.Resources().stage);
     if (result.bindlessHeap) ResourceMaterializer::RegisterBindlessInterfaces(program.Info(), program.Resources().stage);
     result.stencilReplaySafe = (request.shader.stage == ShaderStage::Vertex || stencilReplay) && StencilReplaySafe(program, stencilReplay && StencilReplayNeedsStore(program, request.target.supportedCapabilities));
@@ -1308,6 +1372,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     }
 #endif
     result.atomicLockTable = declaresAtomicLockTable(result.spirv.Words());
+    recordEmitted();
 
     return {request.layout, {}, std::move(static_cast<CompiledBindingLayout&>(bindings)), std::move(result)};
 }
@@ -1438,7 +1503,7 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
         cursor += count;
     }
     std::vector<std::uint32_t> materialized;
-    materialized.reserve(words.size() + 1u);
+    materialized.reserve(words.size() + words.size() / 4u + 65u);
     materialized.assign(words.begin(), words.begin() + 5);
     std::size_t keptBegin = 5;
     std::size_t keptEnd = 5;
@@ -1472,7 +1537,7 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
         cursor += count;
     }
     flushKept(words.size());
-    materialized = SpecializeFragmentOutputs(SpecializeSpirv(materialized), constants, specializedIds);
+    materialized = SpecializeFragmentOutputs(SpecializeSpirv(std::move(materialized)), constants, specializedIds);
 #if ANYPS5_ENABLE_SPIRV_TOOLS
     materialized = ValidateAndOptimizeSpirv(materialized, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, true, retained.empty());
 #endif
@@ -2326,6 +2391,7 @@ struct PreparedInterface {
         if (preparation.interfaceSource.get() != &source || preparation.interfaceProgram->Resources().shaderHash != request.shader.codeAddress) {
             preparation.interfaceSource.reset();
             preparation.interfaceProgram.reset();
+            source.emitted.clear();
             auto program = source.program != nullptr ? std::move(source.program) : std::make_unique<IrProgram>(PrepareResourceProgram(request, &preparation));
             recordEmissionFailure(emissionFailure, [&] { prepareInterface(request, *program); });
             preparation.interfaceSource = source.shared_from_this();
@@ -2333,7 +2399,7 @@ struct PreparedInterface {
         }
         auto& program = *preparation.interfaceProgram;
         return recordEmissionFailure(emissionFailure, [&] {
-            auto variant = emitVariant(request, program);
+            auto variant = emitVariant(request, program, &source);
             variant.info = program.CompiledInfo();
             return variant;
         });

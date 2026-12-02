@@ -193,7 +193,7 @@ DenormalFlushEliminationStats DenormalFlushEliminator::Eliminate(IrProgram& prog
     DenormalFreeValues denormalFree;
     for (auto* block : program.BlockOrder()) {
         for (auto* inst : block->Instructions()) {
-            if (!inst->HasUses()) continue;
+            if (inst->Opcode() != IrOpcode::SelectU32 || !inst->HasUses()) continue;
             IrValue* source = flushedSource(*inst);
             if (source == nullptr || !denormalFree.Contains(source)) continue;
             inst->ReplaceAllUsesWith(source);
