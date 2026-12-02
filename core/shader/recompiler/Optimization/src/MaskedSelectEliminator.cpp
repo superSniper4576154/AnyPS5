@@ -1208,7 +1208,14 @@ private:
         for (const IrUse& use : values[node]->OperandUses()) {
             const Reader reader = readerOf(*use.user);
             if (reader == Reader::Outside || leaves(*values[node], *use.user)) continue;
-            if (reader == Reader::Passes || (readsFirstLane(use) && solvedHere(*use.user))) out.push_back(numbers.Of(*use.user));
+            if (reader != Reader::Passes && !(readsFirstLane(use) && solvedHere(*use.user))) continue;
+            out.push_back(numbers.Of(*use.user));
+            const IrUseList& next = use.user->OperandUses();
+            if (next.size() > 1u) {
+                __builtin_prefetch(next.data());
+            } else if (next.size() == 1u) {
+                PrefetchValue(next[0].user);
+            }
         }
     }
 
