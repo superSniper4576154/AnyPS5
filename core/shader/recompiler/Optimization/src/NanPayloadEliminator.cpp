@@ -627,7 +627,7 @@ std::size_t valueBound(IrProgram& program) {
 
 }
 
-NanPayloadEliminationStats NanPayloadEliminator::Eliminate(IrProgram& program) const {
+NanPayloadEliminationStats NanPayloadEliminator::Eliminate(IrProgram& program, std::vector<IrValue*>* released) const {
     NanPayloadEliminationStats stats;
     std::vector<IrValue*> removable;
     try {
@@ -662,6 +662,7 @@ NanPayloadEliminationStats NanPayloadEliminator::Eliminate(IrProgram& program) c
     }
     for (IrValue* select : removable) {
         select->ReplaceAllUsesWith(select->Argument(select->Opcode() == IrOpcode::NanPropagateF32 ? 0u : 2u)->Resolve());
+        if (released != nullptr) released->push_back(select);
         ++stats.removedSelects;
     }
     return stats;

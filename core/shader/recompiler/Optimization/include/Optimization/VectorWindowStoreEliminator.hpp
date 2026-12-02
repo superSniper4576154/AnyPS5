@@ -3,6 +3,7 @@
 
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include <cstdint>
+#include <vector>
 
 namespace ShaderRecompiler {
 
@@ -12,7 +13,7 @@ struct VectorWindowStoreEliminationStats {
 
 class VectorWindowStoreEliminator {
 public:
-    [[nodiscard]] VectorWindowStoreEliminationStats Eliminate(IrProgram& program) const;
+    [[nodiscard]] VectorWindowStoreEliminationStats Eliminate(IrProgram& program, std::vector<IrValue*>* released = nullptr) const;
 };
 
 }

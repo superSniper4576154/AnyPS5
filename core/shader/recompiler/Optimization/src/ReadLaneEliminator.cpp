@@ -218,6 +218,7 @@ std::size_t guardSpilledLanes(IrProgram& program, const std::vector<std::pair<Ir
         }
     }
     std::size_t guards = 0;
+    if (guarded.empty()) return guards;
     for (const auto& block : program.Blocks()) {
         for (IrValue* store : std::vector<IrValue*>(block->Instructions().begin(), block->Instructions().end())) {
             const auto found = guarded.find(store);
