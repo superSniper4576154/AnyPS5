@@ -5,6 +5,7 @@
 #include <iomanip>
 #include <limits>
 #include <map>
+#include <memory_resource>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -1318,8 +1319,12 @@ IrValue* ResolveInvariantPhi(const IrResourcePlan& program, IrValue* value) {
         return value;
     }
     IrValue* invariant = nullptr;
-    std::vector<IrValue*> pending{value};
-    std::unordered_set<const IrValue*> visited;
+    std::array<std::byte, 1024> inlined;
+    std::pmr::monotonic_buffer_resource storage(inlined.data(), inlined.size());
+    std::pmr::vector<IrValue*> pending(&storage);
+    pending.reserve(16);
+    pending.push_back(value);
+    std::pmr::unordered_set<const IrValue*> visited(&storage);
     while (!pending.empty()) {
         auto* raw = pending.back();
         pending.pop_back();
