@@ -1416,44 +1416,85 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
         }
         cursor += count;
     }
-    std::vector<std::uint32_t> materialized(words.begin(), words.begin() + 5);
+    std::vector<std::uint32_t> materialized;
+    materialized.reserve(words.size() + 1u);
+    materialized.assign(words.begin(), words.begin() + 5);
+    std::size_t keptBegin = 5;
+    std::size_t keptEnd = 5;
+    const auto flushKept = [&](std::size_t resume) {
+        materialized.insert(materialized.end(), words.begin() + keptBegin, words.begin() + keptEnd);
+        keptBegin = resume;
+        keptEnd = resume;
+    };
+    const auto keep = [&](std::size_t begin, std::size_t end) {
+        if (begin != keptEnd) flushKept(begin);
+        keptEnd = end;
+    };
     for (std::size_t cursor = 5; cursor < words.size();) {
         const auto count = words[cursor] >> 16u;
         const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
         if ((op == spv::OpSpecConstant && count == 4u && retained.contains(words[cursor + 2u])) || (op == spv::OpDecorate && count == 4u && words[cursor + 2u] == spv::DecorationSpecId && retained.contains(words[cursor + 1u]))) {
-            materialized.insert(materialized.end(), words.begin() + cursor, words.begin() + cursor + count);
+            keep(cursor, cursor + count);
         } else if (op == spv::OpSpecConstant) {
             const auto found = count == 4u ? values.find(words[cursor + 2u]) : values.end();
             if (found == values.end()) throw std::runtime_error("invalid prepared specialization constant");
+            flushKept(cursor + count);
             materialized.insert(materialized.end(), {(4u << 16u) | spv::OpConstant, words[cursor + 1u], words[cursor + 2u], found->second});
         } else if (op == spv::OpMemberDecorate && count == 5u && words[cursor + 3u] == spv::DecorationOffset && pushTypes.contains(words[cursor + 1u])) {
             if (!replaySlotBytes || words[cursor + 2u] != 0u || *replaySlotBytes >= NativePushConstantSize) throw std::runtime_error("invalid stencil replay push constant slot");
-            materialized.insert(materialized.end(), words.begin() + cursor, words.begin() + cursor + count - 1u);
+            keep(cursor, cursor + count - 1u);
+            flushKept(cursor + count);
             materialized.push_back(*replaySlotBytes);
         } else if (!(op == spv::OpDecorate && count == 4u && words[cursor + 2u] == spv::DecorationSpecId)) {
-            materialized.insert(materialized.end(), words.begin() + cursor, words.begin() + cursor + count);
+            keep(cursor, cursor + count);
         }
         cursor += count;
     }
+    flushKept(words.size());
     materialized = SpecializeFragmentOutputs(SpecializeSpirv(materialized), constants, specializedIds);
 #if ANYPS5_ENABLE_SPIRV_TOOLS
     materialized = ValidateAndOptimizeSpirv(materialized, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, true, retained.empty());
 #endif
-    std::map<std::uint32_t, std::uint32_t> descriptorVariables;
+    constexpr std::uint8_t descriptorVariable = 1u;
+    constexpr std::uint8_t descriptorUsed = 2u;
+    std::vector<std::uint8_t> descriptorIds(std::min<std::size_t>(materialized[3], materialized.size()), 0u);
+    std::set<std::uint32_t> descriptorVariables;
     std::set<std::uint32_t> usedDescriptors;
     for (std::size_t cursor = 5; cursor < materialized.size();) {
         const auto count = materialized[cursor] >> 16u;
         const auto op = static_cast<spv::Op>(materialized[cursor] & 0xffffu);
-        if (op == spv::OpDecorate && count == 4u && materialized[cursor + 2u] == spv::DecorationBinding) descriptorVariables.emplace(materialized[cursor + 1u], materialized[cursor + 3u]);
-        if ((op == spv::OpAccessChain || op == spv::OpInBoundsAccessChain || op == spv::OpPtrAccessChain || op == spv::OpInBoundsPtrAccessChain || op == spv::OpLoad || op == spv::OpCopyObject || op == spv::OpArrayLength) && count >= 4u) usedDescriptors.insert(materialized[cursor + 3u]);
+        if (op == spv::OpDecorate && count == 4u && materialized[cursor + 2u] == spv::DecorationBinding) {
+            const auto id = materialized[cursor + 1u];
+            if (id < descriptorIds.size()) descriptorIds[id] |= descriptorVariable;
+            else descriptorVariables.insert(id);
+        }
+        if ((op == spv::OpAccessChain || op == spv::OpInBoundsAccessChain || op == spv::OpPtrAccessChain || op == spv::OpInBoundsPtrAccessChain || op == spv::OpLoad || op == spv::OpCopyObject || op == spv::OpArrayLength) && count >= 4u) {
+            const auto id = materialized[cursor + 3u];
+            if (id < descriptorIds.size()) descriptorIds[id] |= descriptorUsed;
+            else usedDescriptors.insert(id);
+        }
         cursor += count;
     }
-    const auto unused = [&](std::uint32_t id) { return descriptorVariables.contains(id) && !usedDescriptors.contains(id); };
-    std::vector<std::uint32_t> compact(materialized.begin(), materialized.begin() + 5);
+    const auto unused = [&](std::uint32_t id) { return id < descriptorIds.size() ? descriptorIds[id] == descriptorVariable : descriptorVariables.contains(id) && !usedDescriptors.contains(id); };
+    std::vector<std::uint32_t> compact;
+    compact.reserve(materialized.size());
+    compact.assign(materialized.begin(), materialized.begin() + 5);
+    std::size_t compactBegin = 5;
+    std::size_t compactEnd = 5;
+    const auto flushCompact = [&](std::size_t resume) {
+        compact.insert(compact.end(), materialized.begin() + compactBegin, materialized.begin() + compactEnd);
+        compactBegin = resume;
+        compactEnd = resume;
+    };
+    const auto compactKeep = [&](std::size_t begin, std::size_t end) {
+        if (begin != compactEnd) flushCompact(begin);
+        compactEnd = end;
+    };
     for (std::size_t cursor = 5; cursor < materialized.size();) {
         const auto count = materialized[cursor] >> 16u;
         const auto op = static_cast<spv::Op>(materialized[cursor] & 0xffffu);
         if (op == spv::OpEntryPoint) {
+            flushCompact(cursor + count);
             const auto start = compact.size();
             std::size_t interfaceIndex = 3u;
             for (; interfaceIndex < count; ++interfaceIndex) {
@@ -1464,10 +1505,11 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
             for (auto index = interfaceIndex; index < count; ++index) if (!unused(materialized[cursor + index])) compact.push_back(materialized[cursor + index]);
             compact[start] = (static_cast<std::uint32_t>(compact.size() - start) << 16u) | spv::OpEntryPoint;
         } else if (!((op == spv::OpVariable && unused(materialized[cursor + 2u])) || ((op == spv::OpDecorate || op == spv::OpName) && unused(materialized[cursor + 1u])))) {
-            compact.insert(compact.end(), materialized.begin() + cursor, materialized.begin() + cursor + count);
+            compactKeep(cursor, cursor + count);
         }
         cursor += count;
     }
+    flushCompact(materialized.size());
     materialized = std::move(compact);
     auto& shrink = specializedShrink();
     const auto wordsBefore = materialized.size();

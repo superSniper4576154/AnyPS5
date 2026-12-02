@@ -4,6 +4,8 @@
 #define SPV_ENABLE_UTILITY_CODE
 #include <spirv/unified1/spirv.hpp>
 #undef SPV_ENABLE_UTILITY_CODE
+#include <array>
+#include <atomic>
 #include <cstdint>
 #include <initializer_list>
 
@@ -14,12 +16,32 @@ spv::Op Opcode(const TInstruction& instruction) {
     return instruction.empty() ? spv::OpNop : static_cast<spv::Op>(instruction[0] & 0xffffu);
 }
 
+inline void ResultAndType(spv::Op op, bool* hasResult, bool* hasType) {
+    constexpr std::uint8_t known = 1u;
+    constexpr std::uint8_t result = 2u;
+    constexpr std::uint8_t type = 4u;
+    static std::array<std::atomic<std::uint8_t>, 0x10000u> cache{};
+    const auto index = static_cast<std::uint32_t>(op);
+    if (index >= cache.size()) {
+        spv::HasResultAndType(op, hasResult, hasType);
+        return;
+    }
+    const std::uint8_t cached = cache[index].load(std::memory_order_relaxed);
+    if (cached != 0u) {
+        *hasResult = (cached & result) != 0u;
+        *hasType = (cached & type) != 0u;
+        return;
+    }
+    spv::HasResultAndType(op, hasResult, hasType);
+    cache[index].store(static_cast<std::uint8_t>(known | (*hasResult ? result : 0u) | (*hasType ? type : 0u)), std::memory_order_relaxed);
+}
+
 template<typename TInstruction>
 std::uint32_t Result(const TInstruction& instruction) {
     if (instruction.empty()) return 0u;
     bool result = false;
     bool type = false;
-    spv::HasResultAndType(Opcode(instruction), &result, &type);
+    ResultAndType(Opcode(instruction), &result, &type);
     return result ? instruction.at(type ? 2u : 1u) : 0u;
 }
 

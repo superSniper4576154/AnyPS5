@@ -348,7 +348,7 @@ public:
             const auto op = Opcode(instruction);
             bool hasResult = false;
             bool hasType = false;
-            spv::HasResultAndType(op, &hasResult, &hasType);
+            SpirvInstructions::ResultAndType(op, &hasResult, &hasType);
             if (hasResult && hasType) emplaceResultType(instruction.at(2), instruction.at(1));
             switch (op) {
             case spv::OpFunction:
@@ -1345,7 +1345,7 @@ private:
                 if (InputRange(instruction, first, end)) continue;
                 bool hasResult = false;
                 bool hasType = false;
-                spv::HasResultAndType(op, &hasResult, &hasType);
+                SpirvInstructions::ResultAndType(op, &hasResult, &hasType);
                 const auto resultIndex = hasResult ? (hasType ? 2u : 1u) : 0u;
                 for (std::size_t index = 1; index < instruction.size(); ++index) {
                     if (index == resultIndex) continue;
@@ -1436,7 +1436,7 @@ private:
             if (VisitInputs(instruction, [&](std::size_t operand) { roots.push_back(instruction[operand]); })) continue;
             bool hasResult = false;
             bool hasType = false;
-            spv::HasResultAndType(op, &hasResult, &hasType);
+            SpirvInstructions::ResultAndType(op, &hasResult, &hasType);
             const auto resultIndex = hasResult ? (hasType ? 2u : 1u) : 0u;
             for (std::size_t operand = 1; operand < instruction.size(); ++operand) if (operand != resultIndex) roots.push_back(instruction[operand]);
         }

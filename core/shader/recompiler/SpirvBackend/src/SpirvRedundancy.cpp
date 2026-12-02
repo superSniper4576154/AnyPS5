@@ -219,7 +219,7 @@ private:
             if (op == spv::OpDecorationGroup || op == spv::OpGroupDecorate || op == spv::OpGroupMemberDecorate) return false;
             bool hasResult = false;
             bool hasType = false;
-            spv::HasResultAndType(op, &hasResult, &hasType);
+            SpirvInstructions::ResultAndType(op, &hasResult, &hasType);
             if (hasResult && hasType && count >= 3u) {
                 if (instruction[2] >= bound || instruction[1] >= bound) return false;
                 typeOf[instruction[2]] = instruction[1];
@@ -414,20 +414,20 @@ private:
         const auto count = CountAt(index);
         bool hasResult = false;
         bool hasType = false;
-        spv::HasResultAndType(op, &hasResult, &hasType);
+        SpirvInstructions::ResultAndType(op, &hasResult, &hasType);
         if (!hasResult || !hasType || count < 3u || decorated[instruction[2]]) return false;
         if (PureOpcode(op) || op == spv::OpPhi || op == spv::OpUndef) return true;
         if (op == spv::OpLoad) return count == 4u;
         return op == spv::OpExtInst && count >= 5u && glsl != 0u && instruction[3] == glsl && PureExtendedInstruction(instruction[4]);
     }
 
-    void Visit(std::size_t index, std::vector<std::u32string>& scope) {
+    void Visit(std::size_t index) {
         const auto op = OpAt(index);
         const auto* instruction = At(index);
         const auto count = CountAt(index);
         bool hasResult = false;
         bool hasType = false;
-        spv::HasResultAndType(op, &hasResult, &hasType);
+        SpirvInstructions::ResultAndType(op, &hasResult, &hasType);
         if (!hasResult || !hasType || count < 3u) return;
         const auto result = instruction[2];
         const auto type = instruction[1];
@@ -450,15 +450,39 @@ private:
         if (!pure && op == spv::OpLoad) pure = count == 4u && Invariant(RootOf(Resolve(instruction[3])));
         if (!pure) return;
         if (CommutativeOpcode(op) && count == 5u && key[3] > key[4]) std::swap(key[3], key[4]);
-        const auto [found, inserted] = table.try_emplace(key, result);
-        if (!inserted) {
-            replacement[result] = found->second;
+        std::uint64_t mixed = 0x9e3779b97f4a7c15ull ^ key.size();
+        for (const char32_t word : key) mixed = (mixed ^ word) * 0x100000001b3ull + (mixed >> 29u);
+        const auto hash = static_cast<std::uint32_t>(mixed ^ (mixed >> 32u));
+        if (numbered.size() >= numberedHeads.size()) {
+            numberedHeads.assign(std::max<std::size_t>(numberedHeads.size() * 2u, 1024u), Absent);
+            for (std::size_t entry = 0; entry < numbered.size(); ++entry) {
+                auto& head = numberedHeads[numbered[entry].hash & (numberedHeads.size() - 1u)];
+                numbered[entry].next = head;
+                head = static_cast<std::uint32_t>(entry);
+            }
+        }
+        auto& head = numberedHeads[hash & (numberedHeads.size() - 1u)];
+        for (auto entry = head; entry != Absent; entry = numbered[entry].next) {
+            const Numbered& candidate = numbered[entry];
+            if (candidate.hash != hash || candidate.length != key.size() || std::memcmp(numberedKeys.data() + candidate.offset, key.data(), key.size() * sizeof(char32_t)) != 0) continue;
+            replacement[result] = candidate.result;
             dropped[index] = true;
             removedId[result] = true;
             ++counts.merged;
             return;
         }
-        scope.push_back(key);
+        numbered.push_back({hash, static_cast<std::uint32_t>(numberedKeys.size()), static_cast<std::uint32_t>(key.size()), result, head});
+        head = static_cast<std::uint32_t>(numbered.size() - 1u);
+        numberedKeys.insert(numberedKeys.end(), key.begin(), key.end());
+    }
+
+    void Leave(std::size_t mark) {
+        while (numbered.size() > mark) {
+            const Numbered& entry = numbered.back();
+            numberedHeads[entry.hash & (numberedHeads.size() - 1u)] = entry.next;
+            numberedKeys.resize(entry.offset);
+            numbered.pop_back();
+        }
     }
 
     void Function(std::size_t begin, std::size_t end) {
@@ -468,7 +492,7 @@ private:
             const auto* instruction = At(index);
             bool hasResult = false;
             bool hasType = false;
-            spv::HasResultAndType(op, &hasResult, &hasType);
+            SpirvInstructions::ResultAndType(op, &hasResult, &hasType);
             const std::size_t resultIndex = hasResult ? (hasType ? 2u : 1u) : 0u;
             if (resultIndex != 0u && resultIndex < CountAt(index) && instruction[resultIndex] < bound) definition[instruction[resultIndex]] = static_cast<std::uint32_t>(index);
             if (op == spv::OpLabel) blocks.push_back({instruction[1], index, index});
@@ -477,9 +501,9 @@ private:
         if (blocks.empty()) return;
         const auto blockCount = blocks.size();
         for (std::size_t block = 0; block < blockCount; ++block) blockOf[blocks[block].label] = static_cast<std::uint32_t>(block);
-        std::vector<std::vector<std::uint32_t>> successors(blockCount);
-        std::vector<std::vector<std::uint32_t>> predecessors(blockCount);
-        std::vector<std::uint32_t> targets;
+        successorStart.assign(blockCount + 1u, 0u);
+        predecessorStart.assign(blockCount + 1u, 0u);
+        successorList.clear();
         bool malformed = false;
         for (std::size_t block = 0; block < blockCount; ++block) {
             Successors(blocks[block].last, targets);
@@ -488,16 +512,25 @@ private:
                     malformed = true;
                     continue;
                 }
-                successors[block].push_back(blockOf[target]);
-                predecessors[blockOf[target]].push_back(static_cast<std::uint32_t>(block));
+                successorList.push_back(blockOf[target]);
+                ++predecessorStart[blockOf[target] + 1u];
             }
+            successorStart[block + 1u] = static_cast<std::uint32_t>(successorList.size());
         }
-        if (!malformed) Number(successors, predecessors);
+        if (!malformed) {
+            for (std::size_t block = 0; block < blockCount; ++block) predecessorStart[block + 1u] += predecessorStart[block];
+            predecessorList.resize(successorList.size());
+            fill.assign(predecessorStart.begin(), predecessorStart.end() - 1);
+            for (std::size_t block = 0; block < blockCount; ++block) {
+                for (auto edge = successorStart[block]; edge < successorStart[block + 1u]; ++edge) predecessorList[fill[successorList[edge]]++] = static_cast<std::uint32_t>(block);
+            }
+            Number();
+        }
         for (const auto& block : blocks) blockOf[block.label] = Absent;
         Sweep(begin, end);
     }
 
-    void Number(const std::vector<std::vector<std::uint32_t>>& successors, const std::vector<std::vector<std::uint32_t>>& predecessors) {
+    void Number() {
         const auto blockCount = blocks.size();
         std::vector<std::uint32_t> order;
         order.reserve(blockCount);
@@ -507,8 +540,8 @@ private:
         seen[0] = true;
         while (!stack.empty()) {
             auto& [block, next] = stack.back();
-            if (next < successors[block].size()) {
-                const auto successor = successors[block][next++];
+            if (next < successorStart[block + 1u] - successorStart[block]) {
+                const auto successor = successorList[successorStart[block] + next++];
                 if (!seen[successor]) {
                     seen[successor] = true;
                     stack.emplace_back(successor, 0u);
@@ -527,7 +560,8 @@ private:
             for (std::size_t index = 1; index < order.size(); ++index) {
                 const auto block = order[index];
                 std::uint32_t candidate = Absent;
-                for (const auto predecessor : predecessors[block]) {
+                for (auto edge = predecessorStart[block]; edge < predecessorStart[block + 1u]; ++edge) {
+                    const auto predecessor = predecessorList[edge];
                     if (dominator[predecessor] == Absent) continue;
                     if (candidate == Absent) {
                         candidate = predecessor;
@@ -547,30 +581,37 @@ private:
                 }
             }
         }
-        std::vector<std::vector<std::uint32_t>> children(blockCount);
+        childStart.assign(blockCount + 1u, 0u);
         for (std::size_t index = 1; index < order.size(); ++index) {
             const auto block = order[index];
-            if (dominator[block] != Absent) children[dominator[block]].push_back(block);
+            if (dominator[block] != Absent) ++childStart[dominator[block] + 1u];
+        }
+        for (std::size_t block = 0; block < blockCount; ++block) childStart[block + 1u] += childStart[block];
+        childList.resize(childStart[blockCount]);
+        fill.assign(childStart.begin(), childStart.end() - 1);
+        for (std::size_t index = 1; index < order.size(); ++index) {
+            const auto block = order[index];
+            if (dominator[block] != Absent) childList[fill[dominator[block]]++] = block;
         }
         struct Frame {
             std::uint32_t block;
             bool leaving;
         };
         std::vector<Frame> work{{0u, false}};
-        std::vector<std::vector<std::u32string>> scopes;
+        std::vector<std::size_t> scopes;
         while (!work.empty()) {
             const auto frame = work.back();
             work.pop_back();
             if (frame.leaving) {
-                for (const auto& entry : scopes.back()) table.erase(entry);
+                Leave(scopes.back());
                 scopes.pop_back();
                 continue;
             }
-            scopes.emplace_back();
+            scopes.push_back(numbered.size());
             const auto& block = blocks[frame.block];
-            for (std::size_t index = block.first + 1u; index <= block.last; ++index) Visit(index, scopes.back());
+            for (std::size_t index = block.first + 1u; index <= block.last; ++index) Visit(index);
             work.push_back({frame.block, true});
-            for (auto child = children[frame.block].rbegin(); child != children[frame.block].rend(); ++child) work.push_back({*child, false});
+            for (auto child = childStart[frame.block + 1u]; child != childStart[frame.block]; --child) work.push_back({childList[child - 1u], false});
         }
     }
 
@@ -580,7 +621,7 @@ private:
         const auto count = CountAt(index);
         bool hasResult = false;
         bool hasType = false;
-        spv::HasResultAndType(OpAt(index), &hasResult, &hasType);
+        SpirvInstructions::ResultAndType(OpAt(index), &hasResult, &hasType);
         const std::size_t resultIndex = hasResult ? (hasType ? 2u : 1u) : 0u;
         const auto literal = OpAt(index) == spv::OpSwitch ? SwitchLiteralWords(instruction, count) : 1u;
         VisitIdOperands(std::span<const std::uint32_t>(instruction, count), literal, [&](std::size_t operand) {
@@ -663,8 +704,26 @@ private:
     std::vector<std::uint32_t> blockOf;
     std::vector<bool> dropped;
     std::vector<Block> blocks;
+    struct Numbered {
+        std::uint32_t hash;
+        std::uint32_t offset;
+        std::uint32_t length;
+        std::uint32_t result;
+        std::uint32_t next;
+    };
+
     std::u32string key;
-    std::unordered_map<std::u32string, std::uint32_t> table;
+    std::vector<Numbered> numbered;
+    std::vector<std::uint32_t> numberedHeads;
+    std::vector<char32_t> numberedKeys;
+    std::vector<std::uint32_t> targets;
+    std::vector<std::uint32_t> successorStart;
+    std::vector<std::uint32_t> successorList;
+    std::vector<std::uint32_t> predecessorStart;
+    std::vector<std::uint32_t> predecessorList;
+    std::vector<std::uint32_t> childStart;
+    std::vector<std::uint32_t> childList;
+    std::vector<std::uint32_t> fill;
     SpirvRedundancyStats counts;
 };
 

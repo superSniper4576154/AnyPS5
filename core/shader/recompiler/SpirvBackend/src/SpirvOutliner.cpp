@@ -261,7 +261,7 @@ private:
     std::size_t ResultIndex(std::size_t index) const {
         bool hasResult = false;
         bool hasType = false;
-        spv::HasResultAndType(OpAt(index), &hasResult, &hasType);
+        SpirvInstructions::ResultAndType(OpAt(index), &hasResult, &hasType);
         return hasResult ? (hasType ? 2u : 1u) : 0u;
     }
 
@@ -300,7 +300,7 @@ private:
             if (op == spv::OpDecorationGroup || op == spv::OpGroupDecorate || op == spv::OpGroupMemberDecorate) return false;
             bool hasResult = false;
             bool hasType = false;
-            spv::HasResultAndType(op, &hasResult, &hasType);
+            SpirvInstructions::ResultAndType(op, &hasResult, &hasType);
             const std::size_t resultIndex = hasResult ? (hasType ? 2u : 1u) : 0u;
             if (resultIndex != 0u) {
                 if (count <= resultIndex || instruction[resultIndex] >= bound) return false;
