@@ -666,6 +666,7 @@ struct CompactPlanImage {
 struct EmittedLayout {
     BindingLayout layout;
     CompiledBindingLayout bindings;
+    std::size_t discardedWords = 0;
 };
 
 struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
@@ -1143,12 +1144,16 @@ bool sameBindings(const CompiledBindingLayout& left, const CompiledBindingLayout
 
 const CompiledVariant* emittedVariant(const SourceEntry& source, const CompiledBindingLayout& bindings, bool registration) {
     for (const auto& emitted : source.emitted) {
-        if (!sameBindings(emitted.bindings, bindings)) continue;
+        if (emitted.discardedWords != 0u || !sameBindings(emitted.bindings, bindings)) continue;
         for (const auto& variant : source.variants) {
             if (sameLayout(variant->layout, emitted.layout) && variant->artifact.registrationModule == registration && sameBindings(variant->bindings, bindings)) return variant.get();
         }
     }
     return nullptr;
+}
+
+bool registrationDiscarded(const SourceEntry& source, const CompiledBindingLayout& bindings, std::size_t limit) {
+    return std::ranges::any_of(source.emitted, [&](const EmittedLayout& emitted) { return emitted.discardedWords > limit && sameBindings(emitted.bindings, bindings); });
 }
 
 CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program, SourceEntry* source = nullptr) {
@@ -1246,19 +1251,23 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
     CompiledShaderArtifact result;
     result.variantId = nextVariantId();
     SpirvEmitInfo emitted;
-    clock.Next(TranslationStage::Emit);
-    try {
-        result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
-    } catch (const SpannedWaveUnsupported& error) {
-        std::fprintf(stderr, "[spanned-wave] 0x%llx falls back to two lanes per invocation: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), error.what());
-        targetOptions.spannedWaves = false;
-        targetOptions.programValidated = true;
-        result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
+    const bool discarded = record && registration && program.EmitValidated() && registrationDiscarded(*source, bindings, request.target.registrationWordLimit);
+    if (!discarded) {
+        clock.Next(TranslationStage::Emit);
+        try {
+            result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
+        } catch (const SpannedWaveUnsupported& error) {
+            std::fprintf(stderr, "[spanned-wave] 0x%llx falls back to two lanes per invocation: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), error.what());
+            targetOptions.spannedWaves = false;
+            targetOptions.programValidated = true;
+            result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
+        }
+        program.SetEmitValidated(true);
     }
-    program.SetEmitValidated(true);
-    if (registration && result.spirv.size() > request.target.registrationWordLimit) {
+    if (registration && (discarded || result.spirv.size() > request.target.registrationWordLimit)) {
         registration = false;
-        record.reset();
+        if (discarded) record.reset();
+        else if (record) record->discardedWords = result.spirv.size();
         program.Metadata().bindingLayoutComplete = false;
         clock.Next(TranslationStage::Bindings);
         bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay);
