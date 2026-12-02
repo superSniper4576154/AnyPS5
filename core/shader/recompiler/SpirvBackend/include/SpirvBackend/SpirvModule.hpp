@@ -352,7 +352,12 @@ private:
     std::vector<std::uint32_t> declarationKeys;
     std::vector<std::uint32_t> declarationKey;
     std::size_t unpatchedPhiIncomings = 0;
-    std::map<std::size_t, std::pair<std::size_t, std::size_t>> pendingDeferredPhis;
+    struct PendingPhi {
+        std::size_t wordOffset = 0;
+        std::size_t incomings = 0;
+        std::size_t remaining = 0;
+    };
+    std::vector<PendingPhi> pendingDeferredPhis;
     std::vector<std::uint32_t> capabilities;
     std::vector<std::uint32_t> extensions;
     std::vector<std::uint32_t> entryPoints;

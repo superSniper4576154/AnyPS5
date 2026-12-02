@@ -297,17 +297,18 @@ SpirvDeferredPhi SpirvModule::AddDeferredPhi(std::uint32_t type, std::uint32_t r
     words[2] = result;
     std::fill(words + 3, words + wordCount, 0u);
     unpatchedPhiIncomings += incomingCount;
-    pendingDeferredPhis[phi.wordOffset] = {incomingCount, incomingCount};
+    const auto pending = std::lower_bound(pendingDeferredPhis.begin(), pendingDeferredPhis.end(), phi.wordOffset, [](const PendingPhi& entry, std::size_t offset) { return entry.wordOffset < offset; });
+    if (pending != pendingDeferredPhis.end() && pending->wordOffset == phi.wordOffset) *pending = {phi.wordOffset, incomingCount, incomingCount};
+    else pendingDeferredPhis.insert(pending, {phi.wordOffset, incomingCount, incomingCount});
     return phi;
 }
 
 void SpirvModule::PatchDeferredPhi(SpirvDeferredPhi phi, std::size_t incoming, std::uint32_t value, std::uint32_t parent) {
-    const auto it = pendingDeferredPhis.find(phi.wordOffset);
-    if (it == pendingDeferredPhis.end()) {
+    const auto it = std::lower_bound(pendingDeferredPhis.begin(), pendingDeferredPhis.end(), phi.wordOffset, [](const PendingPhi& entry, std::size_t offset) { return entry.wordOffset < offset; });
+    if (it == pendingDeferredPhis.end() || it->wordOffset != phi.wordOffset || (it->remaining == 0u && it->incomings != 0u)) {
         throw std::runtime_error("SpirvModule::PatchDeferredPhi target offset is not a pending deferred phi");
     }
-    const auto [totalIncomings, remainingIncomings] = it->second;
-    if (incoming >= totalIncomings || value == 0u || parent == 0u) {
+    if (incoming >= it->incomings || value == 0u || parent == 0u) {
         throw std::runtime_error("SpirvModule::PatchDeferredPhi received an invalid incoming index or a zero id");
     }
     const auto valueWord = phi.wordOffset + 3u + incoming * 2u;
@@ -319,9 +320,7 @@ void SpirvModule::PatchDeferredPhi(SpirvDeferredPhi phi, std::size_t incoming, s
     valueSlot = value;
     parentSlot = parent;
     unpatchedPhiIncomings--;
-    if (--it->second.second == 0) {
-        pendingDeferredPhis.erase(it);
-    }
+    --it->remaining;
 }
 
 }
