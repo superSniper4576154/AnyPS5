@@ -409,15 +409,13 @@ public:
     explicit MaskSets(std::uint64_t& steps) : steps(steps), sets(2) {}
 
     MaskSet Single(std::uint32_t mask) {
-        sets.push_back({mask});
-        return static_cast<MaskSet>(sets.size() - 1u);
+        return append(&mask, 1u);
     }
 
     MaskSet Of(std::vector<std::uint32_t>&& masks) {
         if (masks.empty()) return None;
         std::sort(masks.begin(), masks.end());
-        sets.push_back(std::move(masks));
-        return static_cast<MaskSet>(sets.size() - 1u);
+        return append(masks.data(), masks.size());
     }
 
     MaskSet Union(MaskSet left, MaskSet right) {
@@ -425,7 +423,7 @@ public:
         if (left == None) return right;
         if (left == All || right == All) return All;
         scratch.clear();
-        std::set_union(sets[left].begin(), sets[left].end(), sets[right].begin(), sets[right].end(), std::back_inserter(scratch));
+        std::set_union(begin(left), end(left), begin(right), end(right), std::back_inserter(scratch));
         return keep(left, right);
     }
 
@@ -434,30 +432,49 @@ public:
         if (left == All) return right;
         if (left == None || right == None) return None;
         scratch.clear();
-        std::set_intersection(sets[left].begin(), sets[left].end(), sets[right].begin(), sets[right].end(), std::back_inserter(scratch));
+        std::set_intersection(begin(left), end(left), begin(right), end(right), std::back_inserter(scratch));
         return keep(left, right);
     }
 
     [[nodiscard]] bool Contains(MaskSet set, std::uint32_t mask) const {
-        return set == All || (set != None && std::binary_search(sets[set].begin(), sets[set].end(), mask));
+        return set == All || (set != None && std::binary_search(begin(set), end(set), mask));
     }
 
     [[nodiscard]] bool Same(MaskSet left, MaskSet right) const {
-        return left == right || (left > All && right > All && sets[left] == sets[right]);
+        return left == right || (left > All && right > All && sets[left].size == sets[right].size && std::equal(begin(left), end(left), begin(right)));
     }
 
 private:
-    MaskSet keep(MaskSet left, MaskSet right) {
-        steps += sets[left].size() + sets[right].size();
-        if (scratch.empty()) return None;
-        if (scratch.size() == sets[left].size()) return left;
-        if (scratch.size() == sets[right].size()) return right;
-        sets.push_back(scratch);
+    struct Range {
+        std::size_t first = 0;
+        std::size_t size = 0;
+    };
+
+    [[nodiscard]] const std::uint32_t* begin(MaskSet set) const {
+        return members.data() + sets[set].first;
+    }
+
+    [[nodiscard]] const std::uint32_t* end(MaskSet set) const {
+        return members.data() + sets[set].first + sets[set].size;
+    }
+
+    MaskSet append(const std::uint32_t* masks, std::size_t count) {
+        sets.push_back(Range{members.size(), count});
+        members.insert(members.end(), masks, masks + count);
         return static_cast<MaskSet>(sets.size() - 1u);
     }
 
+    MaskSet keep(MaskSet left, MaskSet right) {
+        steps += sets[left].size + sets[right].size;
+        if (scratch.empty()) return None;
+        if (scratch.size() == sets[left].size) return left;
+        if (scratch.size() == sets[right].size) return right;
+        return append(scratch.data(), scratch.size());
+    }
+
     std::uint64_t& steps;
-    std::vector<std::vector<std::uint32_t>> sets;
+    std::vector<Range> sets;
+    std::vector<std::uint32_t> members;
     std::vector<std::uint32_t> scratch;
 };
 
@@ -610,6 +627,8 @@ public:
     }
 
 private:
+    static constexpr std::uint32_t NoEdge = 0xffffffffu;
+
     struct Node {
         ImplicationKey key;
         MaskSet own = MaskSets::None;
@@ -617,8 +636,15 @@ private:
         bool every = false;
         bool queued = false;
         std::uint32_t group = 0;
-        std::vector<std::uint32_t> inputs;
-        std::vector<std::uint32_t> outputs;
+        std::uint32_t firstInput = 0;
+        std::uint32_t inputCount = 0;
+        std::uint32_t firstOutput = NoEdge;
+        std::uint32_t lastOutput = NoEdge;
+    };
+
+    struct Edge {
+        std::uint32_t node = 0;
+        std::uint32_t next = NoEdge;
     };
 
     struct Quads {
@@ -684,17 +710,30 @@ private:
     void expand(std::uint32_t node, std::vector<std::uint32_t>& out) {
         const ImplicationKey key = nodes[node].key;
         Node shape{key};
+        shape.firstInput = static_cast<std::uint32_t>(inputs.size());
         if (key.kind == Implication::Condition) {
             expandCondition(key.first, shape);
         } else if (key.kind == Implication::Words) {
             expandWords(key.first, key.second, shape);
         } else {
-            expandSelected(key.first, key.kind == Implication::SelectedTrue, shape);
+            expandSelected(key.first, key.kind == Implication::SelectedTrue);
         }
-        out.insert(out.end(), shape.inputs.begin(), shape.inputs.end());
-        for (const std::uint32_t input : shape.inputs) nodes[input].outputs.push_back(node);
-        shape.outputs = std::move(nodes[node].outputs);
-        nodes[node] = std::move(shape);
+        shape.inputCount = static_cast<std::uint32_t>(inputs.size()) - shape.firstInput;
+        out.insert(out.end(), inputs.begin() + shape.firstInput, inputs.end());
+        for (std::size_t index = shape.firstInput; index < inputs.size(); ++index) {
+            Node& source = nodes[inputs[index]];
+            const auto edge = static_cast<std::uint32_t>(outputs.size());
+            outputs.push_back(Edge{node});
+            if (source.lastOutput == NoEdge) {
+                source.firstOutput = edge;
+            } else {
+                outputs[source.lastOutput].next = edge;
+            }
+            source.lastOutput = edge;
+        }
+        shape.firstOutput = nodes[node].firstOutput;
+        shape.lastOutput = nodes[node].lastOutput;
+        nodes[node] = shape;
     }
 
     void expandCondition(const IrValue* value, Node& shape) {
@@ -708,27 +747,29 @@ private:
             if (withinWords(value, entry.source->Argument(0)->Resolve(), entry.source->Argument(1)->Resolve(), waveSize, uniform, 0u)) shape.own = sets.Union(shape.own, entry.masks);
         }
         if (value->Opcode() == IrOpcode::LogicalAnd) {
-            shape.inputs = {condition(value->Argument(0)), condition(value->Argument(1))};
+            input(condition(value->Argument(0)));
+            input(condition(value->Argument(1)));
         } else if (value->Opcode() == IrOpcode::SelectU1) {
             shape.every = true;
-            shape.inputs = {add(ImplicationKey{value, nullptr, Implication::SelectedTrue}), add(ImplicationKey{value, nullptr, Implication::SelectedFalse})};
+            input(add(ImplicationKey{value, nullptr, Implication::SelectedTrue}));
+            input(add(ImplicationKey{value, nullptr, Implication::SelectedFalse}));
         } else if (value->IsPhi()) {
             if (!merges(*value)) return;
             shape.every = true;
-            for (std::size_t index = 0; index < value->ArgumentCount(); ++index) shape.inputs.push_back(condition(value->Argument(index)));
+            for (std::size_t index = 0; index < value->ArgumentCount(); ++index) input(condition(value->Argument(index)));
         } else if (const auto bit = threadBit(value, waveSize)) {
             mark(followed, bit->word);
-            shape.inputs = {words(bit->low, bit->high)};
+            input(words(bit->low, bit->high));
         }
     }
 
-    void expandSelected(const IrValue* select, bool whenTrue, Node& shape) {
+    void expandSelected(const IrValue* select, bool whenTrue) {
         const IrValue* selector = select->Argument(0)->Resolve();
-        shape.inputs = {condition(select->Argument(whenTrue ? 1u : 2u))};
+        input(condition(select->Argument(whenTrue ? 1u : 2u)));
         if (whenTrue) {
-            shape.inputs.push_back(condition(selector));
+            input(condition(selector));
         } else if (selector->Opcode() == IrOpcode::LogicalNot) {
-            shape.inputs.push_back(condition(selector->Argument(0)));
+            input(condition(selector->Argument(0)));
         }
     }
 
@@ -744,23 +785,24 @@ private:
         if (low->Opcode() == IrOpcode::CompositeExtractU32x4 && isImmediate(low->Argument(1)->Resolve(), 0u)) {
             const IrValue* ballot = low->Argument(0)->Resolve();
             const bool sameBallot = waveSize == 32u || (high->Opcode() == IrOpcode::CompositeExtractU32x4 && high->Argument(0)->Resolve() == ballot && isImmediate(high->Argument(1)->Resolve(), 1u));
-            if (ballot->Opcode() == IrOpcode::Ballot && sameBallot) shape.inputs = {condition(ballot->Argument(0))};
+            if (ballot->Opcode() == IrOpcode::Ballot && sameBallot) input(condition(ballot->Argument(0)));
         } else if (low->Opcode() == IrOpcode::BitwiseAnd32) {
             if (waveSize == 32u) {
-                shape.inputs = {words(low->Argument(0)->Resolve(), high), words(low->Argument(1)->Resolve(), high)};
+                input(words(low->Argument(0)->Resolve(), high));
+                input(words(low->Argument(1)->Resolve(), high));
             } else if (high->Opcode() == IrOpcode::BitwiseAnd32) {
                 for (std::size_t lowIndex = 0; lowIndex < 2u; ++lowIndex) {
-                    for (std::size_t highIndex = 0; highIndex < 2u; ++highIndex) shape.inputs.push_back(words(low->Argument(lowIndex)->Resolve(), high->Argument(highIndex)->Resolve()));
+                    for (std::size_t highIndex = 0; highIndex < 2u; ++highIndex) input(words(low->Argument(lowIndex)->Resolve(), high->Argument(highIndex)->Resolve()));
                 }
             }
         } else if (low->IsPhi() && merges(*low) && (waveSize == 32u || (high->IsPhi() && high->Parent() == low->Parent() && merges(*high)))) {
             for (std::size_t index = 0; index < low->PhiBlockCount(); ++index) {
                 const IrValue* highIncoming = waveSize == 32u ? high : incomingFrom(*high, low->PhiBlock(index));
                 if (highIncoming == nullptr) {
-                    shape.inputs.clear();
+                    inputs.resize(shape.firstInput);
                     return;
                 }
-                shape.inputs.push_back(words(low->Argument(index)->Resolve(), highIncoming));
+                input(words(low->Argument(index)->Resolve(), highIncoming));
             }
             shape.every = true;
         }
@@ -768,9 +810,10 @@ private:
 
     MaskSet evaluate(const Node& node) {
         MaskSet result = node.every ? MaskSets::All : MaskSets::None;
-        for (const std::uint32_t input : node.inputs) {
+        for (std::uint32_t index = 0; index < node.inputCount; ++index) {
             ++steps;
-            result = node.every ? sets.Intersection(result, nodes[input].implied) : sets.Union(result, nodes[input].implied);
+            const MaskSet implied = nodes[inputs[node.firstInput + index]].implied;
+            result = node.every ? sets.Intersection(result, implied) : sets.Union(result, implied);
         }
         return sets.Union(result, node.own);
     }
@@ -793,10 +836,15 @@ private:
             const MaskSet result = evaluate(nodes[member]);
             if (sets.Same(result, nodes[member].implied)) continue;
             nodes[member].implied = result;
-            for (const std::uint32_t output : nodes[member].outputs) {
+            for (std::uint32_t edge = nodes[member].firstOutput; edge != NoEdge; edge = outputs[edge].next) {
+                const std::uint32_t output = outputs[edge].node;
                 if (nodes[output].group == groups && !std::exchange(nodes[output].queued, true)) queue.push_back(output);
             }
         }
+    }
+
+    void input(std::uint32_t node) {
+        inputs.push_back(node);
     }
 
     static constexpr std::uint32_t Unknown = 0xffffffffu;
@@ -812,6 +860,8 @@ private:
     std::vector<std::uint8_t> followed;
     std::vector<Quads> quads;
     std::vector<Node> nodes;
+    std::vector<std::uint32_t> inputs;
+    std::vector<Edge> outputs;
     std::vector<std::uint32_t> conditionNodes;
     std::unordered_map<ImplicationKey, std::uint32_t, ImplicationKeyHash> wordNodes;
     std::unordered_map<ImplicationKey, SameWords, ImplicationKeyHash> sameWords;
@@ -1080,6 +1130,11 @@ public:
         }
         const std::vector<IrValue*>& order = walked.order;
         const std::size_t count = order.size();
+        const std::size_t expected = count + count / 8u + 64u;
+        values.reserve(expected);
+        unread.reserve(expected);
+        readers.reserve(expected);
+        groups.reserve(expected);
         for (std::size_t index = 0; index < count; ++index) {
             if (halted) break;
             if (index + ValuesAhead < count) PrefetchValue(order[index + ValuesAhead]);
@@ -1261,6 +1316,9 @@ private:
 
 std::uint32_t removeFullWaveSelects(IrProgram& program, const std::vector<Region>& regions, WalkedProgram& walked, std::uint32_t& immediate, std::vector<IrValue*>& released) {
     std::uint32_t removed = 0;
+    std::size_t instructionCount = 0;
+    for (const IrBlock* block : program.BlockOrder()) instructionCount += block->Instructions().size();
+    walked.order.reserve(instructionCount);
     for (auto blockIt = program.BlockOrder().rbegin(); blockIt != program.BlockOrder().rend(); ++blockIt) {
         IrBlock* block = *blockIt;
         const bool single = regionOf(regions, block) == Region::Once;
