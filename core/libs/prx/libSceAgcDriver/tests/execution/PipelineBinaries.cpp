@@ -91,12 +91,12 @@ void DispatchReadLane(AgcDriver::VulkanDevice& device) {
 
 PipelineBinaryCounters Added(const PipelineBinaryCounters& after, const PipelineBinaryCounters& before) {
     auto added = after;
-    for (const auto member : {&PipelineBinaryCounters::hits, &PipelineBinaryCounters::misses, &PipelineBinaryCounters::compiled, &PipelineBinaryCounters::fromDriverCache, &PipelineBinaryCounters::fromOldFile, &PipelineBinaryCounters::stored, &PipelineBinaryCounters::storedBytes, &PipelineBinaryCounters::notStored, &PipelineBinaryCounters::rejected, &PipelineBinaryCounters::failures}) added.*member -= before.*member;
+    for (const auto member : {&PipelineBinaryCounters::hits, &PipelineBinaryCounters::misses, &PipelineBinaryCounters::compiled, &PipelineBinaryCounters::fromDriverCache, &PipelineBinaryCounters::fromOldFile, &PipelineBinaryCounters::stored, &PipelineBinaryCounters::storedBytes, &PipelineBinaryCounters::notStored, &PipelineBinaryCounters::rejected, &PipelineBinaryCounters::failures, &PipelineBinaryCounters::reused}) added.*member -= before.*member;
     return added;
 }
 
 std::string Describe(const PipelineBinaryCounters& counters) {
-    return std::to_string(counters.hits) + " hits, " + std::to_string(counters.misses) + " misses, " + std::to_string(counters.compiled) + " compiled, " + std::to_string(counters.fromDriverCache) + " from the driver's cache, " + std::to_string(counters.fromOldFile) + " from the old file, " + std::to_string(counters.stored) + " stored, " + std::to_string(counters.rejected) + " rejected, " + std::to_string(counters.failures) + " failures";
+    return std::to_string(counters.hits) + " hits, " + std::to_string(counters.misses) + " misses, " + std::to_string(counters.compiled) + " compiled, " + std::to_string(counters.fromDriverCache) + " from the driver's cache, " + std::to_string(counters.fromOldFile) + " from the old file, " + std::to_string(counters.stored) + " stored, " + std::to_string(counters.rejected) + " rejected, " + std::to_string(counters.failures) + " failures, " + std::to_string(counters.reused) + " binary objects reused";
 }
 
 struct Run {
@@ -130,7 +130,9 @@ VkPipeline CreateEmptyPipeline(const AgcDriver::Graphics::Context& context, std:
     return pipeline;
 }
 
-enum class Work { Dispatch, EmptyPipeline };
+enum class Work { Dispatch, EmptyPipeline, Both };
+
+constexpr int RepeatedPipelines = 3;
 
 Run RunDevice(Work work) {
     Run run;
@@ -141,8 +143,9 @@ Run RunDevice(Work work) {
     const auto* binaries = context.pipelineBinaries;
     run.opened = binaries != nullptr;
     const auto before = binaries != nullptr ? binaries->Counters() : PipelineBinaryCounters{};
-    if (work == Work::Dispatch) DispatchReadLane(*device);
-    else if (binaries != nullptr) {
+    if (work != Work::EmptyPipeline) DispatchReadLane(*device);
+    const auto repeats = binaries == nullptr || work == Work::Dispatch ? 0 : (work == Work::Both ? RepeatedPipelines : 1);
+    for (int repeat = 0; repeat < repeats; ++repeat) {
         const auto pipeline = CreateEmptyPipeline(context, run.key);
         Require(pipeline != VK_NULL_HANDLE, "no pipeline was created");
         context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, pipeline, nullptr);
@@ -150,7 +153,7 @@ Run RunDevice(Work work) {
     if (binaries != nullptr) {
         run.folder = binaries->Folder();
         run.added = Added(binaries->Counters(), before);
-        std::printf("%s: %s\n", work == Work::Dispatch ? "dispatch" : "empty pipeline", Describe(run.added).c_str());
+        std::printf("%s: %s\n", work == Work::Both ? "dispatch and empty pipelines" : (work == Work::Dispatch ? "dispatch" : "empty pipeline"), Describe(run.added).c_str());
     }
     return run;
 }
@@ -290,6 +293,9 @@ int main() {
         Require(!replaced.proprietaryNvidia || (replaced.added.rejected == 1 && replaced.added.stored == 1), "a changed entry was not rejected and stored again");
         const auto recovered = RunDevice(Work::EmptyPipeline);
         Require(recovered.added.hits == 1 && recovered.added.rejected == 0, "the pipeline was not created from the entry stored again");
+        const auto both = RunDevice(Work::Both);
+        Require(both.added.hits == 1 + RepeatedPipelines && both.added.misses == 0 && both.added.rejected == 0, "two pipelines of one store were not both created from it");
+        Require(both.added.reused != 0, "no binary object was reused for a pipeline created again");
         remove();
         std::puts("pipeline binaries tests passed");
         return 0;
