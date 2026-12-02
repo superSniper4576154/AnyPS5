@@ -409,9 +409,9 @@ void TranslationContext::checkRoundingUse(const RdnaInstruction& inst) const {
         break;
     }
     if (use.fields == 0u) return;
-    const std::string where = "instruction (opcode " + std::to_string(inst.opcodeId) + ") at pc " + std::to_string(inst.programCounter);
+    const auto where = [&] { return "instruction (opcode " + std::to_string(inst.opcodeId) + ") at pc " + std::to_string(inst.programCounter); };
     if ((rounding.unknown & use.fields) != 0u) {
-        throw std::runtime_error(where + " reads MODE bits that differ between the paths reaching it or were written from an SGPR: not implemented");
+        throw std::runtime_error(where() + " reads MODE bits that differ between the paths reaching it or were written from an SGPR: not implemented");
     }
     const std::uint32_t initial = declaredFloatMode.has_value() ? declaredFloatMode->floatMode : ModeUndeclaredSeed;
     const std::uint32_t changed = (rounding.value ^ initial) & use.fields;
@@ -424,7 +424,7 @@ void TranslationContext::checkRoundingUse(const RdnaInstruction& inst) const {
         return;
     case RoundingUseKind::Unmodelled:
         if (!setsDirectedRounding(rounding.value, initial, use.fields)) return;
-        throw std::runtime_error(where + " runs with MODE rounding " + std::to_string(rounding.value) + " set at run time, and the instruction does not model directed rounding");
+        throw std::runtime_error(where() + " runs with MODE rounding " + std::to_string(rounding.value) + " set at run time, and the instruction does not model directed rounding");
     }
 }
 
