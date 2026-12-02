@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 namespace ShaderRecompiler::Detail {
@@ -28,6 +29,12 @@ private:
         bool visited = false;
     };
 
+    struct Site {
+        const IrValue* inst = nullptr;
+        IrBlock* block = nullptr;
+        IrInstructionList::iterator position;
+    };
+
     void Collect(IrValue* raw, std::uint32_t usePc);
     void Record(IrValue* inst);
     void PatchReads();
@@ -36,6 +43,8 @@ private:
     std::vector<IrValue*> _visiting;
     IrValueTable<Visit> _visits;
     std::vector<Patch> _patches;
+    std::vector<Site> _sites;
+    std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> _slotsByShape;
 };
 
 }

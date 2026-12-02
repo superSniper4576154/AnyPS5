@@ -29,6 +29,20 @@ VectorWindowStoreEliminationStats VectorWindowStoreEliminator::Eliminate(IrProgr
     const std::size_t slots = program.Metadata().vectorWindowSize;
     if (slots == 0u) return stats;
     const auto& order = program.BlockOrder();
+    std::vector<std::vector<IrInstructionList::iterator>> accesses(order.size());
+    bool accessed = false;
+    for (std::size_t index = 0; index < order.size(); ++index) {
+        auto& instructions = order[index]->Instructions();
+        IrInstructionLookahead lookahead(instructions);
+        for (auto inst = instructions.begin(); inst != instructions.end(); ++inst) {
+            lookahead.Advance();
+            const IrOpcode opcode = (*inst)->Opcode();
+            if (opcode != IrOpcode::LoadVectorWindow && opcode != IrOpcode::StoreVectorWindow) continue;
+            accesses[index].push_back(inst);
+            accessed = true;
+        }
+    }
+    if (!accessed) return stats;
     std::unordered_map<const IrBlock*, LiveSlots> liveIn;
     for (const IrBlock* block : order) liveIn.emplace(block, LiveSlots(slots, false));
     const auto liveOut = [&](const IrBlock* block) {
@@ -42,28 +56,28 @@ VectorWindowStoreEliminationStats VectorWindowStoreEliminator::Eliminate(IrProgr
     };
     for (bool changed = true; changed;) {
         changed = false;
-        for (auto block = order.rbegin(); block != order.rend(); ++block) {
-            auto live = liveOut(*block);
-            const auto& instructions = (*block)->Instructions();
-            for (auto inst = instructions.rbegin(); inst != instructions.rend(); ++inst) transfer(*inst, live);
-            auto& entry = liveIn[*block];
+        for (std::size_t index = order.size(); index-- != 0u;) {
+            const IrBlock* block = order[index];
+            auto live = liveOut(block);
+            for (auto inst = accesses[index].rbegin(); inst != accesses[index].rend(); ++inst) transfer(**inst, live);
+            auto& entry = liveIn[block];
             if (live != entry) {
                 entry = std::move(live);
                 changed = true;
             }
         }
     }
-    for (IrBlock* block : order) {
+    for (std::size_t index = 0; index < order.size(); ++index) {
+        if (accesses[index].empty()) continue;
+        IrBlock* block = order[index];
         auto live = liveOut(block);
-        auto& instructions = block->Instructions();
-        for (auto inst = instructions.end(); inst != instructions.begin();) {
-            --inst;
-            IrValue* value = *inst;
+        for (auto inst = accesses[index].rbegin(); inst != accesses[index].rend(); ++inst) {
+            IrValue* value = **inst;
             if (value->Opcode() == IrOpcode::StoreVectorWindow) {
                 const IrValue* slot = constantSlot(value, slots);
                 if (slot != nullptr && !live[slot->ImmediateU32()]) {
                     value->Invalidate();
-                    inst = instructions.erase(inst);
+                    block->Instructions().erase(*inst);
                     value->SetParent(nullptr);
                     ++stats.removedStores;
                     continue;
