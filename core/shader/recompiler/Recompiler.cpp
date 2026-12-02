@@ -667,6 +667,7 @@ struct EmittedLayout {
     const IrProgram* program = nullptr;
     std::uint64_t variantId = 0;
     CompiledBindingLayout bindings;
+    CompiledBindingLayout discarded;
     std::size_t discardedWords = 0;
     bool twoLanes = false;
 };
@@ -1144,9 +1145,10 @@ bool sameBindings(const CompiledBindingLayout& left, const CompiledBindingLayout
     return left.pushConstantOffsetBytes == right.pushConstantOffsetBytes && left.pushConstantSizeBytes == right.pushConstantSizeBytes && left.layout == right.layout;
 }
 
-const CompiledVariant* emittedVariant(const SourceEntry& source, const IrProgram& program, const CompiledBindingLayout& bindings, bool registration) {
+const CompiledVariant* emittedVariant(const SourceEntry& source, const IrProgram& program, const CompiledBindingLayout& bindings, bool registration, std::optional<bool> discardedTwoLanes = std::nullopt) {
     for (const auto& emitted : source.emitted) {
-        if (emitted.program != &program || emitted.discardedWords != 0u || !sameBindings(emitted.bindings, bindings)) continue;
+        const auto twoLanes = emitted.discardedWords != 0u ? std::optional<bool>(emitted.twoLanes) : std::nullopt;
+        if (emitted.program != &program || twoLanes != discardedTwoLanes || !sameBindings(emitted.bindings, bindings)) continue;
         for (const auto& variant : source.variants) {
             if (variant->artifact.variantId == emitted.variantId && variant->artifact.registrationModule == registration) return variant.get();
         }
@@ -1155,8 +1157,14 @@ const CompiledVariant* emittedVariant(const SourceEntry& source, const IrProgram
 }
 
 const EmittedLayout* discardedRegistration(const SourceEntry& source, const IrProgram& program, const CompiledBindingLayout& bindings, std::size_t limit) {
-    const auto found = std::ranges::find_if(source.emitted, [&](const EmittedLayout& emitted) { return emitted.program == &program && emitted.discardedWords > limit && sameBindings(emitted.bindings, bindings); });
+    const auto found = std::ranges::find_if(source.emitted, [&](const EmittedLayout& emitted) { return emitted.program == &program && emitted.discardedWords > limit && sameBindings(emitted.discarded, bindings); });
     return found != source.emitted.end() ? &*found : nullptr;
+}
+
+CompiledVariant reusedVariant(const RecompileRequest& request, const CompiledVariant& emitted, std::uint64_t variantId) {
+    CompiledVariant reused{request.layout, {}, emitted.bindings, emitted.artifact, {}};
+    reused.artifact.variantId = variantId;
+    return reused;
 }
 
 CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program, SourceEntry* source = nullptr) {
@@ -1169,14 +1177,9 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
     auto bindings = bindingAllocator.Allocate(program, request.layout, registration, stencilReplay);
     std::optional<EmittedLayout> record;
     if (source != nullptr) {
-        if (const auto* emitted = emittedVariant(*source, program, bindings, registration)) {
-            CompiledVariant reused{request.layout, {}, emitted->bindings, emitted->artifact, {}};
-            reused.artifact.variantId = nextVariantId();
-            return reused;
-        }
+        if (const auto* emitted = emittedVariant(*source, program, bindings, registration)) return reusedVariant(request, *emitted, nextVariantId());
         record.emplace();
         record->program = &program;
-        record->bindings = bindings;
     }
     clock.Next(TranslationStage::Finish);
 
@@ -1256,6 +1259,12 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
     CompiledShaderArtifact result;
     result.variantId = nextVariantId();
     SpirvEmitInfo emitted;
+    const auto recordEmitted = [&] {
+        if (!record) return;
+        record->variantId = result.variantId;
+        record->bindings = bindings;
+        source->emitted.push_back(std::move(*record));
+    };
     const EmittedLayout* discarded = record && registration && program.EmitValidated() ? discardedRegistration(*source, program, bindings, request.target.registrationWordLimit) : nullptr;
     bool twoLanes = discarded != nullptr && discarded->twoLanes;
     if (discarded != nullptr) {
@@ -1276,11 +1285,17 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
     if (record) record->twoLanes = twoLanes;
     if (registration && (discarded != nullptr || result.spirv.size() > request.target.registrationWordLimit)) {
         registration = false;
-        if (discarded != nullptr) record.reset();
-        else if (record) record->discardedWords = result.spirv.size();
+        if (record) {
+            record->discardedWords = discarded != nullptr ? discarded->discardedWords : result.spirv.size();
+            record->discarded = bindings;
+        }
         program.Metadata().bindingLayoutComplete = false;
         clock.Next(TranslationStage::Bindings);
         bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay);
+        if (const auto* full = source != nullptr ? emittedVariant(*source, program, bindings, false, twoLanes) : nullptr) {
+            recordEmitted();
+            return reusedVariant(request, *full, result.variantId);
+        }
         targetOptions.registrationModules = false;
         targetOptions.programValidated = true;
         clock.Next(TranslationStage::Emit);
@@ -1357,10 +1372,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
     }
 #endif
     result.atomicLockTable = declaresAtomicLockTable(result.spirv.Words());
-    if (record) {
-        record->variantId = result.variantId;
-        source->emitted.push_back(std::move(*record));
-    }
+    recordEmitted();
 
     return {request.layout, {}, std::move(static_cast<CompiledBindingLayout&>(bindings)), std::move(result)};
 }
