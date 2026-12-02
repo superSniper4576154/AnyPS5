@@ -10,6 +10,8 @@
 #include "prx/libSceAgcDriver/Execution/include/ComputePipelineCapture.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ComputeAhead.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineBinaries.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include <array>
@@ -68,6 +70,8 @@ public:
 class VulkanDevice {
 public:
     explicit VulkanDevice(const PresentationWindow* window = nullptr);
+    enum class RecordedPipelines { Replay, Leave };
+    VulkanDevice(const PresentationWindow* window, RecordedPipelines recorded);
     struct CompileOnly {};
     explicit VulkanDevice(CompileOnly);
     ComputePipelineReplayResult ReplayComputePipeline(const ComputePipelineCapture& capture, std::span<const std::byte> initialCache = {}, bool validate = true);
@@ -87,6 +91,9 @@ public:
     std::uint64_t ComputePipelinesInFlight() const;
     void WaitForComputeAheadReplay();
     ComputeAhead::ReplayCounters ComputeAheadCounters() const;
+    const Graphics::PipelineBinaries* PipelineBinaryStore() const;
+    ComputeAhead::StoredPipelines StoreComputePipelines(const ShaderRecompiler::RecompileResult& shader, bool compile);
+    std::shared_ptr<Graphics::PipelineJournalReplay> StartJournalWork(Graphics::PipelineJournalHooks hooks, Graphics::PipelineJournalWork work);
     void SavePipelineCache();
     // Compute pipelines this device built, by dispatches and by the journal replay (tests).
     std::uint64_t ComputePipelinesCreated() const;
@@ -447,9 +454,10 @@ private:
     static constexpr std::uint32_t SplitSelectWords = SplitSelectArgumentWords + 4u * (SplitSelectMaxTargets + 1u);
     void recordSplitSelect(const Graphics::Context& context, VkCommandBuffer commands, VkDescriptorSet stateSet, const SplitSlice& slice, std::uint64_t listBase);
     std::optional<SplitSlice> splitSlice;
-    VulkanDevice(const PresentationWindow* window, bool compileOnly);
+    VulkanDevice(const PresentationWindow* window, bool compileOnly, RecordedPipelines recorded);
     friend struct VulkanDeviceTestAccess;
     std::pair<VkBuffer, std::uint64_t> scratchPoolHeader(const ShaderRecompiler::RecompileResult& shader) const;
+    std::shared_ptr<ComputePipelineObjects> layOutComputePipeline(const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, VkShaderStageFlags pushStages) const;
     VkPipeline specializedComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, ComputePipelineObjects& objects, const std::array<std::uint32_t, 3>& base, bool storePages);
     ShaderRecompiler::SpirvTarget buildTarget() const;
     Graphics::Context buildContext() const;

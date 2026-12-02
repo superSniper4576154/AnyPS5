@@ -13,6 +13,7 @@
 #include <optional>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -345,6 +346,21 @@ VkResult PipelineBinaries::Create(VkPipelineCache cache, PipelineCacheSynchroniz
 }
 
 template<typename TInfo>
+bool PipelineBinaries::readKey(const TInfo& info, VkPipelineBinaryKeyKHR& key) const {
+    auto described = info;
+    const VkPipelineCreateInfoKHR keyInfo{VK_STRUCTURE_TYPE_PIPELINE_CREATE_INFO_KHR, &described};
+    return getKey(context.device, &keyInfo, &key) == VK_SUCCESS && key.keySize != 0 && key.keySize <= VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR;
+}
+
+bool PipelineBinaries::CreateFromStore(const VkComputePipelineCreateInfo& info, VkPipeline* pipeline) {
+    auto described = info;
+    described.flags &= ~ReturnEarlyFlags;
+    VkPipelineBinaryKeyKHR driverKey{VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
+    if (!readKey(described, driverKey)) return false;
+    return createFromStore(described, std::as_bytes(std::span(driverKey.key, driverKey.keySize)), pipeline);
+}
+
+template<typename TInfo>
 VkResult PipelineBinaries::create(VkPipelineCache cache, PipelineCacheSynchronization* synchronization, const TInfo& info, VkPipeline* pipeline) {
     const auto createWithoutStore = [&] {
         const auto lock = synchronization != nullptr ? synchronization->LockForPipelineUse() : PipelineCacheSynchronization::PipelineUseLock{};
@@ -353,9 +369,8 @@ VkResult PipelineBinaries::create(VkPipelineCache cache, PipelineCacheSynchroniz
     if (cache == VK_NULL_HANDLE || !HasOwnStages(info) || SetsFlagsOrBinaries(info.pNext)) return createWithoutStore();
     auto described = info;
     described.flags &= ~ReturnEarlyFlags;
-    const VkPipelineCreateInfoKHR keyInfo{VK_STRUCTURE_TYPE_PIPELINE_CREATE_INFO_KHR, &described};
     VkPipelineBinaryKeyKHR driverKey{VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
-    if (getKey(context.device, &keyInfo, &driverKey) != VK_SUCCESS || driverKey.keySize == 0 || driverKey.keySize > VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR) {
+    if (!readKey(described, driverKey)) {
         failures.fetch_add(1, std::memory_order_relaxed);
         return createWithoutStore();
     }
@@ -497,7 +512,9 @@ VkResult PipelineBinaries::compile(const TInfo& info, Key key, VkPipeline* pipel
         VkPipelineBinaryCreateInfoKHR captured{VK_STRUCTURE_TYPE_PIPELINE_BINARY_CREATE_INFO_KHR};
         captured.pipeline = *pipeline;
         Handles binaries(context.device, destroyBinary);
-        if (acquire(captured, binaries) == VK_SUCCESS) keep(key, binaries);
+        const auto acquired = acquire(captured, binaries);
+        if (std::is_same_v<TInfo, VkComputePipelineCreateInfo> && binaries.values.size() > 1) severalParts.fetch_add(1, std::memory_order_relaxed);
+        if (acquired == VK_SUCCESS) keep(key, binaries);
         else failures.fetch_add(1, std::memory_order_relaxed);
     } catch (const std::exception&) {
         failures.fetch_add(1, std::memory_order_relaxed);
@@ -605,7 +622,7 @@ void PipelineBinaries::Flush() {
 
 PipelineBinaryCounters PipelineBinaries::Counters() const {
     const auto read = [](const std::atomic<std::uint64_t>& value) { return value.load(std::memory_order_relaxed); };
-    return {read(hits), read(misses), read(compiled), read(fromDriverCache), read(fromOldFile), read(stored), read(storedBytes), read(notStored), read(rejected), read(failures), read(createNanoseconds), read(compileNanoseconds), read(readNanoseconds), read(reused)};
+    return {read(hits), read(misses), read(compiled), read(fromDriverCache), read(fromOldFile), read(stored), read(storedBytes), read(notStored), read(rejected), read(failures), read(createNanoseconds), read(compileNanoseconds), read(readNanoseconds), read(reused), read(severalParts)};
 }
 
 void PipelineBinaries::report(bool final) {

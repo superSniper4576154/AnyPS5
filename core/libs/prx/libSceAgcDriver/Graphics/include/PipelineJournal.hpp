@@ -12,7 +12,9 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace AgcDriver::Graphics {
@@ -97,10 +99,23 @@ struct PipelineJournalHooks {
     std::function<bool(const ShaderRecompiler::RecompileResult& shader, bool pushConstants)> compute;
 };
 
+struct PipelineJournalItem {
+    std::uint64_t key = 0;
+    bool compute = false;
+    std::uint64_t moduleBytes = 0;
+};
+
+struct PipelineJournalWork {
+    unsigned threads = 1;
+    std::function<void(std::span<const PipelineJournalItem> items)> listed;
+    std::function<std::optional<std::size_t>()> next;
+    std::function<void(const PipelineJournalItem& item, const std::string& error, bool refused)> finished;
+};
+
 // The journal belongs to the device that wrote it, named by the same properties as the driver's
 // pipeline cache file; a replay for another device starts the file over.
 [[nodiscard]] std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties);
-[[nodiscard]] std::shared_ptr<PipelineJournalReplay> StartPipelineJournalReplay(const Context& context, std::uint64_t deviceFingerprint, PipelineJournalHooks hooks);
+[[nodiscard]] std::shared_ptr<PipelineJournalReplay> StartPipelineJournalReplay(const Context& context, std::uint64_t deviceFingerprint, PipelineJournalHooks hooks, std::optional<PipelineJournalWork> work = std::nullopt);
 
 }
 

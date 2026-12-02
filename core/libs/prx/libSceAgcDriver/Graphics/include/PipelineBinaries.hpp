@@ -37,6 +37,7 @@ struct PipelineBinaryCounters {
     std::uint64_t compileNanoseconds = 0;
     std::uint64_t readNanoseconds = 0;
     std::uint64_t reused = 0;
+    std::uint64_t severalParts = 0;
     bool operator==(const PipelineBinaryCounters&) const = default;
 };
 
@@ -56,6 +57,7 @@ public:
 
     [[nodiscard]] VkResult Create(VkPipelineCache cache, PipelineCacheSynchronization* synchronization, const VkComputePipelineCreateInfo& info, VkPipeline* pipeline);
     [[nodiscard]] VkResult Create(VkPipelineCache cache, PipelineCacheSynchronization* synchronization, const VkGraphicsPipelineCreateInfo& info, VkPipeline* pipeline);
+    [[nodiscard]] bool CreateFromStore(const VkComputePipelineCreateInfo& info, VkPipeline* pipeline);
     void Flush();
     [[nodiscard]] PipelineBinaryCounters Counters() const;
     [[nodiscard]] const std::filesystem::path& Folder() const { return folder; }
@@ -68,6 +70,8 @@ private:
     PipelineBinaries(const Context& context, bool driverCache, bool creationCacheControl);
     VkResult createPipeline(VkPipelineCache cache, const VkComputePipelineCreateInfo& info, VkPipeline* pipeline) const;
     VkResult createPipeline(VkPipelineCache cache, const VkGraphicsPipelineCreateInfo& info, VkPipeline* pipeline) const;
+    template<typename TInfo>
+    bool readKey(const TInfo& info, VkPipelineBinaryKeyKHR& key) const;
     template<typename TInfo>
     VkResult create(VkPipelineCache cache, PipelineCacheSynchronization* synchronization, const TInfo& info, VkPipeline* pipeline);
     template<typename TInfo>
@@ -106,7 +110,7 @@ private:
     std::atomic<bool> oldFileOpen{false};
     std::atomic<std::int64_t> oldFileUsed{0};
     std::atomic<std::uint64_t> hits{0}, misses{0}, compiled{0}, fromDriverCache{0}, fromOldFile{0}, stored{0}, storedBytes{0}, notStored{0}, rejected{0}, failures{0};
-    std::atomic<std::uint64_t> createNanoseconds{0}, compileNanoseconds{0}, readNanoseconds{0}, reused{0};
+    std::atomic<std::uint64_t> createNanoseconds{0}, compileNanoseconds{0}, readNanoseconds{0}, reused{0}, severalParts{0};
     std::atomic<std::uint64_t> unflushed{0};
     PipelineBinaryCounters reported;
     std::mutex mutex;
