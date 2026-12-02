@@ -6,6 +6,7 @@
 #include "IntermediateRepresentation/IrBuilder.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <stdexcept>
 
 namespace ShaderRecompiler::Detail {
@@ -13,10 +14,15 @@ namespace ShaderRecompiler::Detail {
 void PlanBuilder::Run() {
     _program.Resources().srtReads.clear();
     _program.Metadata().dynamicReads.clear();
+    std::vector<IrValue*> loads;
     for (auto& block : _program.Blocks()) {
-        for (IrValue* inst : block->Instructions()) {
+        auto& instructions = block->Instructions();
+        for (auto position = instructions.begin(); position != instructions.end(); ++position) {
+            IrValue* inst = *position;
             const auto op = inst->Opcode();
             if (op == IrOpcode::LoadAddressU32 || op == IrOpcode::ReadConstBuffer) {
+                _sites.push_back({inst, block.get(), position});
+                if (op == IrOpcode::LoadAddressU32) loads.push_back(inst);
                 const auto flags = inst->Flags<MemoryFlags>();
                 if (flags.index < _program.Resources().memoryInfo.size()) {
                     const auto kind = _program.Resources().memoryInfo[flags.index].kind;
@@ -33,11 +39,9 @@ void PlanBuilder::Run() {
             }
         }
     }
-    for (auto& block : _program.Blocks()) {
-        for (IrValue* inst : block->Instructions()) {
-            if (inst->Opcode() == IrOpcode::LoadAddressU32 && IsRawRead(_program.Resources(), *inst) && inst->Argument(1)->Resolve()->HasImmediate() && RuntimeValidator(_program.Resources(), RuntimeValueType::Any).Run(inst)) {
-                Collect(inst, inst->Flags<MemoryFlags>().pc);
-            }
+    for (IrValue* inst : loads) {
+        if (IsRawRead(_program.Resources(), *inst) && inst->Argument(1)->Resolve()->HasImmediate() && RuntimeValidator(_program.Resources(), RuntimeValueType::Any).Run(inst)) {
+            Collect(inst, inst->Flags<MemoryFlags>().pc);
         }
     }
     PatchReads();
@@ -104,7 +108,8 @@ void PlanBuilder::Record(IrValue* inst) {
         }
         return;
     }
-    for (std::uint32_t slot = 0; slot < _program.Resources().srtReads.size(); slot++) {
+    std::vector<std::uint32_t>& sameOffset = _slotsByOffset[offset->ImmediateU64()];
+    for (const std::uint32_t slot : sameOffset) {
         if (EquivalentValue(_program.Resources(), inst, _program.Resources().srtReads[slot].value)) {
             _patches.push_back({inst, slot, false});
             return;
@@ -112,11 +117,45 @@ void PlanBuilder::Record(IrValue* inst) {
     }
     const auto slot = static_cast<std::uint32_t>(_program.Resources().srtReads.size());
     _program.Resources().srtReads.push_back({inst, slot});
+    sameOffset.push_back(slot);
     _patches.push_back({inst, slot, true});
 }
 
 void PlanBuilder::PatchReads() {
     IrBuilder builder(_program);
+    if (_patches.empty()) {
+        return;
+    }
+    struct ControlUse {
+        const IrValue* value = nullptr;
+        IrValue** use = nullptr;
+    };
+    std::vector<ControlUse> direct;
+    std::vector<IrValue**> forwarded;
+    for (auto& info : _program.Metadata().blockInfo) {
+        for (IrValue** use : {&info.condition, &info.indirectTarget}) {
+            if (*use == nullptr) {
+                continue;
+            }
+            if ((*use)->Opcode() == IrOpcode::Identity) {
+                forwarded.push_back(use);
+            } else {
+                direct.push_back({*use, use});
+            }
+        }
+    }
+    const std::less<const IrValue*> before;
+    std::sort(direct.begin(), direct.end(), [&](const ControlUse& left, const ControlUse& right) { return before(left.value, right.value); });
+    std::sort(_sites.begin(), _sites.end(), [&](const Site& left, const Site& right) { return before(left.inst, right.inst); });
+    const auto insertBefore = [&](IrBlock* block, const Patch& patch, IrValue& created) {
+        const auto site = std::lower_bound(_sites.begin(), _sites.end(), patch.inst, [&](const Site& entry, const IrValue* inst) { return before(entry.inst, inst); });
+        if (site == _sites.end() || site->inst != patch.inst || site->block != block || created.Parent() != nullptr) {
+            block->InsertInstructionBefore(patch.inst, &created);
+            return;
+        }
+        block->Instructions().insert(site->position, &created);
+        created.SetParent(block);
+    };
     for (const auto& patch : _patches) {
         IrBlock* block = patch.inst->Parent();
         if (block == nullptr) {
@@ -124,19 +163,19 @@ void PlanBuilder::PatchReads() {
         }
         builder.SetInsertionPoint(*block);
         IrValue& resource = _program.CreateValue(IrOpcode::GetSrtResource, IrType::SrtResource);
-        block->InsertInstructionBefore(patch.inst, &resource);
+        insertBefore(block, patch, resource);
         IrValue& slotConstant = builder.Constant(patch.slot);
         IrValue& flat = _program.CreateValue(IrOpcode::ReadConst, IrType::U32);
         flat.AddArgument(&resource);
         flat.AddArgument(&slotConstant);
-        block->InsertInstructionBefore(patch.inst, &flat);
+        insertBefore(block, patch, flat);
         patch.inst->ReplaceAllUsesWith(&flat);
-        for (auto& info : _program.Metadata().blockInfo) {
-            if (info.condition != nullptr && info.condition->Resolve() == patch.inst) {
-                info.condition = &flat;
-            }
-            if (info.indirectTarget != nullptr && info.indirectTarget->Resolve() == patch.inst) {
-                info.indirectTarget = &flat;
+        for (auto use = std::lower_bound(direct.begin(), direct.end(), patch.inst, [&](const ControlUse& entry, const IrValue* inst) { return before(entry.value, inst); }); use != direct.end() && use->value == patch.inst; ++use) {
+            *use->use = &flat;
+        }
+        for (IrValue** use : forwarded) {
+            if ((*use)->Resolve() == patch.inst) {
+                *use = &flat;
             }
         }
         if (patch.keep) {
