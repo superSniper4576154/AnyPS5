@@ -530,8 +530,9 @@ private:
     template<typename TSuccessors>
     void open(std::uint32_t node, TSuccessors& successors) {
         if (node >= order.size()) {
-            order.resize(node + 1u, 0u);
-            low.resize(node + 1u, 0u);
+            const std::size_t size = std::max<std::size_t>(node + 1u, order.size() * 2u);
+            order.resize(size, 0u);
+            low.resize(size, 0u);
         }
         order[node] = low[node] = ++opened;
         pending.push_back(node);
@@ -659,7 +660,7 @@ private:
 
     bool mark(std::vector<std::uint8_t>& marks, const IrValue* value) {
         const std::uint32_t number = numbers.Of(*value);
-        if (number >= marks.size()) marks.resize(number + 1u, 0u);
+        if (number >= marks.size()) marks.resize(std::max<std::size_t>(number + 1u, marks.size() * 2u), 0u);
         return std::exchange(marks[number], std::uint8_t{1}) == 0u;
     }
 
@@ -683,7 +684,7 @@ private:
     std::uint32_t condition(const IrValue* value) {
         value = value->Resolve();
         const std::uint32_t number = numbers.Of(*value);
-        if (number >= conditionNodes.size()) conditionNodes.resize(number + 1u, Unknown);
+        if (number >= conditionNodes.size()) conditionNodes.resize(std::max<std::size_t>(number + 1u, conditionNodes.size() * 2u), Unknown);
         if (conditionNodes[number] == Unknown) {
             const std::uint32_t node = add(ImplicationKey{value});
             conditionNodes[number] = node;
