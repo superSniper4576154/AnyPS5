@@ -1019,7 +1019,7 @@ std::shared_ptr<SourceEntry> getSource(const RecompileRequest& request, ShaderPr
                     ResourceProgram resource(request, preparation, reclaim);
                     source->plan = std::move(resource.plan);
                     if (!hasPreparedArtifact && std::ranges::none_of(source->variants, [&](const auto& variant) { return sameLayout(variant->layout, request.layout); })) {
-                        resource.program->ReleaseUseArena();
+                        if (reclaim) resource.program->ReleaseUseArena();
                         source->program = std::move(resource.program);
                     }
                 } catch (...) {
@@ -2369,7 +2369,23 @@ auto CountedCompile(Compile&& compile) {
     }
 }
 
+struct HeldProgramArena {
+    SourceEntry& source;
+    explicit HeldProgramArena(SourceEntry& source) : source(source) {}
+    HeldProgramArena(const HeldProgramArena&) = delete;
+    HeldProgramArena& operator=(const HeldProgramArena&) = delete;
+    ~HeldProgramArena() {
+        if (source.program == nullptr) return;
+        try {
+            source.program->ReleaseUseArena();
+        } catch (...) {
+            source.program.reset();
+        }
+    }
+};
+
 std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source, const RecompileRequest& request, bool& cacheHit, ShaderPreparationContext* preparation = nullptr) {
+    const HeldProgramArena held(source);
     if (source.nanSpeculated) MarkNanSpeculationApplied(request.shader.codeAddress);
     for (const auto& candidate : source.variants) {
         if (sameLayout(candidate->layout, request.layout)) {

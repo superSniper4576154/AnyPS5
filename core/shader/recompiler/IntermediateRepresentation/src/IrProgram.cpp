@@ -301,6 +301,7 @@ std::size_t IrProgram::ReclaimUnusedValues() {
 }
 
 void IrProgram::ReleaseUseArena() {
+    if (useArena.Empty()) return;
     for (const auto& value : values) value->MoveUsesToHeap();
     useArena = IrUseArena{};
 }

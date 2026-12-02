@@ -63,6 +63,7 @@ public:
         if (resource == nullptr) resource = std::make_unique<std::pmr::monotonic_buffer_resource>();
         return resource.get();
     }
+    [[nodiscard]] bool Empty() const noexcept { return resource == nullptr; }
 
 private:
     std::unique_ptr<std::pmr::monotonic_buffer_resource> resource;
