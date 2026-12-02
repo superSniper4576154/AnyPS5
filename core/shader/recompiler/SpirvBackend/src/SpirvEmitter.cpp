@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <SpirvBackend/SpirvEmitterInstructions.hpp>
 
 namespace ShaderRecompiler {
@@ -81,6 +82,9 @@ std::uint32_t WaveLdsScope(const IrProgram& program, const SpirvInstructionIndex
 }
 
 SpirvEmitterState::SpirvEmitterState(const IrProgram& program, const ShaderStageInputInfo& inputInfo) : module(program.Resources().stage == IrShaderStage::Mesh ? 0x00010400u : 0x00010300u), program(program), inputInfo(inputInfo), instructions(program), requirements(AnalyzeProgramRequirements(program, instructions)) {
+}
+
+SpirvEmitterState::SpirvEmitterState(const IrProgram& program, const ShaderStageInputInfo& inputInfo, SpirvInstructionIndex&& index) : module(program.Resources().stage == IrShaderStage::Mesh ? 0x00010400u : 0x00010300u), program(program), inputInfo(inputInfo), instructions(std::move(index)), requirements(AnalyzeProgramRequirements(program, instructions)) {
 }
 
 SpirvValueEmitContext::SpirvValueEmitContext(SpirvEmitterState& state) : state(state) {
@@ -259,9 +263,10 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     if (!program.Resources().srtPlanComplete || !program.Resources().resourceTrackingComplete || !program.Metadata().shaderInfoComplete || !program.Metadata().bindingLayoutComplete) {
         FailProgram(program, "SPIR-V emitter requires a fully planned native shader program");
     }
-    ValidateProgram(program, true);
+    IrInstructionSequence sequence;
+    if (!target.programValidated) ValidateProgram(program, true, sequence);
     ValidateBdaTarget(program, target);
-    SpirvEmitterState state(program, inputInfo);
+    SpirvEmitterState state(program, inputInfo, target.programValidated ? SpirvInstructionIndex(program) : SpirvInstructionIndex(program, std::move(sequence)));
     state.module.RequireVersion(target.spirvVersion);
     state.module.ExpectFunctionWords(state.instructions.values.size() * ExpectedWordsPerInstruction);
     state.spirvVersion = target.spirvVersion;
@@ -387,6 +392,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         info->anySubgroupSize = state.spannedAnySubgroup;
     }
     VerifyScratchPoolReturns(state, words);
+    if (info != nullptr) info->instructions = std::move(state.instructions);
     return words;
 }
 

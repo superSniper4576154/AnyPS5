@@ -1088,6 +1088,7 @@ auto recordEmissionFailure(std::exception_ptr* emissionFailure, TStep&& step) ->
 
 void prepareInterface(const RecompileRequest& request, IrProgram& program) {
     const StageClock clock(TranslationStage::Interface);
+    program.SetEmitValidated(false);
     const auto inputInfo = RequestInputInfo(request);
     constexpr DeadCodeEliminator deadCodeEliminator;
     constexpr ResourceMaterializer resourceMaterializer;
@@ -1192,6 +1193,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.spannedUnreachableStays = request.target.spannedUnreachableStays || request.target.spannedUnreachableVerify;
     targetOptions.spannedUnreachableVerify = request.target.spannedUnreachableVerify;
     targetOptions.bindlessImages = BindlessLowering(request);
+    targetOptions.programValidated = program.EmitValidated();
 
     constexpr SpirvEmitter spirvEmitter;
     CompiledShaderArtifact result;
@@ -1203,14 +1205,17 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     } catch (const SpannedWaveUnsupported& error) {
         std::fprintf(stderr, "[spanned-wave] 0x%llx falls back to two lanes per invocation: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), error.what());
         targetOptions.spannedWaves = false;
+        targetOptions.programValidated = true;
         result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
     }
+    program.SetEmitValidated(true);
     if (registration && result.spirv.size() > request.target.registrationWordLimit) {
         registration = false;
         program.Metadata().bindingLayoutComplete = false;
         clock.Next(TranslationStage::Bindings);
         bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay);
         targetOptions.registrationModules = false;
+        targetOptions.programValidated = true;
         clock.Next(TranslationStage::Emit);
         result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
     }
@@ -1229,10 +1234,9 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     }
 
     result.bdaAbiVersion = program.Info().usesDma || program.Info().usesFaultBuffer ? request.target.bdaAbiVersion : 0u;
-    result.windowLaneGuards = 0;
-    for (const auto& block : program.Blocks()) result.windowLaneGuards += static_cast<std::uint32_t>(std::ranges::count_if(block->Instructions(), [](const IrValue* value) { return value->Opcode() == IrOpcode::WindowLaneGuard; }));
-    result.descriptorFaults = 0;
-    for (const auto& block : program.Blocks()) result.descriptorFaults += static_cast<std::uint32_t>(std::ranges::count_if(block->Instructions(), [](const IrValue* value) { return value->Opcode() == IrOpcode::DescriptorFault; }));    result.memoryOffsetDword = bindings.layout.memoryOffsetDword;
+    result.windowLaneGuards = emitted.instructions.counts[static_cast<std::size_t>(IrOpcode::WindowLaneGuard)];
+    result.descriptorFaults = emitted.instructions.counts[static_cast<std::size_t>(IrOpcode::DescriptorFault)];
+    result.memoryOffsetDword = bindings.layout.memoryOffsetDword;
     result.shaderDataDwords = bindings.layout.ShaderDataDwords();
     result.imageMetadataDword = bindings.layout.ImageMetadataDword();
     result.runtimeImageCount = bindings.layout.runtimeImageCount;
@@ -1253,7 +1257,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
         if (output.kind == StageOutputKind::Parameter) result.parameterExports.push_back(output.location);
     }
     if (request.shader.stage == ShaderStage::Fragment) {
-        result.fragmentParameters = DescribeFragmentParameters(program, inputInfo);
+        result.fragmentParameters = DescribeFragmentParameters(program, emitted.instructions, inputInfo);
         const auto& inputs = program.Info().inputs;
         const auto reads = [&](StageInputKind kind) { return std::any_of(inputs.begin(), inputs.end(), [&](const auto& input) { return input.kind == kind; }); };
         if (program.Metadata().barycentricEmulation) result.barycentricEmulation = {true, reads(StageInputKind::BaryCoordSmooth), reads(StageInputKind::BaryCoordNoPerspective), program.Info().smoothOffsetBarycentrics};
@@ -1265,11 +1269,9 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
             if (input.location >= static_cast<std::uint32_t>(inputInfo.vertex->resourcesNum)) throw std::runtime_error("vertex attribute location exceeds resource count");
             result.vertexInputs.push_back({input.location, input.componentCount, inputInfo.vertex->resourcesDst[input.location].fetchIndex});
             if (inputInfo.vertex->fetchEmbedded) {
-                for (const auto& block : program.Blocks()) {
-                    for (const auto* instruction : block->Instructions()) {
-                        if (instruction->Opcode() == IrOpcode::GetAttribute && instruction->Argument(0)->Resolve()->ImmediateU32() == input.location) result.vertexInputs.back().outputMask |= 1u << instruction->Argument(1)->Resolve()->ImmediateU32();
-                    }
-                }
+                emitted.instructions.ForEachInStorage(program, {IrOpcode::GetAttribute}, [&](const IrValue* instruction) {
+                    if (instruction->Argument(0)->Resolve()->ImmediateU32() == input.location) result.vertexInputs.back().outputMask |= 1u << instruction->Argument(1)->Resolve()->ImmediateU32();
+                });
             }
         }
     }

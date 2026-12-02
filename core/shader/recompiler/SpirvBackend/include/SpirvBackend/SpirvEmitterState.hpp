@@ -187,6 +187,7 @@ struct SpirvEmitterState {
     const ImageResource* runtimeImage = nullptr;
     SpirvTableAccess tableAccess;
     SpirvEmitterState(const IrProgram& program, const ShaderStageInputInfo& inputInfo);
+    SpirvEmitterState(const IrProgram& program, const ShaderStageInputInfo& inputInfo, SpirvInstructionIndex&& index);
 
     SpirvModule module;
     const IrProgram& program;
@@ -471,6 +472,7 @@ public:
     [[nodiscard]] const std::uint32_t* Find(const IrValue* value) const {
         const std::uint32_t id = value->Id();
         if (id < slots.size() && slots[id].key == value) return &slots[id].id;
+        if (overflow.empty()) return nullptr;
         if (const auto found = overflow.find(value); found != overflow.end()) return &found->second;
         return nullptr;
     }

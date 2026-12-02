@@ -194,6 +194,7 @@ public:
     [[nodiscard]] std::size_t PhiBlockCount() const;
     [[nodiscard]] IrValue* Argument(std::size_t index) const;
     [[nodiscard]] IrBlock* PhiBlock(std::size_t index) const;
+    [[nodiscard]] const std::vector<IrBlock*>& PhiBlocks() const;
     [[nodiscard]] const IrUseList& OperandUses() const;
     void MoveUsesToHeap();
     [[nodiscard]] std::uint64_t ImmediateU64() const;
@@ -244,6 +245,14 @@ inline std::uint32_t IrValue::Id() const {
 
 inline const IrOperands& IrValue::Arguments() const {
     return arguments;
+}
+
+inline const std::vector<IrBlock*>& IrValue::PhiBlocks() const {
+    return phiBlocks;
+}
+
+inline const IrUseList& IrValue::OperandUses() const {
+    return operandUses;
 }
 
 inline IrBlock* IrValue::Parent() const {
