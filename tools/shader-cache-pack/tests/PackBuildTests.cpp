@@ -1,12 +1,15 @@
+#include "EntryAnalysis.hpp"
 #include "PackBuild.hpp"
 #include "ShaderCacheStore.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <span>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -503,6 +506,128 @@ void TestVanishingFiles() {
     Require(!verify.ok && verify.unreadable == 1 && verify.matched == 4 && verify.missing == 0, "verify counts a file vanishing after the listing as unreadable");
 }
 
+struct Parts {
+    struct Owned {
+        Bytes meta;
+        Bytes module;
+    };
+    std::deque<Owned> owned;
+    std::vector<EntryParts> entries;
+
+    void Add(const Hash128& name, const Bytes& file) {
+        const auto split = SplitEntry(file);
+        const auto begin = file.begin() + static_cast<std::ptrdiff_t>(split.moduleOffset);
+        const auto end = begin + static_cast<std::ptrdiff_t>(split.moduleBytes);
+        auto& entry = owned.emplace_back();
+        entry.meta.assign(file.begin(), begin);
+        entry.meta.insert(entry.meta.end(), end, file.end());
+        entry.module.assign(begin, end);
+        entries.push_back({name, entry.meta, entry.module, split.moduleOffset});
+    }
+
+    explicit Parts(const fs::path& folder) {
+        for (const auto& item : fs::directory_iterator(folder)) {
+            const auto name = EntryNameHash(item.path().filename().string());
+            if (name) Add(*name, ReadFile(item.path()));
+        }
+        std::sort(entries.begin(), entries.end(), [](const EntryParts& left, const EntryParts& right) { return left.meta.size() != right.meta.size() ? left.meta.size() < right.meta.size() : right.name < left.name; });
+    }
+};
+
+void TestParts() {
+    TempDir dir("parts");
+    const auto rich = FillRich(dir.Cache(), true);
+    const Parts parts(dir.Cache());
+    Require(parts.entries.size() == rich.entries, "every entry file becomes parts");
+    BuildOptions options;
+    options.threads = 1;
+    const auto one = BuildPackFromParts(parts.entries, dir.Pack("one.pack"), options);
+    options.threads = 8;
+    const auto eight = BuildPackFromParts(parts.entries, dir.Pack("eight.pack"), options);
+    const auto folder = BuildPack(dir.Cache(), dir.Pack("folder.pack"), options);
+    Require(one.ok && eight.ok && folder.ok && one.entriesWritten == rich.entries, "building from parts succeeds: " + one.error + eight.error);
+    Require(one.entriesWithModule == rich.entriesWithModule && one.distinctModules == rich.distinctModules, "modules shared by several names are deduplicated");
+    const auto bytes = ReadFile(dir.Pack("one.pack"));
+    Require(!bytes.empty() && bytes == ReadFile(dir.Pack("eight.pack")), "parts give the same pack on one and eight threads");
+    Require(bytes == ReadFile(dir.Pack("folder.pack")), "parts in any order give the same pack as the folder of files");
+    const auto verify = VerifyPackAgainstParts(parts.entries, dir.Pack("one.pack"), VerifyOptions{});
+    Require(verify.ok && verify.matched == rich.entries && verify.bytesChecked == one.entryBytes, "every entry equals its parts: " + verify.error);
+    Require(VerifyPack(dir.Cache(), dir.Pack("one.pack"), VerifyOptions{}).ok, "the pack rebuilds the original files");
+
+    auto altered = parts.entries;
+    altered.front().meta = altered.front().meta.first(altered.front().meta.size() - 1);
+    altered.back().name = {1, 2};
+    const auto mismatch = VerifyPackAgainstParts(altered, dir.Pack("one.pack"), VerifyOptions{});
+    Require(!mismatch.ok && mismatch.mismatched == 1 && mismatch.missing == 1 && mismatch.packEntriesNotInFolder == 1, "altered, missing and unexpected entries are found");
+    altered.back().name = altered.front().name;
+    Require(!BuildPackFromParts(altered, dir.Pack("twice.pack"), options).ok && !fs::exists(dir.Pack("twice.pack")), "a name listed twice fails the build");
+}
+
+void TestCompact() {
+    TempDir dir("compact");
+    const auto rich = FillRich(dir.Cache(), false);
+    Parts parts(dir.Cache());
+    const auto pack = [&](int number) { return dir.path / ("entries-000000000000000" + std::to_string(number) + ".pack"); };
+    int removals = 0;
+    Journal journal;
+    journal.bytes = 12345;
+    journal.remove = [&](std::string&) { return ++removals > 0; };
+    PublishOptions options;
+    options.build.threads = 4;
+    options.build.level = CompactLevel;
+    const auto compact = [&](std::size_t entries, int number, bool keep) {
+        journal.entries = std::span<const EntryParts>(parts.entries).first(entries);
+        journal.packPath = pack(number);
+        options.build.existingPacks = ListPacks(dir.path);
+        return CompactJournal(journal, keep, options);
+    };
+
+    options.afterBuild = [](const fs::path& path) {
+        auto bytes = ReadFile(path);
+        bytes[bytes.size() / 3] ^= std::byte{0x5a};
+        bytes[bytes.size() / 2] ^= std::byte{0x5a};
+        WriteFile(path, bytes);
+    };
+    const auto failed = compact(rich.entries, 1, false);
+    Require(!failed.ok && !failed.journalRemoved && removals == 0, "a verification failure keeps the journal");
+    Require(failed.pack.build.packWritten && !failed.pack.packKept && !fs::exists(pack(1)), "a verification failure removes the new pack");
+    options.afterBuild = nullptr;
+
+    const auto half = rich.entries / 2;
+    const auto kept = compact(half, 1, true);
+    Require(kept.ok && kept.pack.packKept && !kept.journalRemoved && removals == 0, "a kept journal is not removed: " + kept.error);
+    Require(!compact(half, 1, false).ok && fs::exists(pack(1)) && removals == 0, "an existing pack is never overwritten or removed");
+
+    const auto changed = parts.entries[0].name;
+    parts.entries.erase(parts.entries.begin());
+    parts.Add(changed, Wrap(MakeKey(9000, 80), PlanPayload(9000)));
+    const auto rest = compact(rich.entries, 2, false);
+    Require(rest.ok && rest.journalRemoved && removals == 1, "the journal is removed after the pack is verified: " + rest.error);
+    Require(rest.pack.build.alreadyPacked.size() == half - 1, "unchanged entries of an older pack are skipped, got " + std::to_string(rest.pack.build.alreadyPacked.size()));
+    Require(rest.pack.verify.matched == rich.entries - half + 1, "new and changed entries are written and verified");
+    Require(FormatCompactReport(rest).find("12,345 B") != std::string::npos, "the report gives the journal bytes freed");
+
+    const auto first = ListPacks(dir.path);
+    parts.entries.pop_back();
+    const auto again = compact(parts.entries.size(), 3, false);
+    Require(again.ok && again.journalRemoved && !again.pack.build.packWritten && !fs::exists(pack(3)), "a journal that is already packed is removed without a new pack");
+    Require(first.size() == 2 && ListPacks(dir.path) == first, "older packs are left alone");
+}
+
+void TestImport() {
+    TempDir dir("import");
+    const auto rich = FillRich(dir.Cache(), false);
+    PublishOptions options;
+    const auto target = dir.path / "entries-0000000000000001.pack";
+    const auto report = ImportFolder(dir.Cache(), target, options);
+    Require(report.ok && report.packKept && report.verify.matched == rich.entries, "a folder of entry files is imported and verified: " + report.error);
+    Require(Parts(dir.Cache()).entries.size() == rich.entries, "importing leaves the source files alone");
+    Require(FormatImportReport(dir.Cache(), report).find("can be deleted") != std::string::npos, "the import report says what can be deleted");
+    options.build.existingPacks = ListPacks(dir.path);
+    const auto again = ImportFolder(dir.Cache(), dir.path / "entries-0000000000000002.pack", options);
+    Require(again.ok && !again.build.packWritten && again.build.alreadyPacked.size() == rich.entries, "importing twice writes nothing new");
+}
+
 }
 
 int main() {
@@ -517,6 +642,9 @@ int main() {
     TestChangedDuringBuild();
     TestVerifyMissing();
     TestVanishingFiles();
+    TestParts();
+    TestCompact();
+    TestImport();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

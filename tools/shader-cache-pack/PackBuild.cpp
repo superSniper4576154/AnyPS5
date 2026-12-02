@@ -3,6 +3,7 @@
 #include "ShaderCacheStore.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -30,7 +31,10 @@
 #include <windows.h>
 #include <psapi.h>
 #else
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
+#include <unistd.h>
 #endif
 
 namespace ShaderCachePack {
@@ -121,6 +125,43 @@ void PeakMemory(std::uint64_t& workingSet, std::uint64_t& commit) {
     rusage usage{};
     if (getrusage(RUSAGE_SELF, &usage) == 0) workingSet = static_cast<std::uint64_t>(usage.ru_maxrss) * KiB;
     commit = 0;
+#endif
+}
+
+void ReleasePages(std::span<const std::byte> bytes) {
+    if (bytes.empty()) return;
+#ifdef _WIN32
+    VirtualUnlock(const_cast<std::byte*>(bytes.data()), bytes.size());
+#elif defined(MADV_COLD)
+    static const auto page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
+    const auto address = reinterpret_cast<std::uintptr_t>(bytes.data());
+    const auto begin = (address + page - 1) / page * page;
+    const auto end = (address + bytes.size()) / page * page;
+    if (begin < end) madvise(reinterpret_cast<void*>(begin), end - begin, MADV_COLD);
+#endif
+}
+
+bool FlushToDisk(const std::filesystem::path& path, std::string& error) {
+#ifdef _WIN32
+    const auto handle = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const bool flushed = handle != INVALID_HANDLE_VALUE && FlushFileBuffers(handle) != 0;
+    const auto code = static_cast<int>(GetLastError());
+    if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+    if (!flushed) error = "cannot flush " + path.string() + " to disk: " + std::system_category().message(code);
+    return flushed;
+#else
+    const auto parent = path.parent_path();
+    const std::vector<std::filesystem::path> targets{path, parent.empty() ? std::filesystem::path(".") : parent};
+    for (const auto& target : targets) {
+        const auto file = open(target.c_str(), O_RDONLY | O_CLOEXEC);
+        const bool flushed = file >= 0 && fsync(file) == 0;
+        const auto code = errno;
+        if (file >= 0) close(file);
+        if (flushed) continue;
+        error = "cannot flush " + target.string() + " to disk: " + std::system_category().message(code);
+        return false;
+    }
+    return true;
 #endif
 }
 
@@ -224,6 +265,165 @@ void RunParallel(unsigned threads, ErrorSlot& errors, Work work, Report report) 
     for (auto& thread : pool) thread.join();
 }
 
+struct EntryLayout {
+    std::uint64_t fileBytes = 0;
+    std::uint64_t moduleOffset = 0;
+    std::uint64_t moduleBytes = 0;
+};
+
+struct EntryView {
+    std::span<const std::byte> meta;
+    std::span<const std::byte> module;
+    std::uint64_t moduleOffset = 0;
+};
+
+struct ReadBuffer {
+    Bytes file;
+    Bytes meta;
+};
+
+class EntrySource {
+public:
+    EntrySource() = default;
+    virtual ~EntrySource() = default;
+    EntrySource(const EntrySource&) = delete;
+    EntrySource& operator=(const EntrySource&) = delete;
+    [[nodiscard]] virtual bool List(BuildReport& report, std::string& error) = 0;
+    [[nodiscard]] virtual const std::vector<Hash128>& Names() const = 0;
+    [[nodiscard]] virtual bool Immutable() const = 0;
+    [[nodiscard]] virtual bool Read(std::uint32_t index, const EntryLayout* expected, ReadBuffer& buffer, EntryView& view) const = 0;
+    virtual void Release(std::span<const std::byte> bytes) const = 0;
+};
+
+class FolderSource final : public EntrySource {
+public:
+    explicit FolderSource(std::filesystem::path cacheFolder) : folder(std::move(cacheFolder)) {}
+
+    bool List(BuildReport& report, std::string& error) override {
+        auto listing = ListFolder(folder);
+        if (!listing.ok) {
+            error = std::move(listing.error);
+            return false;
+        }
+        names = std::move(listing.entries);
+        report.skipped = std::move(listing.skipped);
+        report.skippedBytes = listing.skippedBytes;
+        return true;
+    }
+
+    [[nodiscard]] const std::vector<Hash128>& Names() const override { return names; }
+    [[nodiscard]] bool Immutable() const override { return false; }
+
+    bool Read(std::uint32_t index, const EntryLayout* expected, ReadBuffer& buffer, EntryView& view) const override {
+        if (!ReadWholeFile(folder / EntryFileName(names[index]), buffer.file)) return false;
+        const std::span<const std::byte> whole(buffer.file);
+        EntrySplit split;
+        if (expected) {
+            if (whole.size() != expected->fileBytes) return false;
+            split.moduleOffset = static_cast<std::size_t>(expected->moduleOffset);
+            split.moduleBytes = static_cast<std::size_t>(expected->moduleBytes);
+        } else {
+            split = SplitEntry(whole);
+        }
+        BuildMeta(whole, split.moduleOffset, split.moduleBytes, buffer.meta);
+        view.meta = buffer.meta;
+        view.module = whole.subspan(split.moduleOffset, split.moduleBytes);
+        view.moduleOffset = split.moduleOffset;
+        return true;
+    }
+
+    void Release(std::span<const std::byte>) const override {}
+
+private:
+    const std::filesystem::path folder;
+    std::vector<Hash128> names;
+};
+
+class PartsSource final : public EntrySource {
+public:
+    explicit PartsSource(std::span<const EntryParts> entryParts) : parts(entryParts) {}
+
+    bool List(BuildReport&, std::string& error) override {
+        order.reserve(parts.size());
+        for (const auto& part : parts) {
+            if (part.moduleOffset > part.meta.size()) {
+                error = "entry " + EntryFileName(part.name) + " has its module past the end of its meta";
+                return false;
+            }
+            order.push_back(&part);
+        }
+        std::sort(order.begin(), order.end(), [](const EntryParts* left, const EntryParts* right) { return left->name < right->name; });
+        names.reserve(order.size());
+        for (const auto* part : order) {
+            if (!names.empty() && names.back() == part->name) {
+                error = "entry " + EntryFileName(part->name) + " is listed twice";
+                return false;
+            }
+            names.push_back(part->name);
+        }
+        return true;
+    }
+
+    [[nodiscard]] const std::vector<Hash128>& Names() const override { return names; }
+    [[nodiscard]] bool Immutable() const override { return true; }
+
+    bool Read(std::uint32_t index, const EntryLayout*, ReadBuffer&, EntryView& view) const override {
+        const auto& part = *order[index];
+        view.meta = part.meta;
+        view.module = part.module;
+        view.moduleOffset = part.moduleOffset;
+        return true;
+    }
+
+    void Release(std::span<const std::byte> bytes) const override { ReleasePages(bytes); }
+
+private:
+    const std::span<const EntryParts> parts;
+    std::vector<const EntryParts*> order;
+    std::vector<Hash128> names;
+};
+
+class ExistingPacks {
+public:
+    explicit ExistingPacks(const std::vector<std::filesystem::path>& paths) {
+        for (const auto& path : paths) {
+            auto reader = std::make_unique<PackReader>(path);
+            if (reader->Valid()) readers.push_back(std::move(reader));
+        }
+    }
+
+    [[nodiscard]] bool Hold(const Hash128& name, const EntryLayout& layout, const Hash128& metaHash, const Hash128& moduleHash, std::unique_ptr<Decompressor>& decompressor, Bytes& scratch) const {
+        bool found = false;
+        for (const auto& reader : readers) {
+            const auto* record = reader->Find(name);
+            if (!record) continue;
+            if (!Describes(*reader, *record, layout, metaHash, moduleHash)) return false;
+            found = true;
+        }
+        if (!found) return false;
+        if (!decompressor) decompressor = std::make_unique<Decompressor>();
+        for (const auto& reader : readers) {
+            const auto* record = reader->Find(name);
+            if (!record) continue;
+            if (!reader->ReadBlob(record->metaBlob, scratch, *decompressor)) return false;
+            if (record->moduleBlob != NoBlob && !reader->ReadBlob(record->moduleBlob, scratch, *decompressor)) return false;
+        }
+        return true;
+    }
+
+private:
+    static bool Describes(const PackReader& reader, const EntryRecord& record, const EntryLayout& layout, const Hash128& metaHash, const Hash128& moduleHash) {
+        if (record.moduleOffset != layout.moduleOffset || (record.moduleBlob == NoBlob) != (layout.moduleBytes == 0)) return false;
+        const auto meta = reader.Blob(record.metaBlob);
+        if (meta.rawHash != metaHash || meta.rawBytes != layout.fileBytes - layout.moduleBytes) return false;
+        if (record.moduleBlob == NoBlob) return true;
+        const auto module = reader.Blob(record.moduleBlob);
+        return module.rawHash == moduleHash && module.rawBytes == layout.moduleBytes;
+    }
+
+    std::vector<std::unique_ptr<PackReader>> readers;
+};
+
 struct Entry {
     Hash128 name{};
     std::uint64_t fileBytes = 0;
@@ -234,6 +434,8 @@ struct Entry {
     std::uint32_t module = None;
     std::uint32_t meta = None;
     bool readable = false;
+    bool packed = false;
+    [[nodiscard]] EntryLayout Layout() const { return {fileBytes, moduleOffset, moduleBytes}; }
 };
 
 struct ModuleInfo {
@@ -285,12 +487,9 @@ struct UnitResult {
 };
 
 struct Buffers {
-    Bytes file;
-    Bytes meta;
+    ReadBuffer entry;
+    ReadBuffer fetched;
     Bytes key;
-    Bytes fetchFile;
-    Bytes fetchMeta;
-    Bytes fetched;
 };
 
 struct Sample {
@@ -301,8 +500,8 @@ struct Sample {
 
 class Builder {
 public:
-    Builder(const std::filesystem::path& cacheFolder, const std::filesystem::path& pack, const BuildOptions& buildOptions, BuildReport& buildReport)
-        : folder(cacheFolder), packPath(pack), options(buildOptions), report(buildReport), threads(ThreadCount(buildOptions.threads)) {}
+    Builder(EntrySource& entrySource, const std::filesystem::path& pack, const BuildOptions& buildOptions, BuildReport& buildReport)
+        : source(entrySource), packPath(pack), options(buildOptions), report(buildReport), threads(ThreadCount(buildOptions.threads)) {}
 
     void Run() {
         const auto start = Clock::now();
@@ -318,6 +517,12 @@ public:
         Scan();
         if (errors.Failed()) return Fail(errors.Text());
         Plan();
+        if (options.skipEmptyPack && units.empty()) {
+            report.ok = report.unreadableAtScan == 0;
+            if (!report.ok) report.error = "no entry is readable";
+            report.totalSeconds = SecondsSince(start);
+            return;
+        }
         Dictionaries();
         if (errors.Failed()) return Fail(errors.Text());
         if (options.afterPlan) options.afterPlan();
@@ -330,7 +535,7 @@ public:
     }
 
 private:
-    const std::filesystem::path folder;
+    EntrySource& source;
     const std::filesystem::path packPath;
     const BuildOptions& options;
     BuildReport& report;
@@ -365,20 +570,15 @@ private:
         std::fflush(options.progress);
     }
 
-    [[nodiscard]] std::filesystem::path PathOf(std::uint32_t entry) const { return folder / EntryFileName(entries[entry].name); }
-
     bool List() {
         const auto start = Clock::now();
-        Progress("listing %s\n", folder.string().c_str());
-        auto listing = ListFolder(folder);
-        if (!listing.ok) {
-            Fail(listing.error);
+        std::string error;
+        if (!source.List(report, error)) {
+            Fail(std::move(error));
             return false;
         }
-        report.folderEntryFiles = listing.entries.size();
-        report.skipped = std::move(listing.skipped);
-        report.skippedBytes = listing.skippedBytes;
-        auto names = std::move(listing.entries);
+        auto names = source.Names();
+        report.folderEntryFiles = names.size();
         if (options.limit != 0 && names.size() > options.limit) names.resize(static_cast<std::size_t>(options.limit));
         if (names.size() >= None) {
             Fail("too many entries");
@@ -400,27 +600,27 @@ private:
         std::atomic<std::size_t> done{0};
         std::atomic<std::uint64_t> readBytes{0};
         std::mutex sketchMutex;
+        const ExistingPacks existing(options.existingPacks);
         const auto work = [&] {
-            Bytes file;
-            Bytes meta;
+            ReadBuffer buffer;
+            Bytes scratch;
+            std::unique_ptr<Decompressor> decompressor;
             for (;;) {
                 if (errors.Failed()) return;
                 const auto index = next.fetch_add(1);
                 if (index >= entries.size()) return;
                 auto& entry = entries[index];
-                if (ReadWholeFile(PathOf(static_cast<std::uint32_t>(index)), file)) {
+                EntryView view;
+                if (source.Read(static_cast<std::uint32_t>(index), nullptr, buffer, view)) {
                     entry.readable = true;
-                    entry.fileBytes = file.size();
-                    readBytes.fetch_add(file.size());
-                    const std::span<const std::byte> whole(file);
-                    const auto split = SplitEntry(whole);
-                    entry.moduleOffset = split.moduleOffset;
-                    entry.moduleBytes = split.moduleBytes;
-                    BuildMeta(whole, split.moduleOffset, split.moduleBytes, meta);
-                    entry.metaHash = ContentHash(meta);
-                    if (split.moduleBytes != 0) {
-                        const auto module = whole.subspan(split.moduleOffset, split.moduleBytes);
-                        entry.moduleHash = ContentHash(module);
+                    entry.fileBytes = view.meta.size() + view.module.size();
+                    entry.moduleOffset = view.moduleOffset;
+                    entry.moduleBytes = view.module.size();
+                    readBytes.fetch_add(entry.fileBytes);
+                    entry.metaHash = ContentHash(view.meta);
+                    if (!view.module.empty()) entry.moduleHash = ContentHash(view.module);
+                    entry.packed = existing.Hold(entry.name, entry.Layout(), entry.metaHash, entry.moduleHash, decompressor, scratch);
+                    if (!view.module.empty() && !entry.packed) {
                         ModuleSketch* slot = nullptr;
                         {
                             std::lock_guard lock(sketchMutex);
@@ -428,11 +628,13 @@ private:
                             if (inserted) slot = &it->second;
                         }
                         if (slot) {
-                            const auto sketch = SketchModule(module);
+                            const auto sketch = SketchModule(view.module);
                             std::lock_guard lock(sketchMutex);
                             *slot = sketch;
                         }
                     }
+                    source.Release(view.meta);
+                    source.Release(view.module);
                 }
                 done.fetch_add(1);
             }
@@ -450,6 +652,12 @@ private:
         for (auto& entry : entries) {
             if (!entry.readable) {
                 ++report.unreadableAtScan;
+                continue;
+            }
+            if (entry.packed) {
+                entry.readable = false;
+                report.alreadyPacked.push_back(entry.name);
+                report.alreadyPackedBytes += entry.fileBytes;
                 continue;
             }
             report.entryBytes += entry.fileBytes;
@@ -575,41 +783,31 @@ private:
         blobFailed.assign(nextBlob, 0);
     }
 
-    bool ReadVerified(std::uint32_t index, Bytes& file, Bytes& meta, std::uint64_t& readBytes) {
+    bool ReadVerified(std::uint32_t index, ReadBuffer& buffer, EntryView& view, std::uint64_t& readBytes) {
         if (changed[index].load() != 0) return false;
         const auto& entry = entries[index];
-        if (!ReadWholeFile(PathOf(index), file) || file.size() != entry.fileBytes) {
-            changed[index].store(1);
-            return false;
-        }
-        readBytes += file.size();
-        const std::span<const std::byte> whole(file);
-        bool same = true;
-        if (entry.moduleBytes != 0) same = ContentHash(whole.subspan(entry.moduleOffset, entry.moduleBytes)) == entry.moduleHash;
+        const auto layout = entry.Layout();
+        bool same = source.Read(index, &layout, buffer, view);
+        if (source.Immutable()) return same;
         if (same) {
-            BuildMeta(whole, entry.moduleOffset, entry.moduleBytes, meta);
-            same = ContentHash(meta) == entry.metaHash;
+            readBytes += entry.fileBytes;
+            same = (entry.moduleBytes == 0 || ContentHash(view.module) == entry.moduleHash) && ContentHash(view.meta) == entry.metaHash;
         }
         if (!same) changed[index].store(1);
         return same;
     }
 
-    bool FetchModule(std::uint32_t module, Bytes& out, Bytes& file, Bytes& meta, std::uint64_t& readBytes) {
-        for (const auto index : moduleEntries.Of(module)) {
-            if (!ReadVerified(index, file, meta, readBytes)) continue;
-            const auto& entry = entries[index];
-            const auto begin = file.begin() + static_cast<std::ptrdiff_t>(entry.moduleOffset);
-            out.assign(begin, begin + static_cast<std::ptrdiff_t>(entry.moduleBytes));
-            return true;
+    bool Fetch(std::span<const std::uint32_t> candidates, ReadBuffer& buffer, EntryView& view, std::uint64_t& readBytes) {
+        for (const auto index : candidates) {
+            if (ReadVerified(index, buffer, view, readBytes)) return true;
         }
         return false;
     }
 
-    bool FetchMeta(std::uint32_t meta, Bytes& out, Bytes& file, std::uint64_t& readBytes) {
-        for (const auto index : metaEntries.Of(meta)) {
-            if (ReadVerified(index, file, out, readBytes)) return true;
-        }
-        return false;
+    std::span<const std::byte> Keep(std::span<const std::byte> bytes, Bytes& storage) const {
+        if (source.Immutable()) return bytes;
+        storage.assign(bytes.begin(), bytes.end());
+        return storage;
     }
 
     std::vector<Sample> PickSamples(const std::vector<std::uint32_t>& eligible, const std::vector<Hash128>& hashes, const std::vector<std::uint64_t>& sizes) {
@@ -689,15 +887,18 @@ private:
         for (auto& sample : moduleSamples) work.emplace_back(false, &sample);
         std::atomic<std::size_t> next{0};
         const auto task = [&] {
-            Bytes file;
-            Bytes meta;
+            ReadBuffer buffer;
             std::uint64_t readBytes = 0;
             for (;;) {
                 const auto index = next.fetch_add(1);
                 if (index >= work.size()) break;
                 auto& [isMeta, sample] = work[index];
-                const bool ok = isMeta ? FetchMeta(sample->id, sample->bytes, file, readBytes) : FetchModule(sample->id, sample->bytes, file, meta, readBytes);
-                if (!ok) sample->bytes.clear();
+                EntryView view;
+                if (!Fetch((isMeta ? metaEntries : moduleEntries).Of(sample->id), buffer, view, readBytes)) continue;
+                const auto bytes = isMeta ? view.meta : view.module;
+                sample->bytes.assign(bytes.begin(), bytes.end());
+                if (source.Immutable()) readBytes += bytes.size();
+                source.Release(bytes);
             }
             dictionaryRead.fetch_add(readBytes);
         };
@@ -775,11 +976,14 @@ private:
         result.produced.assign(unit.blobCount, 0);
         bool haveKey = false;
         bool keyTried = false;
+        std::span<const std::byte> key;
         const auto obtainKey = [&]() -> bool {
             if (haveKey) return true;
             if (keyTried || unit.keyframe == None) return false;
             keyTried = true;
-            haveKey = FetchModule(unit.keyframe, buffers.key, buffers.fetchFile, buffers.fetchMeta, readBytes);
+            EntryView view;
+            haveKey = Fetch(moduleEntries.Of(unit.keyframe), buffers.fetched, view, readBytes);
+            if (haveKey) key = Keep(view.module, buffers.key);
             return haveKey;
         };
         const auto moduleSlot = [&](std::uint32_t module) -> std::uint32_t {
@@ -797,13 +1001,15 @@ private:
             if (modules[module].base != None) {
                 if (obtainKey()) {
                     request.baseBlob = moduleBlob[modules[module].base];
-                    request.baseBytes = buffers.key;
+                    request.baseBytes = key;
                 }
             } else if (moduleDictionary != None && bytes.size() <= ModuleDictionaryMaxBytes) {
                 request.dictionary = moduleDictionary;
             }
             result.blobs[slot] = compressor.Compress(request);
             result.produced[slot] = 1;
+            if (source.Immutable()) readBytes += bytes.size();
+            if (bytes.data() != key.data()) source.Release(bytes);
         };
         const auto compressMeta = [&](std::span<const std::byte> bytes, std::uint32_t slot) {
             BlobRequest request;
@@ -812,33 +1018,37 @@ private:
             if (metaDictionary != None && !bytes.empty() && bytes.size() <= MetaDictionaryMaxBytes) request.dictionary = metaDictionary;
             result.blobs[slot] = compressor.Compress(request);
             result.produced[slot] = 1;
+            if (source.Immutable()) readBytes += bytes.size();
+            if (bytes.data() != key.data()) source.Release(bytes);
         };
         for (auto position = unit.entryBegin; position < unit.entryEnd; ++position) {
             if (errors.Failed()) return result;
             const auto index = unitEntries[position];
-            if (!ReadVerified(index, buffers.file, buffers.meta, readBytes)) continue;
+            EntryView view;
+            if (!ReadVerified(index, buffers.entry, view, readBytes)) continue;
             const auto& entry = entries[index];
             if (entry.module != None) {
-                const auto module = std::span<const std::byte>(buffers.file).subspan(entry.moduleOffset, entry.moduleBytes);
                 if (entry.module == unit.keyframe && !haveKey) {
-                    buffers.key.assign(module.begin(), module.end());
+                    key = Keep(view.module, buffers.key);
                     haveKey = true;
                 }
                 const auto slot = moduleSlot(entry.module);
-                if (slot != None && !result.produced[slot]) compressModule(entry.module, module, slot);
+                if (slot != None && !result.produced[slot]) compressModule(entry.module, view.module, slot);
             }
             const auto slot = metaSlot(entry.meta);
-            if (slot != None && !result.produced[slot]) compressMeta(buffers.meta, slot);
+            if (slot != None && !result.produced[slot]) compressMeta(view.meta, slot);
         }
         for (std::uint32_t slot = 0; slot < unit.blobCount; ++slot) {
             if (result.produced[slot]) continue;
             const auto owner = blobOwner[unit.firstBlob + slot];
+            EntryView view;
             if (slot < unit.moduleCount) {
-                if (FetchModule(owner, buffers.fetched, buffers.fetchFile, buffers.fetchMeta, readBytes)) compressModule(owner, buffers.fetched, slot);
-            } else if (FetchMeta(owner, buffers.fetched, buffers.fetchFile, readBytes)) {
-                compressMeta(buffers.fetched, slot);
+                if (Fetch(moduleEntries.Of(owner), buffers.entry, view, readBytes)) compressModule(owner, view.module, slot);
+            } else if (Fetch(metaEntries.Of(owner), buffers.entry, view, readBytes)) {
+                compressMeta(view.meta, slot);
             }
         }
+        source.Release(key);
         for (const auto& blob : result.blobs) result.storedBytes += blob.data.size();
         return result;
     }
@@ -1005,10 +1215,8 @@ private:
             EntryRecord record;
             record.name = entry.name;
             record.metaBlob = metaBlob[entry.meta];
-            if (entry.module != None) {
-                record.moduleBlob = moduleBlob[entry.module];
-                record.moduleOffset = entry.moduleOffset;
-            }
+            record.moduleOffset = entry.moduleOffset;
+            if (entry.module != None) record.moduleBlob = moduleBlob[entry.module];
             if (blobFailed[record.metaBlob] || (record.moduleBlob != NoBlob && blobFailed[record.moduleBlob])) {
                 ++report.droppedMissingBlob;
                 continue;
@@ -1027,6 +1235,7 @@ private:
         report.dictionaryBytes = summary->dictionaryBytes;
         report.indexBytes = summary->indexBytes;
         report.packBytes = summary->fileBytes;
+        report.packWritten = true;
         report.ok = true;
     }
 };
@@ -1103,12 +1312,10 @@ std::string DictionaryText(const DictionaryFigure& figure) {
     return text;
 }
 
-}
-
-BuildReport BuildPack(const std::filesystem::path& cacheFolder, const std::filesystem::path& packPath, const BuildOptions& options) {
+BuildReport BuildFrom(EntrySource& source, const std::filesystem::path& packPath, const BuildOptions& options) {
     BuildReport report;
     try {
-        Builder builder(cacheFolder, packPath, options, report);
+        Builder builder(source, packPath, options, report);
         builder.Run();
     } catch (const std::exception& exception) {
         report.ok = false;
@@ -1118,14 +1325,15 @@ BuildReport BuildPack(const std::filesystem::path& cacheFolder, const std::files
     return report;
 }
 
-std::string FormatBuildReport(const BuildReport& report) {
-    Table table;
-    table.Heading("shader_cache_pack build");
-    table.Row("result", report.ok ? "ok" : "FAILED: " + report.error);
+void AddOptions(Table& table, const BuildReport& report) {
     table.Row("options", Format("threads %u, level %d, delta %s, dictionary %s, min similarity %.2f, memory %llu MiB, limit ", report.threads, report.level, report.delta ? "on" : "off", report.dictionary ? "on" : "off", report.minimumSimilarity, static_cast<unsigned long long>(report.memoryMiB)) + (report.limit == 0 ? std::string("none") : Grouped(report.limit)));
+}
+
+void AddInput(Table& table, const BuildReport& report) {
     table.Heading("input");
     table.Row("entry files in folder", Grouped(report.folderEntryFiles));
-    table.Row("entry files selected", CountBytes(report.entryFiles, report.entryBytes));
+    table.Row("entry files selected", CountBytes(report.entryFiles, report.entryBytes + report.alreadyPackedBytes));
+    if (!report.alreadyPacked.empty()) table.Row("already in a pack", CountBytes(report.alreadyPacked.size(), report.alreadyPackedBytes));
     table.Row("unreadable at scan", Grouped(report.unreadableAtScan));
     table.Row("skipped files", CountBytes(report.skipped.size(), report.skippedBytes));
     for (std::size_t i = 0; i < report.skipped.size() && i < ListedSkipped; ++i) {
@@ -1133,6 +1341,9 @@ std::string FormatBuildReport(const BuildReport& report) {
         table.Row("  " + skipped.name, skipped.directory ? std::string("directory") : Human(skipped.bytes));
     }
     if (report.skipped.size() > ListedSkipped) table.Row("  ...", Grouped(report.skipped.size() - ListedSkipped) + " more");
+}
+
+void AddContent(Table& table, const BuildReport& report) {
     table.Heading("modules");
     table.Row("entries with a module", Grouped(report.entriesWithModule));
     table.Row("module bytes, all entries", Human(report.moduleBytes));
@@ -1164,6 +1375,9 @@ std::string FormatBuildReport(const BuildReport& report) {
     table.Row("entries dropped as changed", Grouped(report.droppedChanged));
     table.Row("entries dropped, blob missing", Grouped(report.droppedMissingBlob));
     table.Row("overall ratio (entry/pack bytes)", Ratio(report.entriesWrittenBytes, report.packBytes));
+}
+
+void AddPhases(Table& table, const BuildReport& report) {
     table.Heading("time");
     table.Row("list", Format("%.2f s", report.listSeconds));
     table.Row("scan", Format("%.2f s, %s read at ", report.scanSeconds, Human(report.scanReadBytes).c_str()) + Rate(report.scanReadBytes, report.scanSeconds));
@@ -1171,8 +1385,117 @@ std::string FormatBuildReport(const BuildReport& report) {
     table.Row("dictionaries", Format("%.2f s, %s read", report.dictionarySeconds, Human(report.dictionaryReadBytes).c_str()));
     table.Row("compress and write", Format("%.2f s, %s read at ", report.writeSeconds, Human(report.writeReadBytes).c_str()) + Rate(report.writeReadBytes, report.writeSeconds) + ", " + Rate(report.distinctModuleBytes + report.distinctMetaBytes, report.writeSeconds) + " of distinct blobs");
     table.Row("finish", Format("%.2f s", report.finishSeconds));
-    table.Row("total", Format("%.2f s", report.totalSeconds));
+}
+
+void AddTotal(Table& table, double seconds, const BuildReport& report) {
+    table.Row("total", Format("%.2f s", seconds));
     table.Row("peak memory", "working set " + Human(report.peakWorkingSetBytes) + (report.peakCommitBytes != 0 ? ", commit " + Human(report.peakCommitBytes) : std::string()));
+}
+
+void AddVerified(Table& table, const PublishReport& report) {
+    table.Row("pack", report.packKept ? report.packPath.string() : std::string(report.build.packWritten ? "removed" : "none written"));
+    table.Row("entries verified", CountBytes(report.verify.matched, report.verify.bytesChecked));
+    for (const auto& failure : report.verify.failures) table.Row("failure", failure);
+}
+
+void AddPublishPhases(Table& table, const PublishReport& report) {
+    AddPhases(table, report.build);
+    table.Row("flush to disk", Format("%.2f s", report.flushSeconds));
+    table.Row("verify", Format("%.2f s, %s compared at ", report.verify.verifySeconds, Human(report.verify.bytesChecked).c_str()) + Rate(report.verify.bytesChecked, report.verify.verifySeconds));
+}
+
+template <typename Build, typename Verify>
+PublishReport Publish(const std::filesystem::path& packPath, const PublishOptions& options, Build build, Verify verify) {
+    PublishReport report;
+    report.packPath = packPath;
+    const auto start = Clock::now();
+    std::error_code error;
+    const bool exists = std::filesystem::exists(packPath, error);
+    if (exists || error) {
+        report.error = exists ? packPath.string() + " already exists" : "cannot check " + packPath.string() + ": " + error.message();
+        return report;
+    }
+    const auto run = [&] {
+        auto buildOptions = options.build;
+        buildOptions.skipEmptyPack = true;
+        report.build = build(buildOptions);
+        if (!report.build.ok) {
+            report.error = "building the pack failed: " + report.build.error;
+            return;
+        }
+        if (report.build.packWritten && options.afterBuild) options.afterBuild(packPath);
+        const auto flushStart = Clock::now();
+        if (report.build.packWritten && !FlushToDisk(packPath, report.error)) return;
+        if (!report.build.alreadyPacked.empty()) {
+            for (const auto& existing : options.build.existingPacks) {
+                if (!FlushToDisk(existing, report.error)) return;
+            }
+        }
+        report.flushSeconds = SecondsSince(flushStart);
+        if (report.build.packWritten) {
+            VerifyOptions verifyOptions;
+            verifyOptions.threads = options.build.threads;
+            verifyOptions.decodePass = false;
+            verifyOptions.exclude = report.build.alreadyPacked;
+            verifyOptions.progress = options.build.progress;
+            report.verify = verify(verifyOptions);
+            if (!report.verify.ok) {
+                report.error = "verifying the pack failed: " + report.verify.error;
+                return;
+            }
+        }
+        report.ok = true;
+    };
+    try {
+        run();
+    } catch (const std::exception& exception) {
+        report.ok = false;
+        report.error = exception.what();
+    }
+    report.packKept = report.ok && report.build.packWritten;
+    if (!report.ok) {
+        std::filesystem::remove(packPath, error);
+        if (error) report.error += "; cannot remove " + packPath.string() + ": " + error.message();
+    }
+    report.totalSeconds = SecondsSince(start);
+    PeakMemory(report.build.peakWorkingSetBytes, report.build.peakCommitBytes);
+    return report;
+}
+
+bool IsPackName(std::string_view name) {
+    constexpr std::string_view prefix = "entries-";
+    constexpr std::string_view suffix = ".pack";
+    constexpr std::size_t digits = 16;
+    if (name.size() != prefix.size() + digits + suffix.size() || !name.starts_with(prefix) || !name.ends_with(suffix)) return false;
+    return name.substr(prefix.size(), digits).find_first_not_of("0123456789abcdef") == std::string_view::npos;
+}
+
+bool SameBytes(std::span<const std::byte> left, std::span<const std::byte> right) {
+    return left.size() == right.size() && (left.empty() || std::memcmp(left.data(), right.data(), left.size()) == 0);
+}
+
+}
+
+BuildReport BuildPack(const std::filesystem::path& cacheFolder, const std::filesystem::path& packPath, const BuildOptions& options) {
+    if (options.progress) std::fprintf(options.progress, "listing %s\n", cacheFolder.string().c_str());
+    FolderSource source(cacheFolder);
+    return BuildFrom(source, packPath, options);
+}
+
+BuildReport BuildPackFromParts(std::span<const EntryParts> parts, const std::filesystem::path& packPath, const BuildOptions& options) {
+    PartsSource source(parts);
+    return BuildFrom(source, packPath, options);
+}
+
+std::string FormatBuildReport(const BuildReport& report) {
+    Table table;
+    table.Heading("shader_cache_pack build");
+    table.Row("result", report.ok ? "ok" : "FAILED: " + report.error);
+    AddOptions(table, report);
+    AddInput(table, report);
+    AddContent(table, report);
+    AddPhases(table, report);
+    AddTotal(table, report.totalSeconds, report);
     return table.text;
 }
 
@@ -1201,6 +1524,7 @@ VerifyReport VerifyPack(const std::filesystem::path& cacheFolder, const std::fil
             if (!std::binary_search(listing.entries.begin(), listing.entries.end(), entry.name)) ++report.packEntriesNotInFolder;
         }
         auto names = listing.entries;
+        std::erase_if(names, [&](const Hash128& name) { return std::binary_search(options.exclude.begin(), options.exclude.end(), name); });
         if (options.limit != 0 && names.size() > options.limit) names.resize(static_cast<std::size_t>(options.limit));
         report.entryFiles = names.size();
         struct Item {
@@ -1324,6 +1648,198 @@ VerifyReport VerifyPack(const std::filesystem::path& cacheFolder, const std::fil
         report.error = exception.what();
     }
     return report;
+}
+
+VerifyReport VerifyPackAgainstParts(std::span<const EntryParts> parts, const std::filesystem::path& packPath, const VerifyOptions& options) {
+    VerifyReport report;
+    report.threads = ThreadCount(options.threads);
+    try {
+        PackReader reader(packPath);
+        if (!reader.Valid()) {
+            report.error = "cannot open pack " + packPath.string() + ": " + reader.Error();
+            return report;
+        }
+        report.packEntries = reader.Entries().size();
+        report.folderEntryFiles = parts.size();
+        struct Item {
+            std::uint32_t base = NoBlob;
+            std::uint32_t module = NoBlob;
+            const EntryParts* part = nullptr;
+            const EntryRecord* record = nullptr;
+        };
+        std::vector<Item> items;
+        items.reserve(parts.size());
+        std::uint64_t found = 0;
+        for (const auto& part : parts) {
+            if (std::binary_search(options.exclude.begin(), options.exclude.end(), part.name)) continue;
+            Item item;
+            item.part = &part;
+            item.record = reader.Find(part.name);
+            if (item.record) {
+                ++found;
+                item.module = item.record->moduleBlob;
+                if (item.module != NoBlob) item.base = reader.Blob(item.module).baseBlob;
+                if (item.base == NoBlob) item.base = item.module;
+            }
+            items.push_back(item);
+        }
+        report.entryFiles = items.size();
+        report.packEntriesNotInFolder = report.packEntries - std::min(report.packEntries, found);
+        std::stable_sort(items.begin(), items.end(), [](const Item& left, const Item& right) { return left.base != right.base ? left.base < right.base : left.module < right.module; });
+        std::atomic<std::size_t> next{0};
+        std::atomic<std::uint64_t> matched{0};
+        std::atomic<std::uint64_t> missing{0};
+        std::atomic<std::uint64_t> mismatched{0};
+        std::atomic<std::uint64_t> checkedBytes{0};
+        std::mutex failureMutex;
+        const auto note = [&](const Hash128& name, const char* what) {
+            std::lock_guard lock(failureMutex);
+            if (report.failures.size() < ListedFailures) report.failures.push_back(EntryFileName(name) + ": " + what);
+        };
+        ErrorSlot errors;
+        const auto start = Clock::now();
+        const auto work = [&] {
+            Decompressor decompressor;
+            Bytes meta;
+            Bytes module;
+            std::uint32_t decoded = NoBlob;
+            const auto matches = [&](const EntryParts& part, const EntryRecord& record) {
+                if (record.moduleOffset != part.moduleOffset || (record.moduleBlob == NoBlob) != part.module.empty()) return false;
+                if (record.moduleBlob != NoBlob) {
+                    if (record.moduleBlob != decoded) {
+                        decoded = NoBlob;
+                        if (!reader.ReadBlob(record.moduleBlob, module, decompressor)) return false;
+                        decoded = record.moduleBlob;
+                    }
+                    if (!SameBytes(module, part.module)) return false;
+                }
+                return reader.ReadBlob(record.metaBlob, meta, decompressor) && SameBytes(meta, part.meta);
+            };
+            for (;;) {
+                const auto begin = next.fetch_add(VerifyChunk);
+                if (begin >= items.size()) return;
+                const auto end = std::min(items.size(), begin + VerifyChunk);
+                for (auto index = begin; index < end; ++index) {
+                    const auto& item = items[index];
+                    const auto& part = *item.part;
+                    if (!item.record) {
+                        missing.fetch_add(1);
+                        note(part.name, "missing from the pack");
+                        continue;
+                    }
+                    if (matches(part, *item.record)) {
+                        matched.fetch_add(1);
+                        checkedBytes.fetch_add(part.meta.size() + part.module.size());
+                    } else {
+                        mismatched.fetch_add(1);
+                        note(part.name, "does not match");
+                    }
+                    ReleasePages(part.meta);
+                    ReleasePages(part.module);
+                }
+            }
+        };
+        const auto progress = [&] {
+            if (options.progress) std::fprintf(options.progress, "verify: %llu/%zu entries matched\n", static_cast<unsigned long long>(matched.load()), items.size());
+        };
+        RunParallel(report.threads, errors, work, progress);
+        report.verifySeconds = SecondsSince(start);
+        report.matched = matched.load();
+        report.missing = missing.load();
+        report.mismatched = mismatched.load();
+        report.bytesChecked = checkedBytes.load();
+        if (errors.Failed()) {
+            report.error = errors.Text();
+            return report;
+        }
+        report.ok = report.matched == items.size() && report.packEntriesNotInFolder == 0;
+        if (!report.ok) report.error = Grouped(report.missing) + " entries missing, " + Grouped(report.mismatched) + " mismatched, " + Grouped(report.packEntriesNotInFolder) + " unexpected";
+    } catch (const std::exception& exception) {
+        report.ok = false;
+        report.error = exception.what();
+    }
+    return report;
+}
+
+std::vector<std::filesystem::path> ListPacks(const std::filesystem::path& cacheFolder) {
+    std::vector<std::filesystem::path> packs;
+    for (const auto& item : std::filesystem::directory_iterator(cacheFolder)) {
+        const auto encoded = item.path().filename().u8string();
+        if (IsPackName(std::string(encoded.begin(), encoded.end())) && item.is_regular_file()) packs.push_back(item.path());
+    }
+    std::sort(packs.begin(), packs.end());
+    return packs;
+}
+
+CompactReport CompactJournal(const Journal& journal, bool keepJournal, const PublishOptions& options) {
+    CompactReport report;
+    const auto start = Clock::now();
+    report.journalEntries = journal.entries.size();
+    report.journalBytes = journal.bytes;
+    report.journalDropped = journal.dropped;
+    report.pack = Publish(
+        journal.packPath, options,
+        [&](const BuildOptions& buildOptions) { return BuildPackFromParts(journal.entries, journal.packPath, buildOptions); },
+        [&](const VerifyOptions& verifyOptions) { return VerifyPackAgainstParts(journal.entries, journal.packPath, verifyOptions); });
+    report.ok = report.pack.ok;
+    report.error = report.pack.error;
+    if (report.ok && !keepJournal) {
+        const auto removeStart = Clock::now();
+        std::string error;
+        report.journalRemoved = journal.remove(error);
+        report.removeSeconds = SecondsSince(removeStart);
+        if (!report.journalRemoved) {
+            report.ok = false;
+            report.error = "every entry is packed, but the journal could not be removed: " + error;
+        }
+    }
+    report.totalSeconds = SecondsSince(start);
+    return report;
+}
+
+std::string FormatCompactReport(const CompactReport& report) {
+    const auto& build = report.pack.build;
+    Table table;
+    table.Heading("shader_cache_pack compact");
+    table.Row("result", report.ok ? "ok" : "FAILED: " + report.error);
+    AddOptions(table, build);
+    table.Heading("input");
+    table.Row("journal entries", CountBytes(report.journalEntries, build.entryBytes + build.alreadyPackedBytes));
+    table.Row("already in a pack", CountBytes(build.alreadyPacked.size(), build.alreadyPackedBytes));
+    table.Row("damaged journal records", Grouped(report.journalDropped));
+    AddContent(table, build);
+    AddVerified(table, report.pack);
+    table.Row("journal bytes freed", report.journalRemoved ? Grouped(report.journalBytes) + " B (" + Human(report.journalBytes) + ")" : "none, journal of " + Human(report.journalBytes) + " kept");
+    AddPublishPhases(table, report.pack);
+    table.Row("remove journal", Format("%.2f s", report.removeSeconds));
+    AddTotal(table, report.totalSeconds, build);
+    return table.text;
+}
+
+PublishReport ImportFolder(const std::filesystem::path& entryFolder, const std::filesystem::path& packPath, const PublishOptions& options) {
+    return Publish(
+        packPath, options,
+        [&](const BuildOptions& buildOptions) { return BuildPack(entryFolder, packPath, buildOptions); },
+        [&](const VerifyOptions& verifyOptions) { return VerifyPack(entryFolder, packPath, verifyOptions); });
+}
+
+std::string FormatImportReport(const std::filesystem::path& entryFolder, const PublishReport& report) {
+    const auto& build = report.build;
+    Table table;
+    table.Heading("shader_cache_pack import");
+    table.Row("result", report.ok ? "ok" : "FAILED: " + report.error);
+    AddOptions(table, build);
+    AddInput(table, build);
+    AddContent(table, build);
+    AddVerified(table, report);
+    AddPublishPhases(table, report);
+    AddTotal(table, report.totalSeconds, build);
+    if (!report.ok) return table.text;
+    table.Heading("source folder");
+    table.Row("imported, can be deleted", CountBytes(report.verify.matched + build.alreadyPacked.size(), report.verify.bytesChecked + build.alreadyPackedBytes));
+    table.Row("  files", (entryFolder / "<32 hex digits>.bin").string());
+    table.Row("not imported, keep", CountBytes(build.skipped.size(), build.skippedBytes));
+    return table.text;
 }
 
 std::string FormatVerifyReport(const VerifyReport& report) {
