@@ -56,38 +56,50 @@ void EmitKillIfPixelValidMaskInactive(SpirvEmitterState& state) {
 
 // Block metadata is paired with BlockOrder by position (as IrProgram validation does); terminator
 // targets name control-flow ids, which are not IR block ids.
-const IrBlock* TargetBlock(const IrProgram& program, std::uint32_t id) {
-    const auto& blocks = program.BlockOrder();
-    const auto& blockInfo = program.Metadata().blockInfo;
+const SpirvEmitterState::BlockLookup& BlockLookupFor(SpirvEmitterState& state) {
+    auto& lookup = state.blockLookup;
+    if (lookup.built) return lookup;
+    const auto& blocks = state.program.BlockOrder();
+    const auto& blockInfo = state.program.Metadata().blockInfo;
     if (blocks.size() != blockInfo.size()) {
         throw std::runtime_error("SPIR-V control flow block metadata is inconsistent");
     }
-    for (std::size_t index = 0; index < blockInfo.size(); index++) {
-        if (blockInfo[index].id == id) {
-            if (blocks[index] == nullptr) {
-                throw std::runtime_error("SPIR-V control flow target block is null");
-            }
-            return blocks[index];
-        }
+    lookup.byId.reserve(blocks.size());
+    lookup.byBlock.reserve(blocks.size());
+    for (std::size_t index = 0; index < blocks.size(); index++) {
+        lookup.byId.emplace(blockInfo[index].id, index);
+        lookup.byBlock.emplace(blocks[index], index);
+        if (!blockInfo[index].terminator.loopHeader) continue;
+        lookup.loopMerges.insert(blockInfo[index].terminator.mergeBlock);
+        lookup.continueTargets.insert(blockInfo[index].terminator.continueBlock);
     }
-    throw std::runtime_error("SPIR-V control flow target block is missing");
+    lookup.built = true;
+    return lookup;
 }
 
-const BlockInfo* BlockInfoFor(const IrProgram& program, const IrBlock* block) {
-    const auto& blocks = program.BlockOrder();
-    const auto& blockInfo = program.Metadata().blockInfo;
-    if (blocks.size() != blockInfo.size()) {
-        throw std::runtime_error("SPIR-V control flow block metadata is inconsistent");
+const IrBlock* TargetBlock(SpirvEmitterState& state, std::uint32_t id) {
+    const auto& lookup = BlockLookupFor(state);
+    const auto found = lookup.byId.find(id);
+    if (found == lookup.byId.end()) {
+        throw std::runtime_error("SPIR-V control flow target block is missing");
     }
+    const IrBlock* block = state.program.BlockOrder()[found->second];
+    if (block == nullptr) {
+        throw std::runtime_error("SPIR-V control flow target block is null");
+    }
+    return block;
+}
+
+const BlockInfo* BlockInfoFor(SpirvEmitterState& state, const IrBlock* block) {
+    const auto& lookup = BlockLookupFor(state);
     if (block == nullptr) {
         throw std::runtime_error("SPIR-V control flow block is null");
     }
-    for (std::size_t index = 0; index < blocks.size(); index++) {
-        if (blocks[index] == block) {
-            return &blockInfo[index];
-        }
+    const auto found = lookup.byBlock.find(block);
+    if (found == lookup.byBlock.end()) {
+        throw std::runtime_error("SPIR-V control flow block has no metadata");
     }
-    throw std::runtime_error("SPIR-V control flow block has no metadata");
+    return &state.program.Metadata().blockInfo[found->second];
 }
 
 void EmitReturnTerminator(SpirvValueEmitContext& ctx) {
@@ -150,18 +162,12 @@ std::uint32_t GuardLoopExit(SpirvEmitterState& state, const BlockInfo& info, std
     return Binary(state, spv::OpLogicalAnd, TypeBool(state), condition, stay);
 }
 
-bool IsLoopMerge(const IrProgram& program, std::uint32_t block) {
-    for (const auto& info : program.Metadata().blockInfo) {
-        if (info.terminator.loopHeader && info.terminator.mergeBlock == block) return true;
-    }
-    return false;
+bool IsLoopMerge(SpirvEmitterState& state, std::uint32_t block) {
+    return BlockLookupFor(state).loopMerges.contains(block);
 }
 
-bool IsContinueTarget(const IrProgram& program, std::uint32_t block) {
-    for (const auto& info : program.Metadata().blockInfo) {
-        if (info.terminator.loopHeader && info.terminator.continueBlock == block) return true;
-    }
-    return false;
+bool IsContinueTarget(SpirvEmitterState& state, std::uint32_t block) {
+    return BlockLookupFor(state).continueTargets.contains(block);
 }
 
 std::uint32_t EmitWaveAny(SpirvEmitterState& state, std::uint32_t predicate) {
@@ -213,20 +219,20 @@ void EmitStructuredTerminator(SpirvValueEmitContext& ctx, const IrProgram& progr
     const Terminator& term = info.terminator;
     const auto emitMerge = [&]() {
         if (term.loopHeader) {
-            const IrBlock* merge = TargetBlock(program, term.mergeBlock);
-            const IrBlock* cont = TargetBlock(program, term.continueBlock);
+            const IrBlock* merge = TargetBlock(state, term.mergeBlock);
+            const IrBlock* cont = TargetBlock(state, term.continueBlock);
             if (merge != nullptr && cont != nullptr) {
                 state.module.AddFunction(spv::OpLoopMerge, ctx.Label(merge), ctx.Label(cont), spv::LoopControlMaskNone);
             }
         } else if (term.kind == TerminatorKind::ConditionalBranch && term.mergeBlock != InvalidControlFlowId) {
-            if (const IrBlock* merge = TargetBlock(program, term.mergeBlock); merge != nullptr) {
+            if (const IrBlock* merge = TargetBlock(state, term.mergeBlock); merge != nullptr) {
                 state.module.AddFunction(spv::OpSelectionMerge, ctx.Label(merge), spv::SelectionControlMaskNone);
             }
         }
     };
     switch (term.kind) {
         case TerminatorKind::Branch: {
-            const IrBlock* target = TargetBlock(program, term.trueBlock);
+            const IrBlock* target = TargetBlock(state, term.trueBlock);
             if (target == nullptr) {
                 EmitReturnTerminator(ctx);
                 return;
@@ -236,8 +242,8 @@ void EmitStructuredTerminator(SpirvValueEmitContext& ctx, const IrProgram& progr
             return;
         }
         case TerminatorKind::ConditionalBranch: {
-            const IrBlock* trueBlock = TargetBlock(program, term.trueBlock);
-            const IrBlock* falseBlock = TargetBlock(program, term.falseBlock);
+            const IrBlock* trueBlock = TargetBlock(state, term.trueBlock);
+            const IrBlock* falseBlock = TargetBlock(state, term.falseBlock);
             if (trueBlock == nullptr || falseBlock == nullptr || info.condition == nullptr) {
                 EmitReturnTerminator(ctx);
                 return;
@@ -254,8 +260,8 @@ void EmitStructuredTerminator(SpirvValueEmitContext& ctx, const IrProgram& progr
             }
             auto condition = EmitBranchCondition(ctx, info);
             if (state.loopGuardLimit != 0 && term.trueBlock != term.falseBlock) {
-                if (IsLoopMerge(program, term.trueBlock)) condition = GuardLoopExit(state, info, condition, true);
-                else if (IsLoopMerge(program, term.falseBlock)) condition = GuardLoopExit(state, info, condition, false);
+                if (IsLoopMerge(state, term.trueBlock)) condition = GuardLoopExit(state, info, condition, true);
+                else if (IsLoopMerge(state, term.falseBlock)) condition = GuardLoopExit(state, info, condition, false);
             }
             static const bool debug = std::getenv("APS5_SRT_DEBUG") != nullptr;
             if (debug) std::fprintf(stderr, "[spirv] block %u branches on %%%u = %s (kind %d)\n", static_cast<unsigned>(info.id), condition, std::string(IrOpcodeName(info.condition->Resolve()->Opcode())).c_str(), static_cast<int>(info.terminator.condition));
@@ -809,13 +815,15 @@ void EmitUnlessInvocationFaulted(SpirvValueEmitContext& ctx, StructuredFunctionS
     ctx.definitions.Emplace(&inst, result);
 }
 
-const IrValue* RegionNanCondition(const IrValue* test) {
-    std::vector<const IrValue*> pending{test};
-    std::unordered_set<const IrValue*> visited;
+const IrValue* FindRegionNanCondition(SpirvEmitterState& state, const IrValue* test) {
+    auto& pending = state.nanConditionWork;
+    auto& visited = state.nanConditionVisited;
+    pending.assign(1u, test);
+    visited.Begin();
     while (!pending.empty()) {
         test = pending.back()->Resolve();
         pending.pop_back();
-        if (!visited.insert(test).second) continue;
+        if (!visited.Mark(test)) continue;
         if (test->Flags<std::uint64_t>() != 0u) continue;
         if (test->Opcode() == IrOpcode::LogicalAnd) {
             for (std::size_t index = test->ArgumentCount(); index > 0u; --index) pending.push_back(test->Argument(index - 1u));
@@ -834,9 +842,17 @@ const IrValue* RegionNanCondition(const IrValue* test) {
     return nullptr;
 }
 
-const IrValue* RegionNanSource(const IrValue* select) {
+const IrValue* RegionNanCondition(SpirvEmitterState& state, const IrValue* test) {
+    const IrValue* root = test->Resolve();
+    if (const auto* known = state.nanConditions.Find(root); known != nullptr && known->known) return known->source;
+    const IrValue* source = FindRegionNanCondition(state, root);
+    state.nanConditions.At(root) = {source, true};
+    return source;
+}
+
+const IrValue* RegionNanSource(SpirvEmitterState& state, const IrValue* select) {
     if (select->Opcode() != IrOpcode::SelectU32 && select->Opcode() != IrOpcode::SelectF32) return nullptr;
-    return select->Flags<std::uint64_t>() == 0u ? RegionNanCondition(select->Argument(0)) : nullptr;
+    return select->Flags<std::uint64_t>() == 0u ? RegionNanCondition(state, select->Argument(0)) : nullptr;
 }
 
 bool RegionArithmetic(const IrValue* inst) {
@@ -883,21 +899,26 @@ bool RegionArithmetic(const IrValue* inst) {
 
 class RegionEntryBounds {
 public:
-    RegionEntryBounds(const std::unordered_set<const IrValue*>& members, int exponent) : members(members), inputExponent(exponent) {}
+    RegionEntryBounds(SpirvEmitterState& state, std::uint32_t region, int exponent) : state(state), region(region), inputExponent(exponent) {
+        if (++state.nanRegionProof != 0u) return;
+        state.nanRegionBounds.Clear();
+        state.nanRegionProof = 1u;
+    }
 
     std::optional<int> Bound(const IrValue* value) {
         value = value->Resolve();
-        if (const auto found = known.find(value); found != known.end()) return found->second;
-        known.emplace(value, std::nullopt);
+        auto& entry = state.nanRegionBounds.At(value);
+        if (entry.proof == state.nanRegionProof) return entry.bound;
+        entry = {state.nanRegionProof, false, std::nullopt};
         const auto result = Compute(value);
-        known[value] = result;
+        state.nanRegionBounds.At(value).bound = result;
         return result;
     }
 
     bool KnownFalse(const IrValue* value) {
         return False(value, [&](const IrValue* source) {
-            const auto found = known.find(source->Resolve());
-            return found != known.end() && found->second.has_value();
+            const auto* found = state.nanRegionBounds.Find(source->Resolve());
+            return found != nullptr && found->proof == state.nanRegionProof && found->bound.has_value();
         });
     }
 
@@ -916,7 +937,7 @@ private:
         if (value->Flags<std::uint64_t>() != 0u) return false;
         if (value->Opcode() == IrOpcode::LogicalAnd) return False(value->Argument(0), finite) || False(value->Argument(1), finite);
         if (value->Opcode() == IrOpcode::LogicalOr) return False(value->Argument(0), finite) && False(value->Argument(1), finite);
-        if (const auto* source = RegionNanCondition(value)) return finite(source);
+        if (const auto* source = RegionNanCondition(state, value)) return finite(source);
         if (value->Opcode() != IrOpcode::IEqual32) return false;
         for (unsigned index = 0u; index < 2u; ++index) {
             const auto* constant = value->Argument(index)->Resolve();
@@ -956,9 +977,12 @@ private:
                 default: break;
             }
         }
-        if (!members.contains(value)) {
+        if (const auto* member = state.nanRegionMembers.Find(value); member == nullptr || member->region != region) {
             if (value->Type() != IrType::U32 && value->Type() != IrType::F32) return std::nullopt;
-            if (uniqueInputs.insert(value).second) inputs.push_back(value);
+            if (auto& entry = state.nanRegionBounds.At(value); !entry.input) {
+                entry.input = true;
+                inputs.push_back(value);
+            }
             return inputExponent;
         }
         if (value->Flags<std::uint64_t>() != 0u) return std::nullopt;
@@ -972,7 +996,7 @@ private:
             case IrOpcode::FPMad32: return Join(Join(Bound(value->Argument(0)), Bound(value->Argument(1)), true, false), Bound(value->Argument(2)), false, true);
             case IrOpcode::SelectU32:
             case IrOpcode::SelectF32:
-                if (RegionNanSource(value) != nullptr || False(value->Argument(0), [&](const IrValue* source) { return Bound(source).has_value(); })) return Bound(value->Argument(2));
+                if (RegionNanSource(state, value) != nullptr || False(value->Argument(0), [&](const IrValue* source) { return Bound(source).has_value(); })) return Bound(value->Argument(2));
                 return Join(Bound(value->Argument(1)), Bound(value->Argument(2)), false, false);
             case IrOpcode::FPSin:
             case IrOpcode::FPCos:
@@ -989,29 +1013,40 @@ private:
         }
     }
 
-    const std::unordered_set<const IrValue*>& members;
+    SpirvEmitterState& state;
+    std::uint32_t region;
     int inputExponent;
-    std::unordered_map<const IrValue*, std::optional<int>> known;
-    std::unordered_set<const IrValue*> uniqueInputs;
 };
 
 bool EmitNanRegion(SpirvValueEmitContext& ctx, const std::vector<const IrValue*>& region) {
-    std::unordered_set<const IrValue*> members(region.begin(), region.end());
-    std::unordered_set<const IrValue*> uniqueSources;
+    auto& state = ctx.state;
+    if (++state.nanRegion == 0u) {
+        state.nanRegionMembers.Clear();
+        state.nanRegion = 1u;
+    }
+    const auto regionId = state.nanRegion;
+    for (std::size_t index = 0; index < region.size(); ++index) state.nanRegionMembers.At(region[index]) = {regionId, static_cast<std::uint32_t>(index), false};
+    const auto member = [&](const IrValue* value) {
+        auto* found = state.nanRegionMembers.Find(value);
+        return found != nullptr && found->region == regionId ? found : nullptr;
+    };
+    auto& uniqueSources = state.nanRegionSources;
+    uniqueSources.Begin();
     std::vector<const IrValue*> sources;
-    std::unordered_set<const IrValue*> bypassed;
+    std::size_t bypassedCount = 0u;
     for (const auto* value : region) {
-        if (const auto* source = RegionNanSource(value)) {
-            bypassed.insert(value);
-            if (uniqueSources.insert(source).second) sources.push_back(source);
+        if (const auto* source = RegionNanSource(state, value)) {
+            member(value)->bypassed = true;
+            ++bypassedCount;
+            if (uniqueSources.Mark(source)) sources.push_back(source);
         }
     }
-    if (bypassed.size() < 2u) return false;
+    if (bypassedCount < 2u) return false;
     int low = -149, high = 126, accepted = -150;
     std::vector<const IrValue*> entryInputs;
     while (low <= high) {
         const int exponent = low + (high - low) / 2;
-        RegionEntryBounds proof(members, exponent);
+        RegionEntryBounds proof(state, regionId, exponent);
         bool valid = true;
         for (const auto* source : sources) if (!proof.Bound(source)) { valid = false; break; }
         if (valid) {
@@ -1022,22 +1057,21 @@ bool EmitNanRegion(SpirvValueEmitContext& ctx, const std::vector<const IrValue*>
     }
     const bool entryGuard = accepted >= -149 && entryInputs.size() < sources.size();
     if (entryGuard) {
-        RegionEntryBounds certificate(members, accepted);
+        RegionEntryBounds certificate(state, regionId, accepted);
         for (const auto* source : sources) certificate.Bound(source);
         for (const auto* value : region) {
-            if ((value->Opcode() == IrOpcode::SelectU32 || value->Opcode() == IrOpcode::SelectF32 || value->Opcode() == IrOpcode::SelectU1) && certificate.KnownFalse(value->Argument(0))) bypassed.insert(value);
+            if ((value->Opcode() == IrOpcode::SelectU32 || value->Opcode() == IrOpcode::SelectF32 || value->Opcode() == IrOpcode::SelectU1) && certificate.KnownFalse(value->Argument(0))) member(value)->bypassed = true;
         }
     }
 
     std::size_t first = 0u;
-    while (!bypassed.contains(region[first])) {
+    while (!member(region[first])->bypassed) {
         EmitDirectInstruction(ctx, *region[first]);
-        members.erase(region[first++]);
+        ++first;
     }
     const auto suffix = std::span(region).subspan(first);
     std::vector<const IrValue*> fastDefined;
     ctx.definitions.RecordAdded(&fastDefined);
-    auto& state = ctx.state;
     const auto exceptional = state.module.AllocateId();
     const auto merge = state.module.AllocateId();
     auto magnitude = ConstantU32(state, 0u);
@@ -1055,11 +1089,11 @@ bool EmitNanRegion(SpirvValueEmitContext& ctx, const std::vector<const IrValue*>
         state.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlDontFlattenMask);
         state.module.AddFunction(spv::OpBranchConditional, special, exceptional, fast);
         EmitLabel(state, fast);
-    } else for (const auto* value : sources) if (!members.contains(value)) accumulate(value);
+    } else for (const auto* value : sources) if (const auto* found = member(value); found == nullptr || found->index < first) accumulate(value);
     for (const auto* value : suffix) {
-        if (bypassed.contains(value)) ctx.Define(*value, ctx.Def(value->Argument(2)));
+        if (member(value)->bypassed) ctx.Define(*value, ctx.Def(value->Argument(2)));
         else EmitDirectInstruction(ctx, *value);
-        if (!entryGuard && uniqueSources.contains(value)) accumulate(value);
+        if (!entryGuard && uniqueSources.Marked(value)) accumulate(value);
     }
     const auto fastLabel = state.currentLabel;
     if (entryGuard) state.module.AddFunction(spv::OpBranch, merge);
@@ -1254,19 +1288,15 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
     state.currentBlock = block;
     EmitLabel(state, ctx.Label(block));
     const auto selected = FindUniformSelectRegion(ctx, block);
-    std::unordered_map<const IrValue*, std::vector<const IrValue*>> regions;
-    std::unordered_set<const IrValue*> grouped;
-    const auto* info = BlockInfoFor(state.program, block);
+    std::vector<std::vector<const IrValue*>> regions;
+    const auto* info = BlockInfoFor(state, block);
     if (state.laneCount == 1u && !state.continueTarget && info != nullptr && !info->terminator.loopHeader) {
         std::vector<const IrValue*> region;
         const auto finish = [&] {
             if (region.size() > 1u) {
                 std::size_t queries = 0u;
-                for (const auto* value : region) queries += RegionNanSource(value) != nullptr;
-                if (queries > 1u) {
-                    regions.emplace(region.front(), region);
-                    grouped.insert(region.begin(), region.end());
-                }
+                for (const auto* value : region) queries += RegionNanSource(state, value) != nullptr;
+                if (queries > 1u) regions.push_back(std::move(region));
             }
             region.clear();
         };
@@ -1278,6 +1308,8 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
         finish();
     }
     bool emittedNonPhi = false;
+    std::size_t nextRegion = 0u;
+    std::size_t grouped = 0u;
     // Wave LDS ordering (see WaveLdsScope): a barrier separates an LDS write from the next LDS access
     // and a read from the next write. The block may be entered right after a write.
     bool ldsWritten = true;
@@ -1286,10 +1318,16 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
         if (selected.deferred.contains(inst)) continue;
         if (!selected.outputs.empty() && inst == selected.outputs.front()) EmitUniformSelectRegion(ctx, selected);
         if (std::ranges::find(selected.outputs, inst) != selected.outputs.end()) continue;
-        if (const auto found = regions.find(inst); found != regions.end()) {
-            if (!EmitNanRegion(ctx, found->second)) for (const auto* value : found->second) EmitDirectInstruction(ctx, *value);
+        if (nextRegion < regions.size() && inst == regions[nextRegion].front()) {
+            const auto& region = regions[nextRegion++];
+            if (!EmitNanRegion(ctx, region)) for (const auto* value : region) EmitDirectInstruction(ctx, *value);
+            grouped = region.size();
         }
-        if (grouped.contains(inst)) { emittedNonPhi = true; continue; }
+        if (grouped != 0u) {
+            --grouped;
+            emittedNonPhi = true;
+            continue;
+        }
         if (inst->Opcode() == IrOpcode::Phi) {
             if (emittedNonPhi) {
                 ctx.Fail(*inst, "appears after a non-Phi instruction");
@@ -1401,7 +1439,7 @@ void EmitControlFlow(SpirvValueEmitContext& context, StructuredFunctionState& fu
     if (debug) {
         const auto& infos = program.Metadata().blockInfo;
         for (std::size_t index = 0; index < blocks.size(); ++index) {
-            const auto* byId = BlockInfoFor(program, blocks[index]);
+            const auto* byId = BlockInfoFor(state, blocks[index]);
             std::fprintf(stderr, "[spirv] order %zu: IR block %u, positional info id %u, id-matched info %s (kind %d true %u false %u)\n", index, blocks[index]->Id(),
                          index < infos.size() ? infos[index].id : 0xffffffffu, byId ? std::to_string(byId->id).c_str() : "none",
                          byId ? static_cast<int>(byId->terminator.kind) : -1, byId ? byId->terminator.trueBlock : 0u, byId ? byId->terminator.falseBlock : 0u);
@@ -1412,12 +1450,12 @@ void EmitControlFlow(SpirvValueEmitContext& context, StructuredFunctionState& fu
             context.Fail("structured control flow contains a null block");
         }
         state.bufferLengths.clear();
-        const BlockInfo* info = BlockInfoFor(program, block);
+        const BlockInfo* info = BlockInfoFor(state, block);
         if (info == nullptr) {
             context.Fail("structured control flow block has no terminator metadata");
         }
         const bool stops = state.bdaStopsInvocations;
-        state.continueTarget = IsContinueTarget(program, info->id);
+        state.continueTarget = IsContinueTarget(state, info->id);
         state.bdaStopsInvocations = stops && !state.continueTarget;
         EmitStructuredBlock(context, functionState, block);
         functionState.blockExitLabels.emplace(block, state.currentLabel);

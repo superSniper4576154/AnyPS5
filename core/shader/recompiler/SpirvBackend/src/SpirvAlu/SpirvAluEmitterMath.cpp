@@ -2018,13 +2018,26 @@ std::uint32_t EmitBitCastF32U32(SpirvEmitterState& state, std::uint32_t arg0) {
     return EmitNative<spv::OpBitcast, IrType::F32>(state, arg0);
 }
 
-bool SignExtendedU32(const IrValue& root) {
-    std::vector<const IrValue*> work{&root};
-    std::unordered_set<const IrValue*> visited;
+bool SignExtendedU32(SpirvEmitterState& state, const IrValue& root) {
+    constexpr std::uint32_t settled = 0xffffffffu;
+    auto& marks = state.signExtensionMarks;
+    auto& work = state.signExtensionWork;
+    auto& visited = state.signExtensionVisited;
+    if (++state.signExtensionQuery == settled) {
+        marks.Clear();
+        state.signExtensionQuery = 1u;
+    }
+    const auto query = state.signExtensionQuery;
+    work.assign(1u, &root);
+    visited.clear();
     while (!work.empty()) {
         const IrValue* value = Resolved(work.back());
         work.pop_back();
-        if (value == nullptr || value->HasImmediate() || !visited.insert(value).second) continue;
+        if (value == nullptr || value->HasImmediate()) continue;
+        std::uint32_t& mark = marks.At(value);
+        if (mark == settled || mark == query) continue;
+        mark = query;
+        visited.push_back(value);
         switch (value->Opcode()) {
             case IrOpcode::BitFieldSExtract:
             case IrOpcode::ShiftRightArithmetic32:
@@ -2073,11 +2086,12 @@ bool SignExtendedU32(const IrValue& root) {
                 break;
         }
     }
+    for (const IrValue* value : visited) marks.At(value) = settled;
     return false;
 }
 
 std::uint32_t EmitConvertF32U32(SpirvEmitterState& state, const IrValue& inst, std::uint32_t arg0) {
-    if (!SignExtendedU32(*inst.Argument(0))) return EmitNative<spv::OpConvertUToF, IrType::F32>(state, arg0);
+    if (!SignExtendedU32(state, *inst.Argument(0))) return EmitNative<spv::OpConvertUToF, IrType::F32>(state, arg0);
     const auto u32 = TypeU32(state);
     const auto f32 = TypeF32(state);
     const auto negative = Binary(state, spv::OpSLessThan, TypeBool(state), Unary(state, spv::OpBitcast, TypeI32(state), arg0), ConstantI32(state, 0));
