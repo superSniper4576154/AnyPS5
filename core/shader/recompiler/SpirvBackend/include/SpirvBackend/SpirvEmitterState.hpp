@@ -131,7 +131,16 @@ public:
         count = 0u;
     }
 
+    void Trim() {
+        if (count < TrimCount) return;
+        if (slots.size() > TrimCount * 4u) std::vector<Slot>(TrimCount * 4u).swap(slots);
+        else std::fill(slots.begin(), slots.end(), Slot{});
+        count = 0u;
+    }
+
 private:
+    static constexpr std::size_t TrimCount = 1024;
+
     struct Slot {
         const IrValue* key = nullptr;
         TMapped mapped{};
@@ -161,6 +170,7 @@ private:
 class SpirvValueMarks {
 public:
     void Begin() {
+        marks.Trim();
         if (++pass != 0u) return;
         marks.Clear();
         pass = 1u;
@@ -192,7 +202,8 @@ struct SpirvEmitterState {
     SpirvModule module;
     const IrProgram& program;
     ShaderStageInputInfo inputInfo;
-    std::unordered_map<const IrValue*, std::optional<std::vector<std::uint32_t>>> normalizedSampleImages;
+    SpirvValueMap<std::uint32_t> normalizedSampleImages;
+    std::vector<std::vector<std::uint32_t>> normalizedSampleImageSets;
     std::array<std::uint32_t, 11> tessVariables {};
     std::uint32_t tessInnerVariable = 0;
 
@@ -465,6 +476,16 @@ struct SpirvEmitterState {
     SpirvValueMap<NanRegionBound> nanRegionBounds;
     std::uint32_t nanRegion = 0;
     std::uint32_t nanRegionProof = 0;
+    struct NanRegionScratch {
+        std::vector<const IrValue*> sources;
+        std::vector<const IrValue*> entryInputs;
+        std::vector<const IrValue*> proofInputs;
+        std::vector<const IrValue*> fastDefined;
+        std::vector<std::pair<const IrValue*, std::uint32_t>> fastIds;
+        std::vector<const IrValue*> exactDefined;
+        std::vector<std::uint32_t> exactIds;
+    };
+    NanRegionScratch nanRegionScratch;
 };
 
 class SpirvDefinitionTable {

@@ -5,7 +5,9 @@
 #include "Optimization/BindingAllocator.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
 #include "SpirvBackend/SpirvAnalysis.hpp"
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 #include <span>
@@ -59,6 +61,8 @@ struct SpirvTargetOptions {
     bool spannedUnreachableVerify = false;
     bool bindlessImages = false;
     bool programValidated = false;
+    bool instructionsIndexed = false;
+    std::size_t wordLimit = std::numeric_limits<std::size_t>::max();
 };
 
 struct SpirvEmitInfo {
@@ -70,6 +74,7 @@ struct SpirvEmitInfo {
     bool anySubgroupSize = false;
     std::string keptPastUnreachable;
     SpirvInstructionIndex instructions;
+    std::size_t words = 0;
 };
 
 struct SpannedWaveUnsupported : std::runtime_error {
