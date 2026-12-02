@@ -734,6 +734,7 @@ bool diskPlans() {
 }
 
 bool sameLayout(const BindingLayout& left, const BindingLayout& right);
+bool declaresAtomicLockTable(std::span<const std::uint32_t> words);
 void attachSubstitutes(CompiledVariant& variant);
 
 struct ResourcePlanState {
@@ -1287,6 +1288,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
         }
     }
 #endif
+    result.atomicLockTable = declaresAtomicLockTable(result.spirv.Words());
 
     return {request.layout, {}, std::move(static_cast<CompiledBindingLayout&>(bindings)), std::move(result)};
 }
@@ -1642,7 +1644,7 @@ SharedSpirv specializedWords(const SpecializedModule& module, const CompiledShad
     std::lock_guard lock(module.mutex);
     if (auto spirv = module.spirv.Lock(); !spirv.empty()) return spirv;
     const auto started = std::chrono::steady_clock::now();
-    auto spirv = InternSpirv(specializeWords(artifact, classes, constants, target));
+    auto spirv = InternSpirv(cachedSpecializeWords(artifact, classes, constants, target));
     auto& rebuilds = specializedRebuilds();
     rebuilds.count.fetch_add(1, std::memory_order_relaxed);
     rebuilds.words.fetch_add(spirv.size(), std::memory_order_relaxed);
@@ -1900,8 +1902,8 @@ void recordMemoPatch(MemoPatch& patch, const DescriptorBindingPlan& plan, const 
 
 void dumpFinalSpirv(const RecompileRequest& request, const RecompileResult& result) {
     static const std::string list = [] { const char* text = std::getenv("APS5_DUMP_SPIRV"); return text ? std::string(text) : std::string(); }();
+    if (list.empty() || result.spirv.empty()) return;
     const auto words = result.spirv.Words();
-    if (list.empty() || words.empty()) return;
     char address[32];
     std::snprintf(address, sizeof(address), "%llx", static_cast<unsigned long long>(request.shader.codeAddress));
     if (list != "all" && list.find(address) == std::string::npos) return;
@@ -1982,6 +1984,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         .layerReplaySafe = artifact.layerReplaySafe,
         .stencilReferenceDword = artifact.stencilReferenceDword,
         .bindlessHeap = artifact.bindlessHeap,
+        .atomicLockTable = artifact.atomicLockTable,
         .variantId = artifact.variantId
     };
     for (const auto reg : variant.bindings.layout.userDataRegisters) {
@@ -2143,7 +2146,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         for (std::uint32_t component = 0; component < PipelineSpecialization::WorkgroupOffsetWords; ++component) result.specialization.push_back({PipelineSpecialization::WorkgroupOffsetBase + component, 0u});
         result.specialization.push_back({PipelineSpecialization::StorePages, 0u});
     }
-    if (declaresAtomicLockTable(artifact.spirv.Words())) {
+    if (artifact.atomicLockTable) {
         for (std::uint32_t word = 0; word < PipelineSpecialization::AtomicLockTableWords; ++word) result.specialization.push_back({PipelineSpecialization::AtomicLockTableBase + word, 0u});
     }
     if (!artifact.stencilReferences.empty()) {
@@ -2342,6 +2345,7 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
     const bool disk = ShaderDiskCache::Enabled() && !DebugProbeActive();
     std::vector<std::byte> diskKey;
     std::shared_ptr<const CompiledVariant> variant;
+    std::shared_ptr<CompiledVariant> unshared;
     if (disk) {
         const StageClock clock(TranslationStage::VariantLoad);
         ShaderDiskCache::BuildKey(request, HostSubgroupSize(request), diskKey);
@@ -2371,7 +2375,8 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
                 return CountedCompile([&] { return compileVariant(request, std::move(program), &emissionFailure); });
             }();
             attachSubstitutes(compiled);
-            variant = std::make_shared<const CompiledVariant>(std::move(compiled));
+            unshared = std::make_shared<CompiledVariant>(std::move(compiled));
+            variant = unshared;
         } catch (...) {
             if (emissionFailure != nullptr && FailureMemo()) source.emissionFailures.push_back({request.shader.codeAddress, request.layout, emissionFailure});
             throw;
@@ -2379,8 +2384,7 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
         if (NanSpeculationApplied(request.shader.codeAddress)) source.nanSpeculated = true;
         if (disk) {
             const StageClock clock(TranslationStage::VariantStore);
-            if (auto persisted = ShaderDiskCache::Persist(diskKey, *variant)) variant = std::move(persisted);
-            else ShaderDiskCache::Store(std::move(diskKey), variant);
+            if (!ShaderDiskCache::Persist(diskKey, *unshared)) ShaderDiskCache::Store(std::move(diskKey), variant);
         }
     }
     source.program.reset();

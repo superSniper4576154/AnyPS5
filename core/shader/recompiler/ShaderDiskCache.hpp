@@ -11,13 +11,17 @@
 #include <string>
 #include <vector>
 
+namespace ShaderCachePack {
+struct StoredEntry;
+}
+
 namespace ShaderRecompiler {
 struct NanSpeculationConfig;
 }
 
 namespace ShaderRecompiler::ShaderDiskCache {
 
-inline constexpr std::uint32_t FormatVersion = 99;
+inline constexpr std::uint32_t FormatVersion = 100;
 
 enum class LoadStatus {
     Loaded,
@@ -66,6 +70,8 @@ void EncodeResult(const RecompileResult& result, std::vector<std::byte>& out);
 
 [[nodiscard]] std::vector<std::byte> EncodeEntry(std::span<const std::byte> key, const CompiledVariant& variant);
 [[nodiscard]] LoadStatus DecodeEntry(std::span<const std::byte> file, std::span<const std::byte> key, CompiledVariant& variant, std::shared_ptr<const void> owner = nullptr);
+[[nodiscard]] std::uint64_t EncodeStoredEntry(std::span<const std::byte> key, const CompiledVariant& variant, std::vector<std::byte>& meta);
+[[nodiscard]] LoadStatus DecodeStoredEntry(const ShaderCachePack::StoredEntry& entry, std::span<const std::byte> key, CompiledVariant& variant);
 
 void BuildPlanKey(const RecompileRequest& request, std::uint32_t hostSubgroupSize, std::vector<std::byte>& key);
 [[nodiscard]] bool EncodePlan(const IrResourcePlan& plan, std::vector<std::byte>& out);
@@ -78,7 +84,7 @@ void BuildPlanKey(const RecompileRequest& request, std::uint32_t hostSubgroupSiz
 
 [[nodiscard]] bool Load(std::span<const std::byte> key, CompiledVariant& variant);
 void Store(std::vector<std::byte> key, std::shared_ptr<const CompiledVariant> variant);
-[[nodiscard]] std::shared_ptr<const CompiledVariant> Persist(std::span<const std::byte> key, const CompiledVariant& variant);
+[[nodiscard]] bool Persist(std::span<const std::byte> key, CompiledVariant& variant);
 [[nodiscard]] bool LoadPlan(std::span<const std::byte> key, IrResourcePlan& plan);
 [[nodiscard]] std::shared_ptr<const IrResourcePlan> LoadSharedPlan(std::span<const std::byte> key, std::uint64_t shaderHash);
 [[nodiscard]] std::shared_ptr<const IrResourcePlan> DecodeSharedPlan(std::span<const std::byte> payload, std::uint64_t shaderHash);

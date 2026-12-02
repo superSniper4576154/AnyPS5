@@ -160,6 +160,7 @@ void ShutdownJoinsShaderCacheWriter(bool lateInitialization = false) {
     namespace Cache = ShaderRecompiler::ShaderDiskCache;
     const auto directory = std::filesystem::temp_directory_path() / ("aps5-shutdown-shader-cache-" + std::to_string(std::random_device{}()));
     SetEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
+    SetEnvironment("APS5_NO_SHADER_JOURNAL", "1");
     SetEnvironment("ANYPS5_SHADER_CACHE_DIR", directory.string());
     if (lateInitialization) AgcDriverShutdown_nid_postfix();
     Require(Cache::Enabled(), "the shader cache is not enabled");

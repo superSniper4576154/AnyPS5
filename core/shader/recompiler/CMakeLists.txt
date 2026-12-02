@@ -410,6 +410,21 @@ function(add_shader_recompiler target runtimeTarget)
             CXX_EXTENSIONS OFF
     )
 
+    get_target_property(shaderCacheStoreSources shader_cache_store SOURCES)
+    get_target_property(shaderCacheStoreDirectory shader_cache_store SOURCE_DIR)
+    list(TRANSFORM shaderCacheStoreSources PREPEND "${shaderCacheStoreDirectory}/")
+    add_library(${target}_store STATIC EXCLUDE_FROM_ALL ${shaderCacheStoreSources})
+    target_include_directories(${target}_store
+            PUBLIC $<TARGET_PROPERTY:shader_cache_store,INTERFACE_INCLUDE_DIRECTORIES>
+            PRIVATE $<TARGET_PROPERTY:shader_cache_store,INCLUDE_DIRECTORIES>
+    )
+    target_compile_features(${target}_store PUBLIC cxx_std_20)
+    target_link_libraries(${target}_store PRIVATE ${runtimeTarget} PUBLIC libzstd_static)
+    set_target_properties(${target}_store PROPERTIES
+            POSITION_INDEPENDENT_CODE ON
+            CXX_EXTENSIONS OFF
+    )
+    target_link_libraries(${target} PUBLIC ${target}_store)
     target_link_libraries(${target} PRIVATE
             ${runtimeTarget}
             glslang
