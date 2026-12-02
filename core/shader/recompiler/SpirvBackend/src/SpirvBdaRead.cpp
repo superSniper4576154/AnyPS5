@@ -423,6 +423,11 @@ bool BdaInvocationsMayStop(const IrProgram& program) {
     return true;
 }
 
+bool BdaInvocationsMayStop(const IrProgram& program, const SpirvInstructionIndex& instructions) {
+    if (instructions.Uses(IrOpcode::Barrier)) return false;
+    return program.Resources().stage != IrShaderStage::Pixel || !instructions.UsesAny({IrOpcode::ReadLane, IrOpcode::WriteLane});
+}
+
 namespace {
 
 constexpr std::size_t MaxBdaAnchors = 4;

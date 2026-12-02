@@ -615,7 +615,9 @@ std::size_t valueBound(IrProgram& program) {
         bound = std::max<std::size_t>(bound, std::size_t{value->Resolve()->Id()} + 1u);
     };
     for (auto* block : program.BlockOrder()) {
+        IrInstructionLookahead lookahead(block->Instructions());
         for (auto* inst : block->Instructions()) {
+            lookahead.Advance();
             include(inst);
             for (std::size_t index = 0; index < inst->ArgumentCount(); ++index) include(inst->Argument(index));
         }
@@ -632,7 +634,9 @@ NanPayloadEliminationStats NanPayloadEliminator::Eliminate(IrProgram& program) c
         PayloadAnalysis analysis(valueBound(program));
         std::vector<IrValue*> candidates;
         for (auto* block : program.BlockOrder()) {
+            IrInstructionLookahead lookahead(block->Instructions());
             for (auto* inst : block->Instructions()) {
+                lookahead.Advance();
                 if (!inst->HasUses()) continue;
                 if (inst->Opcode() == IrOpcode::NanPropagateF32) {
                     ++stats.candidates;

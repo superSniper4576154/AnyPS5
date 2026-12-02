@@ -44,39 +44,57 @@ namespace ShaderRecompiler
 
     }
 
-    std::vector<FragmentParameter> DescribeFragmentParameters(const IrProgram& program, const ShaderStageInputInfo& inputInfo) {
-        if (inputInfo.pixel == nullptr) FailEmit("pixel input info is missing");
-        const auto& pixel = *inputInfo.pixel;
-        std::vector<FragmentParameter> result;
-        std::array<bool, 32> readsP10{};
-        std::array<bool, 32> readsP20{};
-        for (const auto& block : program.Blocks()) {
-            for (const auto* instruction : block->Instructions()) {
-                if (instruction->Opcode() != IrOpcode::GetInterpolationParameter) continue;
+    namespace {
+
+        template<typename TScan>
+        std::vector<FragmentParameter> FragmentParametersFrom(const IrProgram& program, const ShaderStageInputInfo& inputInfo, TScan&& scan) {
+            if (inputInfo.pixel == nullptr) FailEmit("pixel input info is missing");
+            const auto& pixel = *inputInfo.pixel;
+            std::vector<FragmentParameter> result;
+            std::array<bool, 32> readsP10{};
+            std::array<bool, 32> readsP20{};
+            scan([&](const IrValue* instruction) {
                 const auto mode = instruction->Argument(2)->Resolve()->ImmediateU32();
                 const auto attribute = instruction->Argument(0)->Resolve()->ImmediateU32();
-                if (attribute >= readsP10.size()) continue;
+                if (attribute >= readsP10.size()) return;
                 readsP10[attribute] = readsP10[attribute] || mode == 0u;
                 readsP20[attribute] = readsP20[attribute] || mode == 1u;
+            });
+            for (const auto& input : program.Info().inputs) {
+                if (input.kind != StageInputKind::Parameter) continue;
+                const auto location = PixelInputLocation(pixel, input.location);
+                const bool flat = PixelInputIsFlat(pixel, input.location) || (input.location < 32u && (program.Metadata().pixelFirstVertexInputs >> input.location & 1u) != 0u);
+                const bool flatP10 = flat && !input.perVertex && input.location < readsP10.size() && readsP10[input.location];
+                const bool flatP20 = flat && !input.perVertex && input.location < readsP20.size() && readsP20[input.location];
+                const bool vertexOrder = input.perVertex && (input.location >= 32u || (program.Metadata().pixelVertexOrderInputs >> input.location & 1u) != 0u);
+                const auto existing = std::find_if(result.begin(), result.end(), [&](const auto& parameter) { return parameter.location == location; });
+                if (existing != result.end()) {
+                    existing->flatP10 = existing->flatP10 || flatP10;
+                    existing->flatP20 = existing->flatP20 || flatP20;
+                    existing->vertexOrder = existing->vertexOrder || vertexOrder;
+                    continue;
+                }
+                result.push_back({location, location, flat, input.perVertex, PixelInputIsCustom(pixel, input.location), flatP10, vertexOrder, flatP20});
             }
+            return result;
         }
-        for (const auto& input : program.Info().inputs) {
-            if (input.kind != StageInputKind::Parameter) continue;
-            const auto location = PixelInputLocation(pixel, input.location);
-            const bool flat = PixelInputIsFlat(pixel, input.location) || (input.location < 32u && (program.Metadata().pixelFirstVertexInputs >> input.location & 1u) != 0u);
-            const bool flatP10 = flat && !input.perVertex && input.location < readsP10.size() && readsP10[input.location];
-            const bool flatP20 = flat && !input.perVertex && input.location < readsP20.size() && readsP20[input.location];
-            const bool vertexOrder = input.perVertex && (input.location >= 32u || (program.Metadata().pixelVertexOrderInputs >> input.location & 1u) != 0u);
-            const auto existing = std::find_if(result.begin(), result.end(), [&](const auto& parameter) { return parameter.location == location; });
-            if (existing != result.end()) {
-                existing->flatP10 = existing->flatP10 || flatP10;
-                existing->flatP20 = existing->flatP20 || flatP20;
-                existing->vertexOrder = existing->vertexOrder || vertexOrder;
-                continue;
+
+    }
+
+    std::vector<FragmentParameter> DescribeFragmentParameters(const IrProgram& program, const ShaderStageInputInfo& inputInfo) {
+        return FragmentParametersFrom(program, inputInfo, [&](const auto& visit) {
+            for (const auto& block : program.Blocks()) {
+                for (const auto* instruction : block->Instructions()) {
+                    if (instruction->Opcode() == IrOpcode::GetInterpolationParameter) visit(instruction);
+                }
             }
-            result.push_back({location, location, flat, input.perVertex, PixelInputIsCustom(pixel, input.location), flatP10, vertexOrder, flatP20});
-        }
-        return result;
+        });
+    }
+
+    std::vector<FragmentParameter> DescribeFragmentParameters(const IrProgram& program, const SpirvInstructionIndex& instructions, const ShaderStageInputInfo& inputInfo) {
+        return FragmentParametersFrom(program, inputInfo, [&](const auto& visit) {
+            instructions.ForEachInStorage(program, {IrOpcode::GetInterpolationParameter}, visit);
+        });
     }
 
     std::uint32_t PixelParameterLocation(const SpirvEmitterState& state, std::uint32_t attr) {

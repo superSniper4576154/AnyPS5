@@ -1095,6 +1095,13 @@ struct ResourcePlanInterval {
 };
 [[nodiscard]] ResourcePlanInterval TakeResourcePlanInterval();
 void SetResourcePlanReportHook(std::function<void()> hook);
+struct TranslationStageTotal {
+    std::string_view name;
+    std::uint64_t calls = 0;
+    std::uint64_t nanoseconds = 0;
+};
+[[nodiscard]] std::vector<TranslationStageTotal> TranslationStageTotals();
+void ReportTranslationStages();
 
 // Debug aid (see DebugProbe in Translation/TranslationContext.hpp): the APS5_PROBE register probe is
 // only applied while a driver has it active, so it can be limited to one dispatch; the recompile

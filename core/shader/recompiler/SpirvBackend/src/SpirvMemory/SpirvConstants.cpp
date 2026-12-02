@@ -9,7 +9,11 @@ namespace ShaderRecompiler
 {
 
 std::uint32_t ConstantU32(SpirvEmitterState& state, std::uint32_t value) {
-    return state.module.Constant(spv::OpConstant, TypeU32(state), value);
+    auto& cached = state.constantsU32[(value * 0x9e3779b1u) >> 22u];
+    if (cached.id != 0u && cached.value == value) return cached.id;
+    const auto id = state.module.Constant(spv::OpConstant, TypeU32(state), value);
+    cached = {value, id};
+    return id;
 }
 
 std::uint32_t ConstantI32(SpirvEmitterState& state, std::int32_t value) {

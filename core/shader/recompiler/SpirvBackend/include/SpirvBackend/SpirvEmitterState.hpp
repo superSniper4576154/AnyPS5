@@ -100,6 +100,89 @@ struct SpirvBindlessProbe {
     std::uint32_t base = 0;
 };
 
+template<typename TMapped>
+class SpirvValueMap {
+public:
+    [[nodiscard]] TMapped* Find(const IrValue* value) {
+        if (count == 0u) return nullptr;
+        for (std::size_t index = slotOf(value);; index = (index + 1u) & (slots.size() - 1u)) {
+            Slot& slot = slots[index];
+            if (slot.key == value) return &slot.mapped;
+            if (slot.key == nullptr) return nullptr;
+        }
+    }
+
+    [[nodiscard]] TMapped& At(const IrValue* value) {
+        if ((count + 1u) * 2u > slots.size()) grow();
+        for (std::size_t index = slotOf(value);; index = (index + 1u) & (slots.size() - 1u)) {
+            Slot& slot = slots[index];
+            if (slot.key == value) return slot.mapped;
+            if (slot.key == nullptr) {
+                slot.key = value;
+                ++count;
+                return slot.mapped;
+            }
+        }
+    }
+
+    void Clear() {
+        if (count == 0u) return;
+        std::fill(slots.begin(), slots.end(), Slot{});
+        count = 0u;
+    }
+
+private:
+    struct Slot {
+        const IrValue* key = nullptr;
+        TMapped mapped{};
+    };
+
+    [[nodiscard]] std::size_t slotOf(const IrValue* value) const {
+        return static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(value) >> 4u) * 0x9e3779b97f4a7c15ull >> 32u) & (slots.size() - 1u);
+    }
+
+    void grow() {
+        std::vector<Slot> previous(std::max<std::size_t>(slots.size() * 2u, 64u));
+        previous.swap(slots);
+        for (Slot& slot : previous) {
+            if (slot.key == nullptr) continue;
+            for (std::size_t index = slotOf(slot.key);; index = (index + 1u) & (slots.size() - 1u)) {
+                if (slots[index].key != nullptr) continue;
+                slots[index] = std::move(slot);
+                break;
+            }
+        }
+    }
+
+    std::vector<Slot> slots;
+    std::size_t count = 0;
+};
+
+class SpirvValueMarks {
+public:
+    void Begin() {
+        if (++pass != 0u) return;
+        marks.Clear();
+        pass = 1u;
+    }
+
+    [[nodiscard]] bool Mark(const IrValue* value) {
+        std::uint32_t& mark = marks.At(value);
+        if (mark == pass) return false;
+        mark = pass;
+        return true;
+    }
+
+    [[nodiscard]] bool Marked(const IrValue* value) {
+        const std::uint32_t* mark = marks.Find(value);
+        return mark != nullptr && *mark == pass;
+    }
+
+private:
+    SpirvValueMap<std::uint32_t> marks;
+    std::uint32_t pass = 0;
+};
+
 struct SpirvEmitterState {
     const ImageResource* runtimeImage = nullptr;
     SpirvTableAccess tableAccess;
@@ -112,6 +195,7 @@ struct SpirvEmitterState {
     std::array<std::uint32_t, 11> tessVariables {};
     std::uint32_t tessInnerVariable = 0;
 
+    SpirvInstructionIndex instructions;
     SpirvRequirements requirements;
     std::uint32_t laneCount = 1;
     std::uint32_t hostSubgroupSize = 0;
@@ -340,6 +424,46 @@ struct SpirvEmitterState {
     std::vector<SpirvOutputBinding> outputs;
     std::vector<std::uint32_t> interfaceVariables;
     std::unordered_map<const IrBlock*, std::uint32_t> labels;
+    struct BlockLookup {
+        bool built = false;
+        std::unordered_map<std::uint32_t, std::size_t> byId;
+        std::unordered_map<const IrBlock*, std::size_t> byBlock;
+        std::unordered_set<std::uint32_t> loopMerges;
+        std::unordered_set<std::uint32_t> continueTargets;
+    };
+    BlockLookup blockLookup;
+    struct ConstantU32Entry {
+        std::uint32_t value = 0;
+        std::uint32_t id = 0;
+    };
+    std::array<ConstantU32Entry, 1024> constantsU32 {};
+    std::uint32_t typeU32 = 0;
+    SpirvValueMap<std::uint32_t> signExtensionMarks;
+    std::uint32_t signExtensionQuery = 0;
+    std::vector<const IrValue*> signExtensionWork;
+    std::vector<const IrValue*> signExtensionVisited;
+    struct NanCondition {
+        const IrValue* source = nullptr;
+        bool known = false;
+    };
+    struct NanRegionMember {
+        std::uint32_t region = 0;
+        std::uint32_t index = 0;
+        bool bypassed = false;
+    };
+    struct NanRegionBound {
+        std::uint32_t proof = 0;
+        bool input = false;
+        std::optional<int> bound;
+    };
+    SpirvValueMap<NanCondition> nanConditions;
+    std::vector<const IrValue*> nanConditionWork;
+    SpirvValueMarks nanConditionVisited;
+    SpirvValueMap<NanRegionMember> nanRegionMembers;
+    SpirvValueMarks nanRegionSources;
+    SpirvValueMap<NanRegionBound> nanRegionBounds;
+    std::uint32_t nanRegion = 0;
+    std::uint32_t nanRegionProof = 0;
 };
 
 class SpirvDefinitionTable {
@@ -359,7 +483,7 @@ public:
         if (Find(value) != nullptr) return;
         if (added != nullptr) added->push_back(value);
         const std::uint32_t index = value->Id();
-        if (index >= slots.size()) slots.resize(std::max<std::size_t>(std::size_t{index} + 1u, slots.size() * 2u));
+        if (index >= slots.size()) slots.resize(std::max({std::size_t{index} + 1u, slots.size() * 2u, expected}));
         if (slots[index].key == nullptr) {
             slots[index] = Slot{value, id};
             return;
@@ -369,6 +493,10 @@ public:
 
     void RecordAdded(std::vector<const IrValue*>* values) {
         added = values;
+    }
+
+    void Expect(std::size_t ids) {
+        expected = ids;
     }
 
     void Erase(const IrValue* value) {
@@ -389,6 +517,7 @@ private:
     std::vector<Slot> slots;
     std::unordered_map<const IrValue*, std::uint32_t> overflow;
     std::vector<const IrValue*>* added = nullptr;
+    std::size_t expected = 0;
 };
 
 struct SpirvValueEmitContext {

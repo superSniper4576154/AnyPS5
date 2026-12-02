@@ -3,7 +3,10 @@
 
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include "SplitStateAbi.hpp"
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -48,8 +51,60 @@ struct SpirvRequirements {
     std::vector<std::string> extensions;
 };
 
+struct SpirvInstructionIndex {
+    SpirvInstructionIndex() = default;
+    explicit SpirvInstructionIndex(const IrProgram& program);
+
+    [[nodiscard]] bool Uses(IrOpcode opcode) const {
+        return counts[static_cast<std::size_t>(opcode)] != 0u;
+    }
+
+    [[nodiscard]] bool UsesAny(std::initializer_list<IrOpcode> wanted) const {
+        for (const IrOpcode opcode : wanted) {
+            if (Uses(opcode)) return true;
+        }
+        return false;
+    }
+
+    template<typename TVisit>
+    void ForEach(std::initializer_list<IrOpcode> wanted, TVisit&& visit) const {
+        if (!UsesAny(wanted)) return;
+        for (std::size_t index = 0; index < opcodes.size(); ++index) {
+            for (const IrOpcode opcode : wanted) {
+                if (opcodes[index] != opcode) continue;
+                visit(values[index]);
+                break;
+            }
+        }
+    }
+
+    template<typename TVisit>
+    void ForEachInStorage(const IrProgram& program, std::initializer_list<IrOpcode> wanted, TVisit&& visit) const {
+        if (storageOrder) {
+            ForEach(wanted, visit);
+            return;
+        }
+        for (const auto& block : program.Blocks()) {
+            for (const IrValue* inst : block->Instructions()) {
+                for (const IrOpcode opcode : wanted) {
+                    if (inst->Opcode() != opcode) continue;
+                    visit(inst);
+                    break;
+                }
+            }
+        }
+    }
+
+    std::vector<const IrValue*> values;
+    std::vector<IrOpcode> opcodes;
+    std::array<std::uint32_t, static_cast<std::size_t>(IrOpcode::Count)> counts {};
+    std::size_t valueIds = 0;
+    bool storageOrder = false;
+};
+
 [[nodiscard]] bool IsSplittableBufferAtomic64(const IrValue* inst);
 [[nodiscard]] SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program);
+[[nodiscard]] SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program, const SpirvInstructionIndex& instructions);
 [[nodiscard]] bool IsIntegerFloat64Opcode(IrOpcode opcode);
 inline constexpr std::uint32_t FunctionLdsDwordLimit = 8192u;
 inline constexpr std::uint32_t PixelFunctionStorageDwords = 4096u;

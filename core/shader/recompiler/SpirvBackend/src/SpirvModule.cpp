@@ -9,6 +9,7 @@ namespace {
 
 constexpr std::size_t InitialSpirvSectionReserve = 4096;
 constexpr std::size_t InitialSpirvFunctionSectionReserve = 32768;
+constexpr std::size_t MaxExpectedFunctionWords = std::size_t{1} << 24u;
 
 void AppendInstructionWords(std::vector<std::uint32_t>& section, std::span<const std::uint32_t> words) {
     if (words.empty()) {
@@ -139,6 +140,10 @@ void SpirvModule::EndHelperFunction() {
 
 void SpirvModule::InlineFunctions() {
     inlineFunctions = true;
+}
+
+void SpirvModule::ExpectFunctionWords(std::size_t words) {
+    functionInstructions.reserve(std::min(words, MaxExpectedFunctionWords));
 }
 
 void SpirvModule::RequireVersion(std::uint32_t version) {

@@ -194,29 +194,24 @@ void DefineInputs(SpirvEmitterState& state) {
         }
     };
     if (StageOf(state) == IrShaderStage::Compute) {
-        for (const auto& block : state.program.Blocks()) {
-            for (const IrValue* instruction : block->Instructions()) {
-                if (instruction->Opcode() != IrOpcode::GetBuiltin) {
-                    continue;
-                }
-                switch (static_cast<StageInputKind>(instruction->Argument(0)->Resolve()->ImmediateU32())) {
-                case StageInputKind::WorkgroupId:
-                    addBuiltin(StageInputKind::WorkgroupId, 3u, "gl_WorkGroupID");
-                    break;
-                case StageInputKind::LocalInvocationId:
-                    addBuiltin(StageInputKind::LocalInvocationId, 3u, "gl_LocalInvocationID");
-                    break;
-                case StageInputKind::LocalInvocationIndex:
-                    addBuiltin(StageInputKind::LocalInvocationIndex, 1u, "gl_LocalInvocationIndex");
-                    break;
-                case StageInputKind::GlobalInvocationId:
-                    addBuiltin(StageInputKind::GlobalInvocationId, 3u, "gl_GlobalInvocationID");
-                    break;
-                default:
-                    break;
-                }
+        state.instructions.ForEachInStorage(state.program, {IrOpcode::GetBuiltin}, [&](const IrValue* instruction) {
+            switch (static_cast<StageInputKind>(instruction->Argument(0)->Resolve()->ImmediateU32())) {
+            case StageInputKind::WorkgroupId:
+                addBuiltin(StageInputKind::WorkgroupId, 3u, "gl_WorkGroupID");
+                break;
+            case StageInputKind::LocalInvocationId:
+                addBuiltin(StageInputKind::LocalInvocationId, 3u, "gl_LocalInvocationID");
+                break;
+            case StageInputKind::LocalInvocationIndex:
+                addBuiltin(StageInputKind::LocalInvocationIndex, 1u, "gl_LocalInvocationIndex");
+                break;
+            case StageInputKind::GlobalInvocationId:
+                addBuiltin(StageInputKind::GlobalInvocationId, 3u, "gl_GlobalInvocationID");
+                break;
+            default:
+                break;
             }
-        }
+        });
     }
     if (state.laneCount == 2u || state.spannedWave) {
         addBuiltin(StageInputKind::LocalInvocationIndex, 1u, "gl_LocalInvocationIndex");
@@ -248,7 +243,7 @@ void DefineInputs(SpirvEmitterState& state) {
     const bool emulated = pixelStage && state.program.Metadata().barycentricEmulation;
     BarycentricEmulationLayout emulation;
     if (emulated) {
-        const auto parameters = DescribeFragmentParameters(state.program, state.inputInfo);
+        const auto parameters = DescribeFragmentParameters(state.program, state.instructions, state.inputInfo);
         const auto reads = [&](StageInputKind kind) {
             return std::any_of(state.inputs.begin(), state.inputs.end(), [&](const SpirvInputBinding& input) { return input.kind == kind; });
         };

@@ -53,7 +53,8 @@ std::uint32_t TypeU8(SpirvEmitterState& state) {
 }
 
 std::uint32_t TypeU32(SpirvEmitterState& state) {
-    return state.module.Type(spv::OpTypeInt, 32u, 0u);
+    if (state.typeU32 == 0u) state.typeU32 = state.module.Type(spv::OpTypeInt, 32u, 0u);
+    return state.typeU32;
 }
 
 std::uint32_t TypeU64(SpirvEmitterState& state) {

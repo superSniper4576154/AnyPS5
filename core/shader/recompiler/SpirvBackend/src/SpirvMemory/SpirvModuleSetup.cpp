@@ -194,21 +194,18 @@ private:
 
 constexpr std::uint64_t MaxNarrowedSwitchCases = 4096;
 
-std::uint32_t IndexedWindowSlots(const IrProgram& program, std::uint32_t laneCount) {
+std::uint32_t IndexedWindowSlots(const IrProgram& program, const SpirvInstructionIndex& instructions, std::uint32_t laneCount) {
     const auto window = program.Metadata().vectorWindowSize;
     WindowIndexBounds bounds;
     std::uint64_t reached = 0;
     std::uint64_t dynamicAccesses = 0;
-    for (const auto& block : program.Blocks()) {
-        for (const IrValue* inst : block->Instructions()) {
-            if (inst->Opcode() != IrOpcode::LoadVectorWindow && inst->Opcode() != IrOpcode::StoreVectorWindow) continue;
-            const IrValue* index = inst->Argument(0)->Resolve();
-            if (index->HasImmediate()) continue;
-            ++dynamicAccesses;
-            const auto bound = bounds.Of(*index);
-            if (bound && *bound < window / 2u) reached = std::max(reached, *bound + 1u);
-        }
-    }
+    instructions.ForEachInStorage(program, {IrOpcode::LoadVectorWindow, IrOpcode::StoreVectorWindow}, [&](const IrValue* inst) {
+        const IrValue* index = inst->Argument(0)->Resolve();
+        if (index->HasImmediate()) return;
+        ++dynamicAccesses;
+        const auto bound = bounds.Of(*index);
+        if (bound && *bound < window / 2u) reached = std::max(reached, *bound + 1u);
+    });
     if (reached == 0u || dynamicAccesses * (window - reached) * laneCount > MaxNarrowedSwitchCases) return 0u;
     return static_cast<std::uint32_t>(reached);
 }
@@ -347,7 +344,7 @@ void DefineModule(SpirvEmitterState& state) {
     }
     if (const auto window = state.program.Metadata().vectorWindowSize; window != 0u) {
         static const bool narrowWindow = std::getenv("APS5_NO_WINDOW_NARROWING") == nullptr;
-        state.vectorWindowIndexed = narrowWindow && !state.meshWindowBuffer ? IndexedWindowSlots(state.program, state.laneCount) : 0u;
+        state.vectorWindowIndexed = narrowWindow && !state.meshWindowBuffer ? IndexedWindowSlots(state.program, state.instructions, state.laneCount) : 0u;
         if (state.meshWindowBuffer) PlanMeshWindowBuffer(state);
         for (std::uint32_t half = 0; half < state.laneCount; half++) {
             state.vectorWindowVariable.at(half) = state.module.AllocateId();

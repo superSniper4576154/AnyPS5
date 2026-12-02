@@ -1242,14 +1242,7 @@ std::uint32_t Dot2F32F16Fast(SpirvEmitterState& state, std::uint32_t arg0, std::
 
 void DefineIntegerFloat64Functions(SpirvEmitterState& state) {
     if (!state.integerFloat64) return;
-    const auto uses = [&](IrOpcode opcode) {
-        for (const IrBlock* block : state.program.BlockOrder()) {
-            for (const IrValue* inst : block->Instructions()) {
-                if (inst->Opcode() == opcode) return true;
-            }
-        }
-        return false;
-    };
+    const auto uses = [&](IrOpcode opcode) { return state.instructions.Uses(opcode); };
     const IntegerFloat64 integer(state);
     const auto pairType = TypeU64(state);
     if (uses(IrOpcode::FPAdd64)) state.integerAddF64Function = DefineIntegerFunction(state, "f64_add_integer", pairType, [&](std::uint32_t lhs, std::uint32_t rhs) { return integer.Add(lhs, rhs); }, pairType, pairType);
@@ -1259,11 +1252,7 @@ void DefineIntegerFloat64Functions(SpirvEmitterState& state) {
 }
 
 void DefineDot2F32F16Function(SpirvEmitterState& state) {
-    bool used = false;
-    for (const IrBlock* block : state.program.BlockOrder()) {
-        for (const IrValue* inst : block->Instructions()) used = used || inst->Opcode() == IrOpcode::FPDot2F32F16;
-    }
-    if (!used) return;
+    if (!state.instructions.Uses(IrOpcode::FPDot2F32F16)) return;
     const auto u32 = TypeU32(state);
     state.dot2F32F16Function = state.module.AllocateId();
     state.module.AddName(state.dot2F32F16Function, "dot2_f32_f16_exact");
@@ -1454,7 +1443,7 @@ std::uint32_t EmitConvertF64S32(SpirvEmitterState& state, std::uint32_t arg0) {
 }
 
 std::uint32_t EmitConvertF64U32(SpirvEmitterState& state, const IrValue& inst, std::uint32_t arg0) {
-    if (!SignExtendedU32(*inst.Argument(0))) return FromF64(state, Unary(state, spv::OpConvertUToF, TypeF64(state), arg0));
+    if (!SignExtendedU32(state, *inst.Argument(0))) return FromF64(state, Unary(state, spv::OpConvertUToF, TypeF64(state), arg0));
     const auto signedValue = Unary(state, spv::OpBitcast, TypeI32(state), arg0);
     const auto converted = Unary(state, spv::OpConvertSToF, TypeF64(state), signedValue);
     const auto negative = Binary(state, spv::OpSLessThan, TypeBool(state), signedValue, ConstantI32(state, 0));

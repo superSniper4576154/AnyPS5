@@ -448,21 +448,29 @@ std::vector<const IrValue*> BdaReadSites(const SpirvEmitterState& state) {
     std::vector<const IrValue*> sites;
     std::unordered_set<const IrValue*> grouped;
     const auto& memory = state.program.Resources().memoryInfo;
-    for (const IrBlock* block : state.program.BlockOrder()) {
-        for (const IrValue* inst : block->Instructions()) {
-            const auto info = AddressOpcodeInfoOf(inst->Opcode());
-            const auto index = inst->Flags<MemoryFlags>().index;
-            if (info.access != AddressAccess::Read || index >= memory.size() || grouped.contains(inst)) continue;
-            const auto& mem = memory[index];
-            if (mem.planningOnly || RoutesApertures(state, mem)) continue;
-            if (mem.kind != ResourceKind::ScalarAddress && mem.kind != ResourceKind::Flat && mem.kind != ResourceKind::Global) continue;
-            if (info.dataBits == 32u && info.components == 1u) {
-                for (const auto& member : AdjacentBdaLoads(state, *inst, mem)) grouped.insert(member.first);
-            } else if (info.components > 1u && UsedBdaDwords(*inst, info.components) == 0u) {
-                continue;
-            }
-            sites.push_back(inst);
+    std::array<AddressOpcodeInfo, static_cast<std::size_t>(IrOpcode::Count)> readers {};
+    bool reads = false;
+    for (std::size_t opcode = 0; opcode < readers.size(); ++opcode) {
+        if (state.instructions.counts[opcode] == 0u) continue;
+        readers[opcode] = AddressOpcodeInfoOf(static_cast<IrOpcode>(opcode));
+        reads = reads || readers[opcode].access == AddressAccess::Read;
+    }
+    if (!reads) return sites;
+    for (std::size_t position = 0; position < state.instructions.values.size(); ++position) {
+        const auto& info = readers[static_cast<std::size_t>(state.instructions.opcodes[position])];
+        if (info.access != AddressAccess::Read) continue;
+        const IrValue* inst = state.instructions.values[position];
+        const auto index = inst->Flags<MemoryFlags>().index;
+        if (index >= memory.size() || grouped.contains(inst)) continue;
+        const auto& mem = memory[index];
+        if (mem.planningOnly || RoutesApertures(state, mem)) continue;
+        if (mem.kind != ResourceKind::ScalarAddress && mem.kind != ResourceKind::Flat && mem.kind != ResourceKind::Global) continue;
+        if (info.dataBits == 32u && info.components == 1u) {
+            for (const auto& member : AdjacentBdaLoads(state, *inst, mem)) grouped.insert(member.first);
+        } else if (info.components > 1u && UsedBdaDwords(*inst, info.components) == 0u) {
+            continue;
         }
+        sites.push_back(inst);
     }
     return sites;
 }

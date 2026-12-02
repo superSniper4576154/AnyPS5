@@ -9,6 +9,7 @@
 namespace ShaderRecompiler {
 
 std::vector<FragmentParameter> DescribeFragmentParameters(const IrProgram& program, const ShaderStageInputInfo& inputInfo);
+std::vector<FragmentParameter> DescribeFragmentParameters(const IrProgram& program, const SpirvInstructionIndex& instructions, const ShaderStageInputInfo& inputInfo);
 
 std::uint32_t PixelParameterLocation(const SpirvEmitterState& state, std::uint32_t attr);
 bool PixelParameterIsFlat(const SpirvEmitterState& state, std::uint32_t attr);

@@ -24,6 +24,7 @@ void ValidateBdaTarget(const IrProgram& program, const SpirvTargetOptions& targe
 // Whether a faulting BDA access may end its invocation. Programs with workgroup barriers must keep
 // every invocation running, so their faulting reads return zero instead.
 bool BdaInvocationsMayStop(const IrProgram& program);
+bool BdaInvocationsMayStop(const IrProgram& program, const SpirvInstructionIndex& instructions);
 void StopBdaInvocationIf(SpirvEmitterState& state, std::uint32_t condition);
 std::uint32_t BdaInvocationFaulted(SpirvEmitterState& state);
 std::uint32_t BdaInstructionPc(SpirvEmitterState& state, const IrValue& inst);

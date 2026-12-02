@@ -61,90 +61,75 @@ void DefTable::Set(IrBlock& block, VectorReg reg, IrValue* value) {
 
 IrValue* DefTable::Get(IrBlock& block, GotoVariable variable) const {
     const auto found = _gotoVariables.find(variable.index);
-    if (found == _gotoVariables.end()) {
-        return nullptr;
-    }
-    const auto blockFound = found->second.find(&block);
-    if (blockFound == found->second.end()) {
-        return nullptr;
-    }
-    return blockFound->second;
+    return found == _gotoVariables.end() ? nullptr : found->second.Get(block);
 }
 
 void DefTable::Set(IrBlock& block, GotoVariable variable, IrValue* value) {
-    _gotoVariables[variable.index][&block] = value;
+    _gotoVariables[variable.index].Set(block, value);
 }
 
 IrValue* DefTable::Get(IrBlock& block, SccTag) const {
-    const auto found = _scc.find(&block);
-    return found == _scc.end() ? nullptr : found->second;
+    return _scc.Get(block);
 }
 
 void DefTable::Set(IrBlock& block, SccTag, IrValue* value) {
-    _scc[&block] = value;
+    _scc.Set(block, value);
 }
 
 IrValue* DefTable::Get(IrBlock& block, ExecTag) const {
-    const auto found = _exec.find(&block);
-    return found == _exec.end() ? nullptr : found->second;
+    return _exec.Get(block);
 }
 
 void DefTable::Set(IrBlock& block, ExecTag, IrValue* value) {
-    _exec[&block] = value;
+    _exec.Set(block, value);
 }
 
 IrValue* DefTable::Get(IrBlock& block, ExecLoTag) const {
-    const auto found = _execLo.find(&block);
-    return found == _execLo.end() ? nullptr : found->second;
+    return _execLo.Get(block);
 }
 
 void DefTable::Set(IrBlock& block, ExecLoTag, IrValue* value) {
-    _execLo[&block] = value;
+    _execLo.Set(block, value);
 }
 
 IrValue* DefTable::Get(IrBlock& block, ExecHiTag) const {
-    const auto found = _execHi.find(&block);
-    return found == _execHi.end() ? nullptr : found->second;
+    return _execHi.Get(block);
 }
 
 void DefTable::Set(IrBlock& block, ExecHiTag, IrValue* value) {
-    _execHi[&block] = value;
+    _execHi.Set(block, value);
 }
 
 IrValue* DefTable::Get(IrBlock& block, VccTag) const {
-    const auto found = _vcc.find(&block);
-    return found == _vcc.end() ? nullptr : found->second;
+    return _vcc.Get(block);
 }
 
 void DefTable::Set(IrBlock& block, VccTag, IrValue* value) {
-    _vcc[&block] = value;
+    _vcc.Set(block, value);
 }
 
 IrValue* DefTable::Get(IrBlock& block, VccLoTag) const {
-    const auto found = _vccLo.find(&block);
-    return found == _vccLo.end() ? nullptr : found->second;
+    return _vccLo.Get(block);
 }
 
 void DefTable::Set(IrBlock& block, VccLoTag, IrValue* value) {
-    _vccLo[&block] = value;
+    _vccLo.Set(block, value);
 }
 
 IrValue* DefTable::Get(IrBlock& block, VccHiTag) const {
-    const auto found = _vccHi.find(&block);
-    return found == _vccHi.end() ? nullptr : found->second;
+    return _vccHi.Get(block);
 }
 
 void DefTable::Set(IrBlock& block, VccHiTag, IrValue* value) {
-    _vccHi[&block] = value;
+    _vccHi.Set(block, value);
 }
 
 IrValue* DefTable::Get(IrBlock& block, M0Tag) const {
-    const auto found = _m0.find(&block);
-    return found == _m0.end() ? nullptr : found->second;
+    return _m0.Get(block);
 }
 
 void DefTable::Set(IrBlock& block, M0Tag, IrValue* value) {
-    _m0[&block] = value;
+    _m0.Set(block, value);
 }
 
 }
