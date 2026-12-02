@@ -248,8 +248,7 @@ template<typename Member>
 class PayloadAnalysis {
 public:
     explicit PayloadAnalysis(std::size_t valueBound)
-        : alwaysNan(valueBound, AlwaysUnknown), stamps(valueBound, 0u), tieIndex(valueBound, NoTies), conditionIndex(valueBound, NoTies), states(valueBound, Difference::Equal),
-          causes(valueBound, nullptr), sourceFlags(valueBound, 0u), seenFlags(valueBound, 0u) {}
+        : bound(valueBound), alwaysNan(valueBound, AlwaysUnknown), stamps(valueBound, 0u), tieIndex(valueBound, NoTies), conditionIndex(valueBound, NoTies) {}
 
     [[nodiscard]] bool AlwaysNan(const IrValue* value, int depth = 0) {
         value = value->Resolve();
@@ -298,17 +297,25 @@ public:
     }
 
     [[nodiscard]] std::vector<IrValue*> Removable(const std::vector<IrValue*>& candidates, bool& exhausted) {
+        if (candidates.empty()) return {};
+        states.assign(bound, Difference::Equal);
+        causes.assign(bound, nullptr);
+        sourceFlags.assign(bound, 0u);
         std::size_t remaining = 0;
         for (const IrValue* candidate : candidates) {
             if (sourceFlags.at(candidate->Id()) == 0u) ++remaining;
             sourceFlags.at(candidate->Id()) = 1u;
         }
         std::size_t steps = 0;
+        std::vector<const IrValue*> observed;
+        std::vector<const IrValue*> pending;
         for (std::size_t iteration = 0; iteration < MaxIterations && remaining != 0u; ++iteration) {
-            std::fill(states.begin(), states.end(), Difference::Equal);
-            std::fill(causes.begin(), causes.end(), nullptr);
-            std::vector<const IrValue*> observed;
-            std::vector<const IrValue*> pending;
+            if (iteration != 0u) {
+                std::fill(states.begin(), states.end(), Difference::Equal);
+                std::fill(causes.begin(), causes.end(), nullptr);
+            }
+            observed.clear();
+            pending.clear();
             for (const IrValue* candidate : candidates) {
                 if (sourceFlags.at(candidate->Id()) == 0u) continue;
                 states.at(candidate->Id()) = Difference::NanPayload;
@@ -423,9 +430,11 @@ private:
     [[nodiscard]] MemberList ties(const IrValue* start) {
         nextGeneration();
         const StampMembers member{&stamps, generation};
-        MemberList members;
-        std::vector<const IrValue*> pending;
-        std::vector<const IrValue*> selects;
+        MemberList& members = tieMembers;
+        std::vector<const IrValue*>& pending = tiePending;
+        std::vector<const IrValue*>& selects = tieSelects;
+        members.clear();
+        pending.clear();
         const auto add = [&](const IrValue* value) {
             stamps.at(value->Id()) = generation;
             members.push_back(value);
@@ -452,7 +461,7 @@ private:
             }
         }
         std::sort(members.begin(), members.end(), std::less<const IrValue*>{});
-        return members;
+        return MemberList(members.begin(), members.end());
     }
 
     template<typename Member>
@@ -575,7 +584,7 @@ private:
     }
 
     [[nodiscard]] std::size_t blame(const std::vector<const IrValue*>& observed) {
-        std::fill(seenFlags.begin(), seenFlags.end(), 0u);
+        seenFlags.assign(bound, 0u);
         std::size_t blamed = 0;
         std::vector<const IrValue*> pending(observed.begin(), observed.end());
         while (!pending.empty()) {
@@ -595,6 +604,7 @@ private:
         return blamed;
     }
 
+    std::size_t bound;
     std::vector<std::uint8_t> alwaysNan;
     std::vector<std::uint32_t> stamps;
     std::uint32_t generation = 0;
@@ -606,6 +616,9 @@ private:
     std::vector<const IrValue*> causes;
     std::vector<std::uint8_t> sourceFlags;
     std::vector<std::uint8_t> seenFlags;
+    MemberList tieMembers;
+    std::vector<const IrValue*> tiePending;
+    std::vector<const IrValue*> tieSelects;
 };
 
 std::size_t valueBound(IrProgram& program) {
