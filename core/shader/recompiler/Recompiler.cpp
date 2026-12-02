@@ -469,7 +469,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
         clock.Next(TranslationStage::Simplify);
         dumpIr("ssa");
 
-        constantFolder.FoldAndRemoveIdentities(program);
+        const bool ancillary = constantFolder.FoldAndRemoveIdentities(program) || program.Blocks().size() != program.BlockOrder().size();
         deadCodeEliminator.Eliminate(program);
         const auto pruned = NanFlagPruner{}.Prune(program);
         program.Metadata().nanSpeculationPrunedChecks += pruned.removedChecks;
@@ -498,7 +498,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
         released.clear();
         if (const auto maskedSelects = maskedSelectEliminator.Eliminate(program, &released); maskedSelects.removedSelects != 0u) {
             deadCodeEliminator.EliminateReleased(program, released);
-            const bool liveAncillary = std::ranges::any_of(program.Blocks(), [](const auto& block) {
+            const bool liveAncillary = ancillary && std::ranges::any_of(program.Blocks(), [](const auto& block) {
                 return std::ranges::any_of(block->Instructions(), [](const IrValue* value) {
                     return value->Opcode() == IrOpcode::GetBuiltin && value->HasUses() && value->Argument(0)->Resolve()->ImmediateU32() == static_cast<std::uint32_t>(StageInputKind::PackedAncillary);
                 });
@@ -508,7 +508,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
                 deadCodeEliminator.Eliminate(program);
             }
         }
-        if (constantFolder.ComposePackedAncillary(program)) {
+        if (ancillary && constantFolder.ComposePackedAncillary(program)) {
             deadCodeEliminator.Eliminate(program);
         }
     };
