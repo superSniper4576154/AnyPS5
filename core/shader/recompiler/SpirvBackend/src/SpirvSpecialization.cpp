@@ -325,6 +325,52 @@ std::uint64_t PackPair(std::uint32_t first, std::uint32_t second) {
     return (static_cast<std::uint64_t>(first) << 32u) | second;
 }
 
+class ConstantIndex {
+public:
+    std::pair<std::uint32_t, bool> emplace(std::uint64_t key, std::uint32_t value) {
+        if ((count + 1u) * 2u > slots.size()) grow();
+        const std::size_t mask = slots.size() - 1u;
+        for (std::size_t at = hash(key) & mask;; at = (at + 1u) & mask) {
+            Slot& slot = slots[at];
+            if (!slot.used) {
+                slot = Slot{key, value, true};
+                ++count;
+                return {value, true};
+            }
+            if (slot.key == key) return {slot.value, false};
+        }
+    }
+
+private:
+    struct Slot {
+        std::uint64_t key = 0u;
+        std::uint32_t value = 0u;
+        bool used = false;
+    };
+
+    static std::size_t hash(std::uint64_t key) {
+        key ^= key >> 33u;
+        key *= 0xff51afd7ed558ccdULL;
+        key ^= key >> 33u;
+        return static_cast<std::size_t>(key);
+    }
+
+    void grow() {
+        std::vector<Slot> grown(slots.empty() ? 256u : slots.size() * 2u);
+        const std::size_t mask = grown.size() - 1u;
+        for (const Slot& slot : slots) {
+            if (!slot.used) continue;
+            std::size_t at = hash(slot.key) & mask;
+            while (grown[at].used) at = (at + 1u) & mask;
+            grown[at] = slot;
+        }
+        slots = std::move(grown);
+    }
+
+    std::vector<Slot> slots;
+    std::size_t count = 0u;
+};
+
 class Specialization {
 public:
     explicit Specialization(std::span<const std::uint32_t> words) {
@@ -924,7 +970,7 @@ private:
             const auto bits = width == 32u ? *result : *result & ((1u << width) - 1u);
             setValue(resultId, bits);
             const auto [existing, created] = canonical.emplace(PackPair(typeId, bits), resultId);
-            if (!created) aliases.emplace(resultId, existing->second);
+            if (!created) aliases.emplace_back(resultId, existing);
             constants.push_back(isBool
                 ? makeInst(bits != 0u ? spv::OpConstantTrue : spv::OpConstantFalse, {typeId, resultId})
                 : makeInst(spv::OpConstant, {typeId, resultId, bits}));
@@ -1290,10 +1336,10 @@ private:
 
     void shareConstants() {
         if (aliases.empty()) return;
-        for (const auto& [aliasId, canonicalId] : aliases) {
-            checkBound(aliasId);
-            scratchId[aliasId] = canonicalId;
-            idFlags[aliasId] |= kFlagScratchActive;
+        for (const auto& [aliasId, canonicalId] : aliases) checkBound(aliasId);
+        for (auto alias = aliases.rbegin(); alias != aliases.rend(); ++alias) {
+            scratchId[alias->first] = alias->second;
+            idFlags[alias->first] |= kFlagScratchActive;
         }
         bool function = false;
         for (std::size_t idx = firstFunctionInst; idx < instructions.size(); ++idx) {
@@ -1497,10 +1543,10 @@ private:
     std::vector<std::uint32_t> extractIndex;
     std::vector<std::uint32_t> extractDirty;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> extractPool;
-    std::unordered_map<std::uint32_t, std::uint32_t> aliases;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> aliases;
     std::unordered_map<std::uint32_t, InstSlice> composites;
     std::unordered_map<std::uint32_t, std::uint32_t> privateTables;
-    std::unordered_map<std::uint64_t, std::uint32_t> canonical;
+    ConstantIndex canonical;
     std::vector<BlockInfo> blockList;
     std::vector<std::uint32_t> blockOrder;
     std::vector<std::uint64_t> blockKeys;
