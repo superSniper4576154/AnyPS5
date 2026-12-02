@@ -5,8 +5,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace ShaderRecompiler::Detail {
@@ -24,14 +22,19 @@ private:
         bool keep = false;
     };
 
+    struct Visit {
+        std::uint32_t index = 0;
+        bool visiting = false;
+        bool visited = false;
+    };
+
     void Collect(IrValue* raw, std::uint32_t usePc);
     void Record(IrValue* inst);
     void PatchReads();
 
     IrProgram& _program;
     std::vector<IrValue*> _visiting;
-    std::unordered_map<IrValue*, std::size_t> _visitingIndex;
-    std::unordered_set<IrValue*> _visited;
+    IrValueTable<Visit> _visits;
     std::vector<Patch> _patches;
 };
 

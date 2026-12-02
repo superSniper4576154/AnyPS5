@@ -54,19 +54,24 @@ void PlanBuilder::Collect(IrValue* raw, std::uint32_t usePc) {
         if (inst->Opcode() == IrOpcode::Void) {
             return;
         }
-        if (const auto cycle = _visitingIndex.find(inst); cycle != _visitingIndex.end()) {
-            const auto containsPhi = std::any_of(_visiting.begin() + static_cast<std::ptrdiff_t>(cycle->second), _visiting.end(), [](IrValue* candidate) { return candidate->Opcode() == IrOpcode::Phi; });
+        Visit& visit = _visits[inst];
+        if (visit.visiting) {
+            const auto containsPhi = std::any_of(_visiting.begin() + static_cast<std::ptrdiff_t>(visit.index), _visiting.end(), [](IrValue* candidate) { return candidate->Opcode() == IrOpcode::Phi; });
             if (containsPhi) {
                 return;
             }
             Fail(_program.Resources(), usePc, "cyclic typed planning value " + std::string(IrOpcodeName(inst->Opcode())) + " without a phi");
         }
-        if (_visited.contains(inst)) {
+        if (visit.visited) {
             return;
         }
-        _visitingIndex.emplace(inst, _visiting.size());
+        visit.visiting = true;
+        visit.index = static_cast<std::uint32_t>(_visiting.size());
         _visiting.push_back(inst);
         stack.push_back({inst, 0});
+        for (const IrValue* argument : inst->Arguments()) {
+            if (argument != nullptr) PrefetchValue(argument);
+        }
     };
     enter(raw);
     while (!stack.empty()) {
@@ -80,8 +85,9 @@ void PlanBuilder::Collect(IrValue* raw, std::uint32_t usePc) {
         IrValue* inst = frame.inst;
         stack.pop_back();
         _visiting.pop_back();
-        _visitingIndex.erase(inst);
-        _visited.insert(inst);
+        Visit& visit = *_visits.Find(inst);
+        visit.visiting = false;
+        visit.visited = true;
         Record(inst);
     }
 }

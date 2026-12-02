@@ -62,14 +62,22 @@ bool assignTreeDominators(std::vector<BasicBlock>& blocks, const std::vector<std
     const auto count = static_cast<std::uint32_t>(blocks.size());
     const auto virtualRoot = count;
     std::vector<bool> isRoot(count, false);
-    std::vector<std::vector<std::uint32_t>> outgoing(count + 1u);
+    std::vector<std::uint32_t> outgoingBegin(count + 2u, 0u);
     for (const auto root : roots) {
         isRoot[root] = true;
-        outgoing[virtualRoot].push_back(root);
+        ++outgoingBegin[virtualRoot + 1u];
     }
     for (std::uint32_t id = 0; id < count; ++id) {
         if (isRoot[id]) continue;
-        for (const auto from : incomingOf(id)) outgoing[from].push_back(id);
+        for (const auto from : incomingOf(id)) ++outgoingBegin[from + 1u];
+    }
+    for (std::uint32_t node = 0; node <= count; ++node) outgoingBegin[node + 1u] += outgoingBegin[node];
+    std::vector<std::uint32_t> outgoing(outgoingBegin[count + 1u]);
+    std::vector<std::uint32_t> outgoingEnd(outgoingBegin.begin(), outgoingBegin.end() - 1);
+    for (const auto root : roots) outgoing[outgoingEnd[virtualRoot]++] = root;
+    for (std::uint32_t id = 0; id < count; ++id) {
+        if (isRoot[id]) continue;
+        for (const auto from : incomingOf(id)) outgoing[outgoingEnd[from]++] = id;
     }
     std::vector<std::uint32_t> postOrder(count + 1u, InvalidControlFlowId);
     std::vector<std::uint32_t> order;
@@ -78,8 +86,8 @@ bool assignTreeDominators(std::vector<BasicBlock>& blocks, const std::vector<std
     postOrder[virtualRoot] = 0;
     while (!stack.empty()) {
         auto& [node, next] = stack.back();
-        if (next < outgoing[node].size()) {
-            const auto target = outgoing[node][next++];
+        if (next < outgoingBegin[node + 1u] - outgoingBegin[node]) {
+            const auto target = outgoing[outgoingBegin[node] + next++];
             if (postOrder[target] == InvalidControlFlowId) {
                 postOrder[target] = 0;
                 stack.emplace_back(target, 0u);
@@ -313,22 +321,19 @@ std::uint32_t moveBlockBefore(ControlFlowGraph& graph, std::uint32_t blockId, st
         return blockId;
     }
 
-    const auto blockPos = blockId;
-    const auto beforePos = beforeId;
-    std::vector<BasicBlock> oldBlocks = std::move(graph.blocks);
-    std::vector<BasicBlock> newBlocks;
-    newBlocks.reserve(oldBlocks.size());
-
-    for (std::uint32_t i = 0; i < oldBlocks.size(); ++i) {
-        if (i == beforePos) {
-            newBlocks.push_back(std::move(oldBlocks[blockPos]));
-        }
-        if (i != blockPos) {
-            newBlocks.push_back(std::move(oldBlocks[i]));
-        }
+    std::vector<BasicBlock> blocks = std::move(graph.blocks);
+    for (auto& block : blocks) {
+        block.dominators.clear();
+        block.postDominators.clear();
+    }
+    const auto first = blocks.begin();
+    if (blockId < beforeId) {
+        std::rotate(first + blockId, first + blockId + 1, first + beforeId);
+    } else {
+        std::rotate(first + beforeId, first + blockId, first + blockId + 1);
     }
 
-    const auto idMap = applyBlockOrder(graph, std::move(newBlocks));
+    const auto idMap = applyBlockOrder(graph, std::move(blocks));
     return remapId(blockId, idMap);
 }
 

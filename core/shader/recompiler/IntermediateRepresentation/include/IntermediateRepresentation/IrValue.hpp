@@ -4,6 +4,7 @@
 #include "IntermediateRepresentation/IrOpcode.hpp"
 #include "IntermediateRepresentation/IrType.hpp"
 #include "IntermediateRepresentation/GuestRegister.hpp"
+#include <algorithm>
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
@@ -13,6 +14,7 @@
 #include <span>
 #include <stdexcept>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 namespace ShaderRecompiler {
@@ -89,6 +91,14 @@ public:
         for (IrValue* value : values) data()[count++] = value;
         values.clear();
         return *this;
+    }
+
+    void assign(std::span<IrValue* const> values) {
+        if (allocated > InlineCapacity) delete[] heap;
+        allocated = InlineCapacity;
+        count = 0;
+        reserve(values.size());
+        for (IrValue* value : values) data()[count++] = value;
     }
 
     void reserve(std::size_t size) {
@@ -201,8 +211,10 @@ public:
     void SetImmediateU16(std::uint16_t value);
     void SetRegister(const GuestRegister& reg);
     void AddPhiOperand(IrBlock* predecessor, IrValue* value);
+    void ReservePhiOperands(std::size_t count);
     void SetDetachedOperands(std::vector<IrValue*> arguments, std::vector<IrBlock*> phiBlocks);
     void SetDetachedOperands(std::span<IrValue* const> arguments);
+    void AssignDetachedOperands(std::span<IrValue* const> arguments, std::span<IrBlock* const> phiBlocks);
     void ReplaceOpcode(IrOpcode opcode);
     void Invalidate();
     void ReplaceUsesWith(IrValue* replacement, bool preserve);
@@ -291,6 +303,47 @@ inline IrValue* IrValue::Resolve() const {
     }
     return const_cast<IrValue*>(current);
 }
+
+inline void PrefetchValue(const IrValue* value) {
+    const char* bytes = reinterpret_cast<const char*>(value);
+    __builtin_prefetch(bytes);
+    __builtin_prefetch(bytes + 64);
+    __builtin_prefetch(bytes + sizeof(IrValue) - 1);
+}
+
+template<typename TEntry>
+class IrValueTable {
+public:
+    [[nodiscard]] TEntry& operator[](const IrValue* value) {
+        const std::size_t id = value->Id();
+        if (id < DenseLimit) {
+            if (id >= slots.size()) slots.resize(std::max(id + 1u, std::min(slots.size() * 2u, DenseLimit)));
+            Slot& slot = slots[id];
+            if (slot.key == nullptr) slot.key = value;
+            if (slot.key == value) return slot.entry;
+        }
+        return others[value];
+    }
+
+    [[nodiscard]] TEntry* Find(const IrValue* value) {
+        const std::size_t id = value->Id();
+        if (id < slots.size() && slots[id].key == value) return &slots[id].entry;
+        if (others.empty()) return nullptr;
+        const auto found = others.find(value);
+        return found == others.end() ? nullptr : &found->second;
+    }
+
+private:
+    static constexpr std::size_t DenseLimit = std::size_t{1} << 22u;
+
+    struct Slot {
+        const IrValue* key = nullptr;
+        TEntry entry{};
+    };
+
+    std::vector<Slot> slots;
+    std::unordered_map<const IrValue*, TEntry> others;
+};
 
 template<IrType TValueType>
 class IrTypedValue {

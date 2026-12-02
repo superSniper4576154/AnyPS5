@@ -175,6 +175,11 @@ void IrValue::AddPhiOperand(IrBlock* predecessor, IrValue* value) {
     AddArgument(value);
 }
 
+void IrValue::ReservePhiOperands(std::size_t count) {
+    phiBlocks.reserve(count);
+    arguments.reserve(count);
+}
+
 void IrValue::SetDetachedOperands(std::vector<IrValue*> arguments, std::vector<IrBlock*> phiBlocks) {
     if (!this->arguments.empty() || !this->phiBlocks.empty()) {
         throw std::runtime_error("IrValue::SetDetachedOperands called on a value with operands");
@@ -195,6 +200,17 @@ void IrValue::SetDetachedOperands(std::span<IrValue* const> arguments) {
     }
     this->arguments.reserve(arguments.size());
     for (IrValue* argument : arguments) this->arguments.push_back(argument);
+}
+
+void IrValue::AssignDetachedOperands(std::span<IrValue* const> arguments, std::span<IrBlock* const> phiBlocks) {
+    if (!this->arguments.empty() || !this->phiBlocks.empty()) {
+        throw std::runtime_error("IrValue::AssignDetachedOperands called on a value with operands");
+    }
+    if (IsPhi() ? phiBlocks.size() != arguments.size() : !phiBlocks.empty()) {
+        throw std::runtime_error("IrValue::AssignDetachedOperands phi blocks do not match the arguments");
+    }
+    this->arguments.assign(arguments);
+    this->phiBlocks.assign(phiBlocks.begin(), phiBlocks.end());
 }
 
 void IrValue::ReplaceOpcode(IrOpcode opcode) {

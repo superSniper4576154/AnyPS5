@@ -1373,13 +1373,17 @@ void ConstantFolder::Fold(IrProgram& program, std::span<IrBlock* const> blocks) 
     const auto foldValues = [&] {
         OperandFacts facts;
         for (IrBlock* block : blocks) {
+            IrInstructionLookahead lookahead(block->Instructions());
             for (IrValue* inst : block->Instructions()) {
+                lookahead.Advance();
                 const auto success = tryFoldValue(program, *inst, facts);
             }
         }
         std::vector<IrValue*> phis;
         for (IrBlock* block : blocks) {
+            IrInstructionLookahead lookahead(block->Instructions());
             for (IrValue* inst : block->Instructions()) {
+                lookahead.Advance();
                 if (inst->Opcode() == IrOpcode::Phi) {
                     phis.push_back(inst);
                 }
@@ -1398,7 +1402,9 @@ void ConstantFolder::Fold(IrProgram& program, std::span<IrBlock* const> blocks) 
     foldValues();
     std::vector<IrValue*> words;
     for (IrBlock* block : blocks) {
+        IrInstructionLookahead lookahead(block->Instructions());
         for (IrValue* inst : block->Instructions()) {
+            lookahead.Advance();
             if (inst->Opcode() == IrOpcode::GetBuiltin) {
                 words.push_back(inst);
             }

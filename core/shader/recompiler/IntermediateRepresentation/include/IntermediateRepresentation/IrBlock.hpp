@@ -39,6 +39,25 @@ private:
 
 using IrInstructionList = std::pmr::list<IrValue*>;
 
+class IrInstructionLookahead {
+public:
+    explicit IrInstructionLookahead(const IrInstructionList& instructions) : next(instructions.begin()), end(instructions.end()) {
+        for (std::size_t step = 0; step < Distance; ++step) Advance();
+    }
+
+    void Advance() {
+        if (next == end) return;
+        PrefetchValue(*next);
+        ++next;
+    }
+
+private:
+    static constexpr std::size_t Distance = 8;
+
+    IrInstructionList::const_iterator next;
+    IrInstructionList::const_iterator end;
+};
+
 class IrBlock {
 public:
     explicit IrBlock(std::uint32_t id);

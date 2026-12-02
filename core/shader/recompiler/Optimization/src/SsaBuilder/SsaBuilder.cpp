@@ -8,7 +8,9 @@ namespace ShaderRecompiler {
 void SsaBuilder::Rewrite(IrProgram& program, std::span<IrBlock* const> blocks) const {
     Detail::Pass pass(program);
     for (IrBlock* block : blocks) {
+        IrInstructionLookahead lookahead(block->Instructions());
         for (IrValue* inst : block->Instructions()) {
+            lookahead.Advance();
             Detail::VisitInstruction(pass, *block, *inst);
         }
     }

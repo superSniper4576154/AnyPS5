@@ -1,22 +1,9 @@
 #include "Optimization/SsaBuilder/SsaPass.hpp"
+#include <algorithm>
 #include <cstddef>
 #include <vector>
 
 namespace ShaderRecompiler::Detail {
-
-namespace {
-
-enum class ReadStep { Start, SetValue, PushPhiArgument };
-
-struct ReadState {
-    IrBlock* block = nullptr;
-    IrValue* result = nullptr;
-    IrValue* phi = nullptr;
-    std::size_t pred = 0;
-    ReadStep step = ReadStep::Start;
-};
-
-}
 
 void Pass::Write(Variable variable, IrBlock* block, IrValue* value) {
     std::visit([&](auto tag) { _definitions.Set(*block, tag, value); }, variable);
@@ -26,7 +13,10 @@ IrValue* Pass::Read(Variable variable, IrBlock* root) {
     if (IrValue* cached = std::visit([&](auto tag) { return _definitions.Get(*root, tag); }, variable)) {
         return cached;
     }
-    std::vector<ReadState> stack{ReadState{}, ReadState{.block = root}};
+    auto& stack = _reads;
+    stack.clear();
+    stack.push_back(ReadState{});
+    stack.push_back(ReadState{.block = root});
     const auto preparePhi = [&]() {
         auto& state = stack.back();
         const auto& predecessors = state.block->Predecessors();
@@ -54,7 +44,7 @@ IrValue* Pass::Read(Variable variable, IrBlock* root) {
                 } else if (!block->IsSsaSealed()) {
                     IrValue& phi = _program.CreateValue(IrOpcode::Phi, VariableType(variable));
                     block->InsertInstructionBefore(nullptr, &phi);
-                    _incompletePhis[block][variable] = &phi;
+                    _incompletePhis[block].emplace_back(variable, &phi);
                     state.result = &phi;
                 } else if (const auto& predecessors = block->Predecessors(); predecessors.size() == 1) {
                     state.step = ReadStep::SetValue;
@@ -62,6 +52,7 @@ IrValue* Pass::Read(Variable variable, IrBlock* root) {
                     break;
                 } else {
                     IrValue& phi = _program.CreateValue(IrOpcode::Phi, VariableType(variable));
+                    phi.ReservePhiOperands(predecessors.size());
                     block->InsertInstructionBefore(nullptr, &phi);
                     Write(variable, block, &phi);
                     state.phi = &phi;
@@ -91,14 +82,19 @@ IrValue* Pass::Read(Variable variable, IrBlock* root) {
 
 void Pass::Seal(IrBlock* block) {
     if (const auto found = _incompletePhis.find(block); found != _incompletePhis.end()) {
-        for (auto& [variable, phi] : found->second) {
-            const auto& irVal = AddPhiOperands(variable, *phi, block);
+        auto phis = std::move(found->second);
+        found->second.clear();
+        std::stable_sort(phis.begin(), phis.end(), [](const auto& left, const auto& right) { return left.first < right.first; });
+        for (std::size_t index = 0; index < phis.size(); ++index) {
+            if (index + 1u < phis.size() && phis[index + 1u].first == phis[index].first) continue;
+            const auto& irVal = AddPhiOperands(phis[index].first, *phis[index].second, block);
         }
     }
     block->SsaSeal();
 }
 
 IrValue* Pass::AddPhiOperands(Variable variable, IrValue& phi, IrBlock* block) {
+    phi.ReservePhiOperands(block->Predecessors().size());
     for (IrBlock* predecessor : block->Predecessors()) {
         phi.AddPhiOperand(predecessor, Read(variable, predecessor));
     }
