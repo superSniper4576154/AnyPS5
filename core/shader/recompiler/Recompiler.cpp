@@ -663,6 +663,11 @@ struct CompactPlanImage {
     std::uint64_t bytes = 0;
 };
 
+struct EmittedLayout {
+    BindingLayout layout;
+    CompiledBindingLayout bindings;
+};
+
 struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
     std::mutex mutex;
     // The code the entry was built for: the key carries only a hash of it, so a candidate entry is
@@ -685,6 +690,7 @@ struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
     std::exception_ptr planFailure;
     std::unique_ptr<IrProgram> program;
     std::vector<std::shared_ptr<const CompiledVariant>> variants;
+    std::vector<EmittedLayout> emitted;
     std::vector<EmissionFailure> emissionFailures;
     std::unique_ptr<ResultMemoTable> memo;
     std::unique_ptr<ResultMemoTable> maskedMemo;
@@ -1131,7 +1137,21 @@ void prepareInterface(const RecompileRequest& request, IrProgram& program) {
     }
 }
 
-CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program) {
+bool sameBindings(const CompiledBindingLayout& left, const CompiledBindingLayout& right) {
+    return left.pushConstantOffsetBytes == right.pushConstantOffsetBytes && left.pushConstantSizeBytes == right.pushConstantSizeBytes && left.layout == right.layout;
+}
+
+const CompiledVariant* emittedVariant(const SourceEntry& source, const CompiledBindingLayout& bindings, bool registration) {
+    for (const auto& emitted : source.emitted) {
+        if (!sameBindings(emitted.bindings, bindings)) continue;
+        for (const auto& variant : source.variants) {
+            if (sameLayout(variant->layout, emitted.layout) && variant->artifact.registrationModule == registration && sameBindings(variant->bindings, bindings)) return variant.get();
+        }
+    }
+    return nullptr;
+}
+
+CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program, SourceEntry* source = nullptr) {
     const auto inputInfo = RequestInputInfo(request);
     constexpr BindingAllocator bindingAllocator;
     bool registration = request.target.registrationModules && request.shader.stage == ShaderStage::Fragment;
@@ -1139,6 +1159,15 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     const bool stencilReplay = request.shader.stage == ShaderStage::Fragment && std::ranges::any_of(program.Info().outputs, [](const StageOutput& output) { return output.kind == StageOutputKind::StencilRef; }) && std::ranges::find(request.target.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityStencilExportEXT)) == request.target.supportedCapabilities.end();
     StageClock clock(TranslationStage::Bindings);
     auto bindings = bindingAllocator.Allocate(program, request.layout, registration, stencilReplay);
+    std::optional<EmittedLayout> record;
+    if (source != nullptr) {
+        if (const auto* emitted = emittedVariant(*source, bindings, registration)) {
+            CompiledVariant reused{request.layout, {}, emitted->bindings, emitted->artifact, {}};
+            reused.artifact.variantId = nextVariantId();
+            return reused;
+        }
+        record.emplace(request.layout, bindings);
+    }
     clock.Next(TranslationStage::Finish);
 
     SpirvTargetOptions targetOptions {};
@@ -1229,6 +1258,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     program.SetEmitValidated(true);
     if (registration && result.spirv.size() > request.target.registrationWordLimit) {
         registration = false;
+        record.reset();
         program.Metadata().bindingLayoutComplete = false;
         clock.Next(TranslationStage::Bindings);
         bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay);
@@ -1308,6 +1338,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     }
 #endif
     result.atomicLockTable = declaresAtomicLockTable(result.spirv.Words());
+    if (record) source->emitted.push_back(std::move(*record));
 
     return {request.layout, {}, std::move(static_cast<CompiledBindingLayout&>(bindings)), std::move(result)};
 }
@@ -2326,6 +2357,7 @@ struct PreparedInterface {
         if (preparation.interfaceSource.get() != &source || preparation.interfaceProgram->Resources().shaderHash != request.shader.codeAddress) {
             preparation.interfaceSource.reset();
             preparation.interfaceProgram.reset();
+            source.emitted.clear();
             auto program = source.program != nullptr ? std::move(source.program) : std::make_unique<IrProgram>(PrepareResourceProgram(request, &preparation));
             recordEmissionFailure(emissionFailure, [&] { prepareInterface(request, *program); });
             preparation.interfaceSource = source.shared_from_this();
@@ -2333,7 +2365,7 @@ struct PreparedInterface {
         }
         auto& program = *preparation.interfaceProgram;
         return recordEmissionFailure(emissionFailure, [&] {
-            auto variant = emitVariant(request, program);
+            auto variant = emitVariant(request, program, &source);
             variant.info = program.CompiledInfo();
             return variant;
         });
