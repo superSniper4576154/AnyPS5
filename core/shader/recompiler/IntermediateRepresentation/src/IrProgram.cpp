@@ -303,6 +303,7 @@ std::size_t IrProgram::ReclaimUnusedValues() {
 
 void IrProgram::ReleaseUseArena() {
     if (useArena.Empty()) return;
+    values.NoteHeapValues();
     for (const auto& value : values) value->MoveUsesToHeap();
     useArena = IrUseArena{};
 }
@@ -339,7 +340,7 @@ void IrProgram::SetWaveSize(std::uint32_t waveSize) {
 }
 
 IrBlock& IrProgram::CreateBlock() {
-    if (instructionNodes == nullptr) instructionNodes = std::make_shared<std::pmr::unsynchronized_pool_resource>();
+    if (instructionNodes == nullptr) instructionNodes = std::make_shared<IrNodeResource>();
     auto block = std::make_unique<IrBlock>(nextBlockId, instructionNodes);
     nextBlockId++;
     IrBlock& created = *block;

@@ -52,6 +52,88 @@ private:
     std::pmr::memory_resource* arena = nullptr;
 };
 
+inline constexpr std::size_t IrMemoryBlockBytes = std::size_t{1} << 19u;
+inline constexpr std::size_t IrMemoryBlockAlignment = 64;
+
+[[nodiscard]] void* AcquireIrMemoryBlock();
+void ReleaseIrMemoryBlock(void* block) noexcept;
+
+class IrBumpResource final : public std::pmr::memory_resource {
+public:
+    IrBumpResource() = default;
+    IrBumpResource(const IrBumpResource&) = delete;
+    IrBumpResource& operator=(const IrBumpResource&) = delete;
+    ~IrBumpResource() override;
+
+private:
+    struct Block {
+        void* memory = nullptr;
+        std::size_t alignment = 0;
+        bool shared = false;
+    };
+
+    void* do_allocate(std::size_t bytes, std::size_t alignment) override {
+        const auto address = reinterpret_cast<std::uintptr_t>(next);
+        const auto aligned = (address + alignment - 1u) & ~(static_cast<std::uintptr_t>(alignment) - 1u);
+        if (aligned + bytes > reinterpret_cast<std::uintptr_t>(end) || aligned + bytes < aligned) return refill(bytes, alignment);
+        next = reinterpret_cast<std::byte*>(aligned + bytes);
+        return reinterpret_cast<void*>(aligned);
+    }
+    void do_deallocate(void*, std::size_t, std::size_t) override {}
+    bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override { return this == &other; }
+    void* refill(std::size_t bytes, std::size_t alignment);
+
+    std::vector<Block> blocks;
+    std::byte* next = nullptr;
+    std::byte* end = nullptr;
+    std::size_t blockBytes = 0;
+};
+
+class IrNodeResource final : public std::pmr::memory_resource {
+public:
+    IrNodeResource() = default;
+    IrNodeResource(const IrNodeResource&) = delete;
+    IrNodeResource& operator=(const IrNodeResource&) = delete;
+    ~IrNodeResource() override;
+
+    static constexpr std::size_t NodeBytes = 3u * sizeof(void*);
+
+private:
+    struct Block {
+        void* memory = nullptr;
+        bool shared = false;
+    };
+
+    void* do_allocate(std::size_t bytes, std::size_t alignment) override {
+        if (bytes != NodeBytes || alignment > alignof(void*)) return ::operator new(bytes, std::align_val_t{alignment});
+        if (freeNodes != nullptr) {
+            void* node = freeNodes;
+            freeNodes = *static_cast<void**>(node);
+            return node;
+        }
+        if (next == end) refill();
+        void* node = next;
+        next += NodeBytes;
+        return node;
+    }
+    void do_deallocate(void* pointer, std::size_t bytes, std::size_t alignment) override {
+        if (bytes != NodeBytes || alignment > alignof(void*)) {
+            ::operator delete(pointer, std::align_val_t{alignment});
+            return;
+        }
+        *static_cast<void**>(pointer) = freeNodes;
+        freeNodes = pointer;
+    }
+    bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override { return this == &other; }
+    void refill();
+
+    std::vector<Block> blocks;
+    void* freeNodes = nullptr;
+    std::byte* next = nullptr;
+    std::byte* end = nullptr;
+    std::size_t blockBytes = 0;
+};
+
 class IrUseArena {
 public:
     IrUseArena() = default;
@@ -61,13 +143,13 @@ public:
         return *this;
     }
     std::pmr::memory_resource* Resource() {
-        if (resource == nullptr) resource = std::make_unique<std::pmr::monotonic_buffer_resource>();
+        if (resource == nullptr) resource = std::make_unique<IrBumpResource>();
         return resource.get();
     }
     [[nodiscard]] bool Empty() const noexcept { return resource == nullptr; }
 
 private:
-    std::unique_ptr<std::pmr::monotonic_buffer_resource> resource;
+    std::unique_ptr<IrBumpResource> resource;
 };
 
 struct IrUse {

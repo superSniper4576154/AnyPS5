@@ -1,9 +1,91 @@
 #include "IntermediateRepresentation/IrValue.hpp"
 #include <algorithm>
 #include <bit>
+#include <array>
+#include <mutex>
 #include <stdexcept>
 
 namespace ShaderRecompiler {
+
+namespace {
+
+struct MemoryBlockCache {
+    static constexpr std::size_t Limit = 128;
+    std::mutex mutex;
+    std::array<void*, Limit> blocks{};
+    std::size_t count = 0;
+};
+
+MemoryBlockCache& memoryBlockCache() {
+    static MemoryBlockCache& cache = *new MemoryBlockCache();
+    return cache;
+}
+
+}
+
+void* AcquireIrMemoryBlock() {
+    auto& cache = memoryBlockCache();
+    {
+        const std::lock_guard lock(cache.mutex);
+        if (cache.count != 0) return cache.blocks[--cache.count];
+    }
+    return ::operator new(IrMemoryBlockBytes, std::align_val_t{IrMemoryBlockAlignment});
+}
+
+void ReleaseIrMemoryBlock(void* block) noexcept {
+    auto& cache = memoryBlockCache();
+    {
+        const std::lock_guard lock(cache.mutex);
+        if (cache.count != MemoryBlockCache::Limit) {
+            cache.blocks[cache.count++] = block;
+            return;
+        }
+    }
+    ::operator delete(block, std::align_val_t{IrMemoryBlockAlignment});
+}
+
+IrBumpResource::~IrBumpResource() {
+    for (const Block& block : blocks) {
+        if (block.shared) ReleaseIrMemoryBlock(block.memory);
+        else ::operator delete(block.memory, std::align_val_t{block.alignment});
+    }
+}
+
+void* IrBumpResource::refill(std::size_t bytes, std::size_t alignment) {
+    blocks.reserve(blocks.size() + 1u);
+    if (bytes > IrMemoryBlockBytes / 8u || alignment > IrMemoryBlockAlignment) {
+        void* memory = ::operator new(bytes, std::align_val_t{alignment});
+        blocks.push_back({memory, alignment, false});
+        return memory;
+    }
+    std::size_t size = blockBytes == 0 ? 2048u : std::min(blockBytes * 2u, IrMemoryBlockBytes);
+    while (size < bytes) size *= 2u;
+    const bool shared = size == IrMemoryBlockBytes;
+    void* memory = shared ? AcquireIrMemoryBlock() : ::operator new(size, std::align_val_t{IrMemoryBlockAlignment});
+    blocks.push_back({memory, IrMemoryBlockAlignment, shared});
+    blockBytes = size;
+    next = static_cast<std::byte*>(memory) + bytes;
+    end = static_cast<std::byte*>(memory) + size;
+    return memory;
+}
+
+IrNodeResource::~IrNodeResource() {
+    for (const Block& block : blocks) {
+        if (block.shared) ReleaseIrMemoryBlock(block.memory);
+        else ::operator delete(block.memory, std::align_val_t{IrMemoryBlockAlignment});
+    }
+}
+
+void IrNodeResource::refill() {
+    blocks.reserve(blocks.size() + 1u);
+    const std::size_t size = blockBytes == 0 ? 2048u : std::min(blockBytes * 2u, IrMemoryBlockBytes);
+    const bool shared = size == IrMemoryBlockBytes;
+    void* memory = shared ? AcquireIrMemoryBlock() : ::operator new(size, std::align_val_t{IrMemoryBlockAlignment});
+    blocks.push_back({memory, shared});
+    blockBytes = size;
+    next = static_cast<std::byte*>(memory);
+    end = next + size / NodeBytes * NodeBytes;
+}
 
 IrValue::IrValue(IrOpcode opcode, IrType type, std::uint32_t id, std::pmr::memory_resource* useArena) : opcode(opcode), hasImmediate(false), used(false), type(type), id(id), parent(nullptr), operandUses(IrUseAllocator<IrUse>(useArena)) {
     if (const auto count = IrOpcodeOperandCount(opcode); count > IrOperands::InlineCapacity) arguments.reserve(count, useArena);
