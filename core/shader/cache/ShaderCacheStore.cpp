@@ -2,6 +2,7 @@
 #define _WIN32_WINNT 0x0602
 #endif
 #include "ShaderCacheStore.hpp"
+#include "SpirvTransform.hpp"
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -41,9 +42,11 @@ namespace {
 static_assert(std::endian::native == std::endian::little);
 
 constexpr std::array<unsigned char, 8> Magic{'S', 'C', 'P', 'A', 'C', 'K', 0x1a, 0x0a};
-constexpr std::uint32_t FormatVersion = 1;
+constexpr std::uint32_t UntransformedVersion = 1;
+constexpr std::uint32_t FormatVersion = 2;
 constexpr std::uint64_t DataAlignment = 8;
 constexpr std::uint8_t StoredUncompressed = 1;
+constexpr std::uint8_t TransformedSpirv = 2;
 constexpr int MaxWindowLog = 27;
 constexpr std::uint64_t HashSeedLow = 0;
 constexpr std::uint64_t HashSeedHigh = 0x9e3779b97f4a7c15ull;
@@ -82,7 +85,10 @@ struct BlobRecord {
     std::uint8_t flags = 0;
     std::uint16_t reserved0 = 0;
     std::uint32_t reserved1 = 0;
+    std::uint64_t encodedBytes = 0;
 };
+
+constexpr std::size_t UntransformedBlobRecordBytes = offsetof(BlobRecord, encodedBytes);
 
 struct DictionaryRecord {
     std::uint64_t offset = 0;
@@ -92,7 +98,7 @@ struct DictionaryRecord {
 
 static_assert(sizeof(FileHeader) == 128 && std::is_trivially_copyable_v<FileHeader>);
 static_assert(offsetof(FileHeader, tableHash) == 88);
-static_assert(sizeof(BlobRecord) == 56 && std::is_trivially_copyable_v<BlobRecord>);
+static_assert(sizeof(BlobRecord) == 64 && UntransformedBlobRecordBytes == 56 && std::is_trivially_copyable_v<BlobRecord>);
 static_assert(sizeof(DictionaryRecord) == 32 && std::is_trivially_copyable_v<DictionaryRecord>);
 static_assert(sizeof(EntryRecord) == 32 && alignof(EntryRecord) <= DataAlignment && std::is_trivially_copyable_v<EntryRecord> && std::is_standard_layout_v<EntryRecord>);
 static_assert(offsetof(EntryRecord, name) == 0 && offsetof(EntryRecord, metaBlob) == 16 && offsetof(EntryRecord, moduleBlob) == 20 && offsetof(EntryRecord, moduleOffset) == 24);
@@ -178,13 +184,29 @@ std::atomic<std::uint64_t> nextReaderSerial{1};
 struct PackView {
     const std::byte* file = nullptr;
     std::uint64_t fileBytes = 0;
+    std::uint32_t version = 0;
     const std::byte* blobTable = nullptr;
+    std::size_t blobRecordBytes = 0;
     std::uint64_t blobCount = 0;
     const std::byte* dictionaryTable = nullptr;
     std::uint64_t dictionaryCount = 0;
     std::vector<const ZSTD_DDict*> digestedDictionaries;
     std::uint64_t serial = 0;
 };
+
+BlobRecord LoadBlob(const PackView& view, std::uint64_t id) {
+    BlobRecord record;
+    std::memcpy(static_cast<void*>(&record), view.blobTable + static_cast<std::size_t>(id) * view.blobRecordBytes, view.blobRecordBytes);
+    return record;
+}
+
+bool Transformed(const BlobRecord& record) {
+    return (record.flags & TransformedSpirv) != 0;
+}
+
+std::uint64_t PayloadBytes(const BlobRecord& record) {
+    return Transformed(record) ? record.encodedBytes : record.rawBytes;
+}
 
 }
 
@@ -249,10 +271,13 @@ CompressedBlob Compressor::Compress(const BlobRequest& request) {
     if (!delta && !request.baseBytes.empty()) throw std::invalid_argument("base bytes given without a base blob");
     if (dictionary && request.dictionary >= state->dictionaries.size()) throw std::invalid_argument("unknown dictionary id");
     if (!ValidKind(static_cast<std::uint8_t>(request.kind))) throw std::invalid_argument("unknown blob kind");
+    if (!request.encoded.empty() && request.kind != BlobKind::Module) throw std::invalid_argument("only a module can be transformed");
 
+    const auto payload = request.encoded.empty() ? request.bytes : request.encoded;
     CompressedBlob result;
     result.kind = request.kind;
     result.rawBytes = request.bytes.size();
+    result.encodedBytes = request.encoded.size();
     result.rawHash = ContentHash(request.bytes);
 
     auto* context = state->context;
@@ -260,7 +285,7 @@ CompressedBlob Compressor::Compress(const BlobRequest& request) {
     state->Check(ZSTD_CCtx_setParameter(context, ZSTD_c_compressionLevel, state->options.level));
     state->Check(ZSTD_CCtx_setParameter(context, ZSTD_c_enableLongDistanceMatching, state->options.longDistanceMatching ? ZSTD_ps_enable : ZSTD_ps_disable));
     if (delta) {
-        const std::uint64_t span = static_cast<std::uint64_t>(request.baseBytes.size()) + request.bytes.size();
+        const std::uint64_t span = static_cast<std::uint64_t>(request.baseBytes.size()) + payload.size();
         const int windowLog = std::clamp(static_cast<int>(std::bit_width(span > 1 ? span - 1 : 1)), ZSTD_WINDOWLOG_MIN, MaxWindowLog);
         state->Check(ZSTD_CCtx_setParameter(context, ZSTD_c_windowLog, windowLog));
         state->Check(ZSTD_CCtx_refPrefix(context, request.baseBytes.data(), request.baseBytes.size()));
@@ -268,11 +293,11 @@ CompressedBlob Compressor::Compress(const BlobRequest& request) {
         state->Check(ZSTD_CCtx_refCDict(context, state->Dictionary(request.dictionary)));
     }
 
-    result.data.resize(ZSTD_compressBound(request.bytes.size()));
-    const auto written = ZSTD_compress2(context, result.data.data(), result.data.size(), request.bytes.data(), request.bytes.size());
+    result.data.resize(ZSTD_compressBound(payload.size()));
+    const auto written = ZSTD_compress2(context, result.data.data(), result.data.size(), payload.data(), payload.size());
     state->Check(written);
-    if (written >= request.bytes.size()) {
-        result.data.assign(request.bytes.begin(), request.bytes.end());
+    if (written >= payload.size()) {
+        result.data.assign(payload.begin(), payload.end());
         return result;
     }
     result.data.resize(written);
@@ -422,6 +447,11 @@ std::uint32_t PackWriter::Append(const CompressedBlob& blob) {
         state->Fail("blob " + std::to_string(count) + " has both a base and a dictionary");
         return NoBlob;
     }
+    const bool transformed = blob.encodedBytes != 0;
+    if (transformed && blob.kind != BlobKind::Module) {
+        state->Fail("blob " + std::to_string(count) + " is transformed, but is not a module");
+        return NoBlob;
+    }
     if (blob.baseBlob != NoBlob) {
         if (blob.baseBlob >= count) {
             state->Fail("blob " + std::to_string(count) + " has base " + std::to_string(blob.baseBlob) + ", which is not appended yet");
@@ -436,12 +466,16 @@ std::uint32_t PackWriter::Append(const CompressedBlob& blob) {
             state->Fail("blob " + std::to_string(count) + " has base " + std::to_string(blob.baseBlob) + ", which itself has a base");
             return NoBlob;
         }
+        if (Transformed(base) != transformed) {
+            state->Fail("blob " + std::to_string(count) + " and its base " + std::to_string(blob.baseBlob) + " are not both transformed");
+            return NoBlob;
+        }
     }
     if (blob.dictionary != NoBlob && blob.dictionary >= state->dictionaries.size()) {
         state->Fail("blob " + std::to_string(count) + " uses unknown dictionary " + std::to_string(blob.dictionary));
         return NoBlob;
     }
-    if (blob.data.empty() && blob.rawBytes != 0) {
+    if (blob.data.empty() && (blob.rawBytes != 0 || transformed)) {
         state->Fail("blob " + std::to_string(count) + " has no data");
         return NoBlob;
     }
@@ -452,7 +486,13 @@ std::uint32_t PackWriter::Append(const CompressedBlob& blob) {
     record.base = blob.baseBlob;
     record.dictionary = blob.dictionary;
     record.kind = static_cast<std::uint8_t>(blob.kind);
-    if (blob.data.size() == blob.rawBytes && ContentHash(blob.data) == blob.rawHash) record.flags = StoredUncompressed;
+    if (transformed) {
+        record.encodedBytes = blob.encodedBytes;
+        record.flags = TransformedSpirv;
+        if (blob.data.size() == blob.encodedBytes) record.flags |= StoredUncompressed;
+    } else if (blob.data.size() == blob.rawBytes && ContentHash(blob.data) == blob.rawHash) {
+        record.flags = StoredUncompressed;
+    }
     if (!state->Pad()) return NoBlob;
     record.offset = state->offset;
     if (!state->Write(blob.data.data(), blob.data.size())) return NoBlob;
@@ -562,6 +602,8 @@ std::optional<PackSummary> PackWriter::Finish() {
 struct Decompressor::State {
     ZSTD_DCtx* context = nullptr;
     std::shared_ptr<const DecodedBase> base;
+    std::unique_ptr<std::byte[]> encoded;
+    std::size_t encodedCapacity = 0;
     std::vector<std::byte> metaScratch;
 
     ~State() { ZSTD_freeDCtx(context); }
@@ -571,7 +613,7 @@ struct Decompressor::State {
     bool Expand(const PackView& view, const BlobRecord& record, std::byte* dst) {
         const auto* src = view.file + record.offset;
         const auto stored = static_cast<std::size_t>(record.storedBytes);
-        const auto size = static_cast<std::size_t>(record.rawBytes);
+        const auto size = static_cast<std::size_t>(PayloadBytes(record));
         ReadAhead(src, stored);
         if ((record.flags & StoredUncompressed) != 0) {
             if (size != 0) std::memcpy(dst, src, size);
@@ -594,21 +636,42 @@ struct Decompressor::State {
 
     bool LoadBase(const PackView& view, std::uint32_t id) {
         base.reset();
-        const auto record = LoadRecord<BlobRecord>(view.blobTable, id);
+        const auto record = LoadBlob(view, id);
         auto loaded = std::make_shared<DecodedBase>();
         loaded->pack = view.serial;
         loaded->blob = id;
-        loaded->bytes = static_cast<std::size_t>(record.rawBytes);
+        loaded->bytes = static_cast<std::size_t>(PayloadBytes(record));
         loaded->data.reset(new std::byte[loaded->bytes]);
         if (!Expand(view, record, loaded->data.get())) return false;
         base = std::move(loaded);
         return true;
     }
 
+    bool DecodeTransformed(const PackView& view, std::uint32_t id, const BlobRecord& record, std::byte* dst) {
+        const auto size = static_cast<std::size_t>(record.encodedBytes);
+        const std::byte* source = nullptr;
+        if (record.base == NoBlob) {
+            if (!Holds(view, id) && !LoadBase(view, id)) return false;
+            source = base->data.get();
+        } else {
+            if (encodedCapacity < size) {
+                encodedCapacity = 0;
+                encoded.reset();
+                encoded.reset(new std::byte[size]);
+                encodedCapacity = size;
+            }
+            if (!Expand(view, record, encoded.get())) return false;
+            source = encoded.get();
+        }
+        return DecodeSpirv({source, size}, {dst, static_cast<std::size_t>(record.rawBytes)});
+    }
+
     bool Decode(const PackView& view, std::uint32_t id, std::byte* dst) {
-        const auto record = LoadRecord<BlobRecord>(view.blobTable, id);
+        const auto record = LoadBlob(view, id);
         const auto raw = static_cast<std::size_t>(record.rawBytes);
-        if (Holds(view, id)) {
+        if (Transformed(record)) {
+            if (!DecodeTransformed(view, id, record, dst)) return false;
+        } else if (Holds(view, id)) {
             if (raw != 0) std::memcpy(dst, base->data.get(), raw);
         } else if (!Expand(view, record, dst)) {
             return false;
@@ -631,6 +694,8 @@ void Decompressor::UseBase(std::shared_ptr<const DecodedBase> base) {
 
 void Decompressor::ReleaseBuffers() {
     state->base.reset();
+    state->encoded.reset();
+    state->encodedCapacity = 0;
     std::vector<std::byte>().swap(state->metaScratch);
 }
 
@@ -701,13 +766,15 @@ struct PackReader::State {
         FileHeader header;
         std::memcpy(&header, data, sizeof(header));
         if (header.magic != Magic) return Fail("not a shader cache pack");
-        if (header.version != FormatVersion) return Fail("unsupported format version " + std::to_string(header.version));
-        if (header.headerBytes != sizeof(FileHeader) || header.blobRecordBytes != sizeof(BlobRecord) || header.dictionaryRecordBytes != sizeof(DictionaryRecord) || header.entryRecordBytes != sizeof(EntryRecord)) return Fail("unexpected record sizes");
+        if (header.version != FormatVersion && header.version != UntransformedVersion) return Fail("unsupported format version " + std::to_string(header.version));
+        const std::uint64_t blobRecordBytes = header.version == UntransformedVersion ? UntransformedBlobRecordBytes : sizeof(BlobRecord);
+        const int knownFlags = header.version == UntransformedVersion ? StoredUncompressed : StoredUncompressed | TransformedSpirv;
+        if (header.headerBytes != sizeof(FileHeader) || header.blobRecordBytes != blobRecordBytes || header.dictionaryRecordBytes != sizeof(DictionaryRecord) || header.entryRecordBytes != sizeof(EntryRecord)) return Fail("unexpected record sizes");
         if (header.reserved0 != 0 || header.reserved1 != std::array<std::uint64_t, 3>{}) return Fail("reserved header fields are not zero");
         if (header.fileBytes != size) return Fail("file size " + std::to_string(size) + " does not match the header (" + std::to_string(header.fileBytes) + ")");
         if (header.blobTableOffset < sizeof(FileHeader) || header.blobTableOffset % DataAlignment != 0 || header.blobTableOffset > size) return Fail("blob table out of bounds");
-        if (header.blobCount > (size - header.blobTableOffset) / sizeof(BlobRecord) || header.blobCount > NoBlob) return Fail("blob table out of bounds");
-        if (header.dictionaryTableOffset != header.blobTableOffset + header.blobCount * sizeof(BlobRecord)) return Fail("dictionary table misplaced");
+        if (header.blobCount > (size - header.blobTableOffset) / blobRecordBytes || header.blobCount > NoBlob) return Fail("blob table out of bounds");
+        if (header.dictionaryTableOffset != header.blobTableOffset + header.blobCount * blobRecordBytes) return Fail("dictionary table misplaced");
         if (header.dictionaryCount > (size - header.dictionaryTableOffset) / sizeof(DictionaryRecord) || header.dictionaryCount > NoBlob) return Fail("dictionary table out of bounds");
         if (header.entryTableOffset != header.dictionaryTableOffset + header.dictionaryCount * sizeof(DictionaryRecord)) return Fail("entry table misplaced");
         if (header.entryCount > (size - header.entryTableOffset) / sizeof(EntryRecord)) return Fail("entry table out of bounds");
@@ -720,7 +787,9 @@ struct PackReader::State {
 
         pack.file = data;
         pack.fileBytes = size;
+        pack.version = header.version;
         pack.blobTable = data + header.blobTableOffset;
+        pack.blobRecordBytes = static_cast<std::size_t>(blobRecordBytes);
         pack.blobCount = header.blobCount;
         pack.dictionaryTable = data + header.dictionaryTableOffset;
         pack.dictionaryCount = header.dictionaryCount;
@@ -743,17 +812,19 @@ struct PackReader::State {
         }
 
         for (std::uint64_t id = 0; id < header.blobCount; ++id) {
-            const auto record = LoadRecord<BlobRecord>(pack.blobTable, static_cast<std::size_t>(id));
+            const auto record = LoadBlob(pack, id);
             if (!inData(record.offset, record.storedBytes)) return Fail("blob " + std::to_string(id) + " out of bounds");
-            if (!ValidKind(record.kind) || (record.flags & ~StoredUncompressed) != 0 || record.reserved0 != 0 || record.reserved1 != 0) return Fail("blob " + std::to_string(id) + " has invalid fields");
-            if (record.rawBytes > std::numeric_limits<std::size_t>::max()) return Fail("blob " + std::to_string(id) + " is too large");
-            if ((record.flags & StoredUncompressed) != 0 && record.storedBytes != record.rawBytes) return Fail("blob " + std::to_string(id) + " stored size does not match its raw size");
+            if (!ValidKind(record.kind) || (record.flags & ~knownFlags) != 0 || record.reserved0 != 0 || record.reserved1 != 0) return Fail("blob " + std::to_string(id) + " has invalid fields");
+            if (Transformed(record) != (record.encodedBytes != 0) || (Transformed(record) && record.kind != static_cast<std::uint8_t>(BlobKind::Module))) return Fail("blob " + std::to_string(id) + " has an invalid transform");
+            if (record.rawBytes > std::numeric_limits<std::size_t>::max() || record.encodedBytes > std::numeric_limits<std::size_t>::max()) return Fail("blob " + std::to_string(id) + " is too large");
+            if ((record.flags & StoredUncompressed) != 0 && record.storedBytes != PayloadBytes(record)) return Fail("blob " + std::to_string(id) + " stored size does not match its content size");
             if (record.base != NoBlob && record.dictionary != NoBlob) return Fail("blob " + std::to_string(id) + " has both a base and a dictionary");
             if (record.dictionary != NoBlob && record.dictionary >= header.dictionaryCount) return Fail("blob " + std::to_string(id) + " uses an unknown dictionary");
             if (record.base != NoBlob) {
                 if (record.base >= id) return Fail("blob " + std::to_string(id) + " has a base that does not precede it");
-                const auto base = LoadRecord<BlobRecord>(pack.blobTable, record.base);
+                const auto base = LoadBlob(pack, record.base);
                 if (base.kind != static_cast<std::uint8_t>(BlobKind::Module) || base.base != NoBlob) return Fail("blob " + std::to_string(id) + " has a base that is not a keyframe module");
+                if (Transformed(base) != Transformed(record)) return Fail("blob " + std::to_string(id) + " and its base are not both transformed");
             }
         }
 
@@ -789,6 +860,10 @@ const std::string& PackReader::Error() const {
     return state->error;
 }
 
+std::uint32_t PackReader::Version() const {
+    return state->valid ? state->pack.version : 0;
+}
+
 std::span<const EntryRecord> PackReader::Entries() const {
     return state->entries;
 }
@@ -807,11 +882,12 @@ std::size_t PackReader::BlobCount() const {
 BlobInfo PackReader::Blob(std::uint32_t id) const {
     BlobInfo info;
     if (!state->valid || id >= state->pack.blobCount) return info;
-    const auto record = LoadRecord<BlobRecord>(state->pack.blobTable, id);
+    const auto record = LoadBlob(state->pack, id);
     info.kind = static_cast<BlobKind>(record.kind);
     info.baseBlob = record.base;
     info.dictionary = record.dictionary;
     info.rawBytes = record.rawBytes;
+    info.encodedBytes = record.encodedBytes;
     info.storedBytes = record.storedBytes;
     info.rawHash = record.rawHash;
     return info;
@@ -832,7 +908,7 @@ std::uint64_t PackReader::FileBytes() const {
 bool PackReader::ReadBlob(std::uint32_t id, std::vector<std::byte>& out, Decompressor& decompressor) const {
     if (!state->valid || id >= state->pack.blobCount) return false;
     try {
-        out.resize(static_cast<std::size_t>(LoadRecord<BlobRecord>(state->pack.blobTable, id).rawBytes));
+        out.resize(static_cast<std::size_t>(LoadBlob(state->pack, id).rawBytes));
     } catch (const std::bad_alloc&) {
         return false;
     } catch (const std::length_error&) {
@@ -842,7 +918,7 @@ bool PackReader::ReadBlob(std::uint32_t id, std::vector<std::byte>& out, Decompr
 }
 
 bool PackReader::ReadBlob(std::uint32_t id, std::span<std::byte> out, Decompressor& decompressor) const {
-    if (!state->valid || id >= state->pack.blobCount || out.size() != LoadRecord<BlobRecord>(state->pack.blobTable, id).rawBytes) return false;
+    if (!state->valid || id >= state->pack.blobCount || out.size() != LoadBlob(state->pack, id).rawBytes) return false;
     try {
         return decompressor.state->Decode(state->pack, id, out.data());
     } catch (const std::bad_alloc&) {
@@ -865,7 +941,7 @@ bool PackReader::Reconstruct(const EntryRecord& entry, std::vector<std::byte>& f
     if (!state->valid) return false;
     const auto count = state->pack.blobCount;
     if (entry.metaBlob >= count || (entry.moduleBlob != NoBlob && entry.moduleBlob >= count)) return false;
-    const auto meta = LoadRecord<BlobRecord>(state->pack.blobTable, entry.metaBlob);
+    const auto meta = LoadBlob(state->pack, entry.metaBlob);
     if (entry.moduleOffset > meta.rawBytes) return false;
     auto& decoder = *decompressor.state;
     auto& scratch = decoder.metaScratch;
@@ -874,7 +950,7 @@ bool PackReader::Reconstruct(const EntryRecord& entry, std::vector<std::byte>& f
             file.resize(static_cast<std::size_t>(meta.rawBytes));
             return decoder.Decode(state->pack, entry.metaBlob, file.data());
         }
-        const auto module = LoadRecord<BlobRecord>(state->pack.blobTable, entry.moduleBlob);
+        const auto module = LoadBlob(state->pack, entry.moduleBlob);
         const auto head = static_cast<std::size_t>(entry.moduleOffset);
         const auto moduleBytes = static_cast<std::size_t>(module.rawBytes);
         const auto metaBytes = static_cast<std::size_t>(meta.rawBytes);

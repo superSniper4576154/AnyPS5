@@ -1,4 +1,5 @@
 #include "ShaderCacheStore.hpp"
+#include "SpirvTransform.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -79,6 +80,24 @@ Bytes SpirvLike(std::size_t size, std::uint64_t seed) {
         }
     }
     out.resize(size);
+    return out;
+}
+
+Bytes ValidSpirv(std::uint64_t seed, std::uint32_t shift, std::uint32_t instructions) {
+    Random random(seed);
+    std::vector<std::uint32_t> words;
+    words.insert(words.end(), {0x07230203u, 0x00010300u, 0u, 0u, 0u, (2u << 16u) | 17u, 1u, (3u << 16u) | 14u, 0u, 1u});
+    words.insert(words.end(), {(5u << 16u) | 15u, 5u, 4u, 0x6e69616du, 0u, (6u << 16u) | 16u, 4u, 17u, 1u, 1u, 1u});
+    words.insert(words.end(), {(2u << 16u) | 19u, 1u, (3u << 16u) | 33u, 2u, 1u, (4u << 16u) | 21u, 3u, 32u, 0u});
+    std::uint32_t id = 6;
+    for (std::uint32_t i = 0; i < 16 + shift; ++i) words.insert(words.end(), {(4u << 16u) | 43u, 3u, id++, i * 17u + 3u});
+    words.insert(words.end(), {(5u << 16u) | 54u, 1u, 4u, 0u, 2u, (2u << 16u) | 248u, 5u});
+    static constexpr std::uint32_t opcodes[] = {128, 130, 132, 197, 198, 199};
+    for (std::uint32_t i = 0; i < instructions; ++i, ++id) words.insert(words.end(), {(5u << 16u) | opcodes[random.Below(6)], 3u, id, id - 1 - random.Below(8), id - 1 - random.Below(14)});
+    words.insert(words.end(), {(1u << 16u) | 253u, (1u << 16u) | 56u});
+    words[3] = id;
+    Bytes out(words.size() * 4);
+    std::memcpy(out.data(), words.data(), out.size());
     return out;
 }
 
@@ -538,6 +557,23 @@ void TestWriterRejects(const std::filesystem::path& dir) {
         writer.Append(module);
         writer.AddEntry({Name(1), 0, 1, 4});
     });
+    auto transformed = module;
+    transformed.encodedBytes = transformed.data.size();
+    ExpectWriterRejects(path, "untransformed delta on a transformed base", [&](PackWriter& writer) {
+        writer.Append(transformed);
+        CHECK(writer.Append(deltaOn(0)) == NoBlob);
+    });
+    ExpectWriterRejects(path, "transformed delta on an untransformed base", [&](PackWriter& writer) {
+        writer.Append(module);
+        auto blob = transformed;
+        blob.baseBlob = 0;
+        CHECK(writer.Append(blob) == NoBlob);
+    });
+    ExpectWriterRejects(path, "transformed meta", [&](PackWriter& writer) {
+        auto blob = transformed;
+        blob.kind = BlobKind::Meta;
+        CHECK(writer.Append(blob) == NoBlob);
+    });
     {
         PackWriter writer(path);
         writer.Append(raw);
@@ -606,7 +642,7 @@ void TestCorruption(const std::filesystem::path& dir) {
     const auto blobTable = static_cast<std::size_t>(Load64(original, 24));
     const auto blob0Offset = static_cast<std::size_t>(Load64(original, blobTable));
     const auto blob0Stored = static_cast<std::size_t>(Load64(original, blobTable + 8));
-    const auto blob1Offset = static_cast<std::size_t>(Load64(original, blobTable + 56));
+    const auto blob1Offset = static_cast<std::size_t>(Load64(original, blobTable + 64));
     const auto corrupt = dir / "corrupt.pack";
 
     auto openFlipped = [&](std::size_t at) {
@@ -619,7 +655,7 @@ void TestCorruption(const std::filesystem::path& dir) {
     CHECK(!openFlipped(0));
     CHECK(!openFlipped(30));
     CHECK(!openFlipped(blobTable + 3));
-    CHECK(!openFlipped(blobTable + 56 + 16));
+    CHECK(!openFlipped(blobTable + 64 + 16));
     CHECK(!openFlipped(original.size() - 30));
     CHECK(!openFlipped(original.size() - 1));
     bool everyTableByte = true;
@@ -732,6 +768,153 @@ void TestDecompressorAcrossReaders(const std::filesystem::path& dir) {
     }
 }
 
+Bytes ToVersion1(const Bytes& pack) {
+    const auto table = Load64(pack, 24), count = Load64(pack, 32), rest = Load64(pack, 40), entries = Load64(pack, 56);
+    const auto at = [&](std::uint64_t offset) { return pack.begin() + static_cast<std::ptrdiff_t>(offset); };
+    Bytes out(at(0), at(table));
+    for (std::uint64_t i = 0; i < count; ++i) out.insert(out.end(), at(table + i * 64), at(table + i * 64 + 56));
+    out.insert(out.end(), at(rest), pack.end());
+    const std::uint32_t version = 1, recordBytes = 56;
+    const std::uint64_t fields[][2] = {{16, out.size()}, {40, rest - count * 8}, {56, entries - count * 8}};
+    std::memcpy(out.data() + 8, &version, 4);
+    std::memcpy(out.data() + 72, &recordBytes, 4);
+    for (const auto& field : fields) std::memcpy(out.data() + field[0], &field[1], 8);
+    Bytes hashed(out.begin(), out.begin() + 88);
+    hashed.insert(hashed.end(), out.begin() + static_cast<std::ptrdiff_t>(table), out.end());
+    const auto hash = ContentHash(hashed);
+    std::memcpy(out.data() + 88, hash.data(), 16);
+    return out;
+}
+
+Bytes EncodedOf(const Bytes& module) {
+    Bytes encoded;
+    if (!EncodeSpirv(module, encoded)) encoded.clear();
+    return encoded;
+}
+
+void TestTransformed(const std::filesystem::path& dir) {
+    const auto path = dir / "transformed.pack";
+    const std::vector<Bytes> modules{ValidSpirv(1, 0, 4000), ValidSpirv(1, 5, 4000), ValidSpirv(1, 9, 4000), RandomBytes(5000, 2), ValidSpirv(3, 0, 1000)};
+    std::vector<Bytes> encoded;
+    for (const auto& module : modules) encoded.push_back(EncodedOf(module));
+    const bool transforms = !encoded[0].empty();
+    CHECK(encoded[3].empty());
+    CHECK(encoded[1].empty() != transforms && encoded[2].empty() != transforms && encoded[4].empty() != transforms);
+    const auto meta = Text("the meta of a transformed module");
+    Compressor compressor({}, {});
+    std::size_t stored = 0;
+    {
+        PackWriter writer(path);
+        for (std::size_t i = 0; i < modules.size(); ++i) {
+            BlobRequest request{BlobKind::Module, modules[i]};
+            request.encoded = encoded[i];
+            if (i == 1 || i == 2) {
+                request.baseBlob = 0;
+                request.baseBytes = transforms ? encoded[0] : modules[0];
+            }
+            const auto blob = compressor.Compress(request);
+            CHECK(blob.encodedBytes == encoded[i].size() && blob.rawBytes == modules[i].size() && blob.rawHash == ContentHash(modules[i]));
+            if (i == 1 || i == 2) CHECK(blob.baseBlob == 0);
+            stored += blob.data.size();
+            CHECK(writer.Append(blob) == i);
+        }
+        writer.Append(compressor.Compress(Plain(BlobKind::Meta, meta)));
+        for (std::uint32_t i = 0; i < modules.size(); ++i) writer.AddEntry({Name(i), 5, i, 7});
+        CHECK(writer.Finish().has_value());
+    }
+    std::printf("transform %s, stored %zu bytes\n", transforms ? "on" : "off", stored);
+    const PackReader reader(path);
+    CHECK(reader.Valid() && reader.Version() == 2);
+    if (!reader.Valid()) return;
+    Bytes out;
+    for (const auto& order : {std::vector<std::uint32_t>{0, 1, 2, 0, 3, 4, 1}, std::vector<std::uint32_t>{2, 0, 0, 4, 1, 3}}) {
+        Decompressor decompressor;
+        for (const auto id : order) {
+            CHECK(reader.Blob(id).encodedBytes == encoded[id].size());
+            CHECK(reader.ReadBlob(id, out, decompressor) && out == modules[id]);
+        }
+        for (std::uint32_t i = 0; i < modules.size(); ++i) CHECK(reader.Reconstruct(*reader.Find(Name(i)), out, decompressor) && out == Concat(meta, 7, modules[i]));
+    }
+    Decompressor first, second;
+    const auto base = reader.ReadBase(0, first);
+    CHECK(base != nullptr && reader.ReadBase(99, first) == nullptr);
+    for (const std::uint32_t id : {1u, 0u, 3u}) {
+        second.UseBase(base);
+        CHECK(reader.ReadBlob(id, out, second) && out == modules[id]);
+        second.ReleaseBuffers();
+    }
+    CHECK(!reader.ReadBlob(0, std::span<std::byte>(out).first(8), second));
+
+    const auto damaged = dir / "damaged_transform.pack";
+    const auto& sample = transforms ? encoded[4] : modules[4];
+    {
+        PackWriter writer(damaged);
+        for (std::size_t at = 0; at < sample.size(); at += 97) {
+            auto bytes = sample;
+            bytes[at] ^= std::byte{0x41};
+            BlobRequest request{BlobKind::Module, modules[4]};
+            request.encoded = bytes;
+            writer.Append(compressor.Compress(request));
+        }
+        BlobRequest shortened{BlobKind::Module, modules[4]};
+        shortened.encoded = std::span<const std::byte>(sample).first(sample.size() / 2);
+        writer.Append(compressor.Compress(shortened));
+        auto garbage = Stored(BlobKind::Module, RandomBytes(300, 5));
+        garbage.encodedBytes = garbage.data.size();
+        writer.Append(garbage);
+        CHECK(writer.Finish().has_value());
+    }
+    {
+        const PackReader broken(damaged);
+        CHECK(broken.Valid() && broken.BlobCount() > 10);
+        Decompressor decompressor;
+        for (std::uint32_t id = 0; id < broken.BlobCount(); ++id) CHECK(!broken.ReadBlob(id, out, decompressor) || out == modules[4]);
+        CHECK(!broken.ReadBlob(static_cast<std::uint32_t>(broken.BlobCount() - 1), out, decompressor));
+    }
+    SaveFile(damaged, ToVersion1(LoadFile(damaged)));
+    CHECK(!PackReader(damaged).Valid());
+}
+
+void TestVersion1(const std::filesystem::path& dir) {
+    const auto path = dir / "version1.pack";
+    Random random(111);
+    std::vector<Bytes> metas;
+    for (std::uint64_t i = 0; i < 200; ++i) metas.push_back(MetaLike(random, i));
+    const std::vector<Bytes> dictionaries{TrainDictionary(std::vector<std::span<const std::byte>>(metas.begin(), metas.end()), 8192)};
+    const auto base = SpirvLike(100000, 112), target = Mutate(base, 10, 113), noise = RandomBytes(3000, 114);
+    Compressor compressor({}, dictionaries);
+    {
+        PackWriter writer(path);
+        writer.AddDictionary(dictionaries[0]);
+        writer.Append(compressor.Compress(Plain(BlobKind::Module, base)));
+        writer.Append(compressor.Compress({BlobKind::Module, target, 0, base}));
+        writer.Append(compressor.Compress({BlobKind::Meta, metas[3], NoBlob, {}, 0}));
+        writer.Append(compressor.Compress(Plain(BlobKind::Raw, noise)));
+        writer.AddEntry({Name(1), 2, 1, 20});
+        writer.AddEntry({Name(2), 3, 0, 0});
+        CHECK(writer.Finish().has_value());
+    }
+    const auto old = ToVersion1(LoadFile(path));
+    SaveFile(path, old);
+    {
+        const PackReader reader(path);
+        CHECK(reader.Valid() && reader.Version() == 1 && reader.BlobCount() == 4 && reader.Entries().size() == 2);
+        if (!reader.Valid()) return;
+        Decompressor decompressor;
+        Bytes out;
+        CHECK(reader.Reconstruct(*reader.Find(Name(1)), out, decompressor) && out == Concat(metas[3], 20, target));
+        CHECK(reader.Reconstruct(*reader.Find(Name(2)), out, decompressor) && out == Concat(noise, 0, base));
+        CHECK(reader.Blob(1).baseBlob == 0 && reader.Blob(1).encodedBytes == 0 && reader.Blob(2).dictionary == 0);
+    }
+    const auto table = static_cast<std::size_t>(Load64(old, 24));
+    for (const std::size_t at : {std::size_t{8}, std::size_t{72}, table + 3, table + 56 + 45, old.size() - 1}) {
+        auto bytes = old;
+        bytes[at] ^= std::byte{0x02};
+        SaveFile(path, bytes);
+        CHECK(!PackReader(path).Valid());
+    }
+}
+
 void TestDecodeSpeed(const std::filesystem::path& dir) {
     const auto path = dir / "speed.pack";
     const auto module = SpirvLike(32 * 1024 * 1024, 91);
@@ -828,6 +1011,8 @@ int main() {
         TestEmptyAndOverwrite(temp.path);
         TestCorruption(temp.path);
         TestDecompressorAcrossReaders(temp.path);
+        TestTransformed(temp.path);
+        TestVersion1(temp.path);
         TestDecodeSpeed(temp.path);
         TestOpenTime(temp.path);
     } catch (const std::exception& error) {

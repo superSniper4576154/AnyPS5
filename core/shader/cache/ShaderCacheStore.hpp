@@ -29,8 +29,9 @@ struct BlobRequest {
     BlobKind kind = BlobKind::Raw;
     std::span<const std::byte> bytes;
     std::uint32_t baseBlob = NoBlob;
-    std::span<const std::byte> baseBytes;
+    std::span<const std::byte> baseBytes{};
     std::uint32_t dictionary = NoBlob;
+    std::span<const std::byte> encoded{};
 };
 
 struct CompressedBlob {
@@ -38,6 +39,7 @@ struct CompressedBlob {
     std::uint32_t baseBlob = NoBlob;
     std::uint32_t dictionary = NoBlob;
     std::uint64_t rawBytes = 0;
+    std::uint64_t encodedBytes = 0;
     Hash128 rawHash{};
     std::vector<std::byte> data;
 };
@@ -69,6 +71,7 @@ struct BlobInfo {
     std::uint32_t baseBlob = NoBlob;
     std::uint32_t dictionary = NoBlob;
     std::uint64_t rawBytes = 0;
+    std::uint64_t encodedBytes = 0;
     std::uint64_t storedBytes = 0;
     Hash128 rawHash{};
 };
@@ -125,6 +128,7 @@ public:
     PackReader& operator=(const PackReader&) = delete;
     [[nodiscard]] bool Valid() const;
     [[nodiscard]] const std::string& Error() const;
+    [[nodiscard]] std::uint32_t Version() const;
     [[nodiscard]] std::span<const EntryRecord> Entries() const;
     [[nodiscard]] const EntryRecord* Find(const Hash128& name) const;
     [[nodiscard]] std::size_t BlobCount() const;

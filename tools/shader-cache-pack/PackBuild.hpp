@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -12,6 +13,8 @@ namespace ShaderCachePack {
 
 inline constexpr int BuildLevel = 12;
 inline constexpr int CompactLevel = 3;
+inline constexpr double TransformedSimilarity = 0.3;
+inline constexpr double UntransformedSimilarity = 0.5;
 
 struct BuildOptions {
     unsigned threads = 0;
@@ -19,7 +22,8 @@ struct BuildOptions {
     std::uint64_t limit = 0;
     bool delta = true;
     bool dictionary = true;
-    double minimumSimilarity = 0.5;
+    bool transform = true;
+    std::optional<double> minimumSimilarity;
     std::uint64_t memoryMiB = 4096;
     std::vector<std::filesystem::path> existingPacks;
     bool skipEmptyPack = false;
@@ -62,6 +66,7 @@ struct BuildReport {
     int level = 0;
     bool delta = true;
     bool dictionary = true;
+    bool transform = true;
     double minimumSimilarity = 0.0;
     std::uint64_t memoryMiB = 0;
     std::uint64_t limit = 0;
@@ -91,6 +96,13 @@ struct BuildReport {
     ByteFigure deltaModules;
     ByteFigure metasPlain;
     ByteFigure metasDictionary;
+    ByteFigure transformedModules;
+    ByteFigure untransformedModules;
+    std::uint64_t encodedModuleBytes = 0;
+    std::uint64_t transformRefused = 0;
+    std::uint64_t transformMismatched = 0;
+    double encodeThreadSeconds = 0.0;
+    double encodeVerifyThreadSeconds = 0.0;
     std::uint64_t storedUncompressed = 0;
     std::uint64_t deltasWithoutBase = 0;
     DictionaryFigure metaDictionary;
@@ -197,6 +209,26 @@ struct CompactReport {
 [[nodiscard]] std::vector<std::filesystem::path> ListPacks(const std::filesystem::path& cacheFolder);
 [[nodiscard]] CompactReport CompactJournal(const Journal& journal, bool keepJournal, const PublishOptions& options);
 [[nodiscard]] std::string FormatCompactReport(const CompactReport& report);
+
+struct RepackReport {
+    bool ok = false;
+    std::string error;
+    std::uint64_t packs = 0;
+    std::uint64_t packBytes = 0;
+    std::uint64_t packsRemoved = 0;
+    std::uint64_t packBytesRemoved = 0;
+    std::uint64_t supersededEntries = 0;
+    std::uint64_t journalEntries = 0;
+    std::uint64_t journalBytes = 0;
+    std::uint64_t journalDropped = 0;
+    bool journalRemoved = false;
+    PublishReport pack;
+    double removeSeconds = 0.0;
+    double totalSeconds = 0.0;
+};
+
+[[nodiscard]] RepackReport RepackFolder(const std::vector<std::filesystem::path>& packs, const Journal& journal, bool keepJournal, const PublishOptions& options);
+[[nodiscard]] std::string FormatRepackReport(const RepackReport& report);
 [[nodiscard]] PublishReport ImportFolder(const std::filesystem::path& entryFolder, const std::filesystem::path& packPath, const PublishOptions& options);
 [[nodiscard]] std::string FormatImportReport(const std::filesystem::path& entryFolder, const PublishReport& report);
 
@@ -213,6 +245,10 @@ struct PackStats {
     ByteFigure keyframeModulesDictionary;
     ByteFigure deltaModules;
     ByteFigure rawBlobs;
+    ByteFigure transformedModules;
+    ByteFigure untransformedModules;
+    std::uint64_t encodedModuleBytes = 0;
+    std::uint32_t version = 0;
     std::uint64_t storedUncompressed = 0;
     std::uint64_t dictionaries = 0;
     std::uint64_t dictionaryBytes = 0;
