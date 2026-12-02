@@ -108,6 +108,7 @@ public:
     void EmitGlobalVariable(std::vector<std::uint32_t> words);
     void EmitFunctionInstruction(std::vector<std::uint32_t> words);
     [[nodiscard]] std::vector<std::uint32_t> Finalize() const;
+    [[nodiscard]] std::size_t FinalizedWords() const;
 
     void RequireVersion(std::uint32_t version);
     void ExpectFunctionWords(std::size_t words);

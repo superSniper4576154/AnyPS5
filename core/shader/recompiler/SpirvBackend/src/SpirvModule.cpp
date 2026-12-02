@@ -87,13 +87,17 @@ void SpirvModule::EmitFunctionInstruction(std::vector<std::uint32_t> words) {
     AddFunction(std::span<const std::uint32_t>(words));
 }
 
-std::vector<std::uint32_t> SpirvModule::Finalize() const {
+std::size_t SpirvModule::FinalizedWords() const {
     if (unpatchedPhiIncomings != 0) {
         throw std::runtime_error("SpirvModule::Finalize called with unpatched OpPhi incoming pairs");
     }
     if (inHelperFunction) throw std::runtime_error("SpirvModule::Finalize called inside a helper function");
+    return 5u + capabilities.size() + extensions.size() + extInstImports.size() + memoryModel.size() + entryPoints.size() + executionModes.size() + debug.size() + annotations.size() + typeDeclarations.size() + declarations.size() + globalVariables.size() + functionInstructions.Size() + helperFunctionInstructions.Size();
+}
+
+std::vector<std::uint32_t> SpirvModule::Finalize() const {
     std::vector<std::uint32_t> module;
-    module.reserve(5u + capabilities.size() + extensions.size() + extInstImports.size() + memoryModel.size() + entryPoints.size() + executionModes.size() + debug.size() + annotations.size() + typeDeclarations.size() + declarations.size() + globalVariables.size() + functionInstructions.Size() + helperFunctionInstructions.Size());
+    module.reserve(FinalizedWords());
     module.push_back(spv::MagicNumber);
     module.push_back(version);
     module.push_back(0u);
