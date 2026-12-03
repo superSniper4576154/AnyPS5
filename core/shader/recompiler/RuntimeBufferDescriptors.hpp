@@ -51,10 +51,7 @@ struct Counters {
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(Fallback::Count)> fallbacks{};
 };
 
-inline Counters& Live() {
-    static Counters counters;
-    return counters;
-}
+Counters& Live();
 
 inline Counts Totals() {
     auto& live = Live();

@@ -99,6 +99,11 @@ ShaderStageKind toShaderStageKind(ShaderStage stage) {
 
 }
 
+ShaderRecompiler::RuntimeBufferDescriptors::Counters& ShaderRecompiler::RuntimeBufferDescriptors::Live() {
+    static Counters counters;
+    return counters;
+}
+
 namespace {
 
 bool MergedHullStage(const RecompileRequest& request) {
