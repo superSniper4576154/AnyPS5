@@ -23,13 +23,13 @@ struct ShortLockHeldTotals {
 
 ShortLockHeldTotals ShortLockHeldCounts();
 
-enum DriverPhase { PhasePrologue, PhaseKey, PhaseLookup, PhaseValidate, PhaseValidateWait, PhaseRelock, PhaseCapture, PhaseRecompile, PhaseInsert, PhaseQueuedLabels, PhaseSnapshots, PhasePrepareKey, PhasePrepareFind, PhasePreparePrecollect, PhasePreparePresync, PhasePrepareStageA, PhasePrepareOther, PhaseRecipePrecheck, PhaseLockWait, PhaseLabels, PhaseNoteWriters, PhaseDevice, PhaseTail, PhaseEpilogue, DriverPhaseCount };
+enum DriverPhase { PhasePrologue, PhasePrologueMemory, PhasePrologueLand, PhasePrologueAhead, PhasePrologueIndirect, PhasePrologueDecode, PhasePrologueMatch, PhasePrologueDrain, PhasePrologueRetry, PhaseKey, PhaseLookup, PhaseValidate, PhaseValidateWait, PhaseRelock, PhaseCapture, PhaseRecompile, PhaseInsert, PhaseDeferredDrain, PhaseQueuedLabels, PhaseSnapshots, PhasePrepareKey, PhasePrepareFind, PhasePreparePrecollect, PhasePreparePresync, PhasePrepareStageA, PhasePrepareBefore, PhasePreparePipeline, PhasePrepareLayouts, PhasePrepareOther, PhaseRecipePrecheck, PhaseLockWait, PhaseLabels, PhaseNoteWriters, PhaseDevice, PhaseTail, PhaseEpilogue, DriverPhaseCount };
 
 enum DispatchClass : std::size_t { Queue0Direct, Queue0Indirect, OtherQueues, DispatchClassCount };
 
 enum class DispatchOutcome : std::size_t { Skipped = 0, Real, CopyHle, FillHle, SkippedMemo, Count };
 
-inline constexpr const char* DriverPhaseNames[DriverPhaseCount] = {"prologue", "key", "lookup", "validate", "validate GPU wait", "relock", "capture", "recompile", "insert", "queued-label check", "snapshots", "prepare: key", "prepare: find", "prepare: precollect", "prepare: presync", "prepare: stage A (miss)", "prepare: other", "recipe pre-check", "lock wait", "labels", "note writers", "device call", "tail", "epilogue"};
+inline constexpr const char* DriverPhaseNames[DriverPhaseCount] = {"prologue: other", "prologue: packet memory", "prologue: land waits", "prologue: lookahead", "prologue: indirect arguments", "prologue: decode", "prologue: HLE match", "prologue: pipeline drain", "prologue: retried attempt", "key", "lookup", "validate", "validate GPU wait", "relock", "capture", "recompile", "insert", "deferred pipeline drain", "queued-label check", "snapshots", "prepare: key", "prepare: find", "prepare: precollect", "prepare: presync", "prepare: stage A (miss)", "prepare: before call", "prepare: pipeline", "prepare: layouts", "prepare: other", "recipe pre-check", "lock wait", "labels", "note writers", "device call", "tail", "epilogue"};
 
 inline constexpr const char* DispatchClassNames[DispatchClassCount] = {"queue 0 direct", "queue 0 indirect", "other queues"};
 
@@ -62,7 +62,18 @@ struct PendingDispatchPhases {
     CaptureBreakdown capture{};
     std::array<double, DriverPhaseCount> ms{};
     std::chrono::steady_clock::time_point tailAt{};
+    std::array<double, DriverPhaseCount> early{};
+    std::chrono::steady_clock::time_point earlyAt{};
 };
+
+[[nodiscard]] bool FastDispatchPrologue();
+
+struct DeferredDrainCounts {
+    std::uint64_t deferred = 0, overlapRestarts = 0, viewRestarts = 0, drained = 0, idle = 0, lookaheadSkips = 0;
+};
+
+[[nodiscard]] DeferredDrainCounts DeferredDrainTotals();
+void NoteDeferredDrain(const DeferredDrainCounts& counts);
 
 struct DispatchPhaseTiming {
     bool profile;

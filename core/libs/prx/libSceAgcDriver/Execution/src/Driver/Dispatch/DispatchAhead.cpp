@@ -609,7 +609,7 @@ void Driver::speculateComputeAhead(const Submission& submission, const QueueStat
         }
         if (outcome == ScanOutcome::Pending) {
             if (std::chrono::steady_clock::now() >= deadline) return;
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            std::this_thread::sleep_for(std::chrono::milliseconds(FastDispatchPrologue() ? 2 : 100));
         }
     }
 }
@@ -812,7 +812,10 @@ Driver::ScanOutcome Driver::speculateScan(const Submission& submission, const Qu
                     ++tried;
                     if (!drained) {
                         drained = true;
-                        if (progress == nullptr && submission.queue == 0 && DrawPipeline::Depth() != 0 && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, opcode);
+                        if (progress == nullptr && submission.queue == 0 && DrawPipeline::Depth() != 0 && DrawPipeline::Queue0().Busy()) {
+                            if (FastDispatchPrologue() && deferredLabels().labels.empty()) NoteDeferredDrain({0, 0, 0, 0, 0, 1});
+                            else DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, opcode);
+                        }
                     }
                     const auto pendingBefore = totals.pending.load(std::memory_order_relaxed);
                     const auto startedBeforeDispatch = totals.started.load(std::memory_order_relaxed);

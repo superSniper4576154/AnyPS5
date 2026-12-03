@@ -5758,7 +5758,7 @@ struct PreparedDispatch {
     // the prepare's parts for the driver's 'prepare:' rows (PreparePhase order).
     double prepareMs = 0;
     std::uint64_t dispatchThreads = 0;
-    enum PreparePhase : std::size_t { PrepareKey, PrepareFind, PreparePrecollect, PreparePresync, PrepareStageA, PreparePhaseCount };
+    enum PreparePhase : std::size_t { PrepareKey, PrepareFind, PreparePrecollect, PreparePresync, PrepareStageA, PreparePipeline, PrepareLayouts, PreparePhaseCount };
     std::array<double, PreparePhaseCount> phaseMs{};
     // The stage-A pre-sync (see PrepareDispatch): the newest recorder serial waited for without the
     // mutex, whose batches the dispatch reaps under it before stage B (0: nothing waited for).
@@ -6466,13 +6466,16 @@ std::shared_ptr<PreparedDispatch> VulkanDevice::PrepareDispatch(const ShaderReco
     if (pushStages != 0 && state->properties.limits.maxPushConstantsSize < Graphics::ComputePushConstantBytes) return prepared;
     if (built.Layout() != VK_NULL_HANDLE) {
         const auto layouts = built.SetLayouts();
+        phase(PreparedDispatch::PrepareLayouts);
         prepared->objects = computePipeline(context, shader, layouts.main, layouts.mainKey, pushStages, programAddress);
     } else if (context.descriptorCache != nullptr) {
         const auto described = Graphics::DescribeSetLayouts(context, shaders);
         prepared->describedLayoutKey = described.mainKey;
+        phase(PreparedDispatch::PrepareLayouts);
         prepared->objects = computePipeline(context, shader, described.layouts.main, described.mainKey, pushStages, programAddress);
     }
     if (prepared->objects != nullptr && prepared->objects->storePages) static_cast<void>(specializedComputePipeline(context, shader, *prepared->objects, {0u, 0u, 0u}, true));
+    phase(PreparedDispatch::PreparePipeline);
     return prepared;
 }
 
@@ -6506,9 +6509,9 @@ std::array<double, VulkanDevice::HeldPhaseCount> VulkanDevice::TakeThreadHeldPha
     return held;
 }
 
-std::span<const double, 5> VulkanDevice::PreparePhaseMs(const PreparedDispatch& prepared) {
-    static_assert(PreparedDispatch::PreparePhaseCount == 5);
-    return std::span<const double, 5>(prepared.phaseMs);
+std::span<const double, 7> VulkanDevice::PreparePhaseMs(const PreparedDispatch& prepared) {
+    static_assert(PreparedDispatch::PreparePhaseCount == 7);
+    return std::span<const double, 7>(prepared.phaseMs);
 }
 
 bool VulkanDevice::PreparedCurrent(const PreparedDispatch& prepared) {

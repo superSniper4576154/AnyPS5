@@ -97,6 +97,7 @@ void Driver::dispatchIndirect(QueueState& queue, std::span<const std::uint32_t> 
         const auto readStart = std::chrono::steady_clock::now();
         const auto direct = readDispatchArguments(submission.queue, arguments, initiator);
         countIndirect(path, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - readStart).count());
+        notePrologue(PhasePrologueIndirect);
         if (!resolvingAhead()) {
             auto& resolved = resolvedAhead();
             if (const auto found = resolved.find(currentPacketOffset()); found != resolved.end() && found->second.indirectArguments == 0 && found->second.packet[0] == 0xc0031500u) {

@@ -3,6 +3,8 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchTiming.hpp"
 #include "Optimization/ResourceProgram.hpp"
+#include <atomic>
+#include <cstdlib>
 #include <mutex>
 #include <string>
 
@@ -20,6 +22,38 @@ PlanSizeTotals& planSizeTotals() {
     return totals;
 }
 
+struct DeferredDrainAtomics {
+    std::atomic<std::uint64_t> deferred{0}, overlapRestarts{0}, viewRestarts{0}, drained{0}, idle{0}, lookaheadSkips{0};
+};
+
+DeferredDrainAtomics& deferredDrainAtomics() {
+    static DeferredDrainAtomics counts;
+    return counts;
+}
+
+}
+
+bool FastDispatchPrologue() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_FAST_DISPATCH_PROLOGUE");
+        return text != nullptr && text[0] != '\0' && text[0] != '0';
+    }();
+    return enabled;
+}
+
+DeferredDrainCounts DeferredDrainTotals() {
+    auto& counts = deferredDrainAtomics();
+    return {counts.deferred.load(std::memory_order_relaxed), counts.overlapRestarts.load(std::memory_order_relaxed), counts.viewRestarts.load(std::memory_order_relaxed), counts.drained.load(std::memory_order_relaxed), counts.idle.load(std::memory_order_relaxed), counts.lookaheadSkips.load(std::memory_order_relaxed)};
+}
+
+void NoteDeferredDrain(const DeferredDrainCounts& add) {
+    auto& counts = deferredDrainAtomics();
+    counts.deferred.fetch_add(add.deferred, std::memory_order_relaxed);
+    counts.overlapRestarts.fetch_add(add.overlapRestarts, std::memory_order_relaxed);
+    counts.viewRestarts.fetch_add(add.viewRestarts, std::memory_order_relaxed);
+    counts.drained.fetch_add(add.drained, std::memory_order_relaxed);
+    counts.idle.fetch_add(add.idle, std::memory_order_relaxed);
+    counts.lookaheadSkips.fetch_add(add.lookaheadSkips, std::memory_order_relaxed);
 }
 
 void NoteResourcePlanSize(const ShaderRecompiler::IrResourcePlan& plan) {
@@ -75,6 +109,8 @@ void Driver::addDriverPhases(DispatchClass which, const std::array<double, Drive
             total += line.ms[i];
         }
         const double perValidation = line.validations != 0 ? 1000 / static_cast<double>(line.validations) : 0.0;
+        const auto deferred = DeferredDrainTotals();
+        if (cls == Queue0Direct && FastDispatchPrologue()) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] fast prologue (cumulative): %llu dispatches deferred the pipeline drain, %llu restarted because a capture read a queued write, %llu restarted because a queued item registered an image the capture missed, %llu drained after the capture, %llu found the pipeline idle by then; %llu lookahead scans resolved ahead without draining it\n", static_cast<unsigned long long>(deferred.deferred), static_cast<unsigned long long>(deferred.overlapRestarts), static_cast<unsigned long long>(deferred.viewRestarts), static_cast<unsigned long long>(deferred.drained), static_cast<unsigned long long>(deferred.idle), static_cast<unsigned long long>(deferred.lookaheadSkips));
         AgcDriver::ProfilePrint_nid_no_patch("[dispatch] driver phases %s (10 s, %llu dispatches, %llu cache hits), us per dispatch:%s, total %.1f (%.1f ms); validate %.1f us per validation (%llu validations; GPU waits inside it %.1f us per validation apart)\n", DispatchClassNames[cls], static_cast<unsigned long long>(line.dispatches), static_cast<unsigned long long>(line.hits), report.c_str(), total * 1000 / static_cast<double>(line.dispatches), total, line.ms[PhaseValidate] * perValidation, static_cast<unsigned long long>(line.validations), line.ms[PhaseValidateWait] * perValidation);
         line = {};
     }
@@ -167,6 +203,24 @@ PendingDispatchPhases& Driver::pendingDispatchPhases() {
 std::chrono::steady_clock::time_point& Driver::packetStartedAt() {
     static thread_local std::chrono::steady_clock::time_point started{};
     return started;
+}
+
+void Driver::notePrologue(DriverPhase which) {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    if (!profile || packetStartedAt() == std::chrono::steady_clock::time_point{} || resolvingAhead() || speculatingAhead()) return;
+    auto& pending = pendingDispatchPhases();
+    const auto now = std::chrono::steady_clock::now();
+    const auto from = pending.earlyAt != std::chrono::steady_clock::time_point{} ? pending.earlyAt : packetStartedAt();
+    pending.early[which] += std::chrono::duration<double, std::milli>(now - from).count();
+    pending.earlyAt = now;
+}
+
+void Driver::takePrologue(std::array<double, DriverPhaseCount>& phaseMs, std::chrono::steady_clock::time_point at) {
+    if (packetStartedAt() == std::chrono::steady_clock::time_point{}) return;
+    const auto& pending = pendingDispatchPhases();
+    const auto from = pending.earlyAt != std::chrono::steady_clock::time_point{} ? pending.earlyAt : packetStartedAt();
+    for (std::size_t i = 0; i < DriverPhaseCount; ++i) phaseMs[i] += pending.early[i];
+    phaseMs[PhasePrologue] += std::max(0.0, std::chrono::duration<double, std::milli>(at - from).count());
 }
 
 double DispatchPhaseTiming::Elapsed() {
