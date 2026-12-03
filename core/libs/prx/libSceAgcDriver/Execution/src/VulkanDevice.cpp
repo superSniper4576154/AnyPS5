@@ -5342,6 +5342,7 @@ ShaderRecompiler::SpirvTarget VulkanDevice::buildTarget() const {
     target.spannedWaves = state->spannedWaves;
     target.spannedAnySubgroup = state->spannedAnySubgroup;
     target.bindlessImages = state->bindlessImages;
+    target.runtimeImageDescriptors = state->bindlessImages && Graphics::RuntimeImageDescriptorsRequested();
     target.depthRangeRemap = !state->depthRangeUnrestricted;
     target.fixedPushSlots = state->graphicsPipelineLibrary;
     target.registrationModules = state->graphicsPipelineLibrary;

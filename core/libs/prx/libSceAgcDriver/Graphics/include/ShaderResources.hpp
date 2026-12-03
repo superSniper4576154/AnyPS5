@@ -745,6 +745,7 @@ private:
     std::size_t maxDrawSnapshotBytes = MaxDrawSnapshotBytes();
     std::unique_ptr<BdaResources> bda;
     std::vector<BdaResources::SrtGuardFaults> srtGuardFaults;
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> runtimeImageShaders;
     bool usesBda = false;
     bool bdaReadOnly = true;
     bool spaceReuse = false;

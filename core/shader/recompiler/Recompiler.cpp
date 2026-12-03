@@ -65,6 +65,7 @@
 #include "SpirvBackend/SpirvMemory/SpirvInputOutput.hpp"
 #include "Translation/include/Translation/InstructionTranslator.hpp"
 #include "Translation/include/Translation/ShaderInputInfoBuilder.hpp"
+#include "RuntimeImageDescriptors.hpp"
 #include <exception>
 #include <stdexcept>
 #include <string>
@@ -188,6 +189,10 @@ std::uint32_t DeviceMemoryLdsBytes(const RecompileRequest& request) {
 
 bool BindlessLowering(const RecompileRequest& request) {
     return request.target.bindlessImages && (ResourceMaterializer::MeshBindless() || !(request.graphics && request.graphics->mesh));
+}
+
+bool RuntimeImageLowering(const RecompileRequest& request) {
+    return request.target.runtimeImageDescriptors && BindlessLowering(request) && !RuntimeImageDescriptors::Denied(request.shader.codeAddress);
 }
 
 bool HardwareFloat32Flush(const RecompileRequest& request) {
@@ -577,7 +582,19 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
 
     clock.Next(TranslationStage::Resources);
     constexpr ResourceTracker resourceTracker;
-    resourceTracker.Track(program, BindlessLowering(request));
+    if (RuntimeImageLowering(request)) {
+        try {
+            resourceTracker.Track(program, true, true);
+        } catch (const RuntimeImageDescriptors::Fallback& fallback) {
+            RuntimeImageDescriptors::Note(fallback.reason);
+            auto plain = request;
+            plain.target.runtimeImageDescriptors = false;
+            return PrepareResourceProgram(plain, preparation);
+        }
+        if (std::ranges::any_of(program.Resources().descriptorSources, [](const DescriptorSource& source) { return source.tableColumn.has_value() && source.tableColumn->dynamic; })) RuntimeImageDescriptors::Totals().programs.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        resourceTracker.Track(program, BindlessLowering(request));
+    }
     deadCodeEliminator.Eliminate(program);
     dumpIr("resources");
     if (inputInfo.compute != nullptr) ProveImageOverwrites(program, {inputInfo.compute->threadsNum[0], inputInfo.compute->threadsNum[1], inputInfo.compute->threadsNum[2]});
@@ -2300,6 +2317,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     if (!tables.map.empty()) assignTableResult(result, tables, snapshot);
     dumpFinalSpirv(request, result);
     if (artifact.bindlessHeap) result.bindlessTables = ResourceMaterializer::BindlessTables(variant.info.info, variant.info.stage, snapshot);
+    if (artifact.bindlessHeap && RuntimeImageLowering(request)) result.runtimeImageShader = request.shader.codeAddress;
     return result;
 }
 
@@ -2975,6 +2993,7 @@ RecompileResult tablePatchBase(const RecompileResult& donor, const MemoPatch& pa
     result.userDataRegisterReads = donor.userDataRegisterReads;
     result.poisonedSrtReads = donor.poisonedSrtReads;
     if (!donor.bindlessHeap) result.bindlessTables = donor.bindlessTables;
+    result.runtimeImageShader = donor.runtimeImageShader;
     result.cacheHit = donor.cacheHit;
     result.workgroupMemoryDwords = donor.workgroupMemoryDwords;
     result.shaderDataUserWords = donor.shaderDataUserWords;
@@ -3054,6 +3073,9 @@ void reportResultMemo() {
     if (MemoTablePatch()) std::snprintf(tableText, sizeof(tableText), "; table patched %llu (%.1f us each: copy and word patch %.1f, table resolve %.1f, table bindings %.1f, bindless tables %.1f; the module and its specialization are the cached result's; up to %llu at once), refused: no table entry %llu, recipe not patchable %llu; %llu verified (%.1f ms in total, outside the patch time)", static_cast<unsigned long long>(tablePatched), perTablePatch(tablePatching), perTablePatch(tableCopy), perTablePatch(tableResolve), perTablePatch(tableBinding), perTablePatch(tableBindless), static_cast<unsigned long long>(tableInFlightPeak), static_cast<unsigned long long>(tableNoEntry), static_cast<unsigned long long>(tableRecipeInvalid), static_cast<unsigned long long>(tableVerified), static_cast<double>(tableVerify) / 1e6);
     const auto total = static_cast<double>(hits + patched + misses + tablePatched);
     ProfileLine("[recompile] result memo (10 s): %llu hits, %llu patched, %llu misses (%.1f%% hits, %.1f%% patched), Populate %.1f us per miss / %.1f ms in total, patch %.1f us each / %.1f ms in total, %llu evictions, %llu patch mismatches, %llu trimmed; %llu results held, %.1f MiB%s\n", static_cast<unsigned long long>(hits), static_cast<unsigned long long>(patched), static_cast<unsigned long long>(misses), total != 0.0 ? 100.0 * static_cast<double>(hits) / total : 0.0, total != 0.0 ? 100.0 * static_cast<double>(patched) / total : 0.0, misses != 0 ? static_cast<double>(populate) / 1000.0 / static_cast<double>(misses) : 0.0, static_cast<double>(populate) / 1e6, patched != 0 ? static_cast<double>(patching) / 1000.0 / static_cast<double>(patched) : 0.0, static_cast<double>(patching) / 1e6, static_cast<unsigned long long>(evictions), static_cast<unsigned long long>(mismatches), static_cast<unsigned long long>(trimmed), static_cast<unsigned long long>(counters.heldEntries.load(std::memory_order_relaxed)), static_cast<double>(counters.heldBytes.load(std::memory_order_relaxed)) / 1048576.0, tableText);
+    if (const auto skipped = RuntimeImageDescriptors::Totals().captureSkips.exchange(0, std::memory_order_relaxed); skipped != 0u || RuntimeImageDescriptors::Totals().programs.load(std::memory_order_relaxed) != 0u) {
+        ProfileLine("[runtime-images] table columns read at run time instead of captured and resolved (10 s): %llu; translations so far: %s\n", static_cast<unsigned long long>(skipped), RuntimeImageDescriptors::Summary().c_str());
+    }
     {
         auto& novelty = memoPartNovelty();
         const auto describe = [](const auto& names, auto& counts) {

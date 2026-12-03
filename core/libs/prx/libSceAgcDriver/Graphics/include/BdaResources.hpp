@@ -60,6 +60,7 @@ public:
         std::vector<std::uint32_t> flattenedSrt;
     };
     void SetSrtGuards(std::vector<SrtGuardFaults> guards);
+    void SetRuntimeImageShaders(std::vector<std::pair<std::uint32_t, std::uint64_t>> shaders);
     // APS5_PROFILE_DRAW: page tables served from the per-device cache and built anew (cumulative),
     // and how many recent tables the cache holds right now.
     struct TableCacheStats {
@@ -111,6 +112,7 @@ private:
     std::vector<ImageTableFaults> imageTables;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> imageTableRanges;
     std::vector<SrtGuardFaults> srtGuards;
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> runtimeImageShaders;
     mutable std::vector<std::pair<std::uint64_t, std::uint64_t>> writtenPages;
 };
 

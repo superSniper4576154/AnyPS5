@@ -3,6 +3,7 @@
 
 #include "Recompiler.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
+#include "RuntimeImageDescriptors.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include <algorithm>
 #include <bit>
@@ -95,6 +96,7 @@ public:
 private:
     static void appendInterface(std::vector<std::uint64_t>& key, const RecompileRequest& request) {
         if (NanSpeculationSuppressed(request.shader.codeAddress)) append(key, 0x6e616e73757070ull);
+        if (request.target.runtimeImageDescriptors && RuntimeImageDescriptors::Denied(request.shader.codeAddress)) append(key, 0x72696d6764656e79ull);
         append(key, request.context.waveSize);
         append(key, request.context.userDataBaseRegister);
         append(key, request.context.userData.size());
@@ -411,6 +413,7 @@ private:
         append(key, value.spannedUnreachableStays);
         append(key, value.spannedUnreachableVerify);
         append(key, value.bindlessImages);
+        if (value.runtimeImageDescriptors) append(key, value.runtimeImageDescriptors);
     }
 };
 

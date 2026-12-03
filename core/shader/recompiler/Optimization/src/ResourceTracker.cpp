@@ -6,6 +6,7 @@
 #include "IntermediateRepresentation/IrBuilder.hpp"
 #include "Optimization/SrtWalker/SrtInstructionPredicates.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
+#include "RuntimeImageDescriptors.hpp"
 
 #include <algorithm>
 #include <array>
@@ -176,7 +177,7 @@ std::uint32_t byteExtent(const MemoryInfo& memory) {
 
 class Tracker {
 public:
-    Tracker(IrProgram& program, bool bindlessHandles) : m_program(program), m_info(program.Resources().info), m_builder(program), m_bindlessHandles(bindlessHandles) {
+    Tracker(IrProgram& program, bool bindlessHandles, bool runtimeImages) : m_program(program), m_info(program.Resources().info), m_builder(program), m_bindlessHandles(bindlessHandles), m_runtimeImages(runtimeImages) {
         m_info.buffers.clear();
         m_info.images.clear();
         m_info.samplers.clear();
@@ -857,7 +858,7 @@ private:
         return left.shift == right.shift && EquivalentValue(m_program.Resources(), left.mask, right.mask) && EquivalentValue(m_program.Resources(), left.lane, right.lane);
     }
 
-    bool TryMakeTableColumn(IrValue& handle, bool sampler, bool r128, bool dynamic, TableColumnPlan& plan, bool buffer = false) {
+    bool TryMakeTableColumn(IrValue& handle, bool sampler, bool r128, bool dynamic, TableColumnPlan& plan, bool buffer = false, bool preferRuntime = false) {
         const auto expected = buffer ? IrOpcode::GetBufferResource : sampler ? IrOpcode::GetSamplerResource : IrOpcode::GetImageResource;
         const std::uint32_t width = sampler || buffer ? 4u : 8u;
         if (handle.Opcode() != expected || handle.ArgumentCount() != width) {
@@ -931,6 +932,9 @@ private:
             }
             plan.memory.push_back(memoryIndex);
             plan.reads.push_back(read);
+        }
+        if (preferRuntime && dynamic && MakeDynamicColumn(handle, *heapHandle, sampler, words, first, address, offset, folded ? baseAddend : 0u, folded ? carry : 0u, plan)) {
+            return true;
         }
         if (address) {
             DescriptorSource direct;
@@ -1589,12 +1593,12 @@ private:
         return found == m_tableColumns.end() ? nullptr : &*found;
     }
 
-    bool PlanTableColumn(IrValue& handle, bool sampler, bool r128, bool dynamic) {
+    bool PlanTableColumn(IrValue& handle, bool sampler, bool r128, bool dynamic, bool preferRuntime = false) {
         if (FindTableColumn(handle) != nullptr) {
             return true;
         }
         TableColumnPlan plan;
-        if (!TryMakeTableColumn(handle, sampler, r128, dynamic, plan)) {
+        if (!TryMakeTableColumn(handle, sampler, r128, dynamic, plan, false, preferRuntime)) {
             return false;
         }
         m_tableColumns.push_back(std::move(plan));
@@ -2543,27 +2547,119 @@ private:
         return handles;
     }
 
-    void PlanTableColumnPass() {
-        IndexMemoryUsers();
-        const auto directImages = DirectImageHandles();
+    bool RuntimeStage() const {
+        const auto stage = m_program.Resources().stage;
+        return stage != IrShaderStage::Unknown && stage != IrShaderStage::Fetch && (stage != IrShaderStage::Mesh || ResourceMaterializer::MeshBindless());
+    }
+
+    bool RuntimeColumn(const IrValue& handle) const {
+        const auto* plan = FindTableColumn(handle);
+        return plan != nullptr && plan->dynamic;
+    }
+
+    void PlanRuntimeColumns(const std::vector<const IrValue*>& directImages) {
+        using RuntimeImageDescriptors::Kept;
+        auto& totals = RuntimeImageDescriptors::Totals();
+        std::vector<IrValue*> accesses;
         for (auto& block : m_program.Blocks()) {
             for (IrValue* inst : block->Instructions()) {
                 const auto imageInfo = ImageOpcodeInfoOf(inst->Opcode());
-                if (imageInfo.access == ImageAccess::None || inst->ArgumentCount() == 0u) {
-                    continue;
-                }
-                const auto flags = inst->Flags<MemoryFlags>();
-                if (flags.index >= m_program.Resources().memoryInfo.size()) {
-                    continue;
-                }
-                const auto memory = m_program.Resources().memoryInfo[flags.index];
-                IrValue& image = *inst->Argument(0)->Resolve();
-                const bool dynamic = m_bindlessHandles && imageInfo.resourceClass == ImageResourceClass::Sampled;
-                if (std::ranges::none_of(directImages, [&](const IrValue* handle) { return SameHandle(*handle, image); })) {
-                    static_cast<void>(PlanTableColumn(image, false, memory.imageR128, dynamic));
-                }
-                if (imageInfo.needsSampler && inst->ArgumentCount() > 1u && !DirectSampler(*inst->Argument(1)->Resolve())) {
-                    static_cast<void>(PlanTableColumn(*inst->Argument(1)->Resolve(), true, false, dynamic));
+                if (imageInfo.access == ImageAccess::None || inst->ArgumentCount() == 0u) continue;
+                if (inst->Flags<MemoryFlags>().index >= m_program.Resources().memoryInfo.size()) continue;
+                accesses.push_back(inst);
+            }
+        }
+        const auto memoryOf = [&](const IrValue* inst) -> const MemoryInfo& { return m_program.Resources().memoryInfo[inst->Flags<MemoryFlags>().index]; };
+        std::vector<std::pair<const IrValue*, Kept>> blocked;
+        for (const IrValue* inst : accesses) {
+            const auto& memory = memoryOf(inst);
+            const IrValue& image = *inst->Argument(0)->Resolve();
+            std::optional<Kept> reason;
+            if (memory.imagePacked || memory.imageByElements != 0u) reason = Kept::Packed;
+            else if (ImageOpcodeInfoOf(inst->Opcode()).resourceClass != ImageResourceClass::Sampled) reason = Kept::Storage;
+            else if (memory.imageDimension == RdnaImageDimension::Dim2DMsaa || memory.imageDimension == RdnaImageDimension::Dim2DMsaaArray) reason = Kept::Multisample;
+            if (reason.has_value() && std::ranges::none_of(blocked, [&](const auto& entry) { return SameHandle(*entry.first, image); })) blocked.emplace_back(&image, *reason);
+        }
+        const auto blockedReason = [&](const IrValue& handle) -> std::optional<Kept> {
+            const auto found = std::ranges::find_if(blocked, [&](const auto& entry) { return SameHandle(*entry.first, handle); });
+            return found == blocked.end() ? std::nullopt : std::optional<Kept>(found->second);
+        };
+        const bool stage = RuntimeStage();
+        std::vector<const IrValue*> counted;
+        const auto first = [&](const IrValue& handle) {
+            if (std::ranges::any_of(counted, [&](const IrValue* seen) { return SameHandle(*seen, handle); })) return false;
+            counted.push_back(&handle);
+            return true;
+        };
+        for (IrValue* inst : accesses) {
+            const auto& memory = memoryOf(inst);
+            IrValue& image = *inst->Argument(0)->Resolve();
+            const bool dynamic = ImageOpcodeInfoOf(inst->Opcode()).resourceClass == ImageResourceClass::Sampled;
+            const auto block = blockedReason(image);
+            if (std::ranges::any_of(directImages, [&](const IrValue* handle) { return SameHandle(*handle, image); })) {
+                if (first(image)) RuntimeImageDescriptors::Note(block.value_or(Kept::Storage));
+                continue;
+            }
+            const bool direct = DirectImage(image) && FindTableColumn(image) == nullptr;
+            const bool prefer = dynamic && stage && !block.has_value();
+            const bool planned = PlanTableColumn(image, false, memory.imageR128, dynamic, prefer);
+            if (!first(image)) continue;
+            if (RuntimeColumn(image)) {
+                (direct ? totals.images : totals.tables).fetch_add(1, std::memory_order_relaxed);
+            } else if (direct || planned) {
+                RuntimeImageDescriptors::Note(!stage ? Kept::Stage : block.value_or(direct ? Kept::Inline : Kept::Column));
+            }
+        }
+        for (IrValue* inst : accesses) {
+            if (!ImageOpcodeInfoOf(inst->Opcode()).needsSampler || inst->ArgumentCount() <= 1u) continue;
+            IrValue& sampler = *inst->Argument(1)->Resolve();
+            if (FindTableColumn(sampler) != nullptr) continue;
+            const bool dynamic = ImageOpcodeInfoOf(inst->Opcode()).resourceClass == ImageResourceClass::Sampled;
+            const bool paired = std::ranges::all_of(accesses, [&](const IrValue* other) {
+                if (!ImageOpcodeInfoOf(other->Opcode()).needsSampler || other->ArgumentCount() <= 1u || !SameHandle(*other->Argument(1)->Resolve(), sampler)) return true;
+                return RuntimeColumn(*other->Argument(0)->Resolve());
+            });
+            const bool direct = DirectSampler(sampler);
+            const bool prefer = dynamic && stage && paired;
+            if (direct && !prefer) {
+                if (dynamic && first(sampler)) RuntimeImageDescriptors::Note(Kept::Sampler);
+                continue;
+            }
+            static_cast<void>(PlanTableColumn(sampler, true, false, dynamic, prefer));
+            if (!first(sampler)) continue;
+            if (RuntimeColumn(sampler)) {
+                (direct ? totals.samplers : totals.tables).fetch_add(1, std::memory_order_relaxed);
+            } else {
+                RuntimeImageDescriptors::Note(direct ? Kept::Inline : Kept::Column);
+            }
+        }
+    }
+
+    void PlanTableColumnPass() {
+        IndexMemoryUsers();
+        const auto directImages = DirectImageHandles();
+        if (m_runtimeImages) {
+            PlanRuntimeColumns(directImages);
+        } else {
+            for (auto& block : m_program.Blocks()) {
+                for (IrValue* inst : block->Instructions()) {
+                    const auto imageInfo = ImageOpcodeInfoOf(inst->Opcode());
+                    if (imageInfo.access == ImageAccess::None || inst->ArgumentCount() == 0u) {
+                        continue;
+                    }
+                    const auto flags = inst->Flags<MemoryFlags>();
+                    if (flags.index >= m_program.Resources().memoryInfo.size()) {
+                        continue;
+                    }
+                    const auto memory = m_program.Resources().memoryInfo[flags.index];
+                    IrValue& image = *inst->Argument(0)->Resolve();
+                    const bool dynamic = m_bindlessHandles && imageInfo.resourceClass == ImageResourceClass::Sampled;
+                    if (std::ranges::none_of(directImages, [&](const IrValue* handle) { return SameHandle(*handle, image); })) {
+                        static_cast<void>(PlanTableColumn(image, false, memory.imageR128, dynamic));
+                    }
+                    if (imageInfo.needsSampler && inst->ArgumentCount() > 1u && !DirectSampler(*inst->Argument(1)->Resolve())) {
+                        static_cast<void>(PlanTableColumn(*inst->Argument(1)->Resolve(), true, false, dynamic));
+                    }
                 }
             }
         }
@@ -2796,14 +2892,19 @@ private:
 
     void RequireRuntimeAddressesLowered() {
         for (const auto& image : m_info.images) {
-            if (DynamicSource(image.source) && !LoweredImage(image)) FailRuntimeAddress(image.source);
+            if (DynamicSource(image.source) && !LoweredImage(image)) RefuseRuntimeAddress(image.source);
         }
         for (std::uint32_t sampler = 0; sampler < m_info.samplers.size(); sampler++) {
             if (!DynamicSource(m_info.samplers[sampler].source)) continue;
             for (const auto& pair : m_info.sampledPairs) {
-                if (pair.sampler == sampler && (pair.image >= m_info.images.size() || !LoweredImage(m_info.images[pair.image]))) FailRuntimeAddress(m_info.samplers[sampler].source);
+                if (pair.sampler == sampler && (pair.image >= m_info.images.size() || !LoweredImage(m_info.images[pair.image]))) RefuseRuntimeAddress(m_info.samplers[sampler].source);
             }
         }
+    }
+
+    [[noreturn]] void RefuseRuntimeAddress(std::uint32_t source) {
+        if (!m_runtimeImages) FailRuntimeAddress(source);
+        throw RuntimeImageDescriptors::Fallback(RuntimeImageDescriptors::Kept::Program, "a descriptor read at run time feeds an image the bindless heap cannot serve");
     }
 
     void GetHandle(IrValue& inst, IrValue* value, IrOpcode expected, std::uint32_t width, IrValue*& handle, std::uint32_t& source, bool sampler = false, bool sampleAdjust = false) {
@@ -3223,6 +3324,7 @@ private:
     ShaderInfo m_info;
     IrBuilder m_builder;
     bool m_bindlessHandles = false;
+    bool m_runtimeImages = false;
     std::map<IrValue*, std::vector<IrValue*>> m_directSamplerWords;
     std::vector<DescriptorSource> m_sources;
     std::unordered_map<const IrValue*, const IrBlock*> m_readOrigins;
@@ -3252,8 +3354,8 @@ private:
 
 }
 
-void ResourceTracker::Track(IrProgram& program, bool bindlessHandles) const {
-    Tracker(program, bindlessHandles).Run();
+void ResourceTracker::Track(IrProgram& program, bool bindlessHandles, bool runtimeImages) const {
+    Tracker(program, bindlessHandles, runtimeImages && bindlessHandles).Run();
 }
 
 }

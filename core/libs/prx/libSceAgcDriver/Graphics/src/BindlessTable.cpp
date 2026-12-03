@@ -32,6 +32,14 @@ bool BindlessImagesRequested() {
     return value != nullptr && std::string_view(value) == "1";
 }
 
+bool RuntimeImageDescriptorsRequested() {
+    static const bool requested = [] {
+        const char* value = std::getenv("APS5_RUNTIME_IMAGE_DESCRIPTORS");
+        return value != nullptr && std::string_view(value) == "1";
+    }();
+    return requested;
+}
+
 std::uint32_t BindlessRingRecords() {
     const char* value = std::getenv("APS5_BINDLESS_RING_RECORDS");
     if (value == nullptr || *value == '\0') return BindlessTable::DefaultRingCapacity;
