@@ -50,6 +50,7 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_NO_PENDING_WRITE_BLOCKS",
     "APS5_VERIFY_PENDING_WRITE_BLOCKS",
     "APS5_NO_SNAPSHOT_DIGEST",
+    "APS5_SHORT_GPU_LOCK",
 };
 
 struct SwitchValues {
@@ -84,6 +85,7 @@ struct SwitchValues {
             std::getenv("APS5_NO_PENDING_WRITE_BLOCKS") != nullptr,
             std::getenv("APS5_VERIFY_PENDING_WRITE_BLOCKS") != nullptr,
             std::getenv("APS5_NO_SNAPSHOT_DIGEST") != nullptr,
+            std::getenv("APS5_SHORT_GPU_LOCK") != nullptr,
         };
         for (std::size_t index = 0; index < SwitchCount; ++index) set[index].store(environment[index], std::memory_order_relaxed);
     }

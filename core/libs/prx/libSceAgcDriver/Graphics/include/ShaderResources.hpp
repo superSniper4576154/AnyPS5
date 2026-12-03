@@ -34,6 +34,15 @@ class Recorder;
 
 void NoteSplitFallback(SplitFallback reason, double wastedUs);
 
+struct SplitCommitTotals {
+    std::uint64_t prepared = 0;
+    std::uint64_t committed = 0;
+    std::uint64_t refusedAtCommit = 0;
+};
+
+SplitCommitTotals SplitCommitCounts();
+void NoteSplitPrepared();
+
 void FlushCachedTextures(VkDevice device);
 void ClearCachedTextures(VkDevice device);
 struct WriteIndexOutcomes {

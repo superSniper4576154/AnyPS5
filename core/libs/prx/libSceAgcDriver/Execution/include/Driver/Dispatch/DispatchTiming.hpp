@@ -15,6 +15,14 @@ namespace AgcDriver::DriverDetail {
 
 void NoteResourcePlanSize(const ShaderRecompiler::IrResourcePlan& plan);
 
+struct ShortLockHeldTotals {
+    std::uint64_t holds = 0;
+    double heldMs = 0;
+    double subPhaseMs = 0;
+};
+
+ShortLockHeldTotals ShortLockHeldCounts();
+
 enum DriverPhase { PhasePrologue, PhaseKey, PhaseLookup, PhaseValidate, PhaseValidateWait, PhaseRelock, PhaseCapture, PhaseRecompile, PhaseInsert, PhaseQueuedLabels, PhaseSnapshots, PhasePrepareKey, PhasePrepareFind, PhasePreparePrecollect, PhasePreparePresync, PhasePrepareStageA, PhasePrepareOther, PhaseRecipePrecheck, PhaseLockWait, PhaseLabels, PhaseNoteWriters, PhaseDevice, PhaseTail, PhaseEpilogue, DriverPhaseCount };
 
 enum DispatchClass : std::size_t { Queue0Direct, Queue0Indirect, OtherQueues, DispatchClassCount };

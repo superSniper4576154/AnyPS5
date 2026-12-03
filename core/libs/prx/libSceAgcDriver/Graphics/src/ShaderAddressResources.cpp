@@ -331,6 +331,7 @@ void ShaderResources::prepareSplit(std::span<const CompiledShader> shaders, std:
     unlockedPrepare = true;
     splitState = SplitState::Prepared;
     splitPrepareUs = elapsedUs();
+    NoteSplitPrepared();
 }
 
 VkDescriptorBufferInfo ShaderResources::descriptor(Allocation& allocation) {
