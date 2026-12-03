@@ -17,6 +17,7 @@
 #include <memory>
 #include <set>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 #include "prx/libc/include/general/AtomicSharedPtr.hpp"
@@ -147,8 +148,27 @@ enum class EntryOutcome { Equal, EqualData, Differing, QueuedStores, Inaccessibl
 
 bool CacheableResult(const ShaderRecompiler::RecompileResult& compiled);
 
+bool ShapeKeys();
 bool DispatchShapeKey();
 bool DispatchHeldWords();
+
+enum class ShapeKeyKind : std::size_t { Dispatch, Draw, Count };
+enum class ShapeKeyMiss : std::size_t { NewShape, StaleMemory, SpecializationWord, Count };
+
+struct ShapeKeyStats {
+    std::atomic<std::uint64_t> lookups{0}, hits{0}, capturesAvoided{0}, stampProofs{0}, restamped{0}, inserts{0}, insertsSkipped{0}, missCostNs{0}, missCostSamples{0};
+    std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(ShapeKeyMiss::Count)> misses{};
+};
+
+ShapeKeyStats& ShapeKeyCounters(ShapeKeyKind kind);
+void NoteShapeMiss(ShapeKeyKind kind, ShapeKeyMiss reason);
+void NoteShapeHit(ShapeKeyKind kind, std::uint64_t key, bool userWordsMoved);
+void NoteShapeMissCost(ShapeKeyKind kind, double milliseconds);
+bool ShapeInsertDue(ShapeKeyKind kind, std::uint64_t key);
+bool ShapeSeenWithOtherKey(std::uint64_t shape, std::uint64_t key);
+std::string ShapeKeyReport(ShapeKeyKind kind);
+void MaybeReportShapeKeys();
+bool StampVariant(DispatchVariant& variant, std::span<const ShaderRecompiler::MemoryRegion> regions);
 std::uint64_t VerifyDispatchHitsEvery();
 bool DispatchRebase();
 

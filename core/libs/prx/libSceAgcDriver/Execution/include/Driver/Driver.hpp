@@ -224,6 +224,13 @@ private:
     void dispatchSplitTableCall(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::uint64_t indirectArguments, SplitTableCallParts& split, const ShaderRecompiler::RecompileRequest& request, std::span<const ShaderRecompiler::MemoryRegion> memory, std::uint64_t address, const ShaderRecompiler::ShaderComputeStageInfo& compute, const std::array<std::uint32_t, 3>& threadGroup, const std::shared_ptr<VulkanDevice>& localDevice);
     void verifyDataHit(const ShaderSnapshot& snapshot, std::size_t codeOffset, ShaderRecompiler::RecompileRequest request, std::span<const ShaderRecompiler::MemoryRegion> memory, std::uint64_t address, const DispatchVariant& variant, std::span<const std::uint32_t> liveWords, const ShaderRecompiler::RecompileResult& patched);
     static bool drawEntries();
+    static bool stampedDraws();
+    struct StampProof {
+        bool proven = false;
+        std::uint64_t stamp = 0;
+        std::uint64_t collected = 0;
+    };
+    StampProof proveDrawStamps(const DispatchVariant& variant);
     bool drawEntriesThisDraw();
     static std::atomic<std::uint64_t>& drawCacheUseful();
     static bool drawDataHits();
