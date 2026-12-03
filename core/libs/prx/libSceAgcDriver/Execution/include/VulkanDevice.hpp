@@ -341,7 +341,7 @@ public:
     std::shared_ptr<PreparedDispatch> PrepareDispatch(const ShaderRecompiler::RecompileResult& shader, std::span<const Graphics::GuestMemorySnapshot> snapshots, std::uint64_t dispatchThreads = 0, std::uint64_t programAddress = 0, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear = std::nullopt, const std::vector<ShaderRecompiler::RegisteredImageView>* registeredImageViews = nullptr, std::optional<std::uint64_t> borderColorTable = std::nullopt);
     // APS5_PROFILE_DRAW: the parts of a PrepareDispatch in milliseconds, in the order key, find,
     // precollect, presync, stage A (the driver's 'prepare:' rows).
-    static std::span<const double, 5> PreparePhaseMs(const PreparedDispatch& prepared);
+    static std::span<const double, 7> PreparePhaseMs(const PreparedDispatch& prepared);
     bool PreparedCurrent(const PreparedDispatch& prepared);
     static std::string PreparationDifference(const PreparedDispatch& ahead, const PreparedDispatch& now);
     // `recipe`, when given, receives the Recipe a successful call built for its dispatch-cache

@@ -107,6 +107,10 @@ constexpr std::uint32_t computeStartX = 0x204;
 constexpr std::uint32_t computeStartY = 0x205;
 constexpr std::uint32_t computeStartZ = 0x206;
 
+bool RegionsQueued(std::span<const ShaderRecompiler::MemoryRegion> regions) {
+    return std::any_of(regions.begin(), regions.end(), [](const ShaderRecompiler::MemoryRegion& region) { return DrawPipeline::Queue0().Overlaps(region.guestAddress, region.bytes.size()); });
+}
+
 bool DispatchItemsEnabled() {
     static const bool enabled = [] {
         const char* text = std::getenv("APS5_PIPELINE_DISPATCH");
@@ -500,6 +504,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             if (!fromAhead) ++groupStats.addressMismatches;
         }
     }
+    notePrologue(PhasePrologueDecode);
     if (fromAhead) {
         resolved = ahead.packet;
         packet = resolved;
@@ -518,6 +523,15 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     }
     const bool pipelineCandidate = !resolving && !fromAhead && DispatchItemsEnabled() && DrawPipeline::Active() && indirectArguments == 0 && deferredLabels().labels.empty() && !matchesCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesStreamCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesTableCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesWideTableCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) &&!MatchesIndexedCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute);
     const bool partialLastGroup = partialGroups != std::array<std::uint32_t, 3>{};
+    bool deferDrain = false;
+    const auto settleHeadDrain = [&] {
+        if (!deferDrain) return;
+        deferDrain = false;
+        const bool busy = DrawPipeline::Queue0().Busy();
+        DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, "deferred");
+        NoteDeferredDrain({0, 0, 0, busy ? 1u : 0u, busy ? 0u : 1u});
+        notePrologue(PhasePrologueDrain);
+    };
     std::optional<std::pair<std::uint64_t, std::size_t>> htileClearCompletion;
     Graphics::HtileMaskClear htileMask;
     if (resolving) {
@@ -549,20 +563,30 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 }
             }
         }
-        if (DrawPipeline::Active() && !pipelineCandidate) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, "not_candidate");
+        notePrologue(PhasePrologueMatch);
+        if (DrawPipeline::Active() && !pipelineCandidate) {
+            const auto programCode = std::span(snapshot.code).subspan(codeOffset);
+            deferDrain = FastDispatchPrologue() && submission.queue == 0 && indirectArguments == 0 && deferredLabels().labels.empty() && DrawPipeline::Queue0().Busy() && !matchesCopyKernel(programCode, userData, compute) && !MatchesStreamCopyKernel(programCode, userData, compute) && !MatchesTableCopyKernel(programCode, userData, compute) && !MatchesWideTableCopyKernel(programCode, userData, compute) && !MatchesIndexedCopyKernel(programCode, userData, compute);
+            if (deferDrain) NoteDeferredDrain({1, 0, 0, 0, 0});
+            else DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, "not_candidate");
+        }
+        notePrologue(PhasePrologueDrain);
         if (indirectArguments == 0 && (packet[4] & 0x20u) == 0) {
             if (const auto fill = Graphics::MatchMemoryValueFill(std::span(snapshot.code).subspan(codeOffset), userData, compute.numThreads, {packet[1], packet[2], packet[3]})) {
                 if (DrawPipeline::Active()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, "memory_value_fill");
+                deferDrain = false;
                 Graphics::NoteMemoryValueFill(*fill);
             }
         }
         if (const auto htile = Graphics::HtileDepthClearAddress(std::span(snapshot.code).subspan(codeOffset), userData, compute.numThreads); htile != 0) {
+            settleHeadDrain();
             const auto threads = (packet[4] & 0x20u) != 0 ? static_cast<std::uint64_t>(packet[1]) : static_cast<std::uint64_t>(packet[1]) * compute.numThreads[0];
             const auto nativeBytes = Graphics::HtileDepthClearBytes_nid_no_patch(std::span(snapshot.code).subspan(codeOffset), userData, compute, packet, indirectArguments);
             const auto bytes = static_cast<std::size_t>(threads * 16u);
             if (Graphics::NoteHtileDepthClear(htile, bytes, nativeBytes)) htileClearCompletion = std::pair{htile, bytes};
             if (nativeBytes != 0u) htileMask = {htile, nativeBytes, userData[5], userData[4]};
         } else if (const auto buffered = Graphics::MatchHtileBufferMaskClear(std::span(snapshot.code).subspan(codeOffset), userData, compute, packet, indirectArguments)) {
+            settleHeadDrain();
             if (Graphics::NoteHtileDepthClear(buffered->address, buffered->bytes, buffered->bytes)) htileClearCompletion = std::pair{buffered->address, buffered->bytes};
             htileMask = *buffered;
         }
@@ -611,6 +635,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         const auto vectorGranule = request.context.waveSize == 32u ? 8u : 4u;
         if (const auto split = SplitTableCallPartsFor(request, ((rsrc1->second & 0x3fu) + 1u) * vectorGranule)) {
             if (resolving) return;
+            settleHeadDrain();
             dispatchSplitTableCall(queue, packet, submission, indirectArguments, *split, request, memory, address, compute, threadGroup, localDevice);
             return;
         }
@@ -625,7 +650,26 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     CaptureBreakdown captureBreakdown{};
     auto phaseLap = lap;
     DispatchPhaseTiming phaseTiming{profile, lap, phaseMs, phaseLap};
-    if (profile && packetStartedAt() != std::chrono::steady_clock::time_point{}) phaseMs[PhasePrologue] = std::chrono::duration<double, std::milli>(lap - packetStartedAt()).count();
+    if (profile) takePrologue(phaseMs, lap);
+    const auto settleDeferredDrain = [&] {
+        if (!deferDrain) return;
+        deferDrain = false;
+        const auto started = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const bool busy = DrawPipeline::Queue0().Busy();
+        DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, "deferred");
+        NoteDeferredDrain({0, 0, 0, busy ? 1u : 0u, busy ? 0u : 1u});
+        if (profile) {
+            const auto spent = std::chrono::steady_clock::now() - started;
+            phaseMs[PhaseDeferredDrain] += std::chrono::duration<double, std::milli>(spent).count();
+            phaseLap += spent;
+        }
+    };
+    const auto restartDrained = [&](bool viewRestart) {
+        settleDeferredDrain();
+        NoteDeferredDrain({0, viewRestart ? 0u : 1u, viewRestart ? 1u : 0u, 0, 0});
+        notePrologue(PhasePrologueRetry);
+        dispatch(queue, packet, submission, indirectArguments);
+    };
 
     static const bool noDispatchCacheEnv = std::getenv("APS5_NO_DISPATCH_CACHE") != nullptr;
 
@@ -815,6 +859,10 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         const DispatchUserWordsScope userWordsScope(shapeKey ? &userData : nullptr);
         lookupDispatch(address, submission, key, noDispatchCache, traceCache, profile, memory, phaseTiming, phaseMs, compiledResult, keepVariant, captured, liveWords, dataHit, cached, validated, missedEntry, missedDiffering);
     }
+    if (deferDrain && cached && (RegionsQueued(memory) || RegionsQueued(captured))) {
+        restartDrained(false);
+        return;
+    }
     timing.Mark("lookup_cache");
     const bool pushedUserWords = cached && keepVariant != nullptr && keepVariant->compiled != nullptr && compiledResult != nullptr && compiledResult->pushConstants != keepVariant->compiled->pushConstants;
     std::vector<DrawPipeline::Range> itemWrites;
@@ -926,12 +974,31 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             else std::snprintf(where, sizeof(where), "compute shader 0x%llx (%s): ", static_cast<unsigned long long>(address), dump.c_str());
             throw std::runtime_error(where + reason);
         }
+        if (deferDrain && (RegionsQueued(memory) || RegionsQueued(captured))) {
+            restartDrained(false);
+            return;
+        }
         if (profile) recompileMs.fetch_add(phaseTiming.Elapsed(), std::memory_order_relaxed);
         phaseTiming.Phase(PhaseRecompile);
         if (profile && shapeKey && ShapeKeys()) NoteShapeMissCost(ShapeKeyKind::Dispatch, phaseMs[PhaseCapture] + phaseMs[PhaseRecompile]);
+        if (deferDrain) {
+            settleDeferredDrain();
+            if (capture != nullptr && !CaptureRegisteredViewsCurrent(capture->snapshot.registeredImages)) {
+                restartDrained(true);
+                return;
+            }
+        }
         if (!resolving) insertDispatch(address, key, noDispatchCache || !CacheableResult(*compiledResult), profile, registeredShader, forgetAtCapture, memory, shaderMemory, captured, capture, compiledResult, missedEntry, missedDiffering, attachVariant, phaseTiming, linking);
         if (!resolving && compiledResult->spirv.size() >= ComputeLookahead::MinimumWords() && currentPacketOffset() < submission.commands.size()) speculateComputeAhead(submission, queue, currentPacketOffset() + Pm4::PacketWords(submission.commands[currentPacketOffset()]), true);
         if (linking != nullptr) linking->AppendRegions(captured);
+    }
+    if (deferDrain) {
+        settleDeferredDrain();
+        const auto* views = keepVariant != nullptr && keepVariant->registeredViews != nullptr ? keepVariant->registeredViews.get() : nullptr;
+        if (views != nullptr && !CaptureRegisteredViewsCurrent(*views)) {
+            restartDrained(true);
+            return;
+        }
     }
     const auto* registeredViews = capture != nullptr ? &capture->snapshot.registeredImages : keepVariant != nullptr && keepVariant->registeredViews != nullptr ? keepVariant->registeredViews.get() : nullptr;
     const auto* captureLinking = linking != nullptr ? linking.get() : keepVariant != nullptr ? keepVariant->linking.get() : nullptr;
@@ -1081,6 +1148,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     const bool labelRetry = recordQueuedLabelsAfterCapture(submission.queue, captured, countDirect ? LabelCheckSite::Queue0Direct : LabelCheckSite::Other);
     checkTimer.reset();
     if (labelRetry) {
+        notePrologue(PhasePrologueRetry);
         dispatch(queue, packet, submission, indirectArguments);
         return;
     }
@@ -1295,6 +1363,11 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 prepared = std::move(adoptedPrepared);
                 NotePrepareAhead(PrepareAheadEvent::Adopted);
             } else {
+                if (profile) {
+                    const auto now = std::chrono::steady_clock::now();
+                    phaseMs[PhasePrepareBefore] += std::chrono::duration<double, std::milli>(now - phaseLap).count();
+                    phaseLap = now;
+                }
                 try {
                     prepared = localDevice->PrepareDispatch(compiled, snapshots, dispatchThreads, address, htileClearCompletion, registeredViews, borderColorTable);
                 } catch (const std::exception& error) {
@@ -1313,6 +1386,8 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                     phaseMs[PhasePreparePrecollect] += phases[2];
                     phaseMs[PhasePreparePresync] += phases[3];
                     phaseMs[PhasePrepareStageA] += phases[4];
+                    phaseMs[PhasePreparePipeline] += phases[5];
+                    phaseMs[PhasePrepareLayouts] += phases[6];
                     for (const auto part : phases) parts += part;
                 }
                 phaseMs[PhasePrepareOther] += std::max(0.0, prepareMs - parts);

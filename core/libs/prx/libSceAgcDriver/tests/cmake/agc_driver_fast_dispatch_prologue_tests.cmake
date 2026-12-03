@@ -1,0 +1,13 @@
+if(BUILD_TESTING)
+    foreach(agcFastPrologueTest IN ITEMS fast_dispatch_prologue pipelined_dispatch)
+        if(NOT TARGET agc_driver_${agcFastPrologueTest}_tests)
+            continue()
+        endif()
+        add_test(NAME agc_driver_${agcFastPrologueTest}_fast_prologue COMMAND agc_driver_${agcFastPrologueTest}_tests)
+        set_tests_properties(agc_driver_${agcFastPrologueTest}_fast_prologue PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_FAST_DISPATCH_PROLOGUE=1" SKIP_RETURN_CODE 77)
+        if(WIN32)
+            set_tests_properties(agc_driver_${agcFastPrologueTest}_fast_prologue PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endforeach()
+endif()

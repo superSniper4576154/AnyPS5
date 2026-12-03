@@ -509,7 +509,9 @@ void Driver::execute(Submission& submission) {
             submission.flips.at(cursor)->GpuReady(frame);
         } else if (opcode == 0x15 || opcode == 0x16) {
             packetCounters.CountDispatch();
+            notePrologue(PhasePrologueMemory);
             landPendingWaits(submission.queue);
+            notePrologue(PhasePrologueLand);
             currentPacketOffset() = cursor;
             noteSpeculationProgress(submission.queue, submission.serial, cursor);
             if (gateOpened()) {
@@ -522,6 +524,7 @@ void Driver::execute(Submission& submission) {
                     LabProfile::Add(LabProfile::AheadSteps, 1);
                 }
             }
+            notePrologue(PhasePrologueAhead);
             const bool ringOverlap = submission.queue != 0 && Graphics::Recorder::DispatchOverlapEnabled();
             if (ringOverlap) Graphics::Recorder::SetDispatchOrder(submission.queue + 1u, ringOrder.afterDispatch);
             struct ClearOrder {
