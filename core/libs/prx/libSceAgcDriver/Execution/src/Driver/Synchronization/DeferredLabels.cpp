@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/GpuLabelSync.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
@@ -177,6 +178,13 @@ void Driver::recordQueuedLabelsBeforeRead(std::uint32_t queue) {
 }
 
 bool Driver::recordQueuedLabelsAfterCapture(std::uint32_t queue, std::span<const ShaderRecompiler::MemoryRegion> regions, LabelCheckSite site) {
+    struct CheckTime {
+        bool timed;
+        std::chrono::steady_clock::time_point start;
+        ~CheckTime() {
+            if (timed) GpuLabelSync::CountLabelCheck(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()));
+        }
+    } checkTime{GpuLabelSync::Enabled(), GpuLabelSync::Enabled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}};
     const auto& labels = deferredLabels().labels;
     const bool direct = site == LabelCheckSite::Queue0Direct;
     const bool draw = site == LabelCheckSite::Draw;

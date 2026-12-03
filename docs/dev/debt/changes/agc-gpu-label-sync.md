@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Opt-in draw paths
+
+- [GPU label sync](../../../core/libs/prx/libSceAgcDriver/Execution/src/Driver/Synchronization/GpuLabelSync.cpp) (`APS5_GPU_LABEL_SYNC`) - opt-in, unmeasured in a title. A cross-queue `WAIT_REG_MEM` is still resolved by the waiting queue's CPU thread: it parks behind an unrecorded label of another queue's pending submission or waits on the recorder's timeline, but its later work is not recorded before the producer records the label. That work reads guest memory on the CPU when it is recorded, and the one Vulkan queue every PS5 queue records into cannot wait on a semaphore a later submission to it signals. Compares other than `==`, `>=` or `>` with a full mask, labels no queue has a pending write for (CPU-written, unknown memory, other processes), refused label-table entries, blocked producers and devices without timeline semaphores poll as before. Closes when: a PPSA38500 run with the switch shows no new hang or device loss and a frame time no worse than without it.
