@@ -248,7 +248,76 @@ namespace {
 void clearCarriedShadows(VkDevice device);
 void clearPassShadows(VkDevice device);
 void clearResidentShadows(VkDevice device);
+void clearCoherentPages(VkDevice device);
 void reportPersistent();
+
+std::atomic<int> pageCoherenceSetting{-1};
+
+bool pageCoherenceEnabled() {
+    auto setting = pageCoherenceSetting.load(std::memory_order_relaxed);
+    if (setting >= 0) return setting != 0;
+    const char* value = std::getenv("APS5_PAGE_COHERENCE");
+    const int read = value != nullptr && value[0] != '\0' && value[0] != '0' ? 1 : 0;
+    pageCoherenceSetting.compare_exchange_strong(setting, read, std::memory_order_relaxed);
+    return pageCoherenceSetting.load(std::memory_order_relaxed) != 0;
+}
+
+std::uint64_t pageCoherenceBudget() {
+    static const std::uint64_t bytes = [] {
+        const char* value = std::getenv("APS5_PAGE_COHERENCE_MIB");
+        return (value != nullptr ? std::strtoull(value, nullptr, 10) : 2048ull) << 20u;
+    }();
+    return bytes;
+}
+
+std::uint64_t pageCoherenceMinBytes() {
+    static const std::uint64_t bytes = [] {
+        const char* value = std::getenv("APS5_PAGE_COHERENCE_MIN_KIB");
+        return (value != nullptr ? std::strtoull(value, nullptr, 10) : 256ull) << 10u;
+    }();
+    return bytes;
+}
+
+std::uint64_t pageCoherenceVerifyEvery() {
+    static const std::uint64_t every = [] {
+        const char* value = std::getenv("APS5_VERIFY_PAGE_COHERENCE");
+        return value != nullptr ? std::strtoull(value, nullptr, 10) : 0ull;
+    }();
+    return every;
+}
+
+struct CoherenceStats {
+    std::atomic<std::uint64_t> builds{0};
+    std::atomic<std::uint64_t> servedBuilds{0};
+    std::atomic<std::uint64_t> ranges{0};
+    std::atomic<std::uint64_t> fills{0};
+    std::atomic<std::uint64_t> fillBytes{0};
+    std::atomic<std::uint64_t> refreshes{0};
+    std::atomic<std::uint64_t> cpuBlocks{0};
+    std::atomic<std::uint64_t> gpuRanges{0};
+    std::atomic<std::uint64_t> copiedBytes{0};
+    std::atomic<std::uint64_t> keptStores{0};
+    std::atomic<std::uint64_t> keptWrites{0};
+    std::atomic<std::uint64_t> keptReach{0};
+    std::atomic<std::uint64_t> keptUnwatched{0};
+    std::atomic<std::uint64_t> keptSmall{0};
+    std::atomic<std::uint64_t> keptDeviceLocal{0};
+    std::atomic<std::uint64_t> keptMemory{0};
+    std::atomic<std::uint64_t> evictions{0};
+    std::atomic<std::uint64_t> reused{0};
+    std::atomic<std::uint64_t> verified{0};
+    std::atomic<std::uint64_t> raced{0};
+    std::atomic<std::uint64_t> mismatches{0};
+    std::atomic<std::uint64_t> snapshotSkips{0};
+    std::atomic<std::uint64_t> snapshotSkipBytes{0};
+    std::atomic<std::uint64_t> microseconds{0};
+    std::atomic<std::int64_t> lastReport{0};
+};
+
+CoherenceStats& Coherence() {
+    static CoherenceStats stats;
+    return stats;
+}
 
 bool stagingDirtyBlocksEnabled() {
     static const bool enabled = [] {
@@ -5059,6 +5128,7 @@ void ClearHostImports(VkDevice device) {
     clearCarriedShadows(device);
     clearPassShadows(device);
     clearResidentShadows(device);
+    clearCoherentPages(device);
     auto& state = Imports();
     std::lock_guard lock(state.mutex);
     state.parked.erase(device);
@@ -7463,6 +7533,13 @@ void GuestBufferMemory::AddSnapshot(const GuestMemorySnapshot& snapshot) {
         static const bool checkLive = std::getenv("APS5_NO_SNAPSHOT_CHECK") == nullptr;
         static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
         const bool live = owner->writable || owner->hostBacked || owner->mirror != nullptr;
+        if (live && pageCoherenceEnabled() && HoldsLease()) {
+            auto& coherence = Coherence();
+            coherence.snapshotSkips.fetch_add(1, std::memory_order_relaxed);
+            coherence.snapshotSkipBytes.fetch_add(snapshot.bytes.size(), std::memory_order_relaxed);
+            if (profile) Snapshots().skipped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         // A live region over a unit shadow's fresh results reads the import's stale bytes here
         // (the publish happens when the region is bound, under the device lock): not compared.
         if (live && (!checkLive || snapshot.compared || AnyShadowedOverlaps(snapshot.address, snapshot.bytes.size()))) {
@@ -7839,6 +7916,7 @@ bool GuestBufferMemory::adaptiveInPlace(const Region& region, bool use) const {
 }
 
 bool GuestBufferMemory::StagingDecisionsCurrent() const {
+    if (!coherentReadsCurrent()) return false;
     if (passStaging) {
         const bool shared = RuntimeSwitches::Set(RuntimeSwitch::PassStaging);
         for (const auto& region : regions) {
@@ -8353,6 +8431,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     takeHeapReferences();
     ResidentBuffer::FlushChanged(context);
     recordHeapReferences();
+    if (addressable) prepareCoherentReads();
     reportPersistent();
     if (!profile) return;
     const auto loopUs = microsecondsSince(loopStart);
@@ -8924,6 +9003,168 @@ void reportPersistent() {
     AgcDriver::ProfilePrint_nid_no_patch("%s\n", text.c_str());
 }
 
+constexpr std::size_t MaxCoherentDirtyRanges = 256;
+
+struct CoherentPages {
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    std::shared_ptr<Buffer> buffer;
+    std::uint64_t importSerial = 0;
+    std::uint64_t since = 0;
+    bool filled = false;
+    bool retired = false;
+    DirtyRanges gpuDirty;
+    std::uint64_t lastUse = 0;
+    std::uint64_t uses = 0;
+    std::uint64_t verifyCursor = 0;
+};
+
+struct CoherentRegistry {
+    std::mutex mutex;
+    VkDevice device = VK_NULL_HANDLE;
+    std::map<std::uint64_t, std::shared_ptr<CoherentPages>> entries;
+    std::uint64_t bytes = 0;
+    std::uint64_t longest = 0;
+    std::uint64_t clock = 0;
+    std::atomic<std::size_t> live{0};
+    std::atomic<std::uint64_t> liveBytes{0};
+};
+
+CoherentRegistry& CoherentPagesRegistry() {
+    static CoherentRegistry registry;
+    return registry;
+}
+
+void publishCoherentLocked(CoherentRegistry& registry) {
+    registry.live.store(registry.entries.size(), std::memory_order_release);
+    registry.liveBytes.store(registry.bytes, std::memory_order_relaxed);
+}
+
+void retireCoherentLocked(CoherentRegistry& registry, std::map<std::uint64_t, std::shared_ptr<CoherentPages>>::iterator entry, std::vector<std::shared_ptr<CoherentPages>>& released) {
+    entry->second->retired = true;
+    registry.bytes -= entry->second->end - entry->second->begin;
+    released.push_back(std::move(entry->second));
+    registry.entries.erase(entry);
+}
+
+void clearCoherentPages(VkDevice device) {
+    std::vector<std::shared_ptr<CoherentPages>> released;
+    auto& registry = CoherentPagesRegistry();
+    std::lock_guard lock(registry.mutex);
+    if (registry.device != device) return;
+    while (!registry.entries.empty()) retireCoherentLocked(registry, registry.entries.begin(), released);
+    registry.longest = 0;
+    registry.device = VK_NULL_HANDLE;
+    publishCoherentLocked(registry);
+}
+
+void addCoherentDirty(DirtyRanges& dirty, std::uint64_t begin, std::uint64_t end) {
+    dirty.emplace_back(begin, end);
+    mergeDirtyRanges(dirty);
+    if (dirty.size() <= MaxCoherentDirtyRanges) return;
+    const auto low = dirty.front().first;
+    const auto high = dirty.back().second;
+    dirty.assign(1, {low, high});
+}
+
+void markCoherentGpuStore(std::uint64_t begin, std::uint64_t end) {
+    auto& registry = CoherentPagesRegistry();
+    if (registry.live.load(std::memory_order_acquire) == 0 || begin >= end) return;
+    std::lock_guard lock(registry.mutex);
+    const auto from = begin > registry.longest ? begin - registry.longest : 0;
+    for (auto entry = registry.entries.lower_bound(from); entry != registry.entries.end() && entry->first < end; ++entry) {
+        auto& pages = *entry->second;
+        if (pages.end <= begin) continue;
+        addCoherentDirty(pages.gpuDirty, std::max(begin, pages.begin), std::min(end, pages.end));
+    }
+}
+
+struct CoherenceMismatch {
+    AgcDriver::Mutex mutex;
+    std::string text;
+    std::atomic<bool> pending{false};
+};
+
+CoherenceMismatch& CoherenceMismatches() {
+    static CoherenceMismatch mismatch;
+    return mismatch;
+}
+
+void throwCoherenceMismatch() {
+    auto& mismatch = CoherenceMismatches();
+    if (!mismatch.pending.load(std::memory_order_acquire)) return;
+    std::string text;
+    {
+        std::lock_guard lock(mismatch.mutex);
+        if (!mismatch.pending.exchange(false, std::memory_order_acq_rel)) return;
+        text = std::move(mismatch.text);
+        mismatch.text.clear();
+    }
+    throw std::runtime_error(text);
+}
+
+void recordCoherentVerify(const Context& context, Recorder& recorder, VkCommandBuffer commands, VkBuffer mirror, VkBuffer source, VkDeviceSize sourceOffset, std::uint64_t begin, std::uint64_t offset, std::uint64_t bytes, std::uint64_t generation) {
+    auto seen = std::make_shared<Buffer>(context, static_cast<std::size_t>(bytes), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    auto fresh = std::make_shared<Buffer>(context, static_cast<std::size_t>(bytes), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    CopyBuffer(context, commands, mirror, offset, seen->Handle(), 0, bytes);
+    CopyBuffer(context, commands, source, sourceOffset + offset, fresh->Handle(), 0, bytes);
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+    recorder.Keep(seen, seen->Bytes().size());
+    recorder.Keep(fresh, fresh->Bytes().size());
+    const auto address = begin + offset;
+    recorder.OnComplete([seen, fresh, address, generation] {
+        const auto left = seen->Bytes();
+        const auto right = fresh->Bytes();
+        auto& stats = Coherence();
+        stats.verified.fetch_add(1, std::memory_order_relaxed);
+        const auto first = std::mismatch(left.begin(), left.end(), right.begin(), right.end());
+        if (first.first == left.end()) return;
+        const auto at = static_cast<std::uint64_t>(first.first - left.begin());
+        const auto blockBegin = std::max(address, (address + at) & ~(DirtyBlockBytes - 1u));
+        const auto blockEnd = std::min<std::uint64_t>(address + left.size(), ((address + at) & ~(DirtyBlockBytes - 1u)) + DirtyBlockBytes);
+        static_cast<void>(GuestMemory::CollectWritesUncached(blockBegin, static_cast<std::size_t>(blockEnd - blockBegin)));
+        if (!GuestMemory::UnchangedSince(blockBegin, static_cast<std::size_t>(blockEnd - blockBegin), generation)) {
+            stats.raced.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        std::size_t differing = 0;
+        for (std::size_t index = 0; index < left.size(); ++index) differing += left[index] != right[index] ? 1u : 0u;
+        stats.mismatches.fetch_add(1, std::memory_order_relaxed);
+        char text[400];
+        std::snprintf(text, sizeof(text), "APS5_VERIFY_PAGE_COHERENCE: the device pages read for 0x%llx+0x%zx differ from their host import at 0x%llx (%zu bytes differ) and the write tracker stamped no CPU store there since the refresh: a write reached the import that no recorder write note and no tracker stamp reported", static_cast<unsigned long long>(address), left.size(), static_cast<unsigned long long>(address + at), differing);
+        std::fprintf(stderr, "[coherence] %s\n", text);
+        auto& mismatch = CoherenceMismatches();
+        std::lock_guard lock(mismatch.mutex);
+        if (mismatch.pending.load(std::memory_order_relaxed)) return;
+        mismatch.text = text;
+        mismatch.pending.store(true, std::memory_order_release);
+    });
+}
+
+void reportCoherence() {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    if (!profile) return;
+    auto& stats = Coherence();
+    const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    auto last = stats.lastReport.load(std::memory_order_relaxed);
+    if (last == 0) {
+        stats.lastReport.compare_exchange_strong(last, nowMs);
+        return;
+    }
+    if (nowMs - last < 10000 || !stats.lastReport.compare_exchange_strong(last, nowMs)) return;
+    const std::array<const std::atomic<std::uint64_t>*, 24> counters{&stats.builds, &stats.servedBuilds, &stats.ranges, &stats.fills, &stats.fillBytes, &stats.refreshes, &stats.cpuBlocks, &stats.gpuRanges, &stats.copiedBytes, &stats.reused, &stats.keptStores, &stats.keptWrites, &stats.keptReach, &stats.keptUnwatched, &stats.keptSmall, &stats.keptDeviceLocal, &stats.keptMemory, &stats.evictions, &stats.snapshotSkips, &stats.snapshotSkipBytes, &stats.verified, &stats.raced, &stats.mismatches, &stats.microseconds};
+    static std::array<std::uint64_t, 24> previous{};
+    std::array<unsigned long long, 24> delta{};
+    for (std::size_t index = 0; index < counters.size(); ++index) {
+        const auto current = counters[index]->load(std::memory_order_relaxed);
+        delta[index] = static_cast<unsigned long long>(current - previous[index]);
+        previous[index] = current;
+    }
+    const auto mib = [](unsigned long long bytes) { return static_cast<double>(bytes) / 1048576.0; };
+    auto& registry = CoherentPagesRegistry();
+    AgcDriver::ProfilePrint_nid_no_patch("[coherence] APS5_PAGE_COHERENCE (10 s): %llu address-based builds, %llu read %llu ranges from device pages; %llu first fills %.1f MiB, %llu refreshes (%llu CPU-written 64 KiB blocks, %llu GPU write ranges), %.1f MiB copied from imports in all, %llu reused builds refreshed; read in place: %llu writable ranges of builds storing through addresses, %llu ranges the build writes through descriptors, %llu under a pending address store, %llu unwatched, %llu under APS5_PAGE_COHERENCE_MIN_KIB, %llu imports already device-local, %llu refused for memory; held %zu ranges %.1f MiB of %llu MiB, %llu evicted; snapshot compares skipped %llu (%.1f MiB); verified %llu, raced %llu, mismatches %llu; %.1f ms\n", delta[0], delta[1], delta[2], delta[3], mib(delta[4]), delta[5], delta[6], delta[7], mib(delta[8]), delta[9], delta[10], delta[11], delta[12], delta[13], delta[14], delta[15], delta[16], registry.live.load(std::memory_order_relaxed), mib(registry.liveBytes.load(std::memory_order_relaxed)), static_cast<unsigned long long>(pageCoherenceBudget() >> 20u), delta[17], delta[18], mib(delta[19]), delta[20], delta[21], delta[22], static_cast<double>(delta[23]) / 1000.0);
+}
+
 struct StagedCopyBack {
     const std::shared_ptr<Buffer>& buffer;
     const std::shared_ptr<Buffer>& snapshot;
@@ -9252,7 +9493,8 @@ void GuestBufferMemory::NotePassShadows(const Recorder& recorder) {
     }
 }
 
-void GuestBufferMemory::NoteGpuStore(std::uint64_t begin, std::uint64_t end) {
+void GuestBufferMemory::NoteGpuStore(std::uint64_t begin, std::uint64_t end, bool reach) {
+    if (!reach && pageCoherenceEnabled()) markCoherentGpuStore(begin, end);
     if (!persistentGuestMemoryEnabled()) return;
     auto& shadows = Residents();
     if (shadows.live.load(std::memory_order_acquire) == 0) return;
@@ -9276,6 +9518,273 @@ void GuestBufferMemory::NoteGpuStore(std::uint64_t begin, std::uint64_t end) {
         dropped = dropResidentLocked(shadows, begin, end);
     }
     if (dropped != 0) Persistent().gpuWriteDrops.fetch_add(dropped, std::memory_order_relaxed);
+}
+
+void GuestBufferMemory::prepareCoherentReads() {
+    coherentReads.clear();
+    if (!pageCoherenceEnabled() || context.hostImportAlignment == 0) return;
+    auto* recorder = Recorder::Active();
+    if (recorder == nullptr || recorder->Device() != context.device) return;
+    const auto started = std::chrono::steady_clock::now();
+    auto& stats = Coherence();
+    stats.builds.fetch_add(1, std::memory_order_relaxed);
+    const auto minimum = pageCoherenceMinBytes();
+    const auto consider = [&](const Region& region) {
+        if (region.direct == nullptr || region.sparse || region.mirror != nullptr || region.buffer != nullptr) return;
+        const auto end = inPlaceEnd(region);
+        if (end <= region.begin) return;
+        const auto bytes = end - region.begin;
+        if (bytes < minimum) {
+            stats.keptSmall.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (addressStores && region.writable) {
+            stats.keptStores.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (WritesOverlap(region.begin, static_cast<std::size_t>(bytes))) {
+            stats.keptWrites.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (HostImportDeviceLocal(context, *region.direct)) {
+            stats.keptDeviceLocal.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        CoherentRead read;
+        read.begin = region.begin;
+        read.end = end;
+        read.importDelta = region.direct->address + (region.begin - region.direct->base) - region.begin;
+        read.source = region.direct->buffer;
+        read.sourceOffset = HostImportOffset(*region.direct, region.begin);
+        coherentReads.push_back(std::move(read));
+    };
+    if (space != nullptr) {
+        for (const auto& region : space->base) consider(region);
+    }
+    for (const auto& region : regions) consider(region);
+    std::sort(coherentReads.begin(), coherentReads.end(), [](const CoherentRead& left, const CoherentRead& right) { return left.begin < right.begin; });
+    std::size_t kept = 0;
+    for (std::size_t index = 0; index < coherentReads.size(); ++index) {
+        if (kept != 0 && coherentReads[index].begin < coherentReads[kept - 1].end) continue;
+        if (kept != index) coherentReads[kept] = std::move(coherentReads[index]);
+        ++kept;
+    }
+    coherentReads.resize(kept);
+    try {
+        if (!coherentReads.empty()) refreshCoherentReads(*recorder, false);
+    } catch (...) {
+        coherentReads.clear();
+        throw;
+    }
+    if (!coherentReads.empty()) {
+        stats.servedBuilds.fetch_add(1, std::memory_order_relaxed);
+        stats.ranges.fetch_add(coherentReads.size(), std::memory_order_relaxed);
+    }
+    stats.microseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
+    reportCoherence();
+}
+
+void GuestBufferMemory::refreshCoherentReads(Recorder& recorder, bool reuse) {
+    throwCoherenceMismatch();
+    if (recorder.RunOpen()) static_cast<void>(recorder.Commands());
+    auto& registry = CoherentPagesRegistry();
+    auto& stats = Coherence();
+    struct Plan {
+        std::size_t read;
+        std::shared_ptr<CoherentPages> pages;
+        DirtyRanges runs;
+        std::uint64_t generation;
+        bool verify;
+    };
+    std::vector<Plan> plans;
+    std::vector<std::shared_ptr<CoherentPages>> released;
+    std::vector<CoherentRead> kept;
+    std::uint64_t stamp = 0;
+    {
+        std::lock_guard lock(registry.mutex);
+        if (registry.device != context.device) {
+            while (!registry.entries.empty()) retireCoherentLocked(registry, registry.entries.begin(), released);
+            registry.longest = 0;
+            registry.device = context.device;
+            publishCoherentLocked(registry);
+        }
+        stamp = ++registry.clock;
+    }
+    const auto refuse = [&](const char* why) {
+        if (!reuse) return;
+        throw std::runtime_error(std::string("AGC graphics: the device pages of a reused address-based build ") + why);
+    };
+    const auto budget = pageCoherenceBudget();
+    const auto every = pageCoherenceVerifyEvery();
+    for (std::size_t index = 0; index < coherentReads.size(); ++index) {
+        auto read = coherentReads[index];
+        const auto bytes = read.end - read.begin;
+        recorder.FlushKeyStoresOverlapping(read.begin, static_cast<std::size_t>(bytes));
+        recorder.FlushStoresOverlapping(read.begin, static_cast<std::size_t>(bytes));
+        if (recorder.PendingReachOverlaps(read.begin, static_cast<std::size_t>(bytes))) {
+            refuse("lie under a pending address store");
+            stats.keptReach.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        const auto generation = GuestMemory::CollectWrites(read.begin, static_cast<std::size_t>(bytes));
+        if (generation == 0 || !GuestMemory::Watched(read.begin, static_cast<std::size_t>(bytes))) {
+            refuse("are no longer write-watched");
+            stats.keptUnwatched.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        const auto serial = HostImportSerial(context, read.begin, static_cast<std::size_t>(bytes), false);
+        std::shared_ptr<CoherentPages> pages;
+        if (reuse) {
+            pages = std::static_pointer_cast<CoherentPages>(read.pages);
+            std::lock_guard lock(registry.mutex);
+            if (pages == nullptr || pages->retired || pages->buffer != read.buffer) refuse("were evicted");
+            pages->lastUse = stamp;
+        } else {
+            bool fits = true;
+            {
+                std::lock_guard lock(registry.mutex);
+                if (const auto found = registry.entries.find(read.begin); found != registry.entries.end() && found->second->end == read.end) {
+                    pages = found->second;
+                    pages->lastUse = stamp;
+                } else if (bytes > budget) {
+                    fits = false;
+                } else {
+                    while (registry.bytes + bytes > budget) {
+                        auto oldest = registry.entries.end();
+                        for (auto entry = registry.entries.begin(); entry != registry.entries.end(); ++entry) {
+                            if (entry->second->lastUse == stamp) continue;
+                            if (oldest == registry.entries.end() || entry->second->lastUse < oldest->second->lastUse) oldest = entry;
+                        }
+                        if (oldest == registry.entries.end()) {
+                            fits = false;
+                            break;
+                        }
+                        retireCoherentLocked(registry, oldest, released);
+                        stats.evictions.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    publishCoherentLocked(registry);
+                }
+            }
+            if (!fits) {
+                stats.keptMemory.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            if (pages == nullptr) {
+                std::shared_ptr<Buffer> buffer;
+                try {
+                    buffer = Buffer::WithinDeviceLocalHeadroom(context, static_cast<std::size_t>(bytes), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+                } catch (const std::exception& error) {
+                    static std::atomic<int> reported{0};
+                    if (reported.fetch_add(1, std::memory_order_relaxed) < 4) std::fprintf(stderr, "[coherence] device pages of %llu bytes refused: %s\n", static_cast<unsigned long long>(bytes), error.what());
+                }
+                if (buffer == nullptr) {
+                    stats.keptMemory.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                pages = std::make_shared<CoherentPages>();
+                pages->begin = read.begin;
+                pages->end = read.end;
+                pages->buffer = std::move(buffer);
+                pages->lastUse = stamp;
+                std::lock_guard lock(registry.mutex);
+                const auto from = read.begin > registry.longest ? read.begin - registry.longest : 0;
+                for (auto entry = registry.entries.lower_bound(from); entry != registry.entries.end() && entry->first < read.end;) {
+                    if (entry->second->end <= read.begin) {
+                        ++entry;
+                        continue;
+                    }
+                    const auto next = std::next(entry);
+                    retireCoherentLocked(registry, entry, released);
+                    entry = next;
+                }
+                registry.entries[read.begin] = pages;
+                registry.bytes += bytes;
+                registry.longest = std::max(registry.longest, bytes);
+                publishCoherentLocked(registry);
+            }
+        }
+        Plan plan{index, pages, {}, generation, false};
+        bool fill = false;
+        {
+            std::lock_guard lock(registry.mutex);
+            plan.runs.swap(pages->gpuDirty);
+            fill = !pages->filled || pages->importSerial != serial;
+        }
+        const auto gpuRanges = plan.runs.size();
+        std::uint64_t cpuBlocks = 0;
+        if (!fill && !GuestMemory::UnchangedSince(read.begin, static_cast<std::size_t>(bytes), pages->since) && !cpuDirtyBlocks(read.begin, read.end, pages->since, plan.runs, cpuBlocks)) fill = true;
+        if (fill) plan.runs.assign(1, {read.begin, read.end});
+        mergeDirtyRanges(plan.runs);
+        {
+            std::lock_guard lock(registry.mutex);
+            pages->since = generation;
+            pages->filled = true;
+            pages->importSerial = serial;
+            ++pages->uses;
+            plan.verify = every != 0 && pages->uses % every == 0;
+        }
+        std::uint64_t copied = 0;
+        for (const auto& [from, to] : plan.runs) copied += to - from;
+        if (fill) {
+            stats.fills.fetch_add(1, std::memory_order_relaxed);
+            stats.fillBytes.fetch_add(copied, std::memory_order_relaxed);
+        } else if (copied != 0) {
+            stats.refreshes.fetch_add(1, std::memory_order_relaxed);
+            stats.cpuBlocks.fetch_add(cpuBlocks, std::memory_order_relaxed);
+            stats.gpuRanges.fetch_add(gpuRanges, std::memory_order_relaxed);
+        }
+        stats.copiedBytes.fetch_add(copied, std::memory_order_relaxed);
+        read.pages = pages;
+        read.buffer = pages->buffer;
+        read.mirror = pages->buffer->DeviceAddress();
+        plan.read = kept.size();
+        kept.push_back(std::move(read));
+        plans.push_back(std::move(plan));
+    }
+    coherentReads = std::move(kept);
+    const bool copies = std::any_of(plans.begin(), plans.end(), [](const Plan& plan) { return !plan.runs.empty() || plan.verify; });
+    if (copies) {
+        VkAccessFlags covered = 0;
+        const auto commands = recorder.Commands(&covered);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        for (const auto& plan : plans) {
+            const auto& read = coherentReads[plan.read];
+            for (const auto& [from, to] : plan.runs) CopyBuffer(context, commands, read.source, read.sourceOffset + (from - read.begin), read.buffer->Handle(), from - read.begin, to - from);
+        }
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+        for (const auto& plan : plans) {
+            if (!plan.verify) continue;
+            const auto& read = coherentReads[plan.read];
+            const auto bytes = read.end - read.begin;
+            constexpr std::uint64_t Window = std::uint64_t{1} << 20u;
+            const auto length = std::min(bytes, Window);
+            std::uint64_t offset = 0;
+            {
+                std::lock_guard lock(registry.mutex);
+                offset = plan.pages->verifyCursor % bytes;
+                if (offset + length > bytes) offset = bytes - length;
+                plan.pages->verifyCursor = offset + length;
+            }
+            recordCoherentVerify(context, recorder, commands, read.buffer->Handle(), read.source, read.sourceOffset, read.begin, offset, length, plan.generation);
+        }
+    }
+    for (const auto& read : coherentReads) recorder.Keep(read.buffer);
+}
+
+bool GuestBufferMemory::coherentReadsCurrent() const {
+    if (coherentReads.empty()) return true;
+    {
+        auto& registry = CoherentPagesRegistry();
+        std::lock_guard lock(registry.mutex);
+        if (registry.device != context.device) return false;
+        for (const auto& read : coherentReads) {
+            const auto* pages = static_cast<const CoherentPages*>(read.pages.get());
+            if (pages == nullptr || pages->retired || pages->buffer != read.buffer) return false;
+        }
+    }
+    auto* recorder = Recorder::Active();
+    if (recorder == nullptr) return true;
+    return std::none_of(coherentReads.begin(), coherentReads.end(), [&](const CoherentRead& read) { return recorder->PendingReachOverlaps(read.begin, static_cast<std::size_t>(read.end - read.begin)); });
 }
 
 void GuestBufferMemory::DropCarriedShadowsOver(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
@@ -9745,6 +10254,35 @@ std::vector<AddressRange> MergeByBegin(const std::vector<AddressRange>& left, co
 }
 
 std::vector<ShaderRecompiler::BdaAbi::Range> GuestBufferMemory::AddressRanges() const {
+    auto ranges = inPlaceAddressRanges();
+    if (coherentReads.empty()) return ranges;
+    std::vector<ShaderRecompiler::BdaAbi::Range> result;
+    result.reserve(ranges.size() + coherentReads.size() * 2u);
+    std::size_t first = 0;
+    for (const auto& range : ranges) {
+        while (first < coherentReads.size() && coherentReads[first].end <= range.begin) ++first;
+        auto cursor = range.begin;
+        for (auto index = first; index < coherentReads.size() && coherentReads[index].begin < range.end; ++index) {
+            const auto& read = coherentReads[index];
+            if (range.deviceAddress - range.begin != read.importDelta) continue;
+            const auto from = std::max(cursor, read.begin);
+            const auto to = std::min(range.end, read.end);
+            if (from >= to) continue;
+            AppendFrom(range, cursor, from, result);
+            auto part = range;
+            part.begin = from;
+            part.end = to;
+            part.deviceAddress = read.mirror + (from - read.begin);
+            part.permissions &= ~ShaderRecompiler::BdaAbi::Write;
+            result.push_back(part);
+            cursor = to;
+        }
+        AppendFrom(range, cursor, range.end, result);
+    }
+    return result;
+}
+
+std::vector<ShaderRecompiler::BdaAbi::Range> GuestBufferMemory::inPlaceAddressRanges() const {
     Require(uploaded && !committed, "guest GPU address ranges are not available");
     std::vector<ShaderRecompiler::BdaAbi::Range> result;
     if (space != nullptr) {
@@ -9853,7 +10391,7 @@ std::optional<std::pair<std::uint64_t, std::shared_ptr<const std::vector<ShaderR
 }
 
 std::optional<GuestBufferMemory::CachedTable> GuestBufferMemory::CachedAddressTable() const {
-    if (space == nullptr) return std::nullopt;
+    if (space == nullptr || !coherentReads.empty()) return std::nullopt;
     Require(uploaded && !committed, "guest GPU address ranges are not available");
     if (writes.empty() && regions.empty()) return CachedTable{space->serial, &space->ranges};
     if (tableRanges != nullptr) return CachedTable{tableSerial, tableRanges.get()};
@@ -10555,6 +11093,12 @@ void GuestBufferMemory::RecordStagingCopies(Recorder& recorder) {
     ResidentBuffer::FlushChanged(context);
     publishIntoMirrors();
     if (!uploaded || committed) return;
+    if (!coherentReads.empty()) {
+        const auto started = std::chrono::steady_clock::now();
+        Coherence().reused.fetch_add(1, std::memory_order_relaxed);
+        refreshCoherentReads(recorder, true);
+        Coherence().microseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
+    }
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     std::vector<Region*> copies;
     if (std::any_of(regions.begin(), regions.end(), [](const Region& region) { return region.gpuCopy && region.deviceLocal && !region.copiedBack; })) recorder.CloseRunOwing(this);
@@ -10666,6 +11210,48 @@ std::uint64_t ChangedCopySnapshotBytes() {
 
 std::uint64_t ChangedCopySnapshotsMade() {
     return changedCopySnapshotsMade.load(std::memory_order_relaxed);
+}
+
+PageCoherenceCounts PageCoherenceCounters() {
+    const auto& stats = Coherence();
+    const auto take = [](const std::atomic<std::uint64_t>& counter) { return counter.load(std::memory_order_relaxed); };
+    PageCoherenceCounts counts;
+    counts.builds = take(stats.builds);
+    counts.servedBuilds = take(stats.servedBuilds);
+    counts.ranges = take(stats.ranges);
+    counts.fills = take(stats.fills);
+    counts.fillBytes = take(stats.fillBytes);
+    counts.refreshes = take(stats.refreshes);
+    counts.cpuBlocks = take(stats.cpuBlocks);
+    counts.gpuRanges = take(stats.gpuRanges);
+    counts.copiedBytes = take(stats.copiedBytes);
+    counts.keptStores = take(stats.keptStores);
+    counts.keptWrites = take(stats.keptWrites);
+    counts.keptReach = take(stats.keptReach);
+    counts.keptUnwatched = take(stats.keptUnwatched);
+    counts.keptSmall = take(stats.keptSmall);
+    counts.keptDeviceLocal = take(stats.keptDeviceLocal);
+    counts.keptMemory = take(stats.keptMemory);
+    counts.evictions = take(stats.evictions);
+    counts.reused = take(stats.reused);
+    counts.verified = take(stats.verified);
+    counts.raced = take(stats.raced);
+    counts.mismatches = take(stats.mismatches);
+    counts.snapshotSkips = take(stats.snapshotSkips);
+    counts.snapshotSkipBytes = take(stats.snapshotSkipBytes);
+    counts.microseconds = take(stats.microseconds);
+    const auto& registry = CoherentPagesRegistry();
+    counts.liveRanges = registry.live.load(std::memory_order_relaxed);
+    counts.liveBytes = registry.liveBytes.load(std::memory_order_relaxed);
+    return counts;
+}
+
+void SetPageCoherence(bool enabled) {
+    pageCoherenceSetting.store(enabled ? 1 : 0, std::memory_order_relaxed);
+}
+
+bool PageCoherence() {
+    return pageCoherenceEnabled();
 }
 
 ResidentShadowCounts ResidentShadowCountsForTests() {
