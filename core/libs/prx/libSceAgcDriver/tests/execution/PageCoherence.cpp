@@ -1,3 +1,4 @@
+#include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
@@ -250,6 +251,7 @@ PageCoherenceCounts Since(const PageCoherenceCounts& before) {
     after.reuseHits -= before.reuseHits;
     after.capHits -= before.capHits;
     after.capBytes -= before.capBytes;
+    after.keptAliased -= before.keptAliased;
     return after;
 }
 
@@ -372,6 +374,67 @@ void DescriptorStoreTest(AgcDriver::VulkanDevice& device, const GuestHeap& heap,
     std::puts("page coherence: another build's descriptor store reached the next read through its write note");
 }
 
+void AliasTest(AgcDriver::VulkanDevice& device, const OutputBlock& output) {
+    constexpr std::uint64_t Offset = 6 * Block + 0x200;
+    std::int64_t physical = 0;
+    check(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, HeapBytes, Block, 0, &physical) == 0, "cannot allocate direct memory");
+    void* first = nullptr;
+    void* second = nullptr;
+    check(sceKernelMapDirectMemory(&first, HeapBytes, 0x33, 0, physical, Block) == 0, "cannot map the first view of direct memory");
+    check(sceKernelMapDirectMemory(&second, HeapBytes, 0x33, 0, physical, Block) == 0 && second != first, "cannot map the second view of direct memory");
+    const auto firstAddress = reinterpret_cast<std::uintptr_t>(first);
+    const auto secondAddress = reinterpret_cast<std::uintptr_t>(second);
+    auto* words = static_cast<std::uint32_t*>(first);
+    for (std::uint64_t offset = 0; offset < HeapBytes; offset += sizeof(std::uint32_t)) words[offset / sizeof(std::uint32_t)] = Seeded(offset);
+    const OutputBlock source;
+    for (std::uint32_t thread = 0; thread < Threads; ++thread) source.Data()[thread] = 0x3d000000u | thread;
+    const auto before = PageCoherenceCounters();
+    for (int batch = 0; batch < 3; ++batch) {
+        Submit(device, {LoadWork(firstAddress + Offset, output)});
+        ExpectOutput(output, SeededAt(Offset), "a read of the first view of direct memory");
+    }
+    Submit(device, {CopyWork(reinterpret_cast<std::uintptr_t>(source.Data()), secondAddress + Offset)});
+    Submit(device, {LoadWork(firstAddress + Offset, output)});
+    ExpectOutput(output, [](std::uint32_t thread) { return 0x3d000000u | thread; }, "a read of a view after a GPU store through another view of the same memory");
+    const auto counted = Since(before);
+    check(counted.keptAliased != 0, "an aliased range was not counted as read in place: " + Describe(counted));
+    check(sceKernelMunmap(secondAddress, HeapBytes) == 0 && sceKernelMunmap(firstAddress, HeapBytes) == 0, "cannot unmap the views of direct memory");
+    check(sceKernelReleaseDirectMemory(physical, HeapBytes) == 0, "cannot release direct memory");
+    std::puts("page coherence: a range whose physical memory another view maps is read in place");
+}
+
+void LaterAliasTest(AgcDriver::VulkanDevice& device, const OutputBlock& output) {
+    constexpr std::uint64_t Offset = 13 * Block + 0x80;
+    std::int64_t physical = 0;
+    check(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, HeapBytes, Block, 0, &physical) == 0, "cannot allocate direct memory");
+    void* first = nullptr;
+    check(sceKernelMapDirectMemory(&first, HeapBytes, 0x33, 0, physical, Block) == 0, "cannot map direct memory");
+    const auto firstAddress = reinterpret_cast<std::uintptr_t>(first);
+    auto* words = static_cast<std::uint32_t*>(first);
+    for (std::uint64_t offset = 0; offset < HeapBytes; offset += sizeof(std::uint32_t)) words[offset / sizeof(std::uint32_t)] = Seeded(offset);
+    const auto before = PageCoherenceCounters();
+    for (int batch = 0; batch < 3; ++batch) {
+        Submit(device, {LoadWork(firstAddress + Offset, output)});
+        ExpectOutput(output, SeededAt(Offset), "a read of direct memory with one view");
+    }
+    const auto copied = Since(before);
+    check(copied.admitted != 0 && copied.keptAliased == 0, "direct memory with one view was not copied: " + Describe(copied));
+    void* second = nullptr;
+    check(sceKernelMapDirectMemory(&second, HeapBytes, 0x33, 0, physical, Block) == 0 && second != first, "cannot map a later view of direct memory");
+    const auto secondAddress = reinterpret_cast<std::uintptr_t>(second);
+    const OutputBlock source;
+    for (std::uint32_t thread = 0; thread < Threads; ++thread) source.Data()[thread] = 0x3e000000u | thread;
+    const auto aliased = PageCoherenceCounters();
+    Submit(device, {CopyWork(reinterpret_cast<std::uintptr_t>(source.Data()), secondAddress + Offset)});
+    Submit(device, {LoadWork(firstAddress + Offset, output)});
+    ExpectOutput(output, [](std::uint32_t thread) { return 0x3e000000u | thread; }, "a read of a copied range after a GPU store through a view mapped later");
+    const auto counted = Since(aliased);
+    check(counted.keptAliased != 0, "a range mapped again later was still read from its copy: " + Describe(counted));
+    check(sceKernelMunmap(secondAddress, HeapBytes) == 0 && sceKernelMunmap(firstAddress, HeapBytes) == 0, "cannot unmap the views of direct memory");
+    check(sceKernelReleaseDirectMemory(physical, HeapBytes) == 0, "cannot release direct memory");
+    std::puts("page coherence: a copied range stops being served once another view maps its physical memory");
+}
+
 void WriteRateTest(AgcDriver::VulkanDevice& device, const OutputBlock& output) {
     const GuestHeap busy;
     Seed(busy);
@@ -481,6 +544,8 @@ int main() {
         GpuStoreTest(*device, heap, output);
         ChainedStoreTest(*device, heap, output);
         DescriptorStoreTest(*device, heap, output);
+        AliasTest(*device, output);
+        LaterAliasTest(*device, output);
         WriteRateTest(*device, output);
         const GuestHeap second;
         Seed(second);

@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/LabProfile.hpp"
+#include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MapImportGate.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/AdaptiveStaging.hpp"
@@ -351,6 +352,7 @@ struct CoherenceStats {
     std::atomic<std::uint64_t> evictedHits{0};
     std::atomic<std::uint64_t> capHits{0};
     std::atomic<std::uint64_t> capBytes{0};
+    std::atomic<std::uint64_t> keptAliased{0};
     std::atomic<std::int64_t> lastReport{0};
 };
 
@@ -9228,9 +9230,9 @@ void reportCoherence() {
         return;
     }
     if (nowMs - last < 10000 || !stats.lastReport.compare_exchange_strong(last, nowMs)) return;
-    const std::array<const std::atomic<std::uint64_t>*, 32> counters{&stats.builds, &stats.servedBuilds, &stats.ranges, &stats.fills, &stats.fillBytes, &stats.refreshes, &stats.cpuBlocks, &stats.gpuRanges, &stats.copiedBytes, &stats.reused, &stats.keptStores, &stats.keptWrites, &stats.keptReach, &stats.keptUnwatched, &stats.keptSmall, &stats.keptDeviceLocal, &stats.keptMemory, &stats.evictions, &stats.snapshotSkips, &stats.snapshotSkipBytes, &stats.verified, &stats.raced, &stats.mismatches, &stats.microseconds, &stats.admitted, &stats.readmitted, &stats.declinedReuse, &stats.declinedWrites, &stats.reuseHits, &stats.evictedHits, &stats.capHits, &stats.capBytes};
-    static std::array<std::uint64_t, 32> previous{};
-    std::array<unsigned long long, 32> delta{};
+    const std::array<const std::atomic<std::uint64_t>*, 33> counters{&stats.builds, &stats.servedBuilds, &stats.ranges, &stats.fills, &stats.fillBytes, &stats.refreshes, &stats.cpuBlocks, &stats.gpuRanges, &stats.copiedBytes, &stats.reused, &stats.keptStores, &stats.keptWrites, &stats.keptReach, &stats.keptUnwatched, &stats.keptSmall, &stats.keptDeviceLocal, &stats.keptMemory, &stats.evictions, &stats.snapshotSkips, &stats.snapshotSkipBytes, &stats.verified, &stats.raced, &stats.mismatches, &stats.microseconds, &stats.admitted, &stats.readmitted, &stats.declinedReuse, &stats.declinedWrites, &stats.reuseHits, &stats.evictedHits, &stats.capHits, &stats.capBytes, &stats.keptAliased};
+    static std::array<std::uint64_t, 33> previous{};
+    std::array<unsigned long long, 33> delta{};
     for (std::size_t index = 0; index < counters.size(); ++index) {
         const auto current = counters[index]->load(std::memory_order_relaxed);
         delta[index] = static_cast<unsigned long long>(current - previous[index]);
@@ -9238,7 +9240,7 @@ void reportCoherence() {
     }
     const auto mib = [](unsigned long long bytes) { return static_cast<double>(bytes) / 1048576.0; };
     auto& registry = CoherentPagesRegistry();
-    AgcDriver::ProfilePrint_nid_no_patch("[coherence] APS5_PAGE_COHERENCE (10 s): %llu address-based builds, %llu read %llu ranges from device pages; %llu first fills %.1f MiB, %llu refreshes (%llu CPU-written 64 KiB blocks, %llu GPU write ranges), %.1f MiB copied from imports in all, %llu reused builds refreshed; read in place: %llu writable ranges of builds storing through addresses, %llu ranges the build writes through descriptors, %llu under a pending address store, %llu unwatched, %llu under APS5_PAGE_COHERENCE_MIN_KIB, %llu imports already device-local, %llu refused for memory; admission: %llu admitted (%llu after an eviction), %llu declined under APS5_PAGE_COHERENCE_ADMIT=%llu batches, %llu declined for CPU writes, %llu over APS5_PAGE_COHERENCE_FILL_MIB=%llu (%.1f MiB); %llu reuse hits; held %zu ranges %.1f MiB of %llu MiB, %llu evicted (%.1f reuse hits each); snapshot compares skipped %llu (%.1f MiB); verified %llu, raced %llu, mismatches %llu; %.1f ms\n", delta[0], delta[1], delta[2], delta[3], mib(delta[4]), delta[5], delta[6], delta[7], mib(delta[8]), delta[9], delta[10], delta[11], delta[12], delta[13], delta[14], delta[15], delta[16], delta[24], delta[25], delta[26], static_cast<unsigned long long>(pageCoherenceAdmitBatches()), delta[27], delta[30], static_cast<unsigned long long>(pageCoherenceFillCap() >> 20u), mib(delta[31]), delta[28], registry.live.load(std::memory_order_relaxed), mib(registry.liveBytes.load(std::memory_order_relaxed)), static_cast<unsigned long long>(pageCoherenceBudget() >> 20u), delta[17], delta[17] != 0 ? static_cast<double>(delta[29]) / static_cast<double>(delta[17]) : 0.0, delta[18], mib(delta[19]), delta[20], delta[21], delta[22], static_cast<double>(delta[23]) / 1000.0);
+    AgcDriver::ProfilePrint_nid_no_patch("[coherence] APS5_PAGE_COHERENCE (10 s): %llu address-based builds, %llu read %llu ranges from device pages; %llu first fills %.1f MiB, %llu refreshes (%llu CPU-written 64 KiB blocks, %llu GPU write ranges), %.1f MiB copied from imports in all, %llu reused builds refreshed; read in place: %llu writable ranges of builds storing through addresses, %llu ranges the build writes through descriptors, %llu under a pending address store, %llu unwatched, %llu under APS5_PAGE_COHERENCE_MIN_KIB, %llu imports already device-local, %llu mapped at another address of the same physical memory, %llu refused for memory; admission: %llu admitted (%llu after an eviction), %llu declined under APS5_PAGE_COHERENCE_ADMIT=%llu batches, %llu declined for CPU writes, %llu over APS5_PAGE_COHERENCE_FILL_MIB=%llu (%.1f MiB); %llu reuse hits; held %zu ranges %.1f MiB of %llu MiB, %llu evicted (%.1f reuse hits each); snapshot compares skipped %llu (%.1f MiB); verified %llu, raced %llu, mismatches %llu; %.1f ms\n", delta[0], delta[1], delta[2], delta[3], mib(delta[4]), delta[5], delta[6], delta[7], mib(delta[8]), delta[9], delta[10], delta[11], delta[12], delta[13], delta[14], delta[15], delta[32], delta[16], delta[24], delta[25], delta[26], static_cast<unsigned long long>(pageCoherenceAdmitBatches()), delta[27], delta[30], static_cast<unsigned long long>(pageCoherenceFillCap() >> 20u), mib(delta[31]), delta[28], registry.live.load(std::memory_order_relaxed), mib(registry.liveBytes.load(std::memory_order_relaxed)), static_cast<unsigned long long>(pageCoherenceBudget() >> 20u), delta[17], delta[17] != 0 ? static_cast<double>(delta[29]) / static_cast<double>(delta[17]) : 0.0, delta[18], mib(delta[19]), delta[20], delta[21], delta[22], static_cast<double>(delta[23]) / 1000.0);
 }
 
 struct StagedCopyBack {
@@ -9626,6 +9628,10 @@ void GuestBufferMemory::prepareCoherentReads() {
             stats.keptDeviceLocal.fetch_add(1, std::memory_order_relaxed);
             return;
         }
+        if (DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(region.begin), static_cast<std::size_t>(bytes))) {
+            stats.keptAliased.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         CoherentRead read;
         read.begin = region.begin;
         read.end = end;
@@ -9735,8 +9741,13 @@ void GuestBufferMemory::refreshCoherentReads(Recorder& recorder, bool reuse) {
             {
                 std::lock_guard lock(registry.mutex);
                 if (const auto found = registry.entries.find(read.begin); found != registry.entries.end() && found->second->end == read.end) {
-                    pages = found->second;
-                    pages->lastUse = stamp;
+                    if (found->second->filled && found->second->importSerial != serial) {
+                        retireCoherentLocked(registry, found, released);
+                        publishCoherentLocked(registry);
+                    } else {
+                        pages = found->second;
+                        pages->lastUse = stamp;
+                    }
                 }
                 const auto found = registry.history.find(read.begin);
                 if (found != registry.history.end() && found->second.end == read.end && found->second.importSerial == serial) {
@@ -9981,6 +9992,7 @@ bool GuestBufferMemory::coherentReadsCurrent() const {
             if (pages == nullptr || pages->retired || pages->buffer != read.buffer) return false;
         }
     }
+    if (std::any_of(coherentReads.begin(), coherentReads.end(), [](const CoherentRead& read) { return DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(read.begin), static_cast<std::size_t>(read.end - read.begin)); })) return false;
     auto* recorder = Recorder::Active();
     if (recorder == nullptr) return true;
     return std::none_of(coherentReads.begin(), coherentReads.end(), [&](const CoherentRead& read) { return recorder->PendingReachOverlaps(read.begin, static_cast<std::size_t>(read.end - read.begin)); });
@@ -11447,6 +11459,7 @@ PageCoherenceCounts PageCoherenceCounters() {
     counts.evictedHits = take(stats.evictedHits);
     counts.capHits = take(stats.capHits);
     counts.capBytes = take(stats.capBytes);
+    counts.keptAliased = take(stats.keptAliased);
     const auto& registry = CoherentPagesRegistry();
     counts.liveRanges = registry.live.load(std::memory_order_relaxed);
     counts.liveBytes = registry.liveBytes.load(std::memory_order_relaxed);

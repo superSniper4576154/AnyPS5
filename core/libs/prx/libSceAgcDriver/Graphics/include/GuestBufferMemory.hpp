@@ -308,6 +308,7 @@ struct PageCoherenceCounts {
     std::uint64_t evictedHits = 0;
     std::uint64_t capHits = 0;
     std::uint64_t capBytes = 0;
+    std::uint64_t keptAliased = 0;
 };
 struct PageCoherenceLimits {
     std::uint64_t budgetBytes = 0;

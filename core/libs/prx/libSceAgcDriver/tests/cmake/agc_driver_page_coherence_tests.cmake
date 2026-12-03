@@ -1,0 +1,1 @@
+target_link_libraries(agc_driver_page_coherence_tests PRIVATE libkernel)
