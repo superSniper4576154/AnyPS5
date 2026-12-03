@@ -606,11 +606,11 @@ void BdaResources::checkFault(const BdaResources& record) const {
         throw std::runtime_error(message.str());
     }
     const auto stageTable = std::find_if(imageTables.begin(), imageTables.end(), [&](const ImageTableFaults& candidate) { return candidate.stage == report.stage; });
-    const std::uint64_t shaderAddress = stageTable != imageTables.end() ? stageTable->shader : 0u;
     const auto runtimeShader = std::find_if(runtimeImageShaders.begin(), runtimeImageShaders.end(), [&](const auto& entry) { return entry.first == report.stage; });
-    if ((report.reason == ShaderRecompiler::BdaAbi::FaultReason::BindlessRefused || report.reason == ShaderRecompiler::BdaAbi::FaultReason::BindlessMiss) && runtimeShader != runtimeImageShaders.end()) {
+    const std::uint64_t shaderAddress = stageTable != imageTables.end() ? stageTable->shader : runtimeShader != runtimeImageShaders.end() ? runtimeShader->second : 0u;
+    if (report.reason == ShaderRecompiler::BdaAbi::FaultReason::BindlessMiss && runtimeShader != runtimeImageShaders.end()) {
         if (ShaderRecompiler::RuntimeImageDescriptors::Deny(runtimeShader->second)) {
-            std::fprintf(stderr, "[runtime-images] shader 0x%llx stage %u pc 0x%x %s; it read zeros this time and its later uses go back to bound descriptors\n", static_cast<unsigned long long>(runtimeShader->second), report.stage, report.instruction, report.reason == ShaderRecompiler::BdaAbi::FaultReason::BindlessMiss ? "missed while the miss ring was full" : "selected a descriptor the bindless heap refused");
+            std::fprintf(stderr, "[runtime-images] shader 0x%llx stage %u pc 0x%x missed while the miss ring was full; it read zeros this time and its later uses go back to bound descriptors\n", static_cast<unsigned long long>(runtimeShader->second), report.stage, report.instruction);
         }
         std::memset(record.faultBytes().data(), 0, record.faultBytes().size());
         record.attachStorePages();

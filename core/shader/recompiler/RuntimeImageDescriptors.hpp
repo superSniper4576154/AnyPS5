@@ -79,7 +79,7 @@ inline bool Deny(std::uint64_t codeAddress) {
 
 inline std::string Summary() {
     auto& totals = Totals();
-    std::string text = "programs " + std::to_string(totals.programs.load(std::memory_order_relaxed)) + ", direct T# " + std::to_string(totals.images.load(std::memory_order_relaxed)) + ", direct S# " + std::to_string(totals.samplers.load(std::memory_order_relaxed)) + ", table columns " + std::to_string(totals.tables.load(std::memory_order_relaxed)) + ", programs returned to bound descriptors after a refused lookup " + std::to_string(totals.denied.load(std::memory_order_relaxed)) + "; kept on the bound path:";
+    std::string text = "programs " + std::to_string(totals.programs.load(std::memory_order_relaxed)) + ", direct T# " + std::to_string(totals.images.load(std::memory_order_relaxed)) + ", direct S# " + std::to_string(totals.samplers.load(std::memory_order_relaxed)) + ", table columns " + std::to_string(totals.tables.load(std::memory_order_relaxed)) + ", programs returned to bound descriptors after a miss on a full miss ring " + std::to_string(totals.denied.load(std::memory_order_relaxed)) + "; kept on the bound path:";
     for (std::uint32_t reason = 0; reason < static_cast<std::uint32_t>(Kept::Count); ++reason) text += std::string(reason == 0u ? " " : ", ") + std::string(KeptName(static_cast<Kept>(reason))) + " " + std::to_string(totals.kept[reason].load(std::memory_order_relaxed));
     return text;
 }

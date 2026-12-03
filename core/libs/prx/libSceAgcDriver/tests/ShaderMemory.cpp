@@ -7828,7 +7828,7 @@ void verifyRuntimeImageDescriptors() {
     const auto table = CompileTable(tableRequest);
     require(table.result && table.result->bindlessHeap && table.result->bindlessTables.empty(), "run-time image descriptors: the image table was not served by the bindless heap without a table registration");
     require(TableBinding(*table.result, DescriptorRole::ImageTable) == nullptr && SnapshotTablesEmpty(table.capture->snapshot), "run-time image descriptors: the image table was captured or bound per draw");
-    require(table.result->runtimeImageShader == tableRequest.shader.codeAddress, "run-time image descriptors: the result does not name its shader for a refused lookup");
+    require(table.result->runtimeImageShader == tableRequest.shader.codeAddress, "run-time image descriptors: the result does not name its shader for a miss on a full miss ring");
     require(totals.tables.load() > tablesBefore, "run-time image descriptors: the run-time table column was not counted");
 
     for (std::uint32_t entry = 0; entry < 4u; ++entry) heap[entry] = TableT(textures[(entry + 1u) & 1u].bytes.data(), entry % 2u == 0u ? TableFormat32UInt : TableFormat16Float, TableType2D, 7u);
