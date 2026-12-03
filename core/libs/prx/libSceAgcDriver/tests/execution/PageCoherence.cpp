@@ -37,6 +37,7 @@ using ShaderRecompiler::ShaderStage;
 constexpr std::uint32_t Threads = 64;
 constexpr std::uint64_t Block = 65536;
 constexpr std::uint64_t HeapBytes = 32 * Block;
+constexpr std::uint64_t HeapGap = 16 * Block;
 constexpr std::uint32_t Marker = 0x5a000000u;
 constexpr std::uint64_t ThreadBytes = Threads * sizeof(std::uint32_t);
 
@@ -96,7 +97,7 @@ class GuestHeap {
 public:
     GuestHeap() {
 #ifdef _WIN32
-        raw = GuestArena::GuestArenaAllocate_nid_postfix(HeapBytes, Block);
+        raw = GuestArena::GuestArenaAllocate_nid_postfix(HeapBytes + HeapGap, Block);
         check(raw != nullptr, "cannot allocate the guest heap");
         base = static_cast<std::uint8_t*>(raw);
         GuestArena::GuestArenaCommit_nid_postfix(raw, HeapBytes, PAGE_READWRITE, HeapBytes);
@@ -110,11 +111,11 @@ public:
     }
 
     ~GuestHeap() {
-        GuestAllocations::Mutation().Remove(base);
+        if (shown) GuestAllocations::Mutation().Remove(base);
         GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(base, HeapBytes);
 #ifdef _WIN32
-        GuestArena::GuestArenaReset_nid_postfix(raw, HeapBytes);
-        GuestArena::GuestArenaRelease_nid_postfix(raw, HeapBytes);
+        GuestArena::GuestArenaReset_nid_postfix(raw, HeapBytes + HeapGap);
+        GuestArena::GuestArenaRelease_nid_postfix(raw, HeapBytes + HeapGap);
 #else
         munmap(raw, HeapBytes + Block);
 #endif
@@ -124,6 +125,16 @@ public:
     GuestHeap& operator=(const GuestHeap&) = delete;
 
     std::uint64_t Address() const { return reinterpret_cast<std::uintptr_t>(base); }
+
+    void Hide() {
+        GuestAllocations::Mutation().Remove(base);
+        shown = false;
+    }
+
+    void Show() {
+        GuestAllocations::Mutation().Add(base, HeapBytes, true, true, true);
+        shown = true;
+    }
 
     void Store(std::uint64_t offset, std::uint32_t value) const { std::memcpy(base + offset, &value, sizeof(value)); }
 
@@ -137,6 +148,7 @@ public:
 private:
     void* raw = nullptr;
     std::uint8_t* base = nullptr;
+    bool shown = true;
 };
 
 std::array<std::uint32_t, 4> BufferDescriptor(std::uint64_t address, std::uint32_t bytes) {
@@ -229,11 +241,20 @@ PageCoherenceCounts Since(const PageCoherenceCounts& before) {
     after.keptUnwatched -= before.keptUnwatched;
     after.keptMemory -= before.keptMemory;
     after.snapshotSkips -= before.snapshotSkips;
+    after.fillBytes -= before.fillBytes;
+    after.evictions -= before.evictions;
+    after.admitted -= before.admitted;
+    after.readmitted -= before.readmitted;
+    after.declinedReuse -= before.declinedReuse;
+    after.declinedWrites -= before.declinedWrites;
+    after.reuseHits -= before.reuseHits;
+    after.capHits -= before.capHits;
+    after.capBytes -= before.capBytes;
     return after;
 }
 
 std::string Describe(const PageCoherenceCounts& counts) {
-    return "builds " + std::to_string(counts.builds) + ", served " + std::to_string(counts.servedBuilds) + ", fills " + std::to_string(counts.fills) + ", refreshes " + std::to_string(counts.refreshes) + " (" + std::to_string(counts.cpuBlocks) + " CPU blocks, " + std::to_string(counts.gpuRanges) + " GPU ranges), copied " + std::to_string(counts.copiedBytes) + ", stores kept " + std::to_string(counts.keptStores) + ", reach kept " + std::to_string(counts.keptReach) + ", unwatched " + std::to_string(counts.keptUnwatched) + ", memory " + std::to_string(counts.keptMemory) + ", small " + std::to_string(counts.keptSmall) + ", device-local " + std::to_string(counts.keptDeviceLocal);
+    return "builds " + std::to_string(counts.builds) + ", served " + std::to_string(counts.servedBuilds) + ", fills " + std::to_string(counts.fills) + ", refreshes " + std::to_string(counts.refreshes) + " (" + std::to_string(counts.cpuBlocks) + " CPU blocks, " + std::to_string(counts.gpuRanges) + " GPU ranges), copied " + std::to_string(counts.copiedBytes) + ", stores kept " + std::to_string(counts.keptStores) + ", reach kept " + std::to_string(counts.keptReach) + ", unwatched " + std::to_string(counts.keptUnwatched) + ", memory " + std::to_string(counts.keptMemory) + ", small " + std::to_string(counts.keptSmall) + ", device-local " + std::to_string(counts.keptDeviceLocal) + ", admitted " + std::to_string(counts.admitted) + " (" + std::to_string(counts.readmitted) + " again), declined " + std::to_string(counts.declinedReuse) + " for reuse " + std::to_string(counts.declinedWrites) + " for writes, cap " + std::to_string(counts.capHits) + ", reuse hits " + std::to_string(counts.reuseHits) + ", evicted " + std::to_string(counts.evictions);
 }
 
 void SwitchOffTest(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const OutputBlock& output) {
@@ -246,19 +267,26 @@ void SwitchOffTest(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const
     std::puts("page coherence: with the switch off nothing is served from device pages");
 }
 
-void FirstUseTest(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const OutputBlock& output) {
+void AdmissionTest(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const OutputBlock& output) {
     AgcDriver::Graphics::SetPageCoherence(true);
+    check(AgcDriver::Graphics::PageCoherenceLimitsInUse().admitBatches == 2, "the default admission is not two batches");
     const auto before = PageCoherenceCounters();
     Submit(device, {LoadWork(heap.Address() + 7 * Block + 0x100, output)});
+    ExpectOutput(output, SeededAt(7 * Block + 0x100), "the first read of the heap");
+    const auto once = Since(before);
+    check(once.servedBuilds == 0 && once.copiedBytes == 0 && once.declinedReuse != 0 && once.admitted == 0, "a range read in one batch was copied: " + Describe(once));
+    std::puts("page coherence: a range read in one batch stays in place");
+    const auto second = PageCoherenceCounters();
+    Submit(device, {LoadWork(heap.Address() + 7 * Block + 0x100, output)});
     ExpectOutput(output, SeededAt(7 * Block + 0x100), "the first read from device pages");
-    const auto counted = Since(before);
-    check(counted.servedBuilds == 1 && counted.fills >= 1 && counted.copiedBytes >= HeapBytes, "the first read of the heap was not served from freshly filled device pages: " + Describe(counted));
+    const auto counted = Since(second);
+    check(counted.servedBuilds == 1 && counted.admitted == 1 && counted.fills == 1 && counted.copiedBytes == HeapBytes, "a range read in a second batch was not admitted and filled once: " + Describe(counted));
     const auto again = PageCoherenceCounters();
     Submit(device, {LoadWork(heap.Address() + 7 * Block + 0x100, output)});
     ExpectOutput(output, SeededAt(7 * Block + 0x100), "a second read of unchanged device pages");
     const auto quiet = Since(again);
-    check(quiet.servedBuilds == 1 && quiet.copiedBytes == 0, "a read of unchanged pages copied from the import: " + Describe(quiet));
-    std::puts("page coherence: the heap is filled once and read from device pages after that");
+    check(quiet.servedBuilds == 1 && quiet.copiedBytes == 0 && quiet.reuseHits == 1, "a read of unchanged pages copied from the import: " + Describe(quiet));
+    std::puts("page coherence: a range read in a second batch is filled once and read from device pages after that");
 }
 
 void PartialPageTest(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const OutputBlock& output) {
@@ -344,6 +372,84 @@ void DescriptorStoreTest(AgcDriver::VulkanDevice& device, const GuestHeap& heap,
     std::puts("page coherence: another build's descriptor store reached the next read through its write note");
 }
 
+void WriteRateTest(AgcDriver::VulkanDevice& device, const OutputBlock& output) {
+    const GuestHeap busy;
+    Seed(busy);
+    const auto before = PageCoherenceCounters();
+    Submit(device, {LoadWork(busy.Address() + 2 * Block + 0x100, output)});
+    ExpectOutput(output, SeededAt(2 * Block + 0x100), "the first read of a busy heap");
+    for (std::uint64_t block = 0; block < HeapBytes / Block; ++block) busy.Store(block * Block + 0x10, 0x4b000000u | static_cast<std::uint32_t>(block));
+    Submit(device, {LoadWork(busy.Address() + 2 * Block + 0x100, output)});
+    ExpectOutput(output, SeededAt(2 * Block + 0x100), "a read of a heap whose every block the CPU wrote");
+    const auto counted = Since(before);
+    check(counted.declinedWrites != 0 && counted.admitted == 0 && counted.fills == 0, "a range whose every block the CPU wrote between its batches was copied: " + Describe(counted));
+    std::puts("page coherence: a range the CPU rewrites between batches stays in place");
+}
+
+void FillCapTest(AgcDriver::VulkanDevice& device, const GuestHeap& second, const OutputBlock& output) {
+    AgcDriver::Graphics::SetPageCoherenceLimits({0, HeapBytes / 2, 0});
+    const auto before = PageCoherenceCounters();
+    Submit(device, {LoadWork(second.Address() + 5 * Block, output)});
+    Submit(device, {LoadWork(second.Address() + 5 * Block, output)});
+    ExpectOutput(output, SeededAt(5 * Block), "a read of a range over the fill cap");
+    const auto capped = Since(before);
+    check(capped.capHits != 0 && capped.capBytes >= HeapBytes && capped.fills == 0 && capped.admitted == 0, "a fill over the per-batch cap was made: " + Describe(capped));
+    AgcDriver::Graphics::SetPageCoherenceLimits({0, HeapBytes, 0});
+    const auto opened = PageCoherenceCounters();
+    Submit(device, {LoadWork(second.Address() + 5 * Block, output)});
+    ExpectOutput(output, SeededAt(5 * Block), "a read of a range that fits the fill cap");
+    const auto counted = Since(opened);
+    check(counted.admitted == 1 && counted.fills == 1 && counted.copiedBytes == HeapBytes, "a range that fits the fill cap was not admitted: " + Describe(counted));
+    AgcDriver::Graphics::SetPageCoherenceLimits({});
+    std::puts("page coherence: the per-batch fill cap holds and the range is admitted once it fits");
+}
+
+void EvictionTest(AgcDriver::VulkanDevice& device, GuestHeap& first, const OutputBlock& output) {
+    AgcDriver::Graphics::SetPageCoherenceLimits({2 * HeapBytes, 0, 0});
+    GuestHeap third;
+    Seed(third);
+    const auto before = PageCoherenceCounters();
+    for (int batch = 0; batch < 3; ++batch) {
+        Submit(device, {LoadWork(third.Address() + 9 * Block, output)});
+        ExpectOutput(output, SeededAt(9 * Block), "a read of a range over the budget");
+    }
+    const auto full = Since(before);
+    check(full.evictions == 0 && full.fills == 0 && full.keptMemory != 0, "a working set over the budget evicted copies it reads: " + Describe(full));
+    std::puts("page coherence: a working set over the budget keeps the copies it reads and reads the rest in place");
+    first.Hide();
+    const auto hidden = PageCoherenceCounters();
+    int waited = 0;
+    while (Since(hidden).admitted == 0 && waited < 40) {
+        Submit(device, {LoadWork(third.Address() + 9 * Block, output)});
+        ExpectOutput(output, SeededAt(9 * Block), "a read while an idle copy ages");
+        ++waited;
+    }
+    const auto aged = Since(hidden);
+    check(aged.admitted == 1 && aged.evictions == 1 && aged.fills == 1 && aged.readmitted == 0, "an idle copy was not replaced by a range read in every batch: " + Describe(aged));
+    std::printf("page coherence: an idle copy was evicted for a range read in every batch after %d batches\n", waited);
+    first.Show();
+    const auto shown = PageCoherenceCounters();
+    Submit(device, {LoadWork(first.Address() + 7 * Block + 0x100, output)});
+    ExpectOutput(output, SeededAt(7 * Block + 0x100), "a read of an evicted range");
+    Submit(device, {LoadWork(first.Address() + 7 * Block + 0x100, output)});
+    ExpectOutput(output, SeededAt(7 * Block + 0x100), "a second read of an evicted range");
+    const auto back = Since(shown);
+    check(back.fills == 0 && back.evictions == 0 && back.declinedReuse != 0, "an evicted range was refilled at once: " + Describe(back));
+    std::puts("page coherence: an evicted range is not refilled at its next reads");
+    third.Hide();
+    const auto swapped = PageCoherenceCounters();
+    waited = 0;
+    while (Since(swapped).admitted == 0 && waited < 40) {
+        Submit(device, {LoadWork(first.Address() + 7 * Block + 0x100, output)});
+        ExpectOutput(output, SeededAt(7 * Block + 0x100), "a read of an evicted range while another copy ages");
+        ++waited;
+    }
+    const auto readmitted = Since(swapped);
+    check(readmitted.admitted == 1 && readmitted.readmitted == 1 && readmitted.evictions == 1, "an evicted range read in every batch was not admitted again: " + Describe(readmitted));
+    std::printf("page coherence: an evicted range proved its reuse again and was admitted after %d batches\n", waited);
+    AgcDriver::Graphics::SetPageCoherenceLimits({});
+}
+
 }
 
 int main() {
@@ -365,16 +471,21 @@ int main() {
             std::puts("skipped, the device imports no host memory: nothing is read in place");
             return VulkanTestSkipped;
         }
-        const GuestHeap heap;
+        GuestHeap heap;
         const OutputBlock output;
         Seed(heap);
         SwitchOffTest(*device, heap, output);
-        FirstUseTest(*device, heap, output);
+        AdmissionTest(*device, heap, output);
         PartialPageTest(*device, heap, output);
         ManyPagesTest(*device, heap);
         GpuStoreTest(*device, heap, output);
         ChainedStoreTest(*device, heap, output);
         DescriptorStoreTest(*device, heap, output);
+        WriteRateTest(*device, output);
+        const GuestHeap second;
+        Seed(second);
+        FillCapTest(*device, second, output);
+        EvictionTest(*device, heap, output);
         const auto totals = PageCoherenceCounters();
         check(totals.verified != 0 && totals.mismatches == 0, "verification compared " + std::to_string(totals.verified) + " windows and found " + std::to_string(totals.mismatches) + " mismatches");
         std::printf("page coherence: %llu windows verified, %llu raced, no mismatch\n", static_cast<unsigned long long>(totals.verified), static_cast<unsigned long long>(totals.raced));

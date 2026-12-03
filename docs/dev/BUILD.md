@@ -532,6 +532,7 @@ A class range covers a command together with its own barriers. In `VulkanDevice:
 - `shadow-publish`: copies of unit shadow slabs into the import, with their barriers (`recordCopies` in `UnitShadow.cpp`, reached from `PublishShadow`). Copied bytes.
 - `template-refresh`: the `vkCmdUpdateBuffer` updates of a cached dispatch's changed data words, as one range from the first update to the last (`ShaderResources::refreshData`, called from `recordDispatch`). Refreshed bytes.
 - `page-gather`: the store-page gather dispatch of an address-based build with its two barriers (`Recorder::RecordStorePageGather`, reached from `BdaResources::RecordStorePageGather`). 0 MiB.
+- `page-coherence`: the copies of changed blocks from the imports into the device pages of `APS5_PAGE_COHERENCE`, with their two barriers and the `APS5_VERIFY_PAGE_COHERENCE` window copies (`GuestBufferMemory::refreshCoherentReads`). Copied bytes.
 
 ### Top programs and per-range CSV
 

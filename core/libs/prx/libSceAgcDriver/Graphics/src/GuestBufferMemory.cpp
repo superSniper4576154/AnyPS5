@@ -92,6 +92,7 @@ constexpr unsigned long UDMABUF_CREATE_LIST = 0;
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 namespace AgcDriver::Graphics {
 
@@ -262,12 +263,43 @@ bool pageCoherenceEnabled() {
     return pageCoherenceSetting.load(std::memory_order_relaxed) != 0;
 }
 
+struct CoherenceLimitSettings {
+    std::atomic<std::uint64_t> budget{0};
+    std::atomic<std::uint64_t> fill{0};
+    std::atomic<std::uint64_t> admit{0};
+};
+
+CoherenceLimitSettings& CoherenceLimitOverrides() {
+    static CoherenceLimitSettings overrides;
+    return overrides;
+}
+
 std::uint64_t pageCoherenceBudget() {
     static const std::uint64_t bytes = [] {
         const char* value = std::getenv("APS5_PAGE_COHERENCE_MIB");
         return (value != nullptr ? std::strtoull(value, nullptr, 10) : 2048ull) << 20u;
     }();
-    return bytes;
+    const auto chosen = CoherenceLimitOverrides().budget.load(std::memory_order_relaxed);
+    return chosen != 0 ? chosen : bytes;
+}
+
+std::uint64_t pageCoherenceFillCap() {
+    static const std::uint64_t bytes = [] {
+        const char* value = std::getenv("APS5_PAGE_COHERENCE_FILL_MIB");
+        return (value != nullptr ? std::strtoull(value, nullptr, 10) : 256ull) << 20u;
+    }();
+    const auto chosen = CoherenceLimitOverrides().fill.load(std::memory_order_relaxed);
+    return chosen != 0 ? chosen : bytes;
+}
+
+std::uint64_t pageCoherenceAdmitBatches() {
+    static const std::uint64_t batches = [] {
+        const char* value = std::getenv("APS5_PAGE_COHERENCE_ADMIT");
+        const auto read = value != nullptr ? std::strtoull(value, nullptr, 10) : 2ull;
+        return std::max<std::uint64_t>(read, 1u);
+    }();
+    const auto chosen = CoherenceLimitOverrides().admit.load(std::memory_order_relaxed);
+    return chosen != 0 ? chosen : batches;
 }
 
 std::uint64_t pageCoherenceMinBytes() {
@@ -311,6 +343,14 @@ struct CoherenceStats {
     std::atomic<std::uint64_t> snapshotSkips{0};
     std::atomic<std::uint64_t> snapshotSkipBytes{0};
     std::atomic<std::uint64_t> microseconds{0};
+    std::atomic<std::uint64_t> admitted{0};
+    std::atomic<std::uint64_t> readmitted{0};
+    std::atomic<std::uint64_t> declinedReuse{0};
+    std::atomic<std::uint64_t> declinedWrites{0};
+    std::atomic<std::uint64_t> reuseHits{0};
+    std::atomic<std::uint64_t> evictedHits{0};
+    std::atomic<std::uint64_t> capHits{0};
+    std::atomic<std::uint64_t> capBytes{0};
     std::atomic<std::int64_t> lastReport{0};
 };
 
@@ -9017,18 +9057,53 @@ struct CoherentPages {
     std::uint64_t lastUse = 0;
     std::uint64_t uses = 0;
     std::uint64_t verifyCursor = 0;
+    std::uint64_t lastBatch = 0;
+    std::uint64_t batches = 0;
+    std::uint64_t hits = 0;
 };
+
+struct CoherentHistory {
+    std::uint64_t end = 0;
+    std::uint64_t importSerial = 0;
+    std::uint64_t lastBatch = 0;
+    std::uint64_t batches = 0;
+    std::uint64_t since = 0;
+    std::uint64_t intervals = 0;
+    std::uint64_t changedBlocks = 0;
+    std::uint64_t lastUse = 0;
+    bool evicted = false;
+};
+
+constexpr std::size_t MaxCoherentHistory = 16384;
 
 struct CoherentRegistry {
     std::mutex mutex;
     VkDevice device = VK_NULL_HANDLE;
     std::map<std::uint64_t, std::shared_ptr<CoherentPages>> entries;
+    std::unordered_map<std::uint64_t, CoherentHistory> history;
     std::uint64_t bytes = 0;
     std::uint64_t longest = 0;
     std::uint64_t clock = 0;
+    std::uint64_t fillBatch = 0;
+    std::uint64_t fillBytes = 0;
     std::atomic<std::size_t> live{0};
     std::atomic<std::uint64_t> liveBytes{0};
 };
+
+double coherentScore(std::uint64_t batches, std::uint64_t lastBatch, std::uint64_t batch) {
+    return static_cast<double>(batches) / static_cast<double>(1u + (batch > lastBatch ? batch - lastBatch : 0u));
+}
+
+void forgetCoherentHistoryLocked(CoherentRegistry& registry) {
+    if (registry.history.size() <= MaxCoherentHistory) return;
+    std::vector<std::uint64_t> uses;
+    uses.reserve(registry.history.size());
+    for (const auto& [begin, entry] : registry.history) uses.push_back(entry.lastUse);
+    const auto middle = uses.begin() + static_cast<std::ptrdiff_t>(uses.size() / 2u);
+    std::nth_element(uses.begin(), middle, uses.end());
+    const auto cutoff = *middle;
+    std::erase_if(registry.history, [&](const auto& entry) { return entry.second.lastUse < cutoff && registry.entries.find(entry.first) == registry.entries.end(); });
+}
 
 CoherentRegistry& CoherentPagesRegistry() {
     static CoherentRegistry registry;
@@ -9053,6 +9128,7 @@ void clearCoherentPages(VkDevice device) {
     std::lock_guard lock(registry.mutex);
     if (registry.device != device) return;
     while (!registry.entries.empty()) retireCoherentLocked(registry, registry.entries.begin(), released);
+    registry.history.clear();
     registry.longest = 0;
     registry.device = VK_NULL_HANDLE;
     publishCoherentLocked(registry);
@@ -9152,9 +9228,9 @@ void reportCoherence() {
         return;
     }
     if (nowMs - last < 10000 || !stats.lastReport.compare_exchange_strong(last, nowMs)) return;
-    const std::array<const std::atomic<std::uint64_t>*, 24> counters{&stats.builds, &stats.servedBuilds, &stats.ranges, &stats.fills, &stats.fillBytes, &stats.refreshes, &stats.cpuBlocks, &stats.gpuRanges, &stats.copiedBytes, &stats.reused, &stats.keptStores, &stats.keptWrites, &stats.keptReach, &stats.keptUnwatched, &stats.keptSmall, &stats.keptDeviceLocal, &stats.keptMemory, &stats.evictions, &stats.snapshotSkips, &stats.snapshotSkipBytes, &stats.verified, &stats.raced, &stats.mismatches, &stats.microseconds};
-    static std::array<std::uint64_t, 24> previous{};
-    std::array<unsigned long long, 24> delta{};
+    const std::array<const std::atomic<std::uint64_t>*, 32> counters{&stats.builds, &stats.servedBuilds, &stats.ranges, &stats.fills, &stats.fillBytes, &stats.refreshes, &stats.cpuBlocks, &stats.gpuRanges, &stats.copiedBytes, &stats.reused, &stats.keptStores, &stats.keptWrites, &stats.keptReach, &stats.keptUnwatched, &stats.keptSmall, &stats.keptDeviceLocal, &stats.keptMemory, &stats.evictions, &stats.snapshotSkips, &stats.snapshotSkipBytes, &stats.verified, &stats.raced, &stats.mismatches, &stats.microseconds, &stats.admitted, &stats.readmitted, &stats.declinedReuse, &stats.declinedWrites, &stats.reuseHits, &stats.evictedHits, &stats.capHits, &stats.capBytes};
+    static std::array<std::uint64_t, 32> previous{};
+    std::array<unsigned long long, 32> delta{};
     for (std::size_t index = 0; index < counters.size(); ++index) {
         const auto current = counters[index]->load(std::memory_order_relaxed);
         delta[index] = static_cast<unsigned long long>(current - previous[index]);
@@ -9162,7 +9238,7 @@ void reportCoherence() {
     }
     const auto mib = [](unsigned long long bytes) { return static_cast<double>(bytes) / 1048576.0; };
     auto& registry = CoherentPagesRegistry();
-    AgcDriver::ProfilePrint_nid_no_patch("[coherence] APS5_PAGE_COHERENCE (10 s): %llu address-based builds, %llu read %llu ranges from device pages; %llu first fills %.1f MiB, %llu refreshes (%llu CPU-written 64 KiB blocks, %llu GPU write ranges), %.1f MiB copied from imports in all, %llu reused builds refreshed; read in place: %llu writable ranges of builds storing through addresses, %llu ranges the build writes through descriptors, %llu under a pending address store, %llu unwatched, %llu under APS5_PAGE_COHERENCE_MIN_KIB, %llu imports already device-local, %llu refused for memory; held %zu ranges %.1f MiB of %llu MiB, %llu evicted; snapshot compares skipped %llu (%.1f MiB); verified %llu, raced %llu, mismatches %llu; %.1f ms\n", delta[0], delta[1], delta[2], delta[3], mib(delta[4]), delta[5], delta[6], delta[7], mib(delta[8]), delta[9], delta[10], delta[11], delta[12], delta[13], delta[14], delta[15], delta[16], registry.live.load(std::memory_order_relaxed), mib(registry.liveBytes.load(std::memory_order_relaxed)), static_cast<unsigned long long>(pageCoherenceBudget() >> 20u), delta[17], delta[18], mib(delta[19]), delta[20], delta[21], delta[22], static_cast<double>(delta[23]) / 1000.0);
+    AgcDriver::ProfilePrint_nid_no_patch("[coherence] APS5_PAGE_COHERENCE (10 s): %llu address-based builds, %llu read %llu ranges from device pages; %llu first fills %.1f MiB, %llu refreshes (%llu CPU-written 64 KiB blocks, %llu GPU write ranges), %.1f MiB copied from imports in all, %llu reused builds refreshed; read in place: %llu writable ranges of builds storing through addresses, %llu ranges the build writes through descriptors, %llu under a pending address store, %llu unwatched, %llu under APS5_PAGE_COHERENCE_MIN_KIB, %llu imports already device-local, %llu refused for memory; admission: %llu admitted (%llu after an eviction), %llu declined under APS5_PAGE_COHERENCE_ADMIT=%llu batches, %llu declined for CPU writes, %llu over APS5_PAGE_COHERENCE_FILL_MIB=%llu (%.1f MiB); %llu reuse hits; held %zu ranges %.1f MiB of %llu MiB, %llu evicted (%.1f reuse hits each); snapshot compares skipped %llu (%.1f MiB); verified %llu, raced %llu, mismatches %llu; %.1f ms\n", delta[0], delta[1], delta[2], delta[3], mib(delta[4]), delta[5], delta[6], delta[7], mib(delta[8]), delta[9], delta[10], delta[11], delta[12], delta[13], delta[14], delta[15], delta[16], delta[24], delta[25], delta[26], static_cast<unsigned long long>(pageCoherenceAdmitBatches()), delta[27], delta[30], static_cast<unsigned long long>(pageCoherenceFillCap() >> 20u), mib(delta[31]), delta[28], registry.live.load(std::memory_order_relaxed), mib(registry.liveBytes.load(std::memory_order_relaxed)), static_cast<unsigned long long>(pageCoherenceBudget() >> 20u), delta[17], delta[17] != 0 ? static_cast<double>(delta[29]) / static_cast<double>(delta[17]) : 0.0, delta[18], mib(delta[19]), delta[20], delta[21], delta[22], static_cast<double>(delta[23]) / 1000.0);
 }
 
 struct StagedCopyBack {
@@ -9600,25 +9676,39 @@ void GuestBufferMemory::refreshCoherentReads(Recorder& recorder, bool reuse) {
     std::vector<std::shared_ptr<CoherentPages>> released;
     std::vector<CoherentRead> kept;
     std::uint64_t stamp = 0;
+    const auto batch = recorder.OpenSerial();
     {
         std::lock_guard lock(registry.mutex);
         if (registry.device != context.device) {
             while (!registry.entries.empty()) retireCoherentLocked(registry, registry.entries.begin(), released);
+            registry.history.clear();
             registry.longest = 0;
             registry.device = context.device;
             publishCoherentLocked(registry);
         }
         stamp = ++registry.clock;
+        if (registry.fillBatch != batch) {
+            registry.fillBatch = batch;
+            registry.fillBytes = 0;
+        }
+        if (!reuse) {
+            for (const auto& read : coherentReads) {
+                if (const auto found = registry.entries.find(read.begin); found != registry.entries.end() && found->second->end == read.end) found->second->lastUse = stamp;
+            }
+        }
     }
     const auto refuse = [&](const char* why) {
         if (!reuse) return;
         throw std::runtime_error(std::string("AGC graphics: the device pages of a reused address-based build ") + why);
     };
     const auto budget = pageCoherenceBudget();
+    const auto fillCap = pageCoherenceFillCap();
+    const auto admitBatches = pageCoherenceAdmitBatches();
     const auto every = pageCoherenceVerifyEvery();
     for (std::size_t index = 0; index < coherentReads.size(); ++index) {
         auto read = coherentReads[index];
         const auto bytes = read.end - read.begin;
+        bool admittedNow = false;
         recorder.FlushKeyStoresOverlapping(read.begin, static_cast<std::size_t>(bytes));
         recorder.FlushStoresOverlapping(read.begin, static_cast<std::size_t>(bytes));
         if (recorder.PendingReachOverlaps(read.begin, static_cast<std::size_t>(bytes))) {
@@ -9640,36 +9730,105 @@ void GuestBufferMemory::refreshCoherentReads(Recorder& recorder, bool reuse) {
             if (pages == nullptr || pages->retired || pages->buffer != read.buffer) refuse("were evicted");
             pages->lastUse = stamp;
         } else {
-            bool fits = true;
+            const auto rangeBlocks = (read.end - 1u) / DirtyBlockBytes - read.begin / DirtyBlockBytes + 1u;
+            CoherentHistory history;
             {
                 std::lock_guard lock(registry.mutex);
                 if (const auto found = registry.entries.find(read.begin); found != registry.entries.end() && found->second->end == read.end) {
                     pages = found->second;
                     pages->lastUse = stamp;
-                } else if (bytes > budget) {
-                    fits = false;
+                }
+                const auto found = registry.history.find(read.begin);
+                if (found != registry.history.end() && found->second.end == read.end && found->second.importSerial == serial) {
+                    history = found->second;
                 } else {
-                    while (registry.bytes + bytes > budget) {
-                        auto oldest = registry.entries.end();
-                        for (auto entry = registry.entries.begin(); entry != registry.entries.end(); ++entry) {
-                            if (entry->second->lastUse == stamp) continue;
-                            if (oldest == registry.entries.end() || entry->second->lastUse < oldest->second->lastUse) oldest = entry;
-                        }
-                        if (oldest == registry.entries.end()) {
-                            fits = false;
-                            break;
-                        }
-                        retireCoherentLocked(registry, oldest, released);
-                        stats.evictions.fetch_add(1, std::memory_order_relaxed);
-                    }
-                    publishCoherentLocked(registry);
+                    history.end = read.end;
+                    history.importSerial = serial;
+                    history.evicted = found != registry.history.end() && found->second.end == read.end && found->second.evicted;
                 }
             }
-            if (!fits) {
-                stats.keptMemory.fetch_add(1, std::memory_order_relaxed);
-                continue;
+            const bool laterBatch = history.lastBatch != batch;
+            if (pages == nullptr && laterBatch && history.since != 0) {
+                std::uint64_t changed = 0;
+                if (!GuestMemory::UnchangedSince(read.begin, static_cast<std::size_t>(bytes), history.since)) {
+                    DirtyRanges scratch;
+                    if (!cpuDirtyBlocks(read.begin, read.end, history.since, scratch, changed)) changed = rangeBlocks;
+                }
+                history.changedBlocks += changed;
+                ++history.intervals;
             }
-            if (pages == nullptr) {
+            if (laterBatch) {
+                ++history.batches;
+                history.lastBatch = batch;
+            }
+            history.since = generation;
+            history.lastUse = stamp;
+            const auto keepHistory = [&] {
+                std::lock_guard lock(registry.mutex);
+                registry.history[read.begin] = history;
+                forgetCoherentHistoryLocked(registry);
+            };
+            if (pages != nullptr) {
+                keepHistory();
+            } else {
+                if (history.batches < admitBatches) {
+                    keepHistory();
+                    stats.declinedReuse.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                if (history.intervals != 0 && history.changedBlocks * 2u > history.intervals * rangeBlocks) {
+                    keepHistory();
+                    stats.declinedWrites.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                bool fits = bytes <= budget;
+                bool capped = false;
+                {
+                    std::lock_guard lock(registry.mutex);
+                    if (registry.fillBytes + bytes > fillCap) {
+                        capped = true;
+                    } else if (fits) {
+                        const auto candidate = static_cast<double>(history.batches);
+                        while (registry.bytes + bytes > budget) {
+                            auto victim = registry.entries.end();
+                            double lowest = 0.0;
+                            for (auto entry = registry.entries.begin(); entry != registry.entries.end(); ++entry) {
+                                if (entry->second->lastUse == stamp) continue;
+                                const auto score = coherentScore(entry->second->batches, entry->second->lastBatch, batch);
+                                if (victim == registry.entries.end() || score < lowest) {
+                                    victim = entry;
+                                    lowest = score;
+                                }
+                            }
+                            if (victim == registry.entries.end() || lowest >= candidate) {
+                                fits = false;
+                                break;
+                            }
+                            if (const auto forgotten = registry.history.find(victim->first); forgotten != registry.history.end()) {
+                                forgotten->second.evicted = true;
+                                forgotten->second.batches = 0;
+                                forgotten->second.intervals = 0;
+                                forgotten->second.changedBlocks = 0;
+                            }
+                            stats.evictedHits.fetch_add(victim->second->hits, std::memory_order_relaxed);
+                            retireCoherentLocked(registry, victim, released);
+                            stats.evictions.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        publishCoherentLocked(registry);
+                    }
+                    if (!capped && fits) registry.fillBytes += bytes;
+                }
+                if (capped) {
+                    keepHistory();
+                    stats.capHits.fetch_add(1, std::memory_order_relaxed);
+                    stats.capBytes.fetch_add(bytes, std::memory_order_relaxed);
+                    continue;
+                }
+                if (!fits) {
+                    keepHistory();
+                    stats.keptMemory.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
                 std::shared_ptr<Buffer> buffer;
                 try {
                     buffer = Buffer::WithinDeviceLocalHeadroom(context, static_cast<std::size_t>(bytes), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
@@ -9678,14 +9837,26 @@ void GuestBufferMemory::refreshCoherentReads(Recorder& recorder, bool reuse) {
                     if (reported.fetch_add(1, std::memory_order_relaxed) < 4) std::fprintf(stderr, "[coherence] device pages of %llu bytes refused: %s\n", static_cast<unsigned long long>(bytes), error.what());
                 }
                 if (buffer == nullptr) {
+                    {
+                        std::lock_guard lock(registry.mutex);
+                        registry.fillBytes -= std::min(registry.fillBytes, bytes);
+                    }
+                    keepHistory();
                     stats.keptMemory.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
+                stats.admitted.fetch_add(1, std::memory_order_relaxed);
+                if (history.evicted) stats.readmitted.fetch_add(1, std::memory_order_relaxed);
+                history.evicted = false;
+                keepHistory();
+                admittedNow = true;
                 pages = std::make_shared<CoherentPages>();
                 pages->begin = read.begin;
                 pages->end = read.end;
                 pages->buffer = std::move(buffer);
                 pages->lastUse = stamp;
+                pages->lastBatch = batch;
+                pages->batches = history.batches;
                 std::lock_guard lock(registry.mutex);
                 const auto from = read.begin > registry.longest ? read.begin - registry.longest : 0;
                 for (auto entry = registry.entries.lower_bound(from); entry != registry.entries.end() && entry->first < read.end;) {
@@ -9713,6 +9884,23 @@ void GuestBufferMemory::refreshCoherentReads(Recorder& recorder, bool reuse) {
         const auto gpuRanges = plan.runs.size();
         std::uint64_t cpuBlocks = 0;
         if (!fill && !GuestMemory::UnchangedSince(read.begin, static_cast<std::size_t>(bytes), pages->since) && !cpuDirtyBlocks(read.begin, read.end, pages->since, plan.runs, cpuBlocks)) fill = true;
+        if (fill && !admittedNow) {
+            bool capped = false;
+            {
+                std::lock_guard lock(registry.mutex);
+                if (!reuse && registry.fillBytes + bytes > fillCap) {
+                    pages->filled = false;
+                    capped = true;
+                } else {
+                    registry.fillBytes += bytes;
+                }
+            }
+            if (capped) {
+                stats.capHits.fetch_add(1, std::memory_order_relaxed);
+                stats.capBytes.fetch_add(bytes, std::memory_order_relaxed);
+                continue;
+            }
+        }
         if (fill) plan.runs.assign(1, {read.begin, read.end});
         mergeDirtyRanges(plan.runs);
         {
@@ -9721,8 +9909,14 @@ void GuestBufferMemory::refreshCoherentReads(Recorder& recorder, bool reuse) {
             pages->filled = true;
             pages->importSerial = serial;
             ++pages->uses;
+            if (pages->lastBatch != batch) {
+                pages->lastBatch = batch;
+                ++pages->batches;
+            }
+            if (!fill) ++pages->hits;
             plan.verify = every != 0 && pages->uses % every == 0;
         }
+        if (!fill) stats.reuseHits.fetch_add(1, std::memory_order_relaxed);
         std::uint64_t copied = 0;
         for (const auto& [from, to] : plan.runs) copied += to - from;
         if (fill) {
@@ -9746,9 +9940,13 @@ void GuestBufferMemory::refreshCoherentReads(Recorder& recorder, bool reuse) {
     if (copies) {
         VkAccessFlags covered = 0;
         const auto commands = recorder.Commands(&covered);
+        const auto timing = recorder.BeginGpuTiming(Recorder::CommandClass::PageCoherence);
+        std::uint64_t copiedBytes = 0;
         RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        Recorder::CountBarriers(Recorder::CommandClass::PageCoherence, 2);
         for (const auto& plan : plans) {
             const auto& read = coherentReads[plan.read];
+            for (const auto& [from, to] : plan.runs) copiedBytes += to - from;
             for (const auto& [from, to] : plan.runs) CopyBuffer(context, commands, read.source, read.sourceOffset + (from - read.begin), read.buffer->Handle(), from - read.begin, to - from);
         }
         RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
@@ -9767,6 +9965,7 @@ void GuestBufferMemory::refreshCoherentReads(Recorder& recorder, bool reuse) {
             }
             recordCoherentVerify(context, recorder, commands, read.buffer->Handle(), read.source, read.sourceOffset, read.begin, offset, length, plan.generation);
         }
+        recorder.EndGpuTiming(timing, copiedBytes);
     }
     for (const auto& read : coherentReads) recorder.Keep(read.buffer);
 }
@@ -11240,10 +11439,29 @@ PageCoherenceCounts PageCoherenceCounters() {
     counts.snapshotSkips = take(stats.snapshotSkips);
     counts.snapshotSkipBytes = take(stats.snapshotSkipBytes);
     counts.microseconds = take(stats.microseconds);
+    counts.admitted = take(stats.admitted);
+    counts.readmitted = take(stats.readmitted);
+    counts.declinedReuse = take(stats.declinedReuse);
+    counts.declinedWrites = take(stats.declinedWrites);
+    counts.reuseHits = take(stats.reuseHits);
+    counts.evictedHits = take(stats.evictedHits);
+    counts.capHits = take(stats.capHits);
+    counts.capBytes = take(stats.capBytes);
     const auto& registry = CoherentPagesRegistry();
     counts.liveRanges = registry.live.load(std::memory_order_relaxed);
     counts.liveBytes = registry.liveBytes.load(std::memory_order_relaxed);
     return counts;
+}
+
+PageCoherenceLimits PageCoherenceLimitsInUse() {
+    return {pageCoherenceBudget(), pageCoherenceFillCap(), pageCoherenceAdmitBatches()};
+}
+
+void SetPageCoherenceLimits(const PageCoherenceLimits& limits) {
+    auto& overrides = CoherenceLimitOverrides();
+    overrides.budget.store(limits.budgetBytes, std::memory_order_relaxed);
+    overrides.fill.store(limits.fillBytesPerBatch, std::memory_order_relaxed);
+    overrides.admit.store(limits.admitBatches, std::memory_order_relaxed);
 }
 
 void SetPageCoherence(bool enabled) {

@@ -300,8 +300,23 @@ struct PageCoherenceCounts {
     std::uint64_t liveRanges = 0;
     std::uint64_t liveBytes = 0;
     std::uint64_t microseconds = 0;
+    std::uint64_t admitted = 0;
+    std::uint64_t readmitted = 0;
+    std::uint64_t declinedReuse = 0;
+    std::uint64_t declinedWrites = 0;
+    std::uint64_t reuseHits = 0;
+    std::uint64_t evictedHits = 0;
+    std::uint64_t capHits = 0;
+    std::uint64_t capBytes = 0;
+};
+struct PageCoherenceLimits {
+    std::uint64_t budgetBytes = 0;
+    std::uint64_t fillBytesPerBatch = 0;
+    std::uint64_t admitBatches = 0;
 };
 PageCoherenceCounts PageCoherenceCounters();
+PageCoherenceLimits PageCoherenceLimitsInUse();
+void SetPageCoherenceLimits(const PageCoherenceLimits& limits);
 void SetPageCoherence(bool enabled);
 bool PageCoherence();
 
