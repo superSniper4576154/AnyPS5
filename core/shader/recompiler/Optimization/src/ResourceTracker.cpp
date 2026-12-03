@@ -6,6 +6,7 @@
 #include "IntermediateRepresentation/IrBuilder.hpp"
 #include "Optimization/SrtWalker/SrtInstructionPredicates.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
+#include "RuntimeBufferDescriptors.hpp"
 
 #include <algorithm>
 #include <array>
@@ -256,6 +257,7 @@ public:
         m_program.Resources().descriptorSources = std::move(m_sources);
         m_program.Resources().info = std::move(m_info);
         m_program.Resources().resourceTrackingComplete = true;
+        PublishRuntimeDescriptors();
     }
 
 private:
@@ -2848,7 +2850,9 @@ private:
         std::uint32_t badDword = 0;
         auto& memory = m_program.Resources().memoryInfo[memoryIndex];
         const auto access = BufferAccessOf(inst.Opcode());
-        if (ValidateSource(descriptor, badDword)) {
+        const bool resolved = ValidateSource(descriptor, badDword);
+        if (RuntimeBufferDescriptors::Active()) NoteRuntimeDescriptor(*handle, resolved);
+        if (resolved && !RuntimeBufferDescriptors::Active()) {
             const auto source = InternSource(descriptor);
             const auto resource = AddBuffer(source, memory, inst.Opcode(), inst.Flags<MemoryFlags>().pc, StaticReadEnd(inst, memory));
             if (resource == std::numeric_limits<std::uint32_t>::max()) fail("buffer resource limit exceeded");
@@ -2861,6 +2865,23 @@ private:
         m_info.usesDma = true;
         m_info.bdaWrites = m_info.bdaWrites || access == BufferAccess::Write || access == BufferAccess::Atomic;
         return true;
+    }
+
+    void NoteRuntimeDescriptor(const IrValue& handle, bool resolved) {
+        ++m_runtimeAccesses;
+        if (std::ranges::find(m_runtimeHandles, &handle) != m_runtimeHandles.end()) return;
+        m_runtimeHandles.push_back(&handle);
+        if (resolved) ++m_runtimeResolved;
+    }
+
+    void PublishRuntimeDescriptors() const {
+        if (m_runtimeAccesses == 0u) return;
+        auto& counters = RuntimeBufferDescriptors::Live();
+        counters.programs.fetch_add(1, std::memory_order_relaxed);
+        counters.accesses.fetch_add(m_runtimeAccesses, std::memory_order_relaxed);
+        counters.descriptors.fetch_add(m_runtimeHandles.size(), std::memory_order_relaxed);
+        counters.specializationsAvoided.fetch_add(m_runtimeResolved, std::memory_order_relaxed);
+        counters.unresolved.fetch_add(m_runtimeHandles.size() - m_runtimeResolved, std::memory_order_relaxed);
     }
 
     void ValidateAddressHandle(IrValue* value) const {
@@ -3233,6 +3254,9 @@ private:
     std::vector<MemoryPatch> m_memoryPatches;
     // APS5_TRACE_BDA: address accesses seen by Collect (the first bdaTraceLimit are printed).
     unsigned m_bdaTraces = 0;
+    std::vector<const IrValue*> m_runtimeHandles;
+    std::uint64_t m_runtimeAccesses = 0;
+    std::uint64_t m_runtimeResolved = 0;
     std::unordered_map<std::uint32_t, std::vector<const IrValue*>> m_memoryUsers;
     bool m_memoryUsersIndexed = false;
     std::vector<TableColumnPlan> m_tableColumns;

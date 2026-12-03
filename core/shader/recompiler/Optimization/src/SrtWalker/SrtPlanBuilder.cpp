@@ -4,6 +4,7 @@
 #include "Optimization/SrtWalker/SrtRuntimeValidator.hpp"
 
 #include "IntermediateRepresentation/IrBuilder.hpp"
+#include "RuntimeBufferDescriptors.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -42,12 +43,24 @@ std::uint64_t shapeOf(const IrValue* value, std::uint32_t depth) {
     return hash;
 }
 
+bool onlyBufferDescriptorWords(const IrValue& value, std::uint32_t depth) {
+    if (!value.HasUses()) return false;
+    for (const IrValue* user : value.Uses()) {
+        if (user->Opcode() == IrOpcode::GetBufferResource) continue;
+        if (user->Opcode() == IrOpcode::Identity && depth < ShapeDepth && onlyBufferDescriptorWords(*user, depth + 1u)) continue;
+        return false;
+    }
+    return true;
+}
+
 }
 
 void PlanBuilder::Run() {
     _program.Resources().srtReads.clear();
     _program.Metadata().dynamicReads.clear();
+    const bool runtimeBuffers = RuntimeBufferDescriptors::Active();
     std::vector<IrValue*> loads;
+    std::vector<IrValue*> deferred;
     for (auto& block : _program.Blocks()) {
         auto& instructions = block->Instructions();
         for (auto position = instructions.begin(); position != instructions.end(); ++position) {
@@ -65,7 +78,7 @@ void PlanBuilder::Run() {
                     }
                 }
             }
-            if (IsDescriptorHandle(inst->Opcode())) {
+            if (IsDescriptorHandle(inst->Opcode()) && !(runtimeBuffers && inst->Opcode() == IrOpcode::GetBufferResource)) {
                 for (std::size_t index = 0; index < inst->ArgumentCount(); index++) {
                     Collect(inst->Argument(index), 0);
                 }
@@ -74,8 +87,19 @@ void PlanBuilder::Run() {
     }
     for (IrValue* inst : loads) {
         if (IsRawRead(_program.Resources(), *inst) && inst->Argument(1)->Resolve()->HasImmediate() && RuntimeValidator(_program.Resources(), RuntimeValueType::Any).Run(inst)) {
+            if (runtimeBuffers && onlyBufferDescriptorWords(*inst, 0u)) {
+                deferred.push_back(inst);
+                continue;
+            }
             Collect(inst, inst->Flags<MemoryFlags>().pc);
         }
+    }
+    if (runtimeBuffers) {
+        const auto unplanned = std::ranges::count_if(deferred, [&](const IrValue* inst) {
+            const Visit* visit = _visits.Find(inst);
+            return visit == nullptr || !visit->visited;
+        });
+        RuntimeBufferDescriptors::Live().deferredLoads.fetch_add(static_cast<std::uint64_t>(unplanned), std::memory_order_relaxed);
     }
     PatchReads();
 }

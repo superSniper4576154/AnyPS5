@@ -65,6 +65,7 @@
 #include "SpirvBackend/SpirvMemory/SpirvInputOutput.hpp"
 #include "Translation/include/Translation/InstructionTranslator.hpp"
 #include "Translation/include/Translation/ShaderInputInfoBuilder.hpp"
+#include "RuntimeBufferDescriptors.hpp"
 #include <exception>
 #include <stdexcept>
 #include <string>
@@ -196,6 +197,28 @@ bool HardwareFloat32Flush(const RecompileRequest& request) {
 
 std::atomic<std::uint64_t> frontEndBuilds{0};
 
+bool RuntimeBufferProgram(const IrProgram& program, bool addressable) {
+    if (!RuntimeBufferDescriptors::Requested()) return false;
+    const auto& memory = program.Resources().memoryInfo;
+    const bool buffers = std::ranges::any_of(program.Blocks(), [&](const auto& block) {
+        return std::ranges::any_of(block->Instructions(), [&](const IrValue* inst) {
+            if (BufferAccessOf(inst->Opcode()) == BufferAccess::None) return false;
+            const auto index = inst->Flags<MemoryFlags>().index;
+            return index < memory.size() && !memory[index].planningOnly;
+        });
+    });
+    if (!buffers) return false;
+    if (RuntimeBufferDescriptors::HostProgramsSlot()) {
+        RuntimeBufferDescriptors::NoteFallback(RuntimeBufferDescriptors::Fallback::HostMemory);
+        return false;
+    }
+    if (!addressable) {
+        RuntimeBufferDescriptors::NoteFallback(RuntimeBufferDescriptors::Fallback::Target);
+        return false;
+    }
+    return true;
+}
+
 enum class TranslationStage : std::size_t {
     Prepare,
     Decode,
@@ -313,6 +336,12 @@ void reportTranslationStages(bool force) {
         stages += item;
     }
     ProfileLine("[recompile] translation stages (10 s, thread time): %llu shaders prepared in %.1f ms; stages, each as calls in ms: %s (totals: %llu prepared in %.1f ms)\n", static_cast<unsigned long long>(prepared), static_cast<double>(prepareNanoseconds) / 1e6, stages.c_str(), static_cast<unsigned long long>(counters.reportedCalls[static_cast<std::size_t>(TranslationStage::Prepare)]), static_cast<double>(counters.reportedNanoseconds[static_cast<std::size_t>(TranslationStage::Prepare)]) / 1e6);
+    if (RuntimeBufferDescriptors::Requested()) {
+        static RuntimeBufferDescriptors::Counts reported;
+        const auto now = RuntimeBufferDescriptors::Totals();
+        ProfileLine("%s", RuntimeBufferDescriptors::Report(now, reported).c_str());
+        reported = now;
+    }
 }
 
 }
@@ -570,6 +599,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
         deadCodeEliminator.Eliminate(program);
     }
     clock.Next(TranslationStage::SrtPlan);
+    const RuntimeBufferDescriptors::Scope runtimeBuffers(RuntimeBufferProgram(program, supports(spv::CapabilityInt64) && supports(spv::CapabilityPhysicalStorageBufferAddresses)));
     constexpr SrtWalker srtWalker;
     srtWalker.BuildPlan(program);
     deadCodeEliminator.Eliminate(program);

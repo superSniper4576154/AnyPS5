@@ -81,6 +81,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
+#include "RuntimeBufferDescriptors.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -273,6 +274,7 @@ public:
 
 private:
     bool gcn;
+    ShaderRecompiler::RuntimeBufferDescriptors::HostPrograms host;
 };
 
 std::atomic<unsigned long long> descriptorUse[7 * 4];
