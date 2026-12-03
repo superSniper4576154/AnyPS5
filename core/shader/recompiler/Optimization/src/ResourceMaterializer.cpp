@@ -7,6 +7,7 @@
 #include "RdnaDecoder/RdnaImageOpDecoder.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "RdnaDecoder/DiagnosticSink.hpp"
+#include "RuntimeImageDescriptors.hpp"
 #include "SpirvBackend/SpirvBufferFormat.hpp"
 #include "ThreadOwned.hpp"
 #include "ImageTableAbi.hpp"
@@ -1137,7 +1138,10 @@ private:
         }
         auto& records = columns[source];
         const auto& column = *plan.descriptorSources.at(source).tableColumn;
-        if (column.dynamic) return records;
+        if (column.dynamic) {
+            RuntimeImageDescriptors::Totals().captureSkips.fetch_add(1, std::memory_order_relaxed);
+            return records;
+        }
         const auto previousIndirectDwords = indirectDwords;
         indirectDwords = column.indirect ? column.dwordCount : 0u;
         indirectDword = 0u;

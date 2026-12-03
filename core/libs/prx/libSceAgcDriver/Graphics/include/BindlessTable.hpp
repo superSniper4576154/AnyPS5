@@ -19,6 +19,7 @@ class Buffer;
 class Recorder;
 
 bool BindlessImagesRequested();
+bool RuntimeImageDescriptorsRequested();
 
 struct BindlessFeatureSupport {
     bool bufferDeviceAddress = false;

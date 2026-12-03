@@ -3138,6 +3138,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                 const auto flat = std::find_if(programBindings.begin(), programBindings.end(), [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::FlattenedSrt; });
                 if (flat != programBindings.end()) srtGuardFaults.push_back({IrStage(shader.stage), flat->guestDescriptor});
             }
+            if (shader.program->runtimeImageShader != 0u) runtimeImageShaders.emplace_back(IrStage(shader.stage), shader.program->runtimeImageShader);
             const VkShaderStageFlags flags = VulkanStage(shader.stage);
             for (const auto& [base, bytes] : BindlessReadableRanges(*shader.program)) guestMemory.AddReadable(base, static_cast<std::size_t>(bytes));
             std::uint64_t stageStorageBuffers = 0;
@@ -3580,6 +3581,8 @@ void ShaderResources::buildComplete() {
         if (usesBda) bda = std::make_unique<BdaResources>(context, guestMemory, faultReportOnly);
         else if (usesFaultBuffer) bda = std::make_unique<BdaResources>(context, faultReportOnly);
         if (bda) bda->SetSrtGuards(std::move(srtGuardFaults));
+        if (bda) bda->SetRuntimeImageShaders(std::move(runtimeImageShaders));
+        runtimeImageShaders.clear();
         finishImageTables();
         phase(BuildPhase::Bda);
         if (_set != VK_NULL_HANDLE || fragment.set != VK_NULL_HANDLE) {

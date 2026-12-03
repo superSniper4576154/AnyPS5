@@ -28,6 +28,7 @@
 #include "SpirvBackend/SpirvSpannedUniformity.hpp"
 #include "SavedExecMaskLoop.hpp"
 #include "ShaderDiskCache.hpp"
+#include "RuntimeImageDescriptors.hpp"
 #if ANYPS5_ENABLE_SPIRV_TOOLS
 #include "SpirvBackend/SpirvOptimizer.hpp"
 #endif
@@ -7786,6 +7787,101 @@ void verifyBindlessHeapLowering() {
     require(refusal.find("its descriptor address is known only at run time") != std::string::npos, ("bindless heap fallback: a runtime S# address on a nested table was not refused by the resource analysis: " + refusal).c_str());
 }
 
+bool RuntimeColumnsOnly(const ShaderRecompiler::IrResourcePlan& plan) {
+    bool any = false;
+    for (const auto& image : plan.info.images) {
+        const auto& column = plan.descriptorSources.at(image.source).tableColumn;
+        if (!column.has_value() || !column->dynamic) return false;
+        any = true;
+    }
+    return any;
+}
+
+bool SnapshotTablesEmpty(const ShaderRecompiler::ResourceSnapshot& snapshot) {
+    return std::all_of(snapshot.tables.tables.begin(), snapshot.tables.tables.end(), [](const ShaderRecompiler::ImageTableColumnSnapshot& column) { return column.codes.empty() && column.words.empty(); });
+}
+
+void verifyRuntimeImageDescriptors() {
+    using namespace ShaderRecompiler;
+    static TableTexture textures[2];
+    alignas(4096) static TableGuest guest;
+    auto& heap = guest.heap;
+    std::fill(heap.begin(), heap.end(), std::array<std::uint32_t, 8>{});
+    heap[0] = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
+    heap[1] = TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D);
+    heap[2] = heap[1];
+    heap[3] = heap[0];
+    FillTableSrt(guest, heap.data(), 32u, 4u);
+    const auto userData = TableUserData(guest);
+    const auto runtime = [&](const std::vector<std::uint32_t>& code) {
+        auto request = TableRequest(code, userData);
+        request.target.bindlessImages = true;
+        request.target.runtimeImageDescriptors = true;
+        return request;
+    };
+
+    const auto& totals = RuntimeImageDescriptors::Totals();
+    const auto tablesBefore = totals.tables.load();
+    const auto tableRequest = runtime(TableWholeCode);
+    const auto tablePlan = GetResourcePlan(tableRequest);
+    require(RuntimeColumnsOnly(*tablePlan), "run-time image descriptors: the image table was not planned as a run-time column");
+    const auto table = CompileTable(tableRequest);
+    require(table.result && table.result->bindlessHeap && table.result->bindlessTables.empty(), "run-time image descriptors: the image table was not served by the bindless heap without a table registration");
+    require(TableBinding(*table.result, DescriptorRole::ImageTable) == nullptr && SnapshotTablesEmpty(table.capture->snapshot), "run-time image descriptors: the image table was captured or bound per draw");
+    require(table.result->runtimeImageShader == tableRequest.shader.codeAddress, "run-time image descriptors: the result does not name its shader for a miss on a full miss ring");
+    require(totals.tables.load() > tablesBefore, "run-time image descriptors: the run-time table column was not counted");
+
+    for (std::uint32_t entry = 0; entry < 4u; ++entry) heap[entry] = TableT(textures[(entry + 1u) & 1u].bytes.data(), entry % 2u == 0u ? TableFormat32UInt : TableFormat16Float, TableType2D, 7u);
+    const auto changed = CompileTable(tableRequest);
+    require(changed.result && changed.result->variantId == table.result->variantId && changed.result->spirv.ContentHash() == table.result->spirv.ContentHash() && changed.result->specializationId == table.result->specializationId && changed.result->specialization.size() == table.result->specialization.size(), "run-time image descriptors: new T#s in the table changed the module or its specialization");
+    for (std::size_t index = 0; index < changed.result->specialization.size(); ++index) require(changed.result->specialization[index].id == table.result->specialization[index].id && changed.result->specialization[index].value == table.result->specialization[index].value, "run-time image descriptors: new T#s in the table changed a specialization constant");
+
+    auto directCode = TableWholeCode;
+    directCode[8] = 0xbe900380u;
+    directCode[9] = 0xbf800000u;
+    heap[0] = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
+    const auto inlineBefore = totals.kept[static_cast<std::size_t>(RuntimeImageDescriptors::Kept::Inline)].load();
+    const auto directRequest = runtime(directCode);
+    const auto direct = CompileTable(directRequest);
+    require(direct.result && direct.result->runtimeImageShader == 0u && TableBinding(*direct.result, DescriptorRole::GuestImages) != nullptr && !direct.capture->snapshot.images.empty(), "run-time image descriptors: a T# flattened into the SRT left its per-draw binding");
+    require(totals.kept[static_cast<std::size_t>(RuntimeImageDescriptors::Kept::Inline)].load() > inlineBefore, "run-time image descriptors: a T# flattened into the SRT was not counted as kept");
+
+    auto plainRequest = TableRequest(directCode, userData);
+    plainRequest.target.bindlessImages = true;
+    const auto plain = CompileTable(plainRequest);
+    require(plain.result && !plain.result->bindlessHeap && plain.result->runtimeImageShader == 0u && TableBinding(*plain.result, DescriptorRole::GuestImages) != nullptr && !plain.capture->snapshot.images.empty(), "run-time image descriptors: with the switch off the direct T# left its per-draw binding");
+    std::vector<std::uint64_t> plainKey;
+    std::vector<std::uint64_t> runtimeKey;
+    RecompileCacheKey::Build(plainRequest, plainKey);
+    RecompileCacheKey::Build(directRequest, runtimeKey);
+    require(plainKey != runtimeKey, "run-time image descriptors: the switch is not part of the cache key");
+    auto unset = plainRequest;
+    unset.target.runtimeImageDescriptors = false;
+    std::vector<std::uint64_t> unsetKey;
+    RecompileCacheKey::Build(unset, unsetKey);
+    require(unsetKey == plainKey, "run-time image descriptors: the switch off changed the cache key");
+
+    const auto storageBefore = totals.kept[static_cast<std::size_t>(RuntimeImageDescriptors::Kept::Storage)].load();
+    const auto storage = CompileTable(runtime(WithImageOperation(TableWholeCode, 0xf0200f08u, false)));
+    require(storage.result && !storage.result->bindlessHeap && TableBinding(*storage.result, DescriptorRole::ImageStorageTable) != nullptr, "run-time image descriptors: a storage table left the bound path");
+    require(totals.kept[static_cast<std::size_t>(RuntimeImageDescriptors::Kept::Storage)].load() > storageBefore, "run-time image descriptors: the storage table was not counted as kept");
+    const auto packedBefore = totals.kept[static_cast<std::size_t>(RuntimeImageDescriptors::Kept::Packed)].load();
+    const auto packed = CompileTable(runtime(WithImageOperation(TableWholeCode, 0xf0080f08u, false)));
+    require(packed.result && !packed.result->bindlessHeap && TableBinding(*packed.result, DescriptorRole::ImageTable) != nullptr, "run-time image descriptors: a packed table left the bound path");
+    require(totals.kept[static_cast<std::size_t>(RuntimeImageDescriptors::Kept::Packed)].load() > packedBefore, "run-time image descriptors: the packed table was not counted as kept");
+
+    auto deniedRequest = runtime(TableWholeCode);
+    deniedRequest.shader.codeAddress += 0x80000u;
+    std::vector<std::uint64_t> beforeDeny;
+    RecompileCacheKey::Build(deniedRequest, beforeDeny);
+    require(RuntimeImageDescriptors::Deny(deniedRequest.shader.codeAddress) && !RuntimeImageDescriptors::Deny(deniedRequest.shader.codeAddress), "run-time image descriptors: a program was denied twice");
+    std::vector<std::uint64_t> afterDeny;
+    RecompileCacheKey::Build(deniedRequest, afterDeny);
+    require(beforeDeny != afterDeny, "run-time image descriptors: a denied program kept its cache key");
+    const auto denied = CompileTable(deniedRequest);
+    require(denied.result && denied.result->bindlessHeap && denied.result->runtimeImageShader == 0u && !denied.result->bindlessTables.empty() && !SnapshotTablesEmpty(denied.capture->snapshot), "run-time image descriptors: a denied program did not go back to the captured table");
+}
+
 void verifyDescriptorPhis() {
     using namespace ShaderRecompiler;
     {
@@ -14699,6 +14795,11 @@ int main(int argc, char** argv) {
             verifySplitWaterfallImageTable();
             verifyBindlessHeapLowering();
             std::cout << "Image table keys, maps, records and registration passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--runtime-image-descriptors") {
+            verifyRuntimeImageDescriptors();
+            std::cout << "Run-time image descriptors passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--registered-view-churn") {

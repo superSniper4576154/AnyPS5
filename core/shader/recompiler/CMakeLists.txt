@@ -285,6 +285,7 @@ function(add_shader_recompiler target runtimeTarget)
             NanSpeculationStageCount
             NanSpeculationStats
             NativeCachePath_nid_no_patch
+            RuntimeImageDescriptors::Deny
             ImageTableAbi::PoisonCode
             ImageTableAbi::PoisonReasonName
             ImageTableAbi::TableHeader
