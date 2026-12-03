@@ -125,6 +125,14 @@ std::chrono::milliseconds AsyncDispatchWait() {
     return wait;
 }
 
+std::chrono::milliseconds AsyncDispatchShortWait() {
+    static const std::chrono::milliseconds wait = [] {
+        const char* text = std::getenv("APS5_ASYNC_DISPATCH_SHORT_MS");
+        return std::chrono::milliseconds(text != nullptr ? std::strtoll(text, nullptr, 10) : 250);
+    }();
+    return wait;
+}
+
 bool AsyncDrawWait() {
     static const bool enabled = [] {
         const char* text = std::getenv("APS5_ASYNC_DRAW_WAIT");
@@ -152,6 +160,9 @@ struct BackgroundWaitTotalsStorage {
     std::atomic<std::uint64_t> dispatchesWaited{0};
     std::atomic<std::uint64_t> dispatchWaitMicroseconds{0};
     std::atomic<std::uint64_t> dispatchesDropped{0};
+    std::atomic<std::uint64_t> dispatchesShortWaited{0};
+    std::atomic<std::uint64_t> dispatchShortWaitMicroseconds{0};
+    std::atomic<std::uint64_t> dispatchesSharedWaits{0};
 };
 
 BackgroundWaitTotalsStorage& backgroundWaitTotals() {
@@ -173,6 +184,7 @@ struct BackgroundWaitBudget {
     std::mutex mutex;
     std::chrono::steady_clock::time_point windowStart{};
     std::chrono::steady_clock::duration spent{};
+    std::chrono::steady_clock::duration shortSpent{};
 };
 
 BackgroundWaitBudget& backgroundWaitBudget() {
@@ -182,22 +194,45 @@ BackgroundWaitBudget& backgroundWaitBudget() {
 
 constexpr auto BackgroundWaitWindow = std::chrono::seconds(10);
 
-std::chrono::steady_clock::duration takeBackgroundWait() {
+struct BackgroundWaitGrant {
+    std::chrono::steady_clock::time_point window{};
+    std::chrono::steady_clock::duration shortPart{};
+    std::chrono::steady_clock::duration budgetPart{};
+};
+
+std::chrono::steady_clock::duration Remaining(std::chrono::steady_clock::duration allowance, std::chrono::steady_clock::duration spent) {
+    return spent < allowance ? allowance - spent : std::chrono::steady_clock::duration{};
+}
+
+BackgroundWaitGrant takeBackgroundWait(bool shortWanted, std::chrono::steady_clock::time_point now) {
     auto& budget = backgroundWaitBudget();
-    const auto now = std::chrono::steady_clock::now();
     std::lock_guard lock(budget.mutex);
     if (now - budget.windowStart >= BackgroundWaitWindow) {
         budget.windowStart = now;
         budget.spent = {};
+        budget.shortSpent = {};
     }
-    const std::chrono::steady_clock::duration allowance = 2 * AsyncDispatchWait();
-    return budget.spent < allowance ? std::min<std::chrono::steady_clock::duration>(AsyncDispatchWait(), allowance - budget.spent) : std::chrono::steady_clock::duration{};
+    const std::chrono::steady_clock::duration cap = AsyncDispatchWait();
+    BackgroundWaitGrant grant;
+    grant.window = budget.windowStart;
+    if (shortWanted && AsyncDispatchShortWait().count() > 0) {
+        const std::chrono::steady_clock::duration shortWait = AsyncDispatchShortWait();
+        grant.shortPart = std::min({shortWait, cap, Remaining(4 * cap, budget.shortSpent)});
+        budget.shortSpent += grant.shortPart;
+    }
+    grant.budgetPart = std::min(cap - grant.shortPart, Remaining(2 * cap, budget.spent));
+    budget.spent += grant.budgetPart;
+    return grant;
 }
 
-void spendBackgroundWait(std::chrono::steady_clock::duration waited) {
+void returnBackgroundWait(const BackgroundWaitGrant& grant, std::chrono::steady_clock::duration waited) {
     auto& budget = backgroundWaitBudget();
     std::lock_guard lock(budget.mutex);
-    budget.spent += waited;
+    if (budget.windowStart != grant.window) return;
+    const auto usedShort = std::min(waited, grant.shortPart);
+    const auto usedBudget = std::min(waited - usedShort, grant.budgetPart);
+    budget.shortSpent -= std::min(budget.shortSpent, grant.shortPart - usedShort);
+    budget.spent -= std::min(budget.spent, grant.budgetPart - usedBudget);
 }
 
 struct DroppedDispatches {
@@ -246,11 +281,14 @@ void NoteBackgroundJobFinished() {
     signal.changed.notify_all();
 }
 
-bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, BackgroundWaitState& state) {
+bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, BackgroundWaitState& state, BackgroundJobCost cost) {
     auto* const scope = HostThreadSlot<BackgroundWaitScope*, BackgroundWaitTag>::Get();
     const bool limited = AsyncDrawWait();
     std::chrono::steady_clock::time_point deadline;
     bool budgeted = false;
+    bool shared = false;
+    BackgroundWaitGrant grant;
+    const auto start = std::chrono::steady_clock::now();
     {
         std::lock_guard lock(mutex);
         if (finished) return true;
@@ -260,22 +298,26 @@ bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, BackgroundWaitS
             if (limit.count() <= 0) return false;
             if (!state.waited) {
                 state.waited = true;
-                state.deadline = std::chrono::steady_clock::now() + limit;
+                state.deadline = start + limit;
             }
             deadline = state.deadline;
+        } else if (state.waited) {
+            if (start >= state.deadline) return false;
+            deadline = state.deadline;
+            shared = true;
         } else {
-            if (state.waited || AsyncDispatchWait().count() <= 0) return false;
+            if (AsyncDispatchWait().count() <= 0) return false;
             state.waited = true;
+            grant = takeBackgroundWait(cost != BackgroundJobCost::Slow, start);
+            state.deadline = start + grant.shortPart + grant.budgetPart;
+            deadline = state.deadline;
             budgeted = true;
         }
     }
-    const auto start = std::chrono::steady_clock::now();
-    if (budgeted) {
-        const auto allowed = takeBackgroundWait();
-        if (allowed <= std::chrono::steady_clock::duration{}) return false;
-        deadline = start + allowed;
+    if (start >= deadline) {
+        if (budgeted) returnBackgroundWait(grant, {});
+        return false;
     }
-    if (start >= deadline) return false;
     auto& signal = backgroundJobSignal();
     bool done = false;
     while (true) {
@@ -289,7 +331,15 @@ bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, BackgroundWaitS
         signal.changed.wait_for(lock, std::min<std::chrono::steady_clock::duration>(deadline - now, std::chrono::milliseconds(2)));
     }
     const auto waited = std::chrono::steady_clock::now() - start;
-    if (budgeted) spendBackgroundWait(waited);
+    auto& totals = backgroundWaitTotals();
+    if (budgeted) {
+        returnBackgroundWait(grant, waited);
+        if (done && grant.shortPart.count() > 0 && waited <= grant.shortPart) {
+            totals.dispatchesShortWaited.fetch_add(1, std::memory_order_relaxed);
+            totals.dispatchShortWaitMicroseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(waited).count()), std::memory_order_relaxed);
+        }
+    }
+    if (shared) totals.dispatchesSharedWaits.fetch_add(1, std::memory_order_relaxed);
     scope->blocked = true;
     scope->blockedFor += waited;
     return done;
@@ -304,6 +354,9 @@ BackgroundWaitCounts BackgroundWaitTotals() {
     counts.dispatchesWaited = totals.dispatchesWaited.load(std::memory_order_relaxed);
     counts.dispatchWaitMs = static_cast<double>(totals.dispatchWaitMicroseconds.load(std::memory_order_relaxed)) / 1000.0;
     counts.dispatchesDropped = totals.dispatchesDropped.load(std::memory_order_relaxed);
+    counts.dispatchesShortWaited = totals.dispatchesShortWaited.load(std::memory_order_relaxed);
+    counts.dispatchShortWaitMs = static_cast<double>(totals.dispatchShortWaitMicroseconds.load(std::memory_order_relaxed)) / 1000.0;
+    counts.dispatchesSharedWaits = totals.dispatchesSharedWaits.load(std::memory_order_relaxed);
     return counts;
 }
 

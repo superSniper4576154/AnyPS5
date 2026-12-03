@@ -25,7 +25,10 @@ using AgcDriver::Graphics::Require;
 using AgcDriver::DriverDetail::AsyncDrawCompile;
 using AgcDriver::DriverDetail::AsyncDrawWait;
 using AgcDriver::DriverDetail::AsyncDrawWaitLimit;
+using AgcDriver::DriverDetail::AsyncDispatchShortWait;
+using AgcDriver::DriverDetail::AsyncDispatchWait;
 using AgcDriver::DriverDetail::AwaitBackgroundJob;
+using AgcDriver::DriverDetail::BackgroundJobCost;
 using AgcDriver::DriverDetail::BackgroundWaitKind;
 using AgcDriver::DriverDetail::BackgroundWaitScope;
 using AgcDriver::DriverDetail::BackgroundWaitState;
@@ -172,6 +175,80 @@ void CheckWaitReturnsOnFinish() {
     Require(after.drawWaitMs - before.drawWaitMs >= 20.0, "the wait for a job that finished after 50 ms was counted as shorter than 20 ms");
 }
 
+struct BackgroundJob {
+    std::mutex mutex;
+    bool finished = false;
+    BackgroundWaitState state;
+
+    void Finish() {
+        {
+            std::lock_guard lock(mutex);
+            finished = true;
+        }
+        NoteBackgroundJobFinished();
+    }
+};
+
+std::chrono::milliseconds DispatchWaitFor(BackgroundJob& job, BackgroundJobCost cost, bool& done) {
+    const BackgroundWaitScope scope(BackgroundWaitKind::Dispatch);
+    const auto started = std::chrono::steady_clock::now();
+    done = AwaitBackgroundJob(job.mutex, job.finished, job.state, cost);
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+}
+
+void CheckDispatchWaitBudget() {
+    const auto cap = AsyncDispatchWait();
+    const auto grace = AsyncDispatchShortWait();
+    const auto slack = std::chrono::milliseconds(400);
+    bool done = false;
+    for (int i = 0; i < 2; ++i) {
+        BackgroundJob slow;
+        const auto waited = DispatchWaitFor(slow, BackgroundJobCost::Slow, done);
+        Require(!done, "a slow job that never finishes was reported as finished");
+        Require(waited < cap + slack, "a slow job was waited for longer than APS5_ASYNC_DISPATCH_WAIT_MS");
+    }
+    {
+        BackgroundJob slow;
+        const auto waited = DispatchWaitFor(slow, BackgroundJobCost::Slow, done);
+        Require(!done && waited < std::chrono::milliseconds(100), "a slow job was waited for after the 10 s budget of APS5_ASYNC_DISPATCH_WAIT_MS was used up (" + std::to_string(waited.count()) + " ms)");
+    }
+    const auto before = BackgroundWaitTotals();
+    {
+        BackgroundJob quick;
+        std::thread finisher([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            quick.Finish();
+        });
+        static_cast<void>(DispatchWaitFor(quick, BackgroundJobCost::Unknown, done));
+        finisher.join();
+        Require(done, "a job that finishes within APS5_ASYNC_DISPATCH_SHORT_MS was dropped after the budget was used up");
+    }
+    {
+        BackgroundJob unfinished;
+        const auto waited = DispatchWaitFor(unfinished, BackgroundJobCost::Unknown, done);
+        Require(!done, "a job that never finishes was reported as finished");
+        Require(waited + std::chrono::milliseconds(20) >= grace && waited < grace + slack, "a job of unknown cost was not waited for APS5_ASYNC_DISPATCH_SHORT_MS once the budget was used up (" + std::to_string(waited.count()) + " ms)");
+    }
+    {
+        BackgroundJob shared;
+        bool first = false;
+        bool second = false;
+        std::thread waiter([&] { static_cast<void>(DispatchWaitFor(shared, BackgroundJobCost::Short, first)); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        std::thread finisher([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(70));
+            shared.Finish();
+        });
+        static_cast<void>(DispatchWaitFor(shared, BackgroundJobCost::Short, second));
+        waiter.join();
+        finisher.join();
+        Require(first && second, "a dispatch that needed a job another dispatch was waiting for was dropped");
+    }
+    const auto after = BackgroundWaitTotals();
+    Require(after.dispatchesShortWaited >= before.dispatchesShortWaited + 2, "jobs that finished within APS5_ASYNC_DISPATCH_SHORT_MS were not counted");
+    Require(after.dispatchesSharedWaits == before.dispatchesSharedWaits + 1, "a wait shared with another dispatch was not counted once");
+}
+
 }
 
 int main() {
@@ -186,6 +263,7 @@ int main() {
             CheckWaitReturnsOnFinish();
             CheckBoundedWait();
         }
+        if (async && !wait && AsyncDispatchWait().count() > 0 && AsyncDispatchShortWait().count() > 0) CheckDispatchWaitBudget();
         Registered(VertexHeader, VertexCode.data(), sizeof(VertexCode), 2);
         Registered(PixelHeader, PixelCode.data(), sizeof(PixelCode), 1);
         PixelConstant[0] = 0.25f;
