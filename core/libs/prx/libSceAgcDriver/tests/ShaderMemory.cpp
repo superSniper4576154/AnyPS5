@@ -7840,19 +7840,11 @@ void verifyRuntimeImageDescriptors() {
     directCode[8] = 0xbe900380u;
     directCode[9] = 0xbf800000u;
     heap[0] = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
-    const auto imagesBefore = totals.images.load();
-    const auto samplersBefore = totals.samplers.load();
+    const auto inlineBefore = totals.kept[static_cast<std::size_t>(RuntimeImageDescriptors::Kept::Inline)].load();
     const auto directRequest = runtime(directCode);
-    const auto directPlan = GetResourcePlan(directRequest);
-    require(RuntimeColumnsOnly(*directPlan), "run-time image descriptors: the T# at a fixed offset was not planned as a run-time column");
-    require(totals.images.load() > imagesBefore && totals.samplers.load() > samplersBefore, "run-time image descriptors: the direct T# and S# read at run time were not counted");
     const auto direct = CompileTable(directRequest);
-    require(direct.result && direct.result->bindlessHeap && direct.result->bindlessTables.empty() && TableBinding(*direct.result, DescriptorRole::GuestImages) == nullptr && TableBinding(*direct.result, DescriptorRole::GuestSamplers) == nullptr, "run-time image descriptors: the direct T# kept a per-draw image or sampler binding");
-    require(direct.capture->snapshot.images.empty() && direct.capture->snapshot.samplers.empty(), "run-time image descriptors: the direct T# or S# was captured");
-    heap[0] = TableT(textures[1].bytes.data(), TableFormat32SInt, TableType2D, 5u);
-    const auto directChanged = CompileTable(directRequest);
-    require(directChanged.result && directChanged.result->variantId == direct.result->variantId && directChanged.result->spirv.ContentHash() == direct.result->spirv.ContentHash() && directChanged.result->specialization.size() == direct.result->specialization.size(), "run-time image descriptors: a new direct T# changed the module or its specialization");
-    for (std::size_t index = 0; index < direct.result->specialization.size(); ++index) require(directChanged.result->specialization[index].value == direct.result->specialization[index].value, "run-time image descriptors: a new direct T# changed a specialization constant");
+    require(direct.result && direct.result->runtimeImageShader == 0u && TableBinding(*direct.result, DescriptorRole::GuestImages) != nullptr && !direct.capture->snapshot.images.empty(), "run-time image descriptors: a T# flattened into the SRT left its per-draw binding");
+    require(totals.kept[static_cast<std::size_t>(RuntimeImageDescriptors::Kept::Inline)].load() > inlineBefore, "run-time image descriptors: a T# flattened into the SRT was not counted as kept");
 
     auto plainRequest = TableRequest(directCode, userData);
     plainRequest.target.bindlessImages = true;

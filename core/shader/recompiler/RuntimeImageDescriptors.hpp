@@ -19,7 +19,7 @@ constexpr std::string_view KeptName(Kept reason) {
         case Kept::Storage: return "storage";
         case Kept::Packed: return "packed or by-element";
         case Kept::Multisample: return "multisampled";
-        case Kept::Inline: return "descriptor not read from memory";
+        case Kept::Inline: return "descriptor in user data or flattened SRT slots";
         case Kept::Column: return "table address not expressible";
         case Kept::Sampler: return "S# beside a bound image";
         case Kept::Stage: return "stage";
