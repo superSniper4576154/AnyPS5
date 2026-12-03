@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Opt-in draw paths
+
+- [Dispatches dropped while their shader is prepared in the background](../../../core/libs/prx/libSceAgcDriver/Execution/src/Driver/Diagnostics.cpp) (`APS5_ASYNC_DRAW_COMPILE`) - a dispatch whose shader preparation or specialization outlasts its wait is dropped, and whatever it would have written stays unwritten; a later dispatch that reads it, such as a loop bound or indirect arguments, can then loop until the loop guard stops it or keep the GPU busy. Quick jobs are waited for within `APS5_ASYNC_DISPATCH_SHORT_MS` outside the shared budget, but a first preparation has no measured cost and is treated as quick, a job slower than the wait is still dropped, and a compute pipeline of at least `APS5_ASYNC_COMPUTE_WORDS` SPIR-V words is skipped while it builds without being counted or logged outside `APS5_PROFILE_DRAW`. Closes when: no dispatch is dropped for a job still running, or a dropped dispatch's outputs are known and the dispatches that read them are held back with it.

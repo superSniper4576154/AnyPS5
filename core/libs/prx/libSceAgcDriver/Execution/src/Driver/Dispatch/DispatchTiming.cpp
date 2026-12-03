@@ -148,6 +148,9 @@ void Driver::LabProfileSnapshot(const LabProfile::Sink& sink) {
         sink("wait.dispatches_waited", static_cast<double>(waits.dispatchesWaited));
         sink("wait.dispatch_wait.ms", waits.dispatchWaitMs);
         sink("wait.dispatches_dropped", static_cast<double>(waits.dispatchesDropped));
+        sink("wait.dispatches_short_waited", static_cast<double>(waits.dispatchesShortWaited));
+        sink("wait.dispatch_short_wait.ms", waits.dispatchShortWaitMs);
+        sink("wait.dispatches_shared_waits", static_cast<double>(waits.dispatchesSharedWaits));
     }
     sink("ahead.adopted", static_cast<double>(DispatchesAdoptedAhead()));
     sink("ahead.rejected", static_cast<double>(DispatchesRejectedAhead()));

@@ -104,10 +104,12 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> MaterializeInBackground
     if (auto memoized = invocation.MaterializeIfMemoized(*capture, &contended)) return memoized;
     auto& pending = pendingMaterializes();
     bool cheap = false;
+    auto cost = BackgroundJobCost::Unknown;
     {
         std::lock_guard lock(pending.mutex);
         const auto found = pending.lastMs.find(address);
         cheap = !contended && found != pending.lastMs.end() && found->second < PendingMaterializes::CheapMs;
+        if (found != pending.lastMs.end()) cost = found->second < static_cast<double>(AsyncDispatchShortWait().count()) ? BackgroundJobCost::Short : BackgroundJobCost::Slow;
     }
     if (cheap) {
         const auto started = std::chrono::steady_clock::now();
@@ -163,7 +165,7 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> MaterializeInBackground
             NoteBackgroundJobFinished();
         }, 0, demanded);
     }
-    AwaitBackgroundJob(job->mutex, job->finished, job->wait);
+    AwaitBackgroundJob(job->mutex, job->finished, job->wait, cost);
     {
         std::lock_guard lock(job->mutex);
         if (!job->finished) throw DrawCompilePending("the draw's shader is still being specialized in the background");

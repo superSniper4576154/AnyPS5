@@ -32,10 +32,13 @@ bool SkipRefusedDraws();
 bool AsyncDrawCompile();
 std::size_t AsyncComputePipelineWords();
 std::chrono::milliseconds AsyncDispatchWait();
+std::chrono::milliseconds AsyncDispatchShortWait();
 bool AsyncDrawWait();
 std::chrono::milliseconds AsyncDrawWaitLimit();
 
 enum class BackgroundWaitKind : std::uint8_t { Dispatch, Draw };
+
+enum class BackgroundJobCost : std::uint8_t { Unknown, Short, Slow };
 
 struct BackgroundWaitState {
     bool waited = false;
@@ -49,6 +52,9 @@ struct BackgroundWaitCounts {
     std::uint64_t dispatchesWaited = 0;
     double dispatchWaitMs = 0;
     std::uint64_t dispatchesDropped = 0;
+    std::uint64_t dispatchesShortWaited = 0;
+    double dispatchShortWaitMs = 0;
+    std::uint64_t dispatchesSharedWaits = 0;
 };
 
 class BackgroundWaitScope {
@@ -59,7 +65,7 @@ public:
     BackgroundWaitScope& operator=(const BackgroundWaitScope&) = delete;
 
 private:
-    friend bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, BackgroundWaitState& state);
+    friend bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, BackgroundWaitState& state, BackgroundJobCost cost);
     BackgroundWaitKind kind;
     BackgroundWaitScope* previous = nullptr;
     bool installed = false;
@@ -67,7 +73,7 @@ private:
     std::chrono::steady_clock::duration blockedFor{};
 };
 
-bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, BackgroundWaitState& state);
+bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, BackgroundWaitState& state, BackgroundJobCost cost = BackgroundJobCost::Unknown);
 void NoteBackgroundJobFinished();
 bool BackgroundWaitDemanded();
 BackgroundWaitCounts BackgroundWaitTotals();
