@@ -17,6 +17,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -241,7 +242,6 @@ PageCoherenceCounts Since(const PageCoherenceCounts& before) {
     after.keptReach -= before.keptReach;
     after.keptUnwatched -= before.keptUnwatched;
     after.keptMemory -= before.keptMemory;
-    after.snapshotSkips -= before.snapshotSkips;
     after.fillBytes -= before.fillBytes;
     after.evictions -= before.evictions;
     after.admitted -= before.admitted;
@@ -545,8 +545,97 @@ void EvictionTest(AgcDriver::VulkanDevice& device, GuestHeap& first, const Outpu
 
 }
 
+class GuestAllocationSet {
+public:
+    GuestAllocationSet(std::size_t count, std::uint64_t bytes, std::uint64_t stride, bool watched) : count(count), bytes(bytes), stride(stride), watched(watched) {
+#ifdef _WIN32
+        raw = GuestArena::GuestArenaAllocate_nid_postfix(count * stride, Block);
+        check(raw != nullptr, "cannot allocate guest allocations");
+        base = static_cast<std::uint8_t*>(raw);
+        for (std::size_t index = 0; index < count; ++index) GuestArena::GuestArenaCommit_nid_postfix(base + index * stride, bytes, PAGE_READWRITE, bytes);
+#else
+        raw = mmap(nullptr, count * stride + Block, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        check(raw != MAP_FAILED, "cannot map guest allocations");
+        base = reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(raw) + Block - 1) / Block * Block);
+#endif
+        for (std::size_t index = 0; index < count; ++index) {
+            if (watched) GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(base + index * stride, bytes);
+            GuestAllocations::Mutation().Add(base + index * stride, bytes, true, true, true);
+        }
+    }
+
+    ~GuestAllocationSet() {
+        for (std::size_t index = 0; index < count; ++index) {
+            GuestAllocations::Mutation().Remove(base + index * stride);
+            if (watched) GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(base + index * stride, bytes);
+        }
+#ifdef _WIN32
+        GuestArena::GuestArenaReset_nid_postfix(raw, count * stride);
+        GuestArena::GuestArenaRelease_nid_postfix(raw, count * stride);
+#else
+        munmap(raw, count * stride + Block);
+#endif
+    }
+
+    GuestAllocationSet(const GuestAllocationSet&) = delete;
+    GuestAllocationSet& operator=(const GuestAllocationSet&) = delete;
+
+private:
+    std::size_t count;
+    std::uint64_t bytes;
+    std::uint64_t stride;
+    bool watched;
+    void* raw = nullptr;
+    std::uint8_t* base = nullptr;
+};
+
+void SnapshotCompareTest(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const OutputBlock& output) {
+    const auto offset = 7 * Block + 0x80;
+    std::array<std::uint32_t, 4> words{};
+    for (std::size_t index = 0; index < words.size(); ++index) words[index] = Seeded(offset + index * sizeof(std::uint32_t)) ^ 0xffffffffu;
+    const std::array<AgcDriver::Graphics::GuestMemorySnapshot, 1> snapshots{{{heap.Address() + offset, std::as_bytes(std::span<const std::uint32_t>(words))}}};
+    const auto work = LoadWork(heap.Address() + 3 * Block, output);
+    const auto compiled = Compile(device, work.code, work.userData);
+    std::string reported;
+    try {
+        device.Dispatch(compiled, 1, 1, 1, snapshots, reinterpret_cast<std::uintptr_t>(work.code.data()));
+        device.WaitIdle();
+    } catch (const std::exception& error) {
+        reported = error.what();
+    }
+    check(reported.find("guest snapshot differs") != std::string::npos, "a snapshot whose words differ from the live memory of an address-based build with device pages was not reported (APS5_SNAPSHOT_CHECK_FATAL): " + (reported.empty() ? std::string("no error") : reported));
+    std::puts("page coherence: a snapshot over live memory of an address-based build is still compared");
+}
+
+void CostTest(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const OutputBlock& output) {
+    const GuestAllocationSet small(1500, Block, 2 * Block, false);
+    const GuestAllocationSet middle(16, 8 * Block, 16 * Block, false);
+    const GuestAllocationSet large(4, 512 * Block, 520 * Block, true);
+    AgcDriver::Graphics::SetPageCoherenceLimits({0, 32 * Block, 0});
+    for (int warm = 0; warm < 12; ++warm) Submit(device, {LoadWork(heap.Address() + 3 * Block, output)});
+    const auto before = PageCoherenceCounters();
+    constexpr int Builds = 40;
+    const auto started = std::chrono::steady_clock::now();
+    for (int build = 0; build < Builds; ++build) Submit(device, {LoadWork(heap.Address() + 3 * Block, output)});
+    const auto wall = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started).count();
+    ExpectOutput(output, SeededAt(3 * Block), "a read beside many small, unwatched and large guest allocations");
+    const auto after = PageCoherenceCounters();
+    const auto builds = after.builds - before.builds;
+    check(builds == Builds, "the cost builds were not all address-based: " + std::to_string(builds));
+    AgcDriver::Graphics::SetPageCoherenceLimits({});
+    AgcDriver::Graphics::SetPageCoherence(false);
+    const auto offStarted = std::chrono::steady_clock::now();
+    for (int build = 0; build < Builds; ++build) Submit(device, {LoadWork(heap.Address() + 3 * Block, output)});
+    const auto offWall = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - offStarted).count();
+    AgcDriver::Graphics::SetPageCoherence(true);
+    std::printf("page coherence: %.1f us per submission with the switch off\n", offWall / Builds);
+    std::printf("page coherence: per address-based build beside %d guest allocations: %.1f us in page coherence, %.1f us per submission; per build %.1f small, %.1f unwatched, %.1f over the fill cap, %.1f admitted, %.1f served ranges, %.1f KiB copied\n", 1500 + 16 + 4, static_cast<double>(after.microseconds - before.microseconds) / Builds, wall / Builds, static_cast<double>(after.keptSmall - before.keptSmall) / Builds, static_cast<double>(after.keptUnwatched - before.keptUnwatched) / Builds, static_cast<double>(after.capHits - before.capHits) / Builds, static_cast<double>(after.admitted - before.admitted) / Builds, static_cast<double>(after.ranges - before.ranges) / Builds, static_cast<double>(after.copiedBytes - before.copiedBytes) / 1024.0 / Builds);
+}
+
 int main() {
-    setVariable("APS5_VERIFY_PAGE_COHERENCE", "1");
+    const bool verifying = std::getenv("APS5_VERIFY_PAGE_COHERENCE") == nullptr || std::strtoull(std::getenv("APS5_VERIFY_PAGE_COHERENCE"), nullptr, 10) != 0;
+    if (std::getenv("APS5_VERIFY_PAGE_COHERENCE") == nullptr) setVariable("APS5_VERIFY_PAGE_COHERENCE", "1");
+    setVariable("APS5_SNAPSHOT_CHECK_FATAL", "1");
     setVariable("APS5_PAGE_COHERENCE_MIN_KIB", "256");
     try {
         const auto device = OpenVulkanTestDevice();
@@ -582,8 +671,10 @@ int main() {
         Seed(second);
         FillCapTest(*device, second, output);
         EvictionTest(*device, heap, output);
+        CostTest(*device, heap, output);
+        SnapshotCompareTest(*device, heap, output);
         const auto totals = PageCoherenceCounters();
-        check(totals.verified != 0 && totals.mismatches == 0, "verification compared " + std::to_string(totals.verified) + " windows and found " + std::to_string(totals.mismatches) + " mismatches");
+        check((totals.verified != 0 || !verifying) && totals.mismatches == 0, "verification compared " + std::to_string(totals.verified) + " windows and found " + std::to_string(totals.mismatches) + " mismatches");
         std::printf("page coherence: %llu windows verified, %llu raced, no mismatch\n", static_cast<unsigned long long>(totals.verified), static_cast<unsigned long long>(totals.raced));
         AgcDriver::Graphics::SetPageCoherence(false);
         std::puts("page coherence tests passed");

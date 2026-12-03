@@ -295,8 +295,6 @@ struct PageCoherenceCounts {
     std::uint64_t verified = 0;
     std::uint64_t raced = 0;
     std::uint64_t mismatches = 0;
-    std::uint64_t snapshotSkips = 0;
-    std::uint64_t snapshotSkipBytes = 0;
     std::uint64_t liveRanges = 0;
     std::uint64_t liveBytes = 0;
     std::uint64_t microseconds = 0;
