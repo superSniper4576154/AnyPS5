@@ -23,6 +23,7 @@
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/IndirectDispatch.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/BdaFeatures.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostReportSources.hpp"
@@ -6212,6 +6213,8 @@ struct RecordedDispatch {
     int cpuReason = 0;
     std::array<std::uint32_t, 3> threadGroup{};
     std::array<std::uint32_t, 3> threadLimit{};
+    std::shared_ptr<Graphics::Buffer> argumentSource{};
+    VkDeviceSize argumentSourceOffset = 0;
 };
 
 struct DispatchCompletion {
@@ -6258,6 +6261,24 @@ bool VulkanDevice::DispatchRecipes() {
 bool VulkanDevice::VerifyRecipes() {
     static const bool verifyRecipe = std::getenv("APS5_VERIFY_RECIPE") != nullptr;
     return verifyRecipe;
+}
+
+namespace {
+
+std::atomic<std::uint64_t> indirectArgumentsFromWriters{0};
+
+}
+
+bool VulkanDevice::NativeIndirect() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_NATIVE_INDIRECT");
+        return text != nullptr && text[0] != '\0' && text[0] != '0';
+    }();
+    return enabled;
+}
+
+std::uint64_t VulkanDevice::IndirectArgumentsFromWriters() {
+    return indirectArgumentsFromWriters.load(std::memory_order_relaxed);
 }
 
 bool VulkanDevice::TemplateDataRefresh() {
@@ -6551,8 +6572,10 @@ void VulkanDevice::decideIndirect(RecordedDispatch& record, IndirectOutcome& out
         recorder.Sync();
     } else if (record.shader->program->workgroupMemoryDwords != 0) {
         outcome.cpuReason = 8;
-    } else if (labelPending() || state->CopiedWriterOverlaps(arguments, 12)) {
+    } else if (labelPending()) {
         outcome.cpuReason = 2;
+    } else if (state->CopiedWriterOverlaps(arguments, 12)) {
+        outcome.cpuReason = NativeIndirect() ? argumentsFromWriter(record) : 2;
     } else if ((record.argumentImport = Graphics::HostImportFor(context, arguments, 12)) == nullptr || (threadDimensions && record.argumentImport->address == 0)) {
         record.argumentImport = nullptr;
         // Valid until the next refreshImports, which only runs under GuestMemory::GpuMutex (held
@@ -6587,6 +6610,26 @@ void VulkanDevice::decideIndirect(RecordedDispatch& record, IndirectOutcome& out
     record.arguments = 0;
     timer.indirect = false;
     std::snprintf(groupsText, 40, "%ux%ux%u", record.x, record.y, record.z);
+}
+
+int VulkanDevice::argumentsFromWriter(RecordedDispatch& record) {
+    constexpr std::size_t argumentBytes = 12;
+    const auto arguments = record.arguments;
+    const auto overlaps = [&](const auto& writer) { return writer->CopiedWritesOverlap(arguments, argumentBytes); };
+    if (std::any_of(Graphics::DrawCopiedWriters()->begin(), Graphics::DrawCopiedWriters()->end(), overlaps)) return DriverDetail::IndirectWriterBuffer;
+    std::shared_ptr<Graphics::ShaderResources> writer;
+    for (const auto& candidate : *state->copiedWriters) {
+        if (!overlaps(candidate)) continue;
+        if (writer != nullptr) return DriverDetail::IndirectWriters;
+        writer = candidate;
+    }
+    if (writer == nullptr) return DriverDetail::IndirectWriterBuffer;
+    auto source = writer->CopiedWriteSource(arguments, argumentBytes);
+    if (!source.has_value() || source->buffer == nullptr) return DriverDetail::IndirectWriterBuffer;
+    record.argumentSource = std::move(source->buffer);
+    record.argumentSourceOffset = source->offset;
+    indirectArgumentsFromWriters.fetch_add(1, std::memory_order_relaxed);
+    return 0;
 }
 
 void VulkanDevice::recordSplitSelect(const Graphics::Context& context, VkCommandBuffer commands, VkDescriptorSet stateSet, const SplitSlice& slice, std::uint64_t listBase) {
@@ -6664,6 +6707,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     auto& resources = *record.resources;
     const auto arguments = record.arguments;
     const auto* argumentImport = record.argumentImport;
+    const bool argumentsOnGpu = argumentImport != nullptr || record.argumentSource != nullptr;
     const auto* limit = state->properties.limits.maxComputeWorkGroupCount;
     const bool split = record.shader->program->splitStateLanes != 0;
     if (split) {
@@ -6671,7 +6715,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         Graphics::Require(record.shader->program->workgroupMemoryDwords == 0 && record.shader->program->scratchPoolSlotDwords == 0, "Vulkan dispatch: a split table call part keeps its LDS or scratch in device memory, whose slots follow the workgroup of the whole dispatch");
         Graphics::Require(splitSlice->groups <= limit[0], "Vulkan dispatch: a split table call slice holds more workgroups than maxComputeWorkGroupCount[0]");
     }
-    if (argumentImport == nullptr && record.shader->program->workgroupMemoryDwords != 0 && (record.x > limit[0] || record.y > limit[1] || record.z > limit[2])) {
+    if (!argumentsOnGpu && record.shader->program->workgroupMemoryDwords != 0 && (record.x > limit[0] || record.y > limit[1] || record.z > limit[2])) {
         char counted[128] = "";
         if (record.cpuArguments != 0) std::snprintf(counted, sizeof(counted), " (read on the CPU from the indirect arguments at 0x%llx, cpuReason %d)", static_cast<unsigned long long>(record.cpuArguments), record.cpuReason);
         char text[384];
@@ -6700,7 +6744,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     // the label).
     const auto touches = [&](std::uint64_t begin, std::uint64_t end) {
         const auto bytes = static_cast<std::size_t>(end - begin);
-        return resources.WritesOverlap(begin, bytes) || resources.ReadsOverlap(begin, bytes) || (argumentImport != nullptr && begin < arguments + 12 && arguments < end);
+        return resources.WritesOverlap(begin, bytes) || resources.ReadsOverlap(begin, bytes) || (argumentsOnGpu && begin < arguments + 12 && arguments < end);
     };
     if (recorder.HasQueuedKeyStores() && (resources.HoldsLease() || recorder.AnyQueuedKeyStore(touches))) recorder.FlushKeyStores();
     if (recorder.HasQueuedStores() && (resources.HoldsLease() || recorder.AnyQueuedStore(touches))) recorder.FlushStores();
@@ -6715,7 +6759,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     static_cast<void>(resources.RefreshStorageChangedOutsideWatch());
     std::shared_ptr<ScratchPool> pool;
     if (const auto slotDwords = record.shader->program->scratchPoolSlotDwords; slotDwords != 0) {
-        const std::uint64_t groups = argumentImport != nullptr ? std::numeric_limits<std::uint64_t>::max() : static_cast<std::uint64_t>(record.x) * record.y * record.z;
+        const std::uint64_t groups = argumentsOnGpu ? std::numeric_limits<std::uint64_t>::max() : static_cast<std::uint64_t>(record.x) * record.y * record.z;
         pool = state->ScratchPoolFor(context, record.shader->program->Identity(), slotDwords, groups);
     }
     bool unordered = false;
@@ -6760,6 +6804,21 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         }
         recordStep(PhaseRecordDataRefresh);
     }
+    std::shared_ptr<Graphics::Buffer> copiedArguments;
+    if (record.argumentSource != nullptr) {
+        copiedArguments = std::make_shared<Graphics::Buffer>(context, 12, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        const auto timing = recorder.BeginGpuTiming(Graphics::Recorder::CommandClass::IndirectArguments);
+        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        const VkBufferCopy counts{record.argumentSourceOffset, 0, 12};
+        context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, record.argumentSource->Handle(), copiedArguments->Handle(), 1, &counts);
+        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+        Graphics::Recorder::CountBarriers(Graphics::Recorder::CommandClass::IndirectArguments);
+        recorder.EndGpuTiming(timing, 12);
+        recorder.Keep(record.argumentSource);
+        recorder.Keep(copiedArguments);
+        covered = 0;
+    }
+    const VkDeviceAddress argumentAddress = argumentImport != nullptr && argumentImport->address != 0 ? argumentImport->address + (arguments - argumentImport->base) : copiedArguments != nullptr ? copiedArguments->DeviceAddress() : 0;
     std::shared_ptr<Graphics::Buffer> threadArguments;
     if (record.threadGroup != std::array<std::uint32_t, 3>{}) {
         const bool readsLimit = record.shader->program->dispatchThreadLimit;
@@ -6768,9 +6827,10 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         Graphics::Require(!readsLimit || (data != VK_NULL_HANDLE && limitDword >= 3), "Vulkan dispatch: a thread-dimension dispatch has no ShaderData thread limit");
         const VkDeviceSize limitByte = readsLimit ? static_cast<VkDeviceSize>(limitDword - 3) * sizeof(std::uint32_t) : 0;
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-        if (argumentImport != nullptr) {
+        if (argumentsOnGpu) {
             threadArguments = std::make_shared<Graphics::Buffer>(context, 24, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-            Graphics::Require(recorder.RecordDispatchArguments(commands, argumentImport->address + (arguments - argumentImport->base), threadArguments->DeviceAddress(), &record.threadGroup), "Vulkan dispatch: thread-dimension indirect arguments need the argument kernel");
+            Graphics::Require(argumentAddress != 0, "Vulkan dispatch: thread-dimension indirect arguments have no device address");
+            Graphics::Require(recorder.RecordDispatchArguments(commands, argumentAddress, threadArguments->DeviceAddress(), &record.threadGroup), "Vulkan dispatch: thread-dimension indirect arguments need the argument kernel");
             const VkBufferCopy limit{12, limitByte, 12};
             if (readsLimit) context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, threadArguments->Handle(), data, 1, &limit);
         } else if (readsLimit) {
@@ -6817,15 +6877,15 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         recorder.EndGpuTiming(timing);
         ++d.preBarriersRecorded;
     }
-    VkBuffer indirectBuffer = argumentImport != nullptr ? argumentImport->buffer : VK_NULL_HANDLE;
+    VkBuffer indirectBuffer = argumentImport != nullptr ? argumentImport->buffer : copiedArguments != nullptr ? copiedArguments->Handle() : VK_NULL_HANDLE;
     VkDeviceSize indirectOffset = argumentImport != nullptr ? Graphics::HostImportOffset(*argumentImport, arguments) : 0;
     if (threadArguments != nullptr) {
         indirectBuffer = threadArguments->Handle();
         indirectOffset = 0;
         recorder.Keep(std::move(threadArguments));
-    } else if (argumentImport != nullptr && argumentImport->address != 0) {
+    } else if (argumentAddress != 0) {
         auto checked = std::make_shared<Graphics::Buffer>(context, 12, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
-        if (recorder.RecordDispatchArguments(commands, argumentImport->address + (arguments - argumentImport->base), checked->DeviceAddress())) {
+        if (recorder.RecordDispatchArguments(commands, argumentAddress, checked->DeviceAddress())) {
             indirectBuffer = checked->Handle();
             indirectOffset = 0;
             recorder.Keep(std::move(checked));
@@ -6844,7 +6904,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         const std::array<std::uint32_t, 7> header{slice.capacity, slice.groupBase, record.x, record.y, record.z, listed ? 1u : 0u, static_cast<std::uint32_t>(listed ? listBase + static_cast<std::uint64_t>(slice.listed) * slice.groups : 0u)};
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
         context.Resolved(&Graphics::DeviceFunctions::cmdUpdateBuffer, "vkCmdUpdateBuffer")(commands, memory->buffer->Handle(), 0, sizeof(header), header.data());
-        if (argumentImport != nullptr) {
+        if (argumentsOnGpu) {
             const VkBufferCopy counts{indirectOffset, ShaderRecompiler::SplitStateAbi::GroupCountDword * sizeof(std::uint32_t), 3 * sizeof(std::uint32_t)};
             context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, indirectBuffer, memory->buffer->Handle(), 1, &counts);
             splitGroups = slice.groups;
@@ -6948,7 +7008,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
             Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
             recorder.Keep(state->splitTargets);
         }
-    } else if (argumentImport != nullptr) {
+    } else if (argumentsOnGpu) {
         context.Resolved(&Graphics::DeviceFunctions::cmdDispatchIndirect, "vkCmdDispatchIndirect")(commands, indirectBuffer, indirectOffset);
     } else {
         if (record.x <= limit[0] && record.y <= limit[1] && record.z <= limit[2]) {
