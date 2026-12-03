@@ -258,6 +258,20 @@ void SetDeviceLocalFullForTests(bool full);
 std::uint64_t StagingShadowsRefused();
 std::uint64_t ChangedCopySnapshotBytes();
 std::uint64_t ChangedCopySnapshotsMade();
+struct ResidentShadowCounts {
+    std::uint64_t captures = 0;
+    std::uint64_t fromResident = 0;
+    std::uint64_t keptResident = 0;
+    std::uint64_t refreshed = 0;
+    std::uint64_t refreshedBytes = 0;
+    std::uint64_t trackerMisses = 0;
+    std::uint64_t absentMisses = 0;
+    std::uint64_t importMisses = 0;
+    std::uint64_t captureRefusals = 0;
+    std::uint64_t gpuDirtyNotes = 0;
+    std::uint64_t gpuWriteDrops = 0;
+};
+ResidentShadowCounts ResidentShadowCountsForTests();
 
 // Identity of the read-only image mirror serving [address, address + bytes) (the counterpart of
 // HostImportSerial for main-image ranges, which no import serves): a serial unique for the life of
@@ -550,6 +564,7 @@ public:
     }
     void MarkStagedWrites() const;
     void NoteCarriedShadows(const Recorder& recorder) const;
+    void NoteDeferredCaptures(const Recorder& recorder);
     static void DropCarriedShadowsOver(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static std::uint64_t CarriedShadowReadDrops();
     static std::uint64_t CarriedShadowCopies();
@@ -730,6 +745,15 @@ private:
     bool addressStaging = true;
     bool adjustedRegions = false;
     bool addressStores = false;
+    struct DeferredCapture {
+        std::uint64_t begin;
+        std::uint64_t end;
+        std::uint64_t serial;
+        std::uint64_t generation;
+        std::uint64_t note;
+        std::uint64_t recorder;
+    };
+    mutable std::vector<DeferredCapture> deferredCaptures;
     std::size_t declaredWrites = 0;
     std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> storedPages;
     std::vector<StorePage> storePageEntries;
