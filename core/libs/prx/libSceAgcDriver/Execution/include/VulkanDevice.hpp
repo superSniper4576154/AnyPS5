@@ -378,6 +378,8 @@ public:
     // hit is verified (APS5_VERIFY_RECIPE=1).
     static bool DispatchRecipes();
     static bool VerifyRecipes();
+    static bool NativeIndirect();
+    static std::uint64_t IndirectArgumentsFromWriters();
     // Whether compute templates refresh their data buffers with a hit's words instead of keying
     // them (APS5_NO_TEMPLATE_DATA_REFRESH unset); the driver's data-only hits require it.
     static bool TemplateDataRefresh();
@@ -470,6 +472,7 @@ private:
     // A DISPATCH_INDIRECT's argument path (see DispatchIndirect): GPU-side from the host import, or
     // the counts read on the CPU (the record then continues as a direct dispatch).
     void decideIndirect(RecordedDispatch& record, IndirectOutcome& outcome, char* groupsText);
+    int argumentsFromWriter(RecordedDispatch& record);
     // The tail of a dispatch's device call from the open batch's command buffer to the completion
     // registration: keeps, the template data refresh, barriers, bind, push, dispatch, marks.
     void recordDispatch(RecordedDispatch& record);

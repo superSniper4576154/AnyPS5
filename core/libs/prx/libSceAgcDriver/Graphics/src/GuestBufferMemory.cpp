@@ -9787,6 +9787,17 @@ bool GuestBufferMemory::CopiedWritesOverlap(std::uint64_t address, std::size_t b
     return false;
 }
 
+std::optional<GuestBufferMemory::WrittenCopy> GuestBufferMemory::CopiedWriteSource(std::uint64_t address, std::size_t bytes) const {
+    if (!uploaded || committed || bytes == 0 || address > std::numeric_limits<std::uint64_t>::max() - bytes || !CopiedWritesOverlap(address, bytes)) return std::nullopt;
+    const auto* found = owner(address, address + bytes);
+    if (found == nullptr) return std::nullopt;
+    const auto& region = *found;
+    if (address < region.begin || address + bytes > servedEnd(region)) return std::nullopt;
+    if (region.buffer == nullptr || region.direct != nullptr || region.mirror != nullptr || region.sparse || region.sharedShadow || region.passShadow != nullptr || region.overlay) return std::nullopt;
+    if (region.gpuCopy && (region.copiedBack || region.deviceLocal)) return std::nullopt;
+    return WrittenCopy{region.buffer, address - region.begin};
+}
+
 void GuestBufferMemory::RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out) const {
     if (HoldsLease()) out.push_back({0, std::numeric_limits<std::uint64_t>::max(), Recorder::RunAccessWritten});
     for (const auto& region : regions) out.push_back({region.begin, region.end, 0});
