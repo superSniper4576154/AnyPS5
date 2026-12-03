@@ -1,0 +1,158 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/Shutdown.hpp"
+#include "../WatchedBlock.hpp"
+#include "VulkanTestDevice.hpp"
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+constexpr std::uint32_t Lanes = 64;
+constexpr std::uint32_t ComputeQueue = 0x20;
+constexpr std::size_t RegionBytes = 4u * 65536u;
+constexpr std::size_t FarDword = 3u * 65536u / 4u + 5u;
+
+alignas(256) constexpr std::array<std::uint32_t, 8> IncrementCode{0x34020082u, 0xe0301000u, 0x80000201u, 0xbf8c3f70u, 0x4a040481u, 0xe0701000u, 0x80000201u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 5> StoreCode{0x34020082u, 0x4a040087u, 0xe0701000u, 0x80000201u, 0xbf810000u};
+
+void check(bool condition, const std::string& what) {
+    if (!condition) throw std::runtime_error("staging dirty blocks: " + what);
+}
+
+void setVariable(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+void Register(const std::uint32_t* code, std::size_t bytes) {
+    Shader shader{};
+    shader.file_header = 0x34333231;
+    shader.version = 0x18;
+    shader.header_size = sizeof(Shader);
+    shader.shader_size = static_cast<std::uint32_t>(bytes);
+    shader.code = code;
+    AgcDriverRegisterShader_nid_postfix(&shader);
+}
+
+void Dispatch(const std::uint32_t* code, std::uint32_t* data, std::uint32_t bytes) {
+    const auto codeAddress = reinterpret_cast<std::uintptr_t>(code);
+    const auto address = reinterpret_cast<std::uintptr_t>(data);
+    std::vector<std::uint32_t> words{
+        0xc0027600u, 0x20cu, static_cast<std::uint32_t>(codeAddress >> 8u), static_cast<std::uint32_t>(codeAddress >> 40u),
+        0xc0037600u, 0x207u, Lanes, 1u, 1u,
+        0xc0017600u, 0x213u, 4u << 1u,
+        0xc0047600u, 0x240u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu,
+        0xc0031500u, 1u, 1u, 1u, 0x8041u,
+    };
+    Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    check(sceAgcDriverSubmitAcb(ComputeQueue, &packet) == 0, "submission failed");
+    AgcDriverWaitIdle_nid_postfix();
+}
+
+std::uint32_t Read(std::uint32_t* data, std::size_t dword) {
+    AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(data + dword), 4);
+    return std::atomic_ref<std::uint32_t>(data[dword]).load(std::memory_order_acquire);
+}
+
+void Expect(std::uint32_t* data, std::uint32_t base, const std::string& what) {
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+        const auto value = Read(data, lane);
+        check(value == base + lane, what + ": lane " + std::to_string(lane) + " is " + std::to_string(value) + ", expected " + std::to_string(base + lane));
+    }
+}
+
+std::uint64_t ResidentUses() {
+    const auto counts = AgcDriver::Graphics::ResidentShadowCountsForTests();
+    return counts.fromResident + counts.keptResident;
+}
+
+}
+
+int main() {
+    setVariable("APS5_WRITTEN_SHADOW_MIN_KIB", "0");
+    setVariable("APS5_STAGING_DIRTY_BLOCKS", "1");
+    setVariable("APS5_VERIFY_PERSISTENT_GUEST_MEMORY", "1");
+    void* block = nullptr;
+    try {
+        {
+            const auto device = OpenVulkanTestDevice();
+            if (!device) return VulkanTestSkipped;
+        }
+        block = AllocateWatched(RegionBytes, 65536);
+        if (block == nullptr) {
+            std::puts("skipped, guest memory is not write-watched here");
+            LibcRunShutdown_nid_postfix();
+            return VulkanTestSkipped;
+        }
+        std::memset(block, 0, RegionBytes);
+        GuestAllocations::Mutation().Add(block, RegionBytes, true, true, true);
+        auto* data = static_cast<std::uint32_t*>(block);
+        Register(IncrementCode.data(), sizeof(IncrementCode));
+        Register(StoreCode.data(), sizeof(StoreCode));
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) data[lane] = lane;
+        data[FarDword] = 0xabcu;
+
+        Dispatch(IncrementCode.data(), data, RegionBytes);
+        Expect(data, 1, "first use");
+        const auto before = ResidentUses();
+        const auto quietBefore = AgcDriver::Graphics::ResidentShadowCountsForTests().refreshedBytes;
+        Dispatch(IncrementCode.data(), data, RegionBytes);
+        Expect(data, 2, "second use");
+        const auto counts = AgcDriver::Graphics::ResidentShadowCountsForTests();
+        check(ResidentUses() > before, "the second use of an unchanged written region did not take its resident shadow (captures " + std::to_string(counts.captures) + ", refusals " + std::to_string(counts.captureRefusals) + ", absent " + std::to_string(counts.absentMisses) + ", import " + std::to_string(counts.importMisses) + ", tracker " + std::to_string(counts.trackerMisses) + ")");
+        const auto quiet = AgcDriver::Graphics::ResidentShadowCountsForTests().refreshedBytes - quietBefore;
+        check(quiet == 0, "the second use of an unchanged written region copied " + std::to_string(quiet) + " bytes from its import");
+        std::puts("staging dirty blocks: an unchanged region was served from its resident shadow");
+
+        const auto refreshBefore = AgcDriver::Graphics::ResidentShadowCountsForTests();
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) data[lane] = 100u + lane;
+        Dispatch(IncrementCode.data(), data, RegionBytes);
+        Expect(data, 101, "a use after CPU stores into the first block");
+        const auto refreshAfter = AgcDriver::Graphics::ResidentShadowCountsForTests();
+        check(refreshAfter.refreshed > refreshBefore.refreshed, "the use after a CPU store refreshed no resident shadow");
+        const auto copied = refreshAfter.refreshedBytes - refreshBefore.refreshedBytes;
+        check(copied != 0 && copied < RegionBytes, "the refresh after a CPU store into one block copied " + std::to_string(copied) + " bytes of a " + std::to_string(RegionBytes) + "-byte region");
+        check(Read(data, FarDword) == 0xabcu, "a byte the shader never touched changed");
+        std::printf("staging dirty blocks: a CPU store into one block refreshed %llu of %zu bytes\n", static_cast<unsigned long long>(copied), RegionBytes);
+
+        data[FarDword] = 0xdefu;
+        Dispatch(IncrementCode.data(), data, RegionBytes);
+        Expect(data, 102, "a use after a CPU store into another block only");
+        check(Read(data, FarDword) == 0xdefu, "a CPU store into an untouched block was lost");
+
+        const auto notesBefore = AgcDriver::Graphics::ResidentShadowCountsForTests().gpuDirtyNotes;
+        Dispatch(StoreCode.data(), data, Lanes * 4u);
+        Expect(data, 7, "a store through a smaller written range");
+        Dispatch(IncrementCode.data(), data, RegionBytes);
+        Expect(data, 8, "a use after another build's GPU store into its range");
+        check(AgcDriver::Graphics::ResidentShadowCountsForTests().gpuDirtyNotes > notesBefore, "another build's GPU store marked no resident shadow");
+        std::puts("staging dirty blocks: another build's GPU store reached the next use through its write note");
+
+        AgcDriver::Graphics::StorageTexture::FlushPending(reinterpret_cast<std::uint64_t>(block), RegionBytes, nullptr, "test release");
+        GuestAllocations::Mutation().Remove(block);
+        ReleaseWatched(block, RegionBytes);
+        LibcRunShutdown_nid_postfix();
+        std::puts("staging dirty blocks tests passed");
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        try { LibcRunShutdown_nid_postfix(); } catch (...) {}
+        return 1;
+    }
+}
