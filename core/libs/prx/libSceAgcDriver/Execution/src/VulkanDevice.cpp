@@ -5971,6 +5971,11 @@ DispatchCounters& Dispatches() {
     return counters;
 }
 
+std::array<double, DispatchPhaseCount>& ThreadPhaseMs() {
+    thread_local std::array<double, DispatchPhaseCount> phases{};
+    return phases;
+}
+
 // The [recipe] line (APS5_PROFILE_DRAW, every 10 s), dispatch and indirect rows apart. The
 // pre-check runs without the mutex, so the counters are atomic.
 enum RecipeMiss : std::size_t { MissNoRecipe, MissDevice, MissTemplateGone, MissObjectsGone, MissNotRecordable, RecipeMissCount };
@@ -6109,6 +6114,7 @@ struct DispatchTimer {
         if (!profile) return;
         auto& d = Dispatches();
         callMs[which] += ms;
+        ThreadPhaseMs()[which] += ms;
         d.phaseTotals[which] += ms;
         if (indirect) d.indirectHold.phaseMs[which] += ms;
     }
@@ -6468,6 +6474,36 @@ std::shared_ptr<PreparedDispatch> VulkanDevice::PrepareDispatch(const ShaderReco
     }
     if (prepared->objects != nullptr && prepared->objects->storePages) static_cast<void>(specializedComputePipeline(context, shader, *prepared->objects, {0u, 0u, 0u}, true));
     return prepared;
+}
+
+const char* VulkanDevice::HeldPhaseName(std::size_t phase) {
+    static constexpr std::array<const char*, HeldPhaseCount> names{"reap", "address space", "stage A", "B images", "B upload", "B descriptors", "B bda+other", "revalidate", "full build", "cache insert", "resources other", "proof", "pipeline", "decide", "argument read", "record", "sync", "hook waits"};
+    return phase < names.size() ? names[phase] : "unknown";
+}
+
+std::array<double, VulkanDevice::HeldPhaseCount> VulkanDevice::TakeThreadHeldPhases() {
+    auto& phases = ThreadPhaseMs();
+    std::array<double, HeldPhaseCount> held{};
+    held[HeldReap] = phases[PhaseReap];
+    held[HeldAddressSpace] = phases[PhaseResourcesAddress];
+    held[HeldStageA] = phases[PhaseResourcesALocked];
+    held[HeldImages] = phases[PhaseResourcesImages];
+    held[HeldUpload] = phases[PhaseResourcesUpload];
+    held[HeldDescriptors] = phases[PhaseResourcesDescriptors];
+    held[HeldBdaOther] = phases[PhaseResourcesOther];
+    held[HeldRevalidate] = phases[PhaseResourcesRevalidate];
+    held[HeldFullBuild] = phases[PhaseResourcesFullBuild];
+    held[HeldCacheInsert] = phases[PhaseResourcesInsert];
+    held[HeldResourcesOther] = std::max(0.0, phases[PhaseResources] - phases[PhaseResourcesComplete] - phases[PhaseResourcesRevalidate] - phases[PhaseResourcesFullBuild] - phases[PhaseResourcesInsert]);
+    held[HeldProof] = phases[PhaseProof];
+    held[HeldPipeline] = phases[PhasePipeline];
+    held[HeldDecide] = phases[PhaseDecide];
+    held[HeldArgumentRead] = phases[PhaseArgumentRead];
+    held[HeldRecord] = phases[PhaseRecord];
+    held[HeldSync] = phases[PhaseSync];
+    held[HeldHookWaits] = phases[PhaseResourcesHookWaits];
+    phases = {};
+    return held;
 }
 
 std::span<const double, 5> VulkanDevice::PreparePhaseMs(const PreparedDispatch& prepared) {

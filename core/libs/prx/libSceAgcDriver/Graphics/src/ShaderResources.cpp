@@ -2511,7 +2511,7 @@ bool UsesAddressTables(const CompiledShader& compute) {
 
 bool SplitBufferCommit() {
     static const bool enabled = std::getenv("APS5_SPLIT_BUFFER_COMMIT") != nullptr;
-    return enabled;
+    return enabled || RuntimeSwitches::Set(RuntimeSwitch::ShortGpuLock);
 }
 
 std::uint64_t SplitVerifyEvery() {
@@ -2532,6 +2532,9 @@ struct SplitCounters {
     std::atomic<std::uint64_t> wastedUs{0};
     std::atomic<std::uint64_t> seen{0};
     std::atomic<std::int64_t> reported{0};
+    std::atomic<std::uint64_t> preparedTotal{0};
+    std::atomic<std::uint64_t> committedTotal{0};
+    std::atomic<std::uint64_t> refusedAtCommitTotal{0};
 };
 
 SplitCounters& Splits() {
@@ -2569,6 +2572,15 @@ void ReportSplits() {
     AgcDriver::ProfilePrint_nid_no_patch("[split-buffer] (10 s): %llu address-based builds committed after an unlocked stage A (%.1f ms of stage A moved out of the lock, %.1f ms of locked commits), %llu fell back to the locked build (%s; %.1f ms of unlocked work discarded); verified %llu, verify skipped %llu\n", static_cast<unsigned long long>(commits), static_cast<double>(saved) / 1000.0, static_cast<double>(commitUs) / 1000.0, static_cast<unsigned long long>(fallbacks), reasons.empty() ? "none" : reasons.c_str(), static_cast<double>(wasted) / 1000.0, static_cast<unsigned long long>(verified), static_cast<unsigned long long>(skipped));
 }
 
+}
+
+SplitCommitTotals SplitCommitCounts() {
+    const auto& counters = Splits();
+    return {counters.preparedTotal.load(std::memory_order_relaxed), counters.committedTotal.load(std::memory_order_relaxed), counters.refusedAtCommitTotal.load(std::memory_order_relaxed)};
+}
+
+void NoteSplitPrepared() {
+    Splits().preparedTotal.fetch_add(1, std::memory_order_relaxed);
 }
 
 void NoteSplitFallback(SplitFallback reason, double wastedUs) {
@@ -2651,6 +2663,7 @@ void ShaderResources::CompleteDeferred(std::shared_ptr<ShaderResources>& resourc
         if (refused.has_value()) NoteSplitFallback(*refused, resources->splitPrepareUs);
     }
     if (resources->splitState == SplitState::Abandoned || refused.has_value()) {
+        Splits().refusedAtCommitTotal.fetch_add(1, std::memory_order_relaxed);
         auto rebuilt = resources->lockedRebuild();
         resources = std::move(rebuilt);
         resources->Complete();
@@ -2664,6 +2677,7 @@ void ShaderResources::CompleteDeferred(std::shared_ptr<ShaderResources>& resourc
     if (every != 0 && counters.seen.fetch_add(1, std::memory_order_relaxed) % every == 0) check = resources->lockedRebuild();
     resources->Complete();
     counters.commits.fetch_add(1, std::memory_order_relaxed);
+    counters.committedTotal.fetch_add(1, std::memory_order_relaxed);
     counters.savedUs.fetch_add(static_cast<std::uint64_t>(resources->splitPrepareUs), std::memory_order_relaxed);
     counters.commitUs.fetch_add(static_cast<std::uint64_t>(commitUs), std::memory_order_relaxed);
     if (check != nullptr) {

@@ -330,6 +330,9 @@ public:
         std::uint64_t checked, presyncs, keyChecks, keyWaits;
     };
     static PresyncStatistics PresyncCounts();
+    enum HeldPhase : std::size_t { HeldReap, HeldAddressSpace, HeldStageA, HeldImages, HeldUpload, HeldDescriptors, HeldBdaOther, HeldRevalidate, HeldFullBuild, HeldCacheInsert, HeldResourcesOther, HeldProof, HeldPipeline, HeldDecide, HeldArgumentRead, HeldRecord, HeldSync, HeldHookWaits, HeldPhaseCount };
+    static const char* HeldPhaseName(std::size_t phase);
+    static std::array<double, HeldPhaseCount> TakeThreadHeldPhases();
     static std::uint64_t UpscaledPresents();
     // Stage A of a dispatch's resource build, run WITHOUT GuestMemory::GpuMutex before Dispatch or
     // DispatchIndirect: the binding plan, data buffers, imports already serving the guest buffers,

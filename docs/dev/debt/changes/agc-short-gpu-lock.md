@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Opt-in draw paths
+
+- [Short GPU lock](../../../core/libs/prx/libSceAgcDriver/Execution/src/Driver/Dispatch/Dispatch.cpp) (`APS5_SHORT_GPU_LOCK`) - opt-in. Only the stage A of an address-based compute build leaves the GPU mutex, and only while the cached address space stays current. The rest of a dispatch hold stays under the mutex because it uses state that the mutex guards: the address space rebuilt after a registry or imports change (imports retire to the recorder, mirror refreshes can wait for recorded work), stage B's upload (`GuestBufferMemory::UploadFinish`: import lookups, pending storage image flushes, recorded GPU copies), stage B's image lookups, a cached object's `Revalidate` and the record. In PPSA38500's game world most address-based builds miss the cached space after a registry generation change, so the rebuild under the mutex remains the largest part of the hold. Closes when: a run of PPSA38500 with the switch shows, in its `[lock-held]` and `[split-buffer]` lines, that the holds are short enough to keep, or the address space rebuild and the upload's import pass move out of the mutex.
