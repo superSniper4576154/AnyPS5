@@ -5131,6 +5131,7 @@ void Recorder::Submit() {
         recordBarrier(open->commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
         CountBarriers(CommandClass::Draw);
     }
+    GuestBufferMemory::CheckPageCoherenceAtSubmit(*this, open->commands);
     EndGpuTiming(open->batchTiming);
     if (open->timingRequests != 0) timingHighWater = std::max(open->timingRequests, timingHighWater - timingHighWater / 16u);
     if (!GpuTimingEnabled()) reportBarriers();

@@ -5215,7 +5215,7 @@ bool ShaderResources::Revalidate(std::span<const CompiledShader> shaders, ProofR
         provedEpoch = 0;
         return false;
     }
-    if (EpochProofs() && !perUseTextures) {
+    if (EpochProofs() && !perUseTextures && !guestMemory.HasCoherentReads()) {
         const auto epoch = GuestMemory::CollectEpoch();
         const auto proof = GuestMemory::ProofSerial();
         const auto pending = StorageTexture::PendingSerial();

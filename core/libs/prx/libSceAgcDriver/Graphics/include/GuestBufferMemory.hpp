@@ -309,6 +309,8 @@ struct PageCoherenceCounts {
     std::uint64_t capHits = 0;
     std::uint64_t capBytes = 0;
     std::uint64_t keptAliased = 0;
+    std::uint64_t fullChecks = 0;
+    std::uint64_t fullRaced = 0;
 };
 struct PageCoherenceLimits {
     std::uint64_t budgetBytes = 0;
@@ -622,6 +624,8 @@ public:
     static std::uint64_t CarriedShadowReadDrops();
     static std::uint64_t CarriedShadowCopies();
     static void NoteGpuStore(std::uint64_t begin, std::uint64_t end, bool reach = false);
+    static void CheckPageCoherenceAtSubmit(Recorder& recorder, VkCommandBuffer commands);
+    bool HasCoherentReads() const { return !coherentReads.empty(); }
     // Whether registered allocations are pinned until write-back (address-based shaders): by this
     // build's own lease, or by the cached address space it holds.
     bool HoldsLease() const { return !lease.empty() || space != nullptr; }

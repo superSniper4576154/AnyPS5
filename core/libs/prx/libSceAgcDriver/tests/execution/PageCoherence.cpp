@@ -252,6 +252,7 @@ PageCoherenceCounts Since(const PageCoherenceCounts& before) {
     after.capHits -= before.capHits;
     after.capBytes -= before.capBytes;
     after.keptAliased -= before.keptAliased;
+    after.reused -= before.reused;
     return after;
 }
 
@@ -372,6 +373,35 @@ void DescriptorStoreTest(AgcDriver::VulkanDevice& device, const GuestHeap& heap,
         check(heap.Load(Offset + thread * sizeof(std::uint32_t)) == (0x3c000000u | thread), "the CPU lost a descriptor store of thread " + std::to_string(thread));
     }
     std::puts("page coherence: another build's descriptor store reached the next read through its write note");
+}
+
+void ReusedBuildTest(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const OutputBlock& output) {
+    constexpr std::uint64_t Offset = 19 * Block + 0x300;
+    const auto load = LoadWork(heap.Address() + Offset, output);
+    const auto compiled = Compile(device, load.code, load.userData);
+    const auto dispatch = [&] {
+        std::fill(output.Data(), output.Data() + Threads, 0xdeadbeefu);
+        device.Dispatch(compiled, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(load.code.data()));
+        device.WaitIdle();
+    };
+    const auto before = PageCoherenceCounters();
+    for (int batch = 0; batch < 4; ++batch) {
+        dispatch();
+        ExpectOutput(output, SeededAt(Offset), "a reused build's read of the heap");
+    }
+    const OutputBlock source;
+    for (std::uint32_t round = 0; round < 3; ++round) {
+        for (std::uint32_t thread = 0; thread < Threads; ++thread) source.Data()[thread] = (0x31000000u + (round << 16u)) | thread;
+        Submit(device, {CopyWork(reinterpret_cast<std::uintptr_t>(source.Data()), heap.Address() + Offset)});
+        dispatch();
+        ExpectOutput(output, [round](std::uint32_t thread) { return (0x31000000u + (round << 16u)) | thread; }, "a reused build's read after another build's GPU store, round " + std::to_string(round));
+        heap.Store(Offset + 8 * sizeof(std::uint32_t), 0x32000000u | round);
+        dispatch();
+        ExpectOutput(output, [round](std::uint32_t thread) { return thread == 8 ? 0x32000000u | round : (0x31000000u + (round << 16u)) | thread; }, "a reused build's read after a CPU store, round " + std::to_string(round));
+    }
+    for (std::uint32_t thread = 0; thread < Threads; ++thread) heap.Store(Offset + thread * sizeof(std::uint32_t), Seeded(Offset + thread * sizeof(std::uint32_t)));
+    const auto counted = Since(before);
+    std::printf("page coherence: a reused build read every GPU and CPU store (%llu builds, %llu reused)\n", static_cast<unsigned long long>(counted.builds), static_cast<unsigned long long>(counted.reused));
 }
 
 void AliasTest(AgcDriver::VulkanDevice& device, const OutputBlock& output) {
@@ -544,6 +574,7 @@ int main() {
         GpuStoreTest(*device, heap, output);
         ChainedStoreTest(*device, heap, output);
         DescriptorStoreTest(*device, heap, output);
+        ReusedBuildTest(*device, heap, output);
         AliasTest(*device, output);
         LaterAliasTest(*device, output);
         WriteRateTest(*device, output);
