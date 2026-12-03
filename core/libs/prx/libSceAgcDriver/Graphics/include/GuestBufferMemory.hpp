@@ -159,6 +159,9 @@ bool SpaceTrimLease();
 void SetPatchAddressSpace(bool enabled);
 bool PatchAddressSpace();
 void SetVerifyPatchAddressSpace(std::uint64_t every);
+void SetStableAddressSpace(bool enabled);
+bool StableAddressSpace();
+void SetVerifyStableAddressSpace(bool enabled);
 void SetImportRetireCredit(bool enabled);
 // The larger of 6 GiB and half the physical memory, at most the largest host heap less the larger of 2 GiB and half
 // that heap: the other half stays for the buffers, mirrors and textures that share it.
@@ -404,6 +407,15 @@ struct AddressSpaceStats {
     std::uint64_t patchAbandoned = 0;
     std::uint64_t patchVerified = 0;
     std::uint64_t patchVerifySkipped = 0;
+    std::uint64_t changesOutside = 0;
+    std::uint64_t changesOver = 0;
+    std::uint64_t changesUnknown = 0;
+    std::uint64_t stableKept = 0;
+    std::uint64_t stableKeptSplit = 0;
+    std::uint64_t stableVerified = 0;
+    std::uint64_t stableVerifySkipped = 0;
+    std::uint64_t waiterSpansUnpinned = 0;
+    std::uint64_t waiterDropsSkipped = 0;
 };
 AddressSpaceStats AddressSpaceCounters();
 

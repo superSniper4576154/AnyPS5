@@ -240,6 +240,25 @@ void SetVerifyPatchAddressSpace(std::uint64_t every) {
     verifyPatchAddressSpace.store(every, std::memory_order_relaxed);
 }
 
+std::atomic<bool> stableAddressSpace{[] {
+    const char* value = std::getenv("APS5_STABLE_ADDRESS_SPACE");
+    return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+}()};
+
+void SetStableAddressSpace(bool enabled) {
+    stableAddressSpace.store(enabled, std::memory_order_relaxed);
+}
+
+bool StableAddressSpace() {
+    return stableAddressSpace.load(std::memory_order_relaxed);
+}
+
+std::atomic<bool> verifyStableAddressSpace{std::getenv("APS5_VERIFY_STABLE_ADDRESS_SPACE") != nullptr};
+
+void SetVerifyStableAddressSpace(bool enabled) {
+    verifyStableAddressSpace.store(enabled, std::memory_order_relaxed);
+}
+
 std::atomic<bool> importRetireCredit{std::getenv("APS5_IMPORT_RETIRE_CREDIT") != nullptr};
 
 void SetImportRetireCredit(bool enabled) {
@@ -497,6 +516,15 @@ struct AddressSpaceCache {
     std::atomic<std::uint64_t> heapRetryImports{0};
     std::atomic<std::uint64_t> heapRetryOwed{0};
     std::atomic<std::uint64_t> heapRetryRetakes{0};
+    std::atomic<std::uint64_t> changesOutside{0};
+    std::atomic<std::uint64_t> changesOver{0};
+    std::atomic<std::uint64_t> changesUnknown{0};
+    std::atomic<std::uint64_t> stableKept{0};
+    std::atomic<std::uint64_t> stableKeptSplit{0};
+    std::atomic<std::uint64_t> stableVerified{0};
+    std::atomic<std::uint64_t> stableVerifySkipped{0};
+    std::atomic<std::uint64_t> waiterSpansUnpinned{0};
+    std::atomic<std::uint64_t> waiterDropsSkipped{0};
 };
 
 AddressSpaceCache& Spaces() {
@@ -559,6 +587,83 @@ GuestAllocations::Lease trimmedAddressLease(const GuestAllocations::Lease& full)
 bool addressSpaceCacheEnabled() {
     static const bool disabled = std::getenv("APS5_NO_ADDRESS_SPACE_CACHE") != nullptr;
     return !disabled;
+}
+
+bool profileAddressSpace() {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    return profile;
+}
+
+constexpr std::size_t StableSpanLimit = 4096;
+
+bool leasePinsSpan(const GuestAllocations::Lease& lease, std::uint64_t begin, std::uint64_t end) {
+    const auto found = std::partition_point(lease.begin(), lease.end(), [&](const std::shared_ptr<const GuestAllocations::Range>& range) { return range == nullptr || range->address + range->bytes <= begin; });
+    return found != lease.end() && *found != nullptr && (*found)->address < end;
+}
+
+bool spaceMapsSpan(const GuestBufferMemory::AddressSpace& space, std::uint64_t begin, std::uint64_t end) {
+    const auto& mapped = space.mapped;
+    const auto found = std::partition_point(mapped.begin(), mapped.end(), [&](const GuestBufferMemory::AddressSpace::MappedRange& range) { return range.end <= begin; });
+    if (found != mapped.end() && found->begin < end) return true;
+    return std::any_of(space.copied.begin(), space.copied.end(), [&](const auto& range) { return range.begin < end && begin < range.end; });
+}
+
+bool registryMapsGpuIn(std::uint64_t begin, std::uint64_t end) {
+    for (auto at = begin; at < end;) {
+        const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(at), true);
+        if (range == nullptr || range->bytes == 0 || range->address >= end) return false;
+        if (range->gpu && range->HostReadable()) return true;
+        const auto next = range->address + range->bytes;
+        if (next <= at) return true;
+        at = next;
+    }
+    return false;
+}
+
+enum class SpaceChanges : std::uint8_t { Outside, Over, Unknown };
+
+SpaceChanges classifySpaceChanges(const GuestBufferMemory::AddressSpace& space, std::uint64_t since, std::uint64_t& through) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+    if (!GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(since, spans, through)) return SpaceChanges::Unknown;
+    if (spans.size() > StableSpanLimit || (space.mapped.empty() && !space.base.empty())) return SpaceChanges::Unknown;
+    for (const auto& [begin, end] : spans) {
+        if (spaceMapsSpan(space, begin, end) || registryMapsGpuIn(begin, end)) return SpaceChanges::Over;
+    }
+    return SpaceChanges::Outside;
+}
+
+void countSpaceChanges(SpaceChanges changes) {
+    auto& spaces = Spaces();
+    (changes == SpaceChanges::Outside ? spaces.changesOutside : changes == SpaceChanges::Over ? spaces.changesOver : spaces.changesUnknown).fetch_add(1, std::memory_order_relaxed);
+}
+
+bool verifiedStableSpace(const GuestBufferMemory::AddressSpace& space, std::uint64_t through) {
+    if (!verifyStableAddressSpace.load(std::memory_order_relaxed)) return true;
+    const auto fresh = GuestAllocations::GuestAllocationsAcquireRegistered_nid_postfix();
+    if (GuestAllocations::GuestAllocationsGeneration_nid_postfix() != through) {
+        Spaces().stableVerifySkipped.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    Require(sameAddressRanges(space.lease, fresh), "a cached address space kept across a registry change does not lease the registry's GPU ranges (APS5_VERIFY_STABLE_ADDRESS_SPACE)");
+    Spaces().stableVerified.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+bool keepStableSpace(const GuestBufferMemory::AddressSpace& space, std::uint64_t generation, bool split) {
+    auto seen = space.generation.load(std::memory_order_acquire);
+    if (seen == generation) return true;
+    if (seen > generation) return false;
+    const bool stable = stableAddressSpace.load(std::memory_order_relaxed);
+    if (!stable && !(profileAddressSpace() && !split)) return false;
+    std::uint64_t through = 0;
+    const auto changes = classifySpaceChanges(space, seen, through);
+    if (!split) countSpaceChanges(changes);
+    if (!stable || changes != SpaceChanges::Outside || through < generation) return false;
+    if (!verifiedStableSpace(space, through)) return false;
+    while (seen < generation && !space.generation.compare_exchange_weak(seen, generation, std::memory_order_acq_rel, std::memory_order_acquire)) {}
+    if (space.generation.load(std::memory_order_acquire) != generation) return false;
+    (split ? Spaces().stableKeptSplit : Spaces().stableKept).fetch_add(1, std::memory_order_relaxed);
+    return true;
 }
 
 struct DmaBufImportFailure : std::runtime_error {
@@ -4864,7 +4969,13 @@ bool WaitForLeasesAndImports(std::uintptr_t address, std::size_t bytes) {
     // reference: no GPU wait, no device lock (the mutating thread may be a driver thread holding
     // it). The registry rescans; a range still pinned by a build or a batch holding the space comes
     // back here and finishes lease batches below.
-    if (auto dropped = Spaces().current.exchange(nullptr); dropped != nullptr) {
+    bool keepSpace = false;
+    if (const auto held = Spaces().current.load(); held != nullptr && !leasePinsSpan(held->lease, address, static_cast<std::uint64_t>(address) + bytes)) {
+        Spaces().waiterSpansUnpinned.fetch_add(1, std::memory_order_relaxed);
+        keepSpace = stableAddressSpace.load(std::memory_order_relaxed);
+        if (keepSpace) Spaces().waiterDropsSkipped.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (auto dropped = keepSpace ? std::shared_ptr<const GuestBufferMemory::AddressSpace>{} : Spaces().current.exchange(nullptr); dropped != nullptr) {
         Spaces().droppedByWaiter.store(true, std::memory_order_relaxed);
         Spaces().waiterDrops.fetch_add(1, std::memory_order_relaxed);
         {
@@ -5080,7 +5191,7 @@ LeaseStats LeaseCounters() {
 AddressSpaceStats AddressSpaceCounters() {
     const auto& cache = Spaces();
     const auto load = [](const std::atomic<std::uint64_t>& counter) { return counter.load(std::memory_order_relaxed); };
-    return {addressSpaceCacheEnabled(), load(cache.hits), load(cache.rebuiltFirst), load(cache.rebuiltGeneration), load(cache.rebuiltEpoch), load(cache.rebuiltDevice), load(cache.rebuiltWaiterDrop), load(cache.unpublished), load(cache.dissolvedOverlap), load(cache.dissolvedImports), load(cache.waiterDrops), load(cache.patchedEpoch), load(cache.rebuiltGrowth), load(cache.heapRetries), load(cache.heapRetryImports), load(cache.heapRetryOwed), load(cache.heapRetryRetakes), load(cache.bumpedGeneration), load(cache.refusedBump), load(cache.builtAnew), load(cache.builtAnewUs), load(cache.waiterDropsGpu), load(cache.waiterDropsOther), load(cache.patchedGeneration), load(cache.patchedWaiterDrop), load(cache.patchedImports), load(cache.patchedGrowth), load(cache.patchedOther), load(cache.patchedUs), load(cache.patchKeptRegions), load(cache.patchRebuiltRanges), load(cache.patchMappedRanges), load(cache.patchAbandoned), load(cache.patchVerified), load(cache.patchVerifySkipped)};
+    return {addressSpaceCacheEnabled(), load(cache.hits), load(cache.rebuiltFirst), load(cache.rebuiltGeneration), load(cache.rebuiltEpoch), load(cache.rebuiltDevice), load(cache.rebuiltWaiterDrop), load(cache.unpublished), load(cache.dissolvedOverlap), load(cache.dissolvedImports), load(cache.waiterDrops), load(cache.patchedEpoch), load(cache.rebuiltGrowth), load(cache.heapRetries), load(cache.heapRetryImports), load(cache.heapRetryOwed), load(cache.heapRetryRetakes), load(cache.bumpedGeneration), load(cache.refusedBump), load(cache.builtAnew), load(cache.builtAnewUs), load(cache.waiterDropsGpu), load(cache.waiterDropsOther), load(cache.patchedGeneration), load(cache.patchedWaiterDrop), load(cache.patchedImports), load(cache.patchedGrowth), load(cache.patchedOther), load(cache.patchedUs), load(cache.patchKeptRegions), load(cache.patchRebuiltRanges), load(cache.patchMappedRanges), load(cache.patchAbandoned), load(cache.patchVerified), load(cache.patchVerifySkipped), load(cache.changesOutside), load(cache.changesOver), load(cache.changesUnknown), load(cache.stableKept), load(cache.stableKeptSplit), load(cache.stableVerified), load(cache.stableVerifySkipped), load(cache.waiterSpansUnpinned), load(cache.waiterDropsSkipped)};
 }
 
 std::string AddressCopyOverflow(std::vector<AddressCopy> copies, std::uint64_t limit) {
@@ -6094,6 +6205,23 @@ void GuestBufferMemory::CountAddressBuild(double snapshotsUs) {
         fallbackReasons += text;
     }
     AgcDriver::ProfilePrint_nid_no_patch("[address] mirror publish (10 s): published %llu (%.1f MiB), skipped unchanged %llu, fallbacks %llu (%s), refreshes %llu%s\n", delta(publish.published, publishSeen.published), static_cast<double>(publish.bytes - publishSeen.bytes) / 1048576.0, delta(publish.skipped, publishSeen.skipped), delta(publish.fallbacks, publishSeen.fallbacks), fallbackReasons.empty() ? "none" : fallbackReasons.c_str(), delta(publish.refreshed, publishSeen.refreshed), StorageTexture::MirrorPublishEnabled() ? "" : " (off)");
+    static GuestAllocations::BumpCounts bumpSeen{};
+    GuestAllocations::BumpCounts bumps{};
+    GuestAllocations::GuestAllocationsBumpCounts_nid_no_patch(&bumps);
+    std::string sources;
+    std::uint64_t bumpTotal = 0;
+    for (std::size_t source = 0; source < GuestAllocations::BumpSources; ++source) {
+        const auto count = bumps.bumps[source] - bumpSeen.bumps[source];
+        const auto waits = bumps.pinWaits[source] - bumpSeen.pinWaits[source];
+        const auto drains = bumps.importDrains[source] - bumpSeen.importDrains[source];
+        bumpTotal += count;
+        if (count == 0 && waits == 0 && drains == 0) continue;
+        char text[160];
+        std::snprintf(text, sizeof(text), "%s%s %llu (gpu %llu, pin waits %llu, import drains %llu)", sources.empty() ? "" : ", ", GuestAllocations::BumpSourceNames[source], static_cast<unsigned long long>(count), static_cast<unsigned long long>(bumps.gpu[source] - bumpSeen.gpu[source]), static_cast<unsigned long long>(waits), static_cast<unsigned long long>(drains));
+        sources += text;
+    }
+    AgcDriver::ProfilePrint_nid_no_patch("[space-bumps] (10 s): registry generation moved %llu times by source: %s; generation misses whose changes lie outside the space %llu, over it %llu, unknown (log incomplete, retiring or over %zu spans) %llu; kept by APS5_STABLE_ADDRESS_SPACE %llu (split stage A %llu), verified %llu, verify skipped %llu; pin-waiter calls over spans the space's lease does not pin %llu (drops skipped %llu)%s\n", static_cast<unsigned long long>(bumpTotal), sources.empty() ? "none" : sources.c_str(), delta(space.changesOutside, spaceSeen.changesOutside), delta(space.changesOver, spaceSeen.changesOver), StableSpanLimit, delta(space.changesUnknown, spaceSeen.changesUnknown), delta(space.stableKept, spaceSeen.stableKept), delta(space.stableKeptSplit, spaceSeen.stableKeptSplit), delta(space.stableVerified, spaceSeen.stableVerified), delta(space.stableVerifySkipped, spaceSeen.stableVerifySkipped), delta(space.waiterSpansUnpinned, spaceSeen.waiterSpansUnpinned), delta(space.waiterDropsSkipped, spaceSeen.waiterDropsSkipped), stableAddressSpace.load(std::memory_order_relaxed) ? "" : " (APS5_STABLE_ADDRESS_SPACE off)");
+    bumpSeen = bumps;
     publishSeen = publish;
     totals.tableSeen = table;
     totals.spaceSeen = space;
@@ -6354,6 +6482,7 @@ std::shared_ptr<const GuestBufferMemory::AddressSpace> GuestBufferMemory::takeCa
     const bool importable = context.hostImportAlignment != 0;
     auto current = spaces.current.load();
     const auto published = current;
+    if (current != nullptr && current->device == context.device) keepStableSpace(*current, generation, expectedSerial != 0);
     if (expectedSerial == 0 && current != nullptr && current->device == context.device && current->generation.load(std::memory_order_acquire) < generation && spaceGenerationBumpEnabled()) {
         const auto fresh = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
         if (sameAddressRanges(current->lease, fresh)) {
@@ -6941,7 +7070,7 @@ void GuestBufferMemory::AcquireRegistered() {
                 built->device = context.device;
                 built->serial = spaces.serials.fetch_add(1, std::memory_order_relaxed) + 1;
                 built->lease = trimmedAddressLease(lease);
-                if (patchAddressSpace.load(std::memory_order_relaxed)) {
+                if (patchAddressSpace.load(std::memory_order_relaxed) || stableAddressSpace.load(std::memory_order_relaxed) || profileAddressSpace()) {
                     built->mapped.reserve(lease.size());
                     for (const auto& range : lease) {
                         if (range->HostReadable() && range->gpu) built->mapped.push_back({range->address, range->address + range->bytes, range});
@@ -7016,7 +7145,7 @@ std::optional<SplitFallback> GuestBufferMemory::AcquireRegisteredUnordered() {
         auto current = Spaces().current.load();
         if (current == nullptr) return SplitFallback::NoSpace;
         if (current->device != context.device) return SplitFallback::Device;
-        if (current->generation.load(std::memory_order_acquire) != generation) return SplitFallback::Generation;
+        if (current->generation.load(std::memory_order_acquire) != generation && !(stableAddressSpace.load(std::memory_order_relaxed) && keepStableSpace(*current, generation, true))) return SplitFallback::Generation;
         {
             auto& state = Imports();
             std::lock_guard lock(state.mutex);

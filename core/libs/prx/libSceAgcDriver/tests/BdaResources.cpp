@@ -772,11 +772,14 @@ void spaceGenerationBumpTests(const Context& context) {
     if (!AddressSpaceCounters().enabled) return;
     const bool before = SpaceGenerationBump();
     const bool trimmed = SpaceTrimLease();
+    const bool stable = StableAddressSpace();
+    SetStableAddressSpace(false);
     SetSpaceTrimLease(false);
     spaceGenerationBumpScenario(context, false);
     spaceGenerationBumpScenario(context, true);
     SetSpaceGenerationBump(before);
     SetSpaceTrimLease(trimmed);
+    SetStableAddressSpace(stable);
 }
 
 void spaceTrimScenario(const Context& context, bool trimming) {
@@ -843,10 +846,13 @@ void spaceTrimLeaseTests(const Context& context) {
     if (!AddressSpaceCounters().enabled) return;
     const bool bump = SpaceGenerationBump();
     const bool trim = SpaceTrimLease();
+    const bool stable = StableAddressSpace();
+    SetStableAddressSpace(false);
     spaceTrimScenario(context, false);
     spaceTrimScenario(context, true);
     SetSpaceGenerationBump(bump);
     SetSpaceTrimLease(trim);
+    SetStableAddressSpace(stable);
 }
 
 void spacePatchScenario(const Context& context, bool verifying) {
@@ -915,8 +921,11 @@ void spacePatchTests(const Context& context) {
     const bool bump = SpaceGenerationBump();
     const bool trim = SpaceTrimLease();
     const bool patch = PatchAddressSpace();
+    const bool stable = StableAddressSpace();
+    SetStableAddressSpace(false);
     spacePatchScenario(context, false);
     spacePatchScenario(context, true);
+    SetStableAddressSpace(stable);
     SetPatchAddressSpace(patch);
     SetVerifyPatchAddressSpace(0);
     SetSpaceGenerationBump(bump);
@@ -2610,13 +2619,16 @@ void importValidityBackingTests(const Context& context) {
 struct SpaceGenerationBumpOff {
     bool was = SpaceGenerationBump();
     bool trimmed = SpaceTrimLease();
+    bool stable = StableAddressSpace();
     SpaceGenerationBumpOff() {
         SetSpaceGenerationBump(false);
         SetSpaceTrimLease(false);
+        SetStableAddressSpace(false);
     }
     ~SpaceGenerationBumpOff() {
         SetSpaceGenerationBump(was);
         SetSpaceTrimLease(trimmed);
+        SetStableAddressSpace(stable);
     }
 };
 

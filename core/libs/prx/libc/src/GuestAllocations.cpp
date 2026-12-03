@@ -232,6 +232,8 @@ void require(bool condition, const char* reason) {
 // A mutation holds the registry lock and remembers the ranges it changed, which are reported to the
 // invalidator once the generation has moved on, so a cache that observed the old state meanwhile
 // notices either way.
+enum MutationOp : std::uint32_t { OpAdd = 1u, OpRemove = 2u, OpProtect = 4u, OpUnmap = 8u, OpImage = 16u };
+
 struct MutationState {
     std::unique_lock<std::mutex> lock;
     std::vector<std::pair<std::uintptr_t, std::size_t>> changed;
@@ -239,7 +241,50 @@ struct MutationState {
     std::vector<std::pair<std::uintptr_t, std::size_t>> unpinned;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> replaced;
     bool untracked = false;
+    std::uint32_t ops = 0;
+    std::uint32_t tag = static_cast<std::uint32_t>(BumpSource::Count);
+    bool gpu = false;
+    std::uint32_t pinWaits = 0;
+    std::uint32_t importDrains = 0;
 };
+
+struct BumpTally {
+    std::array<std::atomic<std::uint64_t>, BumpSources> bumps{};
+    std::array<std::atomic<std::uint64_t>, BumpSources> gpu{};
+    std::array<std::atomic<std::uint64_t>, BumpSources> pinWaits{};
+    std::array<std::atomic<std::uint64_t>, BumpSources> importDrains{};
+};
+
+BumpTally& bumpTally() {
+    static auto* value = new BumpTally;
+    return *value;
+}
+
+void countBump(BumpSource source, bool gpu, std::uint32_t pinWaits, std::uint32_t importDrains) {
+    const auto index = static_cast<std::size_t>(source);
+    auto& tally = bumpTally();
+    tally.bumps[index].fetch_add(1, std::memory_order_relaxed);
+    if (gpu) tally.gpu[index].fetch_add(1, std::memory_order_relaxed);
+    if (pinWaits != 0) tally.pinWaits[index].fetch_add(pinWaits, std::memory_order_relaxed);
+    if (importDrains != 0) tally.importDrains[index].fetch_add(importDrains, std::memory_order_relaxed);
+}
+
+BumpSource mutationSource(const MutationState& state) {
+    if (state.tag < BumpSources) return static_cast<BumpSource>(state.tag);
+    if ((state.ops & OpUnmap) != 0) return BumpSource::Unmap;
+    if ((state.ops & OpProtect) != 0) return BumpSource::Protect;
+    if ((state.ops & OpImage) != 0) return BumpSource::Image;
+    if ((state.ops & OpRemove) != 0) return BumpSource::Remove;
+    if ((state.ops & OpAdd) != 0) return BumpSource::Map;
+    return BumpSource::NoChange;
+}
+
+void noteOp(void* mutation, MutationOp op, bool gpu) {
+    if (mutation == nullptr) return;
+    auto* state = static_cast<MutationState*>(mutation);
+    state->ops |= op;
+    state->gpu = state->gpu || gpu;
+}
 
 void recordChange(void* mutation, const void* pointer, std::size_t bytes) {
     if (mutation != nullptr && bytes != 0) static_cast<MutationState*>(mutation)->changed.emplace_back(reinterpret_cast<std::uintptr_t>(pointer), bytes);
@@ -251,6 +296,7 @@ void recordReplaced(void* mutation, std::uint64_t begin, std::uint64_t end) {
 
 void markUntracked(void* mutation) {
     if (mutation != nullptr) static_cast<MutationState*>(mutation)->untracked = true;
+    noteOp(mutation, OpImage, false);
 }
 
 #if !defined(_WIN32) && !defined(__APPLE__) && !defined(__EMSCRIPTEN__)
@@ -317,6 +363,7 @@ void GuestAllocationsEnd_nid_postfix(void* mutation) noexcept {
         complete = false;
     }
     const auto ended = logChanges(spans, complete);
+    countBump(mutationSource(*state), state->gpu, state->pinWaits, state->importDrains);
     if (const auto callback = invalidator.load(std::memory_order_acquire)) {
         for (const auto& [address, bytes] : state->changed) callback(address, bytes);
     }
@@ -354,10 +401,32 @@ void GuestAllocationsSetInvalidator_nid_postfix(void (*callback)(std::uintptr_t,
     invalidator.store(callback, std::memory_order_release);
 }
 
-void GuestAllocationsInvalidate_nid_postfix(std::uintptr_t address, std::size_t bytes) {
+void GuestAllocationsInvalidateFrom_nid_no_patch(std::uintptr_t address, std::size_t bytes, std::uint32_t source) {
+    require(source < BumpSources, "unknown guest allocation change source");
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, address + bytes}}};
     logChanges(span, bytes <= std::numeric_limits<std::uint64_t>::max() - address);
+    countBump(static_cast<BumpSource>(source), false, 0, 0);
     if (const auto callback = invalidator.load(std::memory_order_acquire)) callback(address, bytes);
+}
+
+void GuestAllocationsInvalidate_nid_postfix(std::uintptr_t address, std::size_t bytes) {
+    GuestAllocationsInvalidateFrom_nid_no_patch(address, bytes, static_cast<std::uint32_t>(BumpSource::Invalidate));
+}
+
+void GuestAllocationsTagMutation_nid_no_patch(void* mutation, std::uint32_t source) {
+    require(source < BumpSources, "unknown guest allocation change source");
+    if (mutation != nullptr) static_cast<MutationState*>(mutation)->tag = source;
+}
+
+void GuestAllocationsBumpCounts_nid_no_patch(BumpCounts* counts) {
+    require(counts != nullptr, "guest allocation change counts need a target");
+    auto& tally = bumpTally();
+    for (std::size_t index = 0; index < BumpSources; ++index) {
+        counts->bumps[index] = tally.bumps[index].load(std::memory_order_relaxed);
+        counts->gpu[index] = tally.gpu[index].load(std::memory_order_relaxed);
+        counts->pinWaits[index] = tally.pinWaits[index].load(std::memory_order_relaxed);
+        counts->importDrains[index] = tally.importDrains[index].load(std::memory_order_relaxed);
+    }
 }
 
 bool GuestAllocationsChangesSince_nid_no_patch(std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, std::uint64_t& current) {
@@ -568,6 +637,7 @@ void GuestAllocationsUnregisterImage_nid_postfix(void* mutation, const void* ima
     const auto found = state.registeredImages.find(reinterpret_cast<std::uintptr_t>(image));
     if (found == state.registeredImages.end()) return;
     const auto [begin, end] = *found;
+    noteOp(mutation, OpImage, false);
     GuestAllocationsRequireUnpinned_nid_postfix(mutation, image, end - begin);
     recordChange(mutation, image, end - begin);
     std::erase_if(state.ranges, [&](const auto& entry) { return !entry.second->releasable && entry.second->allocationAddress >= begin && entry.second->allocationAddress < end; });
@@ -575,6 +645,7 @@ void GuestAllocationsUnregisterImage_nid_postfix(void* mutation, const void* ima
 }
 
 void GuestAllocationsAddGpu_nid_no_patch(void* mutation, void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu, bool gpuWritable) {
+    noteOp(mutation, OpAdd, gpu);
     recordChange(mutation, pointer, bytes);
     const auto address = reinterpret_cast<std::uintptr_t>(pointer);
     require(address != 0 && bytes <= std::numeric_limits<std::uint64_t>::max() - address, "invalid guest allocation range");
@@ -652,6 +723,7 @@ void GuestAllocationsRequireUnpinned_nid_postfix(void* mutation, const void* poi
             const auto waiter = pinWaiter.load(std::memory_order_acquire);
             if (query != nullptr && waiter != nullptr && query(address, bytes)) {
                 ++importDrains;
+                ++state->importDrains;
                 const auto began = std::chrono::steady_clock::now();
                 state->lock.unlock();
                 try {
@@ -682,6 +754,7 @@ void GuestAllocationsRequireUnpinned_nid_postfix(void* mutation, const void* poi
         const auto waiter = pinWaiter.load(std::memory_order_acquire);
         bool progressed = false;
         if (state != nullptr && state->lock.owns_lock()) {
+            if (waiter != nullptr) ++state->pinWaits;
             state->lock.unlock();
             try {
                 if (waiter != nullptr) progressed = waiter(address, bytes);
@@ -871,6 +944,7 @@ std::size_t GuestAllocationsUsableSize_nid_no_patch(const void* pointer) {
 
 void GuestAllocationsRemove_nid_postfix(void* mutation, const void* pointer) {
     const auto range = GuestAllocationsFind_nid_postfix(mutation, pointer);
+    noteOp(mutation, OpRemove, range.gpu);
     GuestAllocationsRequireUnpinned_nid_postfix(mutation, pointer, range.bytes);
     recordChange(mutation, pointer, range.bytes);
     auto& ranges = registry().ranges;
@@ -886,6 +960,7 @@ void GuestAllocationsRemove_nid_postfix(void* mutation, const void* pointer) {
 namespace {
 
 struct RangePatch {
+    bool gpu = false;
     std::vector<std::uint64_t> erased;
     std::vector<std::pair<std::uint64_t, std::shared_ptr<const Range>>> inserted;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> extents;
@@ -909,6 +984,7 @@ RangePatch replaceRange(const void* pointer, std::size_t bytes, bool remove, boo
         if (finish <= address) continue;
         if (base >= end) break;
         require(base <= cursor, "guest protection or unmap range has a hole");
+        patch.gpu = patch.gpu || range.gpu;
         patch.erased.push_back(base);
         patch.extents.emplace_back(base, finish);
         const auto insert = [&](std::uint64_t first, std::uint64_t last, bool canRead, bool canWrite, bool gpuMapped, bool canGpuWrite, std::uint64_t backing) {
@@ -953,9 +1029,11 @@ bool allocationRemains(const Range& range, const RangePatch& patch) {
 }
 
 void GuestAllocationsProtectGpu_nid_no_patch(void* mutation, const void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu, bool gpuWritable, const std::function<void()>& apply) {
+    noteOp(mutation, OpProtect, gpu);
     GuestAllocationsRequireUnpinned_nid_postfix(mutation, pointer, bytes);
     recordChange(mutation, pointer, bytes);
     const auto patch = replaceRange(pointer, bytes, false, readable, writable, gpu, gpuWritable);
+    noteOp(mutation, OpProtect, patch.gpu);
     for (const auto& [begin, end] : patch.extents) recordReplaced(mutation, begin, end);
     StagedPatch staged(patch);
     apply();
@@ -967,6 +1045,7 @@ void GuestAllocationsProtect_nid_postfix(void* mutation, const void* pointer, st
 }
 
 void GuestAllocationsUnmap_nid_postfix(void* mutation, const void* pointer, std::size_t bytes, const std::function<void(const void*, std::size_t, const void*, bool)>& apply) {
+    noteOp(mutation, OpUnmap, false);
     GuestAllocationsRequireUnpinned_nid_postfix(mutation, pointer, bytes);
     recordChange(mutation, pointer, bytes);
     const auto end = reinterpret_cast<std::uintptr_t>(pointer) + bytes;
@@ -988,6 +1067,7 @@ void GuestAllocationsUnmap_nid_postfix(void* mutation, const void* pointer, std:
         require(range.releasable, "guest image memory cannot be unmapped");
         const auto pieceEnd = std::min<std::uint64_t>(end, range.address + range.bytes);
         const auto patch = replaceRange(reinterpret_cast<const void*>(cursor), pieceEnd - cursor, true, false, false, false, false);
+        noteOp(mutation, OpUnmap, patch.gpu);
         const bool last = !allocationRemains(range, patch);
         for (const auto& [begin, finish] : patch.extents) recordReplaced(mutation, begin, finish);
         StagedPatch staged(patch);

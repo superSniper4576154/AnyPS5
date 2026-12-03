@@ -231,7 +231,7 @@ private:
 
         static void release(void* raw, std::size_t bytes) {
             GuestArena::GuestArenaReset_nid_postfix(raw, bytes);
-            GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uintptr_t>(raw), bytes);
+            GuestAllocations::GuestAllocationsInvalidateFrom_nid_no_patch(reinterpret_cast<std::uintptr_t>(raw), bytes, static_cast<std::uint32_t>(GuestAllocations::BumpSource::HeapDecommit));
             GuestArena::GuestArenaRelease_nid_postfix(raw, bytes);
             shrink(usage().system, bytes);
         }
@@ -351,12 +351,14 @@ void free(GuestAllocations::Mutation& mutation, void* pointer, std::size_t bytes
 
 void* GuestHeapAllocate_nid_postfix(std::size_t bytes) {
     GuestAllocations::Mutation mutation;
+    mutation.Tag(GuestAllocations::BumpSource::HeapAllocate);
     return allocate(mutation, MinimumAlignment, bytes, false);
 }
 
 void GuestHeapFree_nid_postfix(void* pointer) {
     if (pointer == nullptr) return;
     GuestAllocations::Mutation mutation;
+    mutation.Tag(GuestAllocations::BumpSource::HeapFree);
     const auto range = mutation.Find(pointer);
     mutation.RequireUnpinned(pointer, range.bytes);
     free(mutation, pointer, range.bytes);
@@ -365,6 +367,7 @@ void GuestHeapFree_nid_postfix(void* pointer) {
 void GuestHeapFillAndFree_nid_no_patch(void* pointer, int fill) {
     if (pointer == nullptr) return;
     GuestAllocations::Mutation mutation;
+    mutation.Tag(GuestAllocations::BumpSource::HeapFree);
     const auto range = mutation.Find(pointer);
     mutation.RequireUnpinned(pointer, range.bytes);
     std::memset(pointer, fill, range.bytes);
@@ -374,6 +377,7 @@ void GuestHeapFillAndFree_nid_no_patch(void* pointer, int fill) {
 void* GuestHeapReallocate_nid_postfix(void* pointer, std::size_t bytes) {
     if (pointer == nullptr) return GuestHeapAllocate_nid_postfix(bytes);
     GuestAllocations::Mutation mutation;
+    mutation.Tag(GuestAllocations::BumpSource::HeapResize);
     const auto range = mutation.Find(pointer);
     mutation.RequireUnpinned(pointer, range.bytes);
     const auto block = validatedBlock(pointer, range.bytes);
@@ -388,6 +392,7 @@ void* GuestHeapReallocate_nid_postfix(void* pointer, std::size_t bytes) {
 void* GuestHeapRealign_nid_postfix(void* pointer, std::size_t bytes, std::size_t alignment) {
     if (pointer == nullptr) return GuestHeapAlign_nid_postfix(alignment, bytes);
     GuestAllocations::Mutation mutation;
+    mutation.Tag(GuestAllocations::BumpSource::HeapResize);
     const auto range = mutation.Find(pointer);
     mutation.RequireUnpinned(pointer, range.bytes);
     const auto block = validatedBlock(pointer, range.bytes);
@@ -411,11 +416,13 @@ std::size_t GuestHeapUsableSize_nid_postfix(const void* pointer) {
 
 void* GuestHeapAlign_nid_postfix(std::size_t alignment, std::size_t bytes) {
     GuestAllocations::Mutation mutation;
+    mutation.Tag(GuestAllocations::BumpSource::HeapAllocate);
     return allocate(mutation, alignment, bytes, false);
 }
 
 void* GuestHeapAlignForGpu_nid_postfix(std::size_t alignment, std::size_t bytes) {
     GuestAllocations::Mutation mutation;
+    mutation.Tag(GuestAllocations::BumpSource::HeapAllocate);
     return allocate(mutation, alignment, bytes, true);
 }
 
