@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/GpuLabelSync.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
@@ -193,6 +194,27 @@ void PrintLaterWrites(std::span<const std::uint32_t> following) {
 
 }
 
+Driver::LabelProducer Driver::labelProducer(std::uint64_t address, std::size_t bytes, std::uint32_t queue) {
+    std::lock_guard lock(mutex);
+    bool blocked = false;
+    for (const auto& [writer, worker] : workers) {
+        if (writer == queue) continue;
+        bool holds = false;
+        for (std::size_t offset = 0; offset < bytes && !holds; offset += 4) holds = worker.unfinishedWrites.contains(address + offset);
+        if (!holds) continue;
+        if ((writer != 0 && (writer < 0x20 || writer >= SubmissionQueueEnd)) || (writer == 0 && queue0Dormant.load(std::memory_order_relaxed))) {
+            blocked = true;
+            continue;
+        }
+        if (awaitedSlots[writer == 0 ? 0 : writer - 0x20 + 1].address.load(std::memory_order_acquire) != 0) {
+            blocked = true;
+            continue;
+        }
+        return LabelProducer::Running;
+    }
+    return blocked ? LabelProducer::Blocked : LabelProducer::None;
+}
+
 void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t queue, const PacketHistory& context, std::uint64_t received, bool heldAtSubmit, bool requireMemory, std::span<const std::uint32_t> following) {
     const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::Wait);
     WaitAttribution attribution(requireMemory);
@@ -275,6 +297,13 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
         return;
     }
 
+    GpuLabelSync::WaitRecord gpuRecord;
+    const bool gpuSync = GpuLabelSync::Enabled() && GpuLabelSync::MonotonicCompare(packet);
+    if (GpuLabelSync::Enabled()) {
+        gpuRecord.Begin();
+        if (!gpuSync) gpuRecord.Fall(GpuLabelSync::Fallback::Compare);
+    }
+
     static const bool labelShortcut = std::getenv("APS5_NO_LABEL_SHORTCUT") == nullptr;
     const bool labelTable = labelShortcut && !requireMemory;
     static const bool overlapSubmit = std::getenv("APS5_NO_WAIT_OVERLAP_SUBMIT") == nullptr;
@@ -310,6 +339,7 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
             if (trace) traceLate("trusted", hit, refusal);
         }
         attribution.Exit(RecorderWaitExit(hit->queue));
+        if (gpuSync && hit->queue != queue && !hit->late) gpuRecord.Take(GpuLabelSync::Taken::InQueue);
         ++(polling ? outcomes.fromRecorderPolling : outcomes.fromRecorder);
         if (unlockedHit) ++outcomes.fromRecorderUnlocked;
         if (hit->queue == queue) {
@@ -453,6 +483,57 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
 
     if (entryTryFailed && pollService(false)) return;
 
+    enum class GpuStep : std::uint8_t { None, Taken, Parked, Waited };
+    bool timelineReached = false;
+    const auto timelineStep = [&] {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Wait);
+        std::shared_ptr<VulkanDevice> waitDevice;
+        std::uint64_t serial = 0;
+        {
+            std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::try_to_lock);
+            if (!gpuLock.owns_lock()) return false;
+            waitDevice = device.Load();
+            if (waitDevice == nullptr) return false;
+            if (!waitDevice->CanWaitUnlocked()) {
+                gpuRecord.Fall(GpuLabelSync::Fallback::NoTimeline);
+                return false;
+            }
+            serial = waitDevice->PendingWriteSerial(awaited, awaitedBytes, true);
+        }
+        if (serial == 0) return false;
+        const auto waitStart = std::chrono::steady_clock::now();
+        timelineReached = waitDevice->WaitRecordedFor(serial, 16'000'000ull);
+        GpuLabelSync::CountTimelineWait(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count()));
+        return true;
+    };
+    const auto gpuStep = [&]() -> GpuStep {
+        const auto seen = GpuLabelSync::Sequence();
+        Graphics::Recorder::LabelRefusal refusal{};
+        if (labelTable && takeLabel(Graphics::Recorder::LookupLabel(awaited, awaitedBytes, received, &refusal), refusal, true, true)) return GpuStep::Taken;
+        const bool pendingWrite = Graphics::Recorder::SnapshotWriteOverlaps(awaited, awaitedBytes);
+        if (pendingWrite && timelineStep()) return GpuStep::Waited;
+        if (requireMemory || pendingWrite) return GpuStep::None;
+        if (refusal != Graphics::Recorder::LabelRefusal::None) {
+            gpuRecord.Fall(GpuLabelSync::Fallback::Refused);
+            return GpuStep::None;
+        }
+        switch (labelProducer(awaited, awaitedBytes, queue)) {
+            case LabelProducer::None:
+                gpuRecord.Fall(GpuLabelSync::Fallback::NoProducer);
+                return GpuStep::None;
+            case LabelProducer::Blocked:
+                gpuRecord.Fall(GpuLabelSync::Fallback::ProducerBlocked);
+                return GpuStep::None;
+            case LabelProducer::Running:
+                break;
+        }
+        if (memorySatisfied()) return GpuStep::None;
+        const auto parkStart = std::chrono::steady_clock::now();
+        GpuLabelSync::Park(seen, std::chrono::microseconds(2000));
+        gpuRecord.Parked(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - parkStart).count()));
+        return GpuStep::Parked;
+    };
+
     noteWaitFields(queue, packet);
     noteWaitBlocked(queue, awaited, true);
     attribution.Blocked();
@@ -474,21 +555,26 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
         if (std::uint32_t writer = queue; !requireMemory && storedSince(packet, awaited, awaitedBytes, received, queue, &writer)) {
             attribution.Exit(StoreWaitExit(writer));
             if (writer != queue) notePendingWait(packet, queue, received);
+            if (gpuSync && writer != queue) gpuRecord.Take(GpuLabelSync::Taken::InQueue);
             orderedBy(writer);
             return;
         }
         ++polls;
+        bool parked = false;
         if (spinning) {
             PreciseSpinPause();
             if ((polls & 63u) != 0) continue;
             if (std::chrono::steady_clock::now() - spinStart > spinLimit) spinning = false;
+        } else if (const auto step = gpuSync ? gpuStep() : GpuStep::None; step != GpuStep::None) {
+            if (step == GpuStep::Taken) return;
+            parked = step == GpuStep::Parked;
         } else if (pauseSpin || polls >= 4000) {
             PollSleep();
         } else {
             std::this_thread::yield();
         }
         CheckFailure();
-        if (pollService(!spinning)) return;
+        if (!parked && pollService(!spinning)) return;
         if (storeHeldResults && !spinning && (polls & 31u) == 0) GuestMemory::FlushGpuWrites(awaited, awaitedBytes);
         noteAwaitingTitle(queue, awaited);
         if (requireMemory && (polls & 15u) == 0) {
@@ -583,6 +669,7 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
             PrintLaterWrites(following);
         }
     }
+    if (timelineReached) gpuRecord.Take(GpuLabelSync::Taken::Timeline);
     ++outcomes.polled;
     orderByStore();
 }

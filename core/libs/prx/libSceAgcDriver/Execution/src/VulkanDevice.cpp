@@ -3566,6 +3566,18 @@ bool VulkanDevice::RecordedWritesSettled(std::uint64_t address, std::size_t byte
     return Graphics::Recorder::PendingCompletionLabels() == 0 || !recorder.CompletionLabelIn(address, bytes);
 }
 
+std::uint64_t VulkanDevice::PendingWriteSerial(std::uint64_t address, std::size_t bytes, bool submitOpen) {
+    if (!state->recorder || !state->recorder->HasTimeline()) return 0;
+    auto pending = state->recorder->DescribePendingWrite(address, bytes);
+    if (pending.has_value() && pending->open) {
+        if (!submitOpen) return 0;
+        state->recorder->Submit();
+        pending = state->recorder->DescribePendingWrite(address, bytes);
+    }
+    if (!pending.has_value() || pending->open || pending->signaled) return 0;
+    return pending->serial;
+}
+
 bool VulkanDevice::StoresPendingOver(std::uint64_t address, std::size_t bytes) const {
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{address, address + bytes}}};
     if (Graphics::StorageTexture::AnyPendingOverlaps(range) || Graphics::AnyShadowedOverlaps(range) || state->CopiedWriterOverlaps(address, bytes)) return true;
