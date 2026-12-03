@@ -273,6 +273,38 @@ struct ResidentShadowCounts {
 };
 ResidentShadowCounts ResidentShadowCountsForTests();
 
+struct PageCoherenceCounts {
+    std::uint64_t builds = 0;
+    std::uint64_t servedBuilds = 0;
+    std::uint64_t ranges = 0;
+    std::uint64_t fills = 0;
+    std::uint64_t fillBytes = 0;
+    std::uint64_t refreshes = 0;
+    std::uint64_t cpuBlocks = 0;
+    std::uint64_t gpuRanges = 0;
+    std::uint64_t copiedBytes = 0;
+    std::uint64_t keptStores = 0;
+    std::uint64_t keptWrites = 0;
+    std::uint64_t keptReach = 0;
+    std::uint64_t keptUnwatched = 0;
+    std::uint64_t keptSmall = 0;
+    std::uint64_t keptDeviceLocal = 0;
+    std::uint64_t keptMemory = 0;
+    std::uint64_t evictions = 0;
+    std::uint64_t reused = 0;
+    std::uint64_t verified = 0;
+    std::uint64_t raced = 0;
+    std::uint64_t mismatches = 0;
+    std::uint64_t snapshotSkips = 0;
+    std::uint64_t snapshotSkipBytes = 0;
+    std::uint64_t liveRanges = 0;
+    std::uint64_t liveBytes = 0;
+    std::uint64_t microseconds = 0;
+};
+PageCoherenceCounts PageCoherenceCounters();
+void SetPageCoherence(bool enabled);
+bool PageCoherence();
+
 // Identity of the read-only image mirror serving [address, address + bytes) (the counterpart of
 // HostImportSerial for main-image ranges, which no import serves): a serial unique for the life of
 // one mirror with its top bit set, 0 when no read-only mirror whose registered range still exists
@@ -573,7 +605,7 @@ public:
     static void DropCarriedShadowsOver(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static std::uint64_t CarriedShadowReadDrops();
     static std::uint64_t CarriedShadowCopies();
-    static void NoteGpuStore(std::uint64_t begin, std::uint64_t end);
+    static void NoteGpuStore(std::uint64_t begin, std::uint64_t end, bool reach = false);
     // Whether registered allocations are pinned until write-back (address-based shaders): by this
     // build's own lease, or by the cached address space it holds.
     bool HoldsLease() const { return !lease.empty() || space != nullptr; }
@@ -735,6 +767,21 @@ private:
     // Records the import-to-buffer copies of the given gpuCopy regions into the open batch, with
     // the barriers that order them after earlier recorded writes and before the shaders reading them.
     void recordGpuCopies(std::span<Region* const> copies, bool addressable);
+    struct CoherentRead {
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+        std::uint64_t importDelta = 0;
+        VkDeviceAddress mirror = 0;
+        VkBuffer source = VK_NULL_HANDLE;
+        VkDeviceSize sourceOffset = 0;
+        std::shared_ptr<void> pages;
+        std::shared_ptr<Buffer> buffer;
+    };
+    std::vector<CoherentRead> coherentReads;
+    void prepareCoherentReads();
+    void refreshCoherentReads(Recorder& recorder, bool reuse);
+    bool coherentReadsCurrent() const;
+    std::vector<ShaderRecompiler::BdaAbi::Range> inPlaceAddressRanges() const;
     void addAddressStoreSpans();
     bool joinPassShadows(Recorder& recorder, std::span<Region* const> copies);
     std::shared_ptr<Buffer> regionShadow(Region& region, bool addressable) const;
