@@ -365,7 +365,8 @@ void Driver::cacheDrawStages(bool useDrawEntries, bool drawHit, const Pm4::DrawP
     const std::uint64_t dataShape = registerKey && drawDataHits() && !DrawShapeKeys() ? shapeKey : 0;
     const bool admitted = cacheable && (verifyHit || admitDrawKey(drawKey, dataShape));
     const bool replaceShape = cacheable && !admitted && shapeNeedsEntry;
-    if ((admitted || replaceShape) && (!DrawInsertGuardEnabled() || GlobalDrawInsertGuard().AllowInsert())) {
+    const bool shapeSkipped = (admitted || replaceShape) && !verifyHit && registerKey && DrawShapeKeys() && ShapeKeys() && !ShapeInsertDue(ShapeKeyKind::Draw, drawKey);
+    if ((admitted || replaceShape) && !shapeSkipped && (!DrawInsertGuardEnabled() || GlobalDrawInsertGuard().AllowInsert())) {
         const LabProfile::ScopedElapsed insertTimer(LabProfile::DrawInsertNs);
         phaseTiming.Phase(DrawRowVectors);
         std::uint64_t unstable = 0, mismatches = 0, differingSameRuns = 0, differingWords = 0, differingRunsChanged = 0;
@@ -455,6 +456,13 @@ void Driver::cacheDrawStages(bool useDrawEntries, bool drawHit, const Pm4::DrawP
                 if (!captureStable(stageCapture.regions)) {
                     ++unstable;
                     continue;
+                }
+            }
+            if (stampedDraws()) {
+                const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::DrawCache);
+                if (StampVariant(*variant, regions) && !captureStable(regions)) {
+                    variant->spans.clear();
+                    variant->generation.store(0, std::memory_order_release);
                 }
             }
             fresh[i] = std::move(variant);

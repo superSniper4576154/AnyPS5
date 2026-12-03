@@ -24,7 +24,7 @@ bool DrawRecipeRecord::Expired() const {
 }
 
 bool Driver::drawEntries() {
-    static const bool entries = std::getenv("APS5_NO_DRAW_SRT_ENTRIES") == nullptr && !stampValidate();
+    static const bool entries = std::getenv("APS5_NO_DRAW_SRT_ENTRIES") == nullptr && (!stampValidate() || ShapeKeys());
     return entries;
 }
 
@@ -91,7 +91,12 @@ bool Driver::drawCachePushWord() {
 }
 
 bool DrawShapeKeys() {
-    static const bool enabled = std::getenv("APS5_DRAW_SHAPE_KEY") != nullptr;
+    static const bool enabled = std::getenv("APS5_DRAW_SHAPE_KEY") != nullptr || ShapeKeys();
+    return enabled;
+}
+
+bool Driver::stampedDraws() {
+    static const bool enabled = ShapeKeys() && stampValidate();
     return enabled;
 }
 

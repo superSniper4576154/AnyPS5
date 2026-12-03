@@ -1,5 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include <algorithm>
@@ -35,6 +37,33 @@ bool shapeUserWordsMatch(const DrawEntry& entry, std::size_t stage, const Dispat
     return true;
 }
 
+}
+
+Driver::StampProof Driver::proveDrawStamps(const DispatchVariant& variant) {
+    StampProof proof;
+    proof.stamp = variant.generation.load(std::memory_order_acquire);
+    if (variant.spans.empty()) return proof;
+    bool unchanged = proof.stamp != 0;
+    for (const auto& [begin, bytes] : variant.spans) {
+        proof.collected = std::max(proof.collected, GuestMemory::CollectWrites(begin, bytes));
+        if (unchanged && !GuestMemory::UnchangedSince(begin, bytes, proof.stamp)) unchanged = false;
+    }
+    if (!unchanged) return proof;
+    if ((GuestMemory::ForgetSerial() & 1) != 0) return proof;
+    if (DrawPipeline::Active() && DrawPipeline::Queue0().Busy() && DrawPipeline::Queue0().OverlapsAny(variant.runs)) return proof;
+    PendingView pending;
+    pending.Load();
+    for (const auto& [begin, bytes] : variant.spans) {
+        if (pending.Overlaps(begin, bytes)) return proof;
+    }
+    for (const auto& label : deferredLabels().labels) {
+        for (const auto& [begin, bytes] : variant.spans) {
+            if (label.address < begin + bytes && begin < label.address + label.size) return proof;
+        }
+    }
+    if (Graphics::StorageTexture::AnyPendingOverlaps(variant.runs) || Graphics::AnyShadowedOverlaps(variant.runs)) return proof;
+    proof.proven = true;
+    return proof;
 }
 
 void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<VulkanDevice>& localDevice, const Graphics::State& graphics, const ShaderRecompiler::ShaderPixelStageInfo& pixel, const std::vector<DrawProgram>& programs, const std::vector<ShaderRecompiler::ProgramRole>& roles, const std::vector<std::optional<ShaderRecompiler::ShaderVertexStageInfo>>& vertexInfos, bool useDrawEntries, bool registerKey, bool profile, std::uint64_t& drawKey, std::shared_ptr<DrawEntry>& entry, std::vector<std::shared_ptr<DispatchVariant>>& matched, std::vector<std::vector<ShaderRecompiler::MemoryRegion>>& matchedRegions, bool& drawHit, bool& verifyHit, DrawPhaseTiming& phaseTiming, std::array<double, DrawDriverPhaseCount>& phaseMs, const std::shared_ptr<DrawEntry>& dataEntry, DrawDataCandidates& dataCandidates, std::vector<StageDataHit>& stageData, const std::vector<std::uint64_t>* shapeExempt) {
@@ -168,7 +197,7 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
             std::vector<std::pair<std::uint32_t, std::uint32_t>> liveData;
             auto* live = drawStageDataHits() ? &liveData : nullptr;
             std::vector<std::pair<std::uint32_t, std::uint32_t>> forwardedWords;
-            std::uint64_t userWordRefusals = 0, forwardedStages = 0, forwardedWordCount = 0;
+            std::uint64_t userWordRefusals = 0, forwardedStages = 0, forwardedWordCount = 0, stampProofs = 0, restamps = 0;
             if (entry->stages.size() != programs.size()) miss = DrawMiss::Stages;
 
             std::uint32_t cursor = 0;
@@ -205,8 +234,19 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
                         appendEntryRegions(*variant, regions);
                         ++compared;
                         const auto validateStart = std::chrono::steady_clock::now();
-                        auto result = validateVariant(programs[i].binary.codeAddress, submission.queue, *variant, regions, imagesFlushed, runsSynced, sampling, live);
-                        if (gateRetry() && (result == EntryOutcome::PublishMoved || result == EntryOutcome::PendingMoved)) result = validateVariant(programs[i].binary.codeAddress, submission.queue, *variant, regions, imagesFlushed, runsSynced, sampling, live);
+                        auto result = EntryOutcome::Differing;
+                        const auto proof = stampedDraws() ? proveDrawStamps(*variant) : StampProof{};
+                        if (proof.proven) {
+                            result = EntryOutcome::Equal;
+                            ++stampProofs;
+                        } else {
+                            result = validateVariant(programs[i].binary.codeAddress, submission.queue, *variant, regions, imagesFlushed, runsSynced, sampling, live);
+                            if (gateRetry() && (result == EntryOutcome::PublishMoved || result == EntryOutcome::PendingMoved)) result = validateVariant(programs[i].binary.codeAddress, submission.queue, *variant, regions, imagesFlushed, runsSynced, sampling, live);
+                            if (result == EntryOutcome::Equal && proof.collected != 0) {
+                                auto expected = proof.stamp;
+                                if (variant->generation.compare_exchange_strong(expected, proof.collected, std::memory_order_acq_rel)) ++restamps;
+                            }
+                        }
                         LabProfile::AddElapsed(LabProfile::DrawValidateNs, validateStart, std::chrono::steady_clock::now());
                         LabProfile::Add(LabProfile::DrawValidateVariants, 1);
                         LabProfile::Add(LabProfile::DrawValidateRegions, regions.size());
@@ -249,6 +289,18 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
             }
             drawHit = !miss;
             if (drawHit) LabProfile::Add(LabProfile::DrawCacheHits, 1);
+            if (shapeExempt != nullptr && ShapeKeys()) {
+                auto& shapeStats = ShapeKeyCounters(ShapeKeyKind::Draw);
+                shapeStats.stampProofs.fetch_add(stampProofs, std::memory_order_relaxed);
+                shapeStats.restamped.fetch_add(restamps, std::memory_order_relaxed);
+                if (drawHit) {
+                    bool moved = false;
+                    for (std::size_t i = 0; entry->decode != nullptr && i < programs.size() && i < entry->decode->programs.size() && !moved; ++i) moved = programs[i].userData != entry->decode->programs[i].userData;
+                    NoteShapeHit(ShapeKeyKind::Draw, drawKey, moved);
+                } else {
+                    NoteShapeMiss(ShapeKeyKind::Draw, compared == 0 && userWordRefusals != 0 ? ShapeKeyMiss::SpecializationWord : ShapeKeyMiss::StaleMemory);
+                }
+            }
             std::lock_guard cacheLock(drawCacheMutex);
             auto& counters = drawEntryCounters;
             counters.stageValidations += stageValidations;
@@ -341,6 +393,7 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
             }
         }
         phaseTiming.Phase(DrawRowKeyLookupValidate);
+        if (shapeExempt != nullptr) MaybeReportShapeKeys();
     }
 }
 

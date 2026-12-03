@@ -1,5 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "ControlFlow/GraphBuilder.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "Optimization/SrtWalker.hpp"
@@ -8,6 +10,8 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
@@ -129,14 +133,167 @@ PlanUserWords UserWordsOfPlan(const std::shared_ptr<const ShaderRecompiler::IrRe
     return words;
 }
 
+struct ShapeAdmission {
+    std::uint32_t inserts = 0;
+    std::uint32_t attempts = 0;
+    bool hit = false;
+};
+
+struct ShapeKeyState {
+    std::array<ShapeKeyStats, static_cast<std::size_t>(ShapeKeyKind::Count)> stats;
+    std::mutex mutex;
+    std::array<std::unordered_map<std::uint64_t, ShapeAdmission>, static_cast<std::size_t>(ShapeKeyKind::Count)> admissions;
+    std::unordered_map<std::uint64_t, std::uint64_t> shapeKeys;
+    std::mutex reportMutex;
+    std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
+    struct Reported {
+        std::uint64_t lookups = 0, hits = 0, capturesAvoided = 0, stampProofs = 0, restamped = 0, inserts = 0, insertsSkipped = 0, missCostNs = 0, missCostSamples = 0;
+        std::array<std::uint64_t, static_cast<std::size_t>(ShapeKeyMiss::Count)> misses{};
+    };
+    std::array<Reported, static_cast<std::size_t>(ShapeKeyKind::Count)> reported;
+};
+
+ShapeKeyState& shapeKeyState() {
+    static ShapeKeyState state;
+    return state;
+}
+
+constexpr std::uint32_t BarrenInserts = 4;
+constexpr std::uint32_t BarrenProbeEvery = 16;
+constexpr std::size_t ShapeTrackedKeys = 65536;
+
+}
+
+bool ShapeKeys() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_SHAPE_KEYS");
+        return text != nullptr && text[0] != '\0' && text[0] != '0';
+    }();
+    return enabled;
 }
 
 bool DispatchShapeKey() {
     static const bool enabled = [] {
         const char* text = std::getenv("APS5_DISPATCH_SHAPE_KEY");
-        return text != nullptr && text[0] != '\0' && text[0] != '0';
+        return ShapeKeys() || (text != nullptr && text[0] != '\0' && text[0] != '0');
     }();
     return enabled;
+}
+
+ShapeKeyStats& ShapeKeyCounters(ShapeKeyKind kind) {
+    return shapeKeyState().stats[static_cast<std::size_t>(kind)];
+}
+
+void NoteShapeMiss(ShapeKeyKind kind, ShapeKeyMiss reason) {
+    ShapeKeyCounters(kind).misses[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteShapeHit(ShapeKeyKind kind, std::uint64_t key, bool userWordsMoved) {
+    auto& stats = ShapeKeyCounters(kind);
+    stats.hits.fetch_add(1, std::memory_order_relaxed);
+    if (userWordsMoved) stats.capturesAvoided.fetch_add(1, std::memory_order_relaxed);
+    auto& state = shapeKeyState();
+    std::lock_guard lock(state.mutex);
+    auto& admissions = state.admissions[static_cast<std::size_t>(kind)];
+    if (const auto found = admissions.find(key); found != admissions.end()) found->second.hit = true;
+}
+
+void NoteShapeMissCost(ShapeKeyKind kind, double milliseconds) {
+    if (!(milliseconds > 0.0)) return;
+    auto& stats = ShapeKeyCounters(kind);
+    stats.missCostNs.fetch_add(static_cast<std::uint64_t>(milliseconds * 1e6), std::memory_order_relaxed);
+    stats.missCostSamples.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool ShapeInsertDue(ShapeKeyKind kind, std::uint64_t key) {
+    auto& state = shapeKeyState();
+    auto& stats = ShapeKeyCounters(kind);
+    std::lock_guard lock(state.mutex);
+    auto& admissions = state.admissions[static_cast<std::size_t>(kind)];
+    if (admissions.size() >= ShapeTrackedKeys && !admissions.contains(key)) admissions.clear();
+    auto& admission = admissions[key];
+    const bool due = admission.hit || admission.inserts < BarrenInserts || ++admission.attempts % BarrenProbeEvery == 0;
+    if (!due) {
+        stats.insertsSkipped.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    if (admission.inserts != std::numeric_limits<std::uint32_t>::max()) ++admission.inserts;
+    stats.inserts.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+bool ShapeSeenWithOtherKey(std::uint64_t shape, std::uint64_t key) {
+    if (shape == 0) return false;
+    auto& state = shapeKeyState();
+    std::lock_guard lock(state.mutex);
+    if (state.shapeKeys.size() >= ShapeTrackedKeys && !state.shapeKeys.contains(shape)) state.shapeKeys.clear();
+    auto& last = state.shapeKeys[shape];
+    const bool other = last != 0 && last != key;
+    last = key;
+    return other;
+}
+
+std::string ShapeKeyReport(ShapeKeyKind kind) {
+    auto& state = shapeKeyState();
+    const auto& stats = ShapeKeyCounters(kind);
+    auto& before = state.reported[static_cast<std::size_t>(kind)];
+    ShapeKeyState::Reported now;
+    now.lookups = stats.lookups.load(std::memory_order_relaxed);
+    now.hits = stats.hits.load(std::memory_order_relaxed);
+    now.capturesAvoided = stats.capturesAvoided.load(std::memory_order_relaxed);
+    now.stampProofs = stats.stampProofs.load(std::memory_order_relaxed);
+    now.restamped = stats.restamped.load(std::memory_order_relaxed);
+    now.inserts = stats.inserts.load(std::memory_order_relaxed);
+    now.insertsSkipped = stats.insertsSkipped.load(std::memory_order_relaxed);
+    now.missCostNs = stats.missCostNs.load(std::memory_order_relaxed);
+    now.missCostSamples = stats.missCostSamples.load(std::memory_order_relaxed);
+    for (std::size_t reason = 0; reason < now.misses.size(); ++reason) now.misses[reason] = stats.misses[reason].load(std::memory_order_relaxed);
+    const auto delta = [](std::uint64_t after, std::uint64_t earlier) { return static_cast<unsigned long long>(after - earlier); };
+    const double missCostMs = now.missCostSamples != 0 ? static_cast<double>(now.missCostNs) / 1e6 / static_cast<double>(now.missCostSamples) : 0.0;
+    const double savedMs = missCostMs * static_cast<double>(now.capturesAvoided - before.capturesAvoided);
+    char line[1024];
+    std::snprintf(line, sizeof(line), "[shape-keys] %s (10 s): %llu lookups, %llu hits (%llu with moved user words: captures avoided), %llu proven by write stamps (%llu restamped after a byte compare); misses: new shape %llu, stale stamps or changed memory %llu, specialization word changed %llu; %llu inserts, %llu skipped for keys that never hit; a miss costs %.3f ms (capture and specialization, %llu sampled), so ~%.1f ms saved\n",
+            kind == ShapeKeyKind::Dispatch ? "dispatches" : "draws", delta(now.lookups, before.lookups), delta(now.hits, before.hits), delta(now.capturesAvoided, before.capturesAvoided), delta(now.stampProofs, before.stampProofs), delta(now.restamped, before.restamped),
+            delta(now.misses[static_cast<std::size_t>(ShapeKeyMiss::NewShape)], before.misses[static_cast<std::size_t>(ShapeKeyMiss::NewShape)]), delta(now.misses[static_cast<std::size_t>(ShapeKeyMiss::StaleMemory)], before.misses[static_cast<std::size_t>(ShapeKeyMiss::StaleMemory)]), delta(now.misses[static_cast<std::size_t>(ShapeKeyMiss::SpecializationWord)], before.misses[static_cast<std::size_t>(ShapeKeyMiss::SpecializationWord)]),
+            delta(now.inserts, before.inserts), delta(now.insertsSkipped, before.insertsSkipped), missCostMs, static_cast<unsigned long long>(now.missCostSamples), savedMs);
+    before = now;
+    return line;
+}
+
+void MaybeReportShapeKeys() {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    if (!profile || !ShapeKeys()) return;
+    auto& state = shapeKeyState();
+    std::unique_lock lock(state.reportMutex, std::try_to_lock);
+    if (!lock.owns_lock()) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - state.lastReport < std::chrono::seconds(10)) return;
+    state.lastReport = now;
+    const auto text = ShapeKeyReport(ShapeKeyKind::Dispatch) + ShapeKeyReport(ShapeKeyKind::Draw);
+    AgcDriver::ProfilePrint_nid_no_patch("%s", text.c_str());
+}
+
+bool StampVariant(DispatchVariant& variant, std::span<const ShaderRecompiler::MemoryRegion> regions) {
+    variant.spans.clear();
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    ranges.reserve(regions.size());
+    for (const auto& region : regions) {
+        if (!region.bytes.empty()) ranges.emplace_back(region.guestAddress, region.guestAddress + region.bytes.size());
+    }
+    std::sort(ranges.begin(), ranges.end());
+    for (const auto& [begin, end] : ranges) {
+        if (!variant.spans.empty() && begin <= variant.spans.back().first + variant.spans.back().second + 65536) {
+            auto& last = variant.spans.back();
+            last.second = static_cast<std::size_t>(std::max(last.first + last.second, end) - last.first);
+        } else {
+            variant.spans.emplace_back(begin, static_cast<std::size_t>(end - begin));
+        }
+    }
+    std::uint64_t generation = 0;
+    for (const auto& [begin, bytes] : variant.spans) generation = std::max(generation, GuestMemory::CollectWrites(begin, bytes));
+    variant.generation.store(generation, std::memory_order_release);
+    if (generation == 0) variant.spans.clear();
+    return generation != 0;
 }
 
 bool DispatchHeldWords() {
@@ -475,7 +632,7 @@ bool Driver::verifyDataHits() {
 
 std::size_t Driver::dispatchVariants() {
     static const std::size_t variants = [] {
-        if (stampValidate()) return std::size_t{1};
+        if (stampValidate() && !ShapeKeys()) return std::size_t{1};
         const char* text = std::getenv("APS5_DISPATCH_VARIANTS");
         const auto parsed = text != nullptr ? std::strtoull(text, nullptr, 10) : DispatchShapeKey() ? static_cast<unsigned long long>(MaxDispatchVariants) : 4ull;
         return static_cast<std::size_t>(std::clamp<unsigned long long>(parsed, 1, MaxDispatchVariants));

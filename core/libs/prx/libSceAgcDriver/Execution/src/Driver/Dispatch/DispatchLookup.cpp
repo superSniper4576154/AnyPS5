@@ -32,6 +32,11 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
         const auto found = dispatchCache.find(key);
         std::shared_ptr<DispatchEntry> entry = found != dispatchCache.end() ? found->second : nullptr;
         if (entry == nullptr) ++entryCounters.absent;
+        const bool shapeCounted = ShapeKeys() && DispatchUserWordsScope::Current() != nullptr;
+        if (shapeCounted) {
+            ShapeKeyCounters(ShapeKeyKind::Dispatch).lookups.fetch_add(1, std::memory_order_relaxed);
+            if (entry == nullptr) NoteShapeMiss(ShapeKeyKind::Dispatch, ShapeKeyMiss::NewShape);
+        }
         if (validateUnlocked) cacheLock.unlock();
         phaseTiming.Phase(PhaseLookup);
         if (entry != nullptr) {
@@ -53,7 +58,47 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
             auto userMatch = UserWordsMatch::Equal;
             std::uint64_t userRejected = 0, rebaseTried = 0, rebaseRefused = 0;
             const auto waitedBeforeValidate = profile ? Graphics::Recorder::ThreadWaitedMs() : 0.0;
-            if (!stampValidate() || variants.front()->linking != nullptr) {
+            std::shared_ptr<DispatchVariant> restampVariant;
+            std::uint64_t restampFrom = 0;
+            if (stampValidate() && userWords != nullptr && variants.front()->linking == nullptr) {
+                for (std::size_t i = 0; i < variants.size() && variant == nullptr; ++i) {
+                    const auto& candidate = variants[i];
+                    if (candidate->linking != nullptr) continue;
+                    if (candidate->registeredViews != nullptr && !CaptureRegisteredViewsCurrent(*candidate->registeredViews)) continue;
+                    const auto match = MatchUserWords(*candidate, *userWords);
+                    if (match == UserWordsMatch::Fixed) {
+                        ++userRejected;
+                        continue;
+                    }
+                    ++compared;
+                    const auto stamp = candidate->generation.load(std::memory_order_acquire);
+                    bool proven = stamp != 0 && !candidate->spans.empty();
+                    std::uint64_t collected = 0;
+                    for (const auto& [begin, bytes] : candidate->spans) {
+                        collected = std::max(collected, GuestMemory::CollectWrites(begin, bytes));
+                        if (proven && !GuestMemory::UnchangedSince(begin, bytes, stamp)) proven = false;
+                    }
+                    if (proven) {
+                        ShapeKeyCounters(ShapeKeyKind::Dispatch).stampProofs.fetch_add(1, std::memory_order_relaxed);
+                    } else if (collected != 0) {
+                        const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::DispatchCache);
+                        PendingView pending;
+                        pending.Load();
+                        if (validateCaptured(address, submission.queue, candidate->captured, *candidate->compiled, false, pending)) {
+                            proven = true;
+                            restampVariant = candidate;
+                            restampFrom = stamp;
+                            restamped = collected;
+                        }
+                    }
+                    if (!proven) continue;
+                    variant = candidate;
+                    rank = i;
+                    userMatch = match;
+                }
+                current = variant != nullptr;
+                if (current) outcome = EntryOutcome::Equal;
+            } else if (!stampValidate() || variants.front()->linking != nullptr) {
                 const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::DispatchCache);
 
                 std::optional<SampledReadScope> sampling;
@@ -157,6 +202,11 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
             const bool userMiss = !current && compared == 0 && userRejected != 0;
             if (userMiss) ++counters.shapeMissUserWords;
             else if (!current && userWords != nullptr) ++counters.shapeMissMemory;
+            if (shapeCounted) {
+                if (current) NoteShapeHit(ShapeKeyKind::Dispatch, key, userMatch != UserWordsMatch::Equal);
+                else NoteShapeMiss(ShapeKeyKind::Dispatch, userMiss ? ShapeKeyMiss::SpecializationWord : ShapeKeyMiss::StaleMemory);
+                if (current && restamped != 0 && restampVariant != nullptr) ShapeKeyCounters(ShapeKeyKind::Dispatch).restamped.fetch_add(1, std::memory_order_relaxed);
+            }
             if (!userMiss) switch (outcome) {
                 case EntryOutcome::Equal: ++counters.equal; break;
                 case EntryOutcome::EqualData: ++counters.equal; break;
@@ -205,8 +255,12 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
                 keepVariant = variant;
                 cached = true;
                 ++dispatchCacheHits;
+                if (restampVariant != nullptr) {
+                    auto expected = restampFrom;
+                    restampVariant->generation.compare_exchange_strong(expected, restamped, std::memory_order_acq_rel);
+                }
                 if (untouched && !variant->rebased) {
-                    if (restamped != 0) variant->generation.store(restamped, std::memory_order_release);
+                    if (restamped != 0 && restampVariant == nullptr) variant->generation.store(restamped, std::memory_order_release);
 
                     if (rank != 0) {
                         auto rotated = std::make_shared<DispatchEntry>();
@@ -239,6 +293,7 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
             }
             phaseTiming.Phase(PhaseRelock);
         }
+        if (shapeCounted) MaybeReportShapeKeys();
     }
 }
 

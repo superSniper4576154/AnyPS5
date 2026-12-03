@@ -493,11 +493,15 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         ++drawEntryCounters.registerKeyLookups;
         if (profile) drawEntryCounters.keyUs += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - keyStart).count();
         const auto found = drawCache.find(drawKey);
+        const bool shapeCounted = shapeKeys && ShapeKeys();
+        if (shapeCounted) ShapeKeyCounters(ShapeKeyKind::Draw).lookups.fetch_add(1, std::memory_order_relaxed);
+        const bool shapeOtherKey = shapeCounted && ShapeSeenWithOtherKey(shapeKey, drawKey);
         if (found != drawCache.end()) {
             entry = found->second;
             decode = entry->decode;
             if (shapeKeys) ++drawEntryCounters.shapeEntries;
         } else {
+            if (shapeCounted) NoteShapeMiss(ShapeKeyKind::Draw, shapeOtherKey ? ShapeKeyMiss::SpecializationWord : ShapeKeyMiss::NewShape);
             ++drawEntryCounters.absent;
             LabProfile::Add(LabProfile::DrawCacheAbsent, 1);
             if (relocation != nullptr && !aliasFirst) {
@@ -546,6 +550,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         std::lock_guard cacheLock(drawCacheMutex);
         eraseDrawEntry(drawKey, entry);
         ++drawEntryCounters.absent;
+        if (tail.shapeKeys && ShapeKeys()) NoteShapeMiss(ShapeKeyKind::Draw, ShapeKeyMiss::NewShape);
         entry = nullptr;
         decode = nullptr;
     }
@@ -1167,6 +1172,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         }
     }
     cacheDrawStages(stageEntries, drawHit, drawParameters, indirectCpu, programs, stageCaptures, vertexInfos, decodeReads, verifyHit, matched, stageData, fresh, drawKey, registerKey, decode, phaseTiming, reused, entry, shapeKey, shapeNeedsEntry);
+    if (profile && tail.shapeKeys && ShapeKeys() && !drawHit && stageEntries) NoteShapeMissCost(ShapeKeyKind::Draw, phaseMs[DrawRowCapture] + phaseMs[DrawRowRecompile]);
     timing.Mark("shader_compile_and_link");
 
     for (const auto& reads : decodeReads) {

@@ -659,7 +659,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     mix(address);
     mix(packet[4] & 0x8000u);
     for (const auto threads : compute.partialThreads) mix(threads);
-    static const bool shapeKey = DispatchShapeKey() && !stampValidate();
+    static const bool shapeKey = DispatchShapeKey() && (!stampValidate() || ShapeKeys());
     if (shapeKey) {
         mix(userData.size());
     } else {
@@ -928,6 +928,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         }
         if (profile) recompileMs.fetch_add(phaseTiming.Elapsed(), std::memory_order_relaxed);
         phaseTiming.Phase(PhaseRecompile);
+        if (profile && shapeKey && ShapeKeys()) NoteShapeMissCost(ShapeKeyKind::Dispatch, phaseMs[PhaseCapture] + phaseMs[PhaseRecompile]);
         if (!resolving) insertDispatch(address, key, noDispatchCache || !CacheableResult(*compiledResult), profile, registeredShader, forgetAtCapture, memory, shaderMemory, captured, capture, compiledResult, missedEntry, missedDiffering, attachVariant, phaseTiming, linking);
         if (!resolving && compiledResult->spirv.size() >= ComputeLookahead::MinimumWords() && currentPacketOffset() < submission.commands.size()) speculateComputeAhead(submission, queue, currentPacketOffset() + Pm4::PacketWords(submission.commands[currentPacketOffset()]), true);
         if (linking != nullptr) linking->AppendRegions(captured);

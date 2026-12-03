@@ -154,7 +154,12 @@ std::vector<ShaderRecompiler::MemoryRegion> Driver::dispatchRegions(std::span<co
 }
 
 void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDispatchCache, bool profile, const std::shared_ptr<const ShaderSnapshot>& registeredShader, std::uint64_t forgetAtCapture, std::span<const ShaderRecompiler::MemoryRegion> memory, const std::shared_ptr<ShaderMemory>& shaderMemory, const std::vector<ShaderRecompiler::MemoryRegion>& captured, const std::shared_ptr<const ShaderRecompiler::ResourceCapture>& capture, const std::shared_ptr<const ShaderRecompiler::RecompileResult>& compiledResult, const std::shared_ptr<DispatchEntry>& missedEntry, bool missedDiffering, std::shared_ptr<DispatchVariant>& attachVariant, DispatchPhaseTiming& phaseTiming, const std::shared_ptr<const PreparedShaderState::UserDataLink>& linking) {
-    if (!noDispatchCache && !(DispatchShapeKey() && !stampValidate() && capture == nullptr)) {
+    const bool shape = DispatchShapeKey() && (!stampValidate() || ShapeKeys());
+    if (!noDispatchCache && !(shape && capture == nullptr)) {
+        if (shape && ShapeKeys() && !ShapeInsertDue(ShapeKeyKind::Dispatch, key)) {
+            phaseTiming.Phase(PhaseInsert);
+            return;
+        }
         auto fresh = std::make_shared<DispatchVariant>();
         fresh->compiled = compiledResult;
         if (capture != nullptr && !capture->snapshot.registeredImages.empty()) fresh->registeredViews = std::make_shared<const std::vector<ShaderRecompiler::RegisteredImageView>>(capture->snapshot.registeredImages);
@@ -193,7 +198,6 @@ void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDis
                 break;
             }
         }
-        const bool shape = DispatchShapeKey() && !stampValidate();
         if (shape) {
             ClassifyUserWords(*fresh, capture->snapshot.userData, capture.get());
             if (DispatchHeldWords()) HoldVariantWords(*fresh);
