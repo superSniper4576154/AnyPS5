@@ -139,6 +139,16 @@ void ReleaseSurface(std::uint32_t* texels) {
 #endif
 }
 
+void Unback(std::uint32_t* texels) {
+    GuestAllocations::Mutation().Protect(texels, SurfaceBytes, false, false, false, false, [&] {
+#ifdef _WIN32
+        GuestArena::GuestArenaMapZero_nid_postfix(texels, SurfaceBytes);
+#else
+        Require(mmap(texels, SurfaceBytes, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == texels, "non-resident storage texture: cannot map zero pages over the surface");
+#endif
+    });
+}
+
 void RequireOutput(std::uint32_t expected, const std::string& what) {
     for (std::uint32_t x = 0; x < Threads; ++x) Require(Output[x] == expected, "non-resident storage texture: " + what + ": texel " + std::to_string(x) + " reads " + std::to_string(Output[x]) + ", expected " + std::to_string(expected));
 }
@@ -179,6 +189,14 @@ void Run() {
     AgcDriverWaitIdle_nid_postfix();
     Protect(texels, true);
     Require(std::all_of(texels, texels + SurfaceBytes / 4u, [](std::uint32_t value) { return value == Untouched; }), "non-resident storage texture: a store to a decommitted surface reached guest memory");
+    Unback(texels);
+    Require(!AgcDriver::GuestMemory::CommittedRanges(address, SurfaceBytes).empty() && AgcDriver::GuestMemory::CommittedRanges(address, SurfaceBytes, true).empty(), "non-resident storage texture: unbacked zero pages are not readable and read-only");
+    Load(texels, "a load from unbacked zero pages");
+    Dispatch(texels, StoreCode);
+    StorageTexture::FlushAllPending("non-resident storage texture");
+    AgcDriverWaitIdle_nid_postfix();
+    Load(texels, "a load after a store to unbacked zero pages");
+    Require(std::all_of(texels, texels + SurfaceBytes / 4u, [](std::uint32_t value) { return value == 0u; }), "non-resident storage texture: a store to unbacked zero pages reached guest memory");
 }
 
 }
