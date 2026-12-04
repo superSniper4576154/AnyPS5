@@ -11,6 +11,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "ThreadOwned.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/SnapshotCopies.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/SpanIndex.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
@@ -1086,8 +1087,29 @@ struct GrowthRun {
     std::uint64_t pinnedBytes = 0;
 };
 
+enum class LeaseWaitMode : std::uint8_t { Locked, Unlocked, Verify };
+
+LeaseWaitMode leaseWaitMode() {
+    static const LeaseWaitMode mode = [] {
+        const auto* requested = std::getenv("APS5_UNLOCKED_LEASE_WAIT");
+        if (requested == nullptr) return LeaseWaitMode::Locked;
+        return std::string_view(requested) == "verify" ? LeaseWaitMode::Verify : LeaseWaitMode::Unlocked;
+    }();
+    return mode;
+}
+
+struct DrainingImport {
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    std::uint64_t recorder = 0;
+    std::uint64_t serial = 0;
+    std::shared_ptr<std::atomic<bool>> freed;
+};
+
 struct HostImports {
     ImportsMutex mutex;
+    SpanIndex index;
+    std::vector<DrainingImport> draining;
     VkDevice device = VK_NULL_HANDLE;
     PFN_vkDestroyBuffer destroyBuffer = nullptr;
     PFN_vkFreeMemory freeMemory = nullptr;
@@ -1361,6 +1383,7 @@ struct RetiredImport {
 #ifdef _WIN32
         GuestArena::GuestArenaUnmapAlias_nid_postfix(entry.alias);
 #endif
+        if (freed != nullptr) freed->store(true, std::memory_order_release);
         if (!pinned) return;
         retiredPinnedBytes.fetch_sub(entry.pinnedBytes, std::memory_order_acq_rel);
         if (entry.label) retiredLabelBytes.fetch_sub(entry.pinnedBytes, std::memory_order_acq_rel);
@@ -1377,6 +1400,7 @@ struct RetiredImport {
     PFN_vkFreeMemory freeMemory;
     ImportNode node;
     bool pinned = false;
+    std::shared_ptr<std::atomic<bool>> freed;
 };
 
 std::uint64_t importedTotal(const HostImports& state) {
@@ -1412,6 +1436,25 @@ bool holdsRangeOver(const HostImport& entry, std::uint64_t begin, std::uint64_t 
     return (entry.base < end && begin < entry.base + entry.bytes) || over(entry.range) || std::any_of(entry.ranges.begin(), entry.ranges.end(), over);
 }
 
+std::pair<std::uint64_t, std::uint64_t> pinnedSpan(const HostImport& entry) {
+    const auto base = entry.memoryBase != 0 ? entry.memoryBase : entry.base;
+    return {base, base + (entry.pinnedBytes != 0 ? entry.pinnedBytes : entry.bytes)};
+}
+
+std::pair<std::uint64_t, std::uint64_t> touchedSpan(const HostImport& entry) {
+    auto [begin, end] = pinnedSpan(entry);
+    const auto cover = [&](std::uint64_t from, std::uint64_t to) {
+        begin = std::min(begin, from);
+        end = std::max(end, to);
+    };
+    cover(entry.base, entry.base + entry.bytes);
+    if (entry.range != nullptr) cover(entry.range->address, entry.range->address + entry.range->bytes);
+    for (const auto& range : entry.ranges) {
+        if (range != nullptr) cover(range->address, range->address + range->bytes);
+    }
+    return {begin, end};
+}
+
 const GuestAllocations::Range* containingRange(const GuestAllocations::Lease& lease, std::uint64_t begin, std::uint64_t end);
 bool runCovers(const GuestAllocations::Lease& lease, std::uint64_t begin, std::uint64_t end);
 bool joinedCovers(const GuestAllocations::Lease& lease, std::uint64_t begin, std::uint64_t end);
@@ -1436,7 +1479,15 @@ void retireImport(VkDevice device, HostImports& state, std::map<std::uint64_t, H
     retiredImports.fetch_add(1, std::memory_order_release);
     state.liveBytes -= it->second.pinnedBytes;
     if (it->second.label) state.labelBytes -= std::min(state.labelBytes, it->second.pinnedBytes);
+    DrainingImport draining;
+    if (!hold && leaseWaitMode() != LeaseWaitMode::Locked) {
+        std::tie(draining.begin, draining.end) = touchedSpan(it->second);
+        draining.freed = std::make_shared<std::atomic<bool>>(false);
+        state.draining.push_back(draining);
+    }
+    state.index.Erase(it->first);
     auto holder = std::make_shared<RetiredImport>(state.device, state.destroyBuffer, state.freeMemory, state.imports.extract(it));
+    holder->freed = std::move(draining.freed);
 #ifdef _WIN32
     if (reading != nullptr) {
         holder->Pin();
@@ -1452,6 +1503,10 @@ void retireImport(VkDevice device, HostImports& state, std::map<std::uint64_t, H
     } else {
         holder->Pin();
         recorder->Keep(std::move(holder));
+        if (leaseWaitMode() != LeaseWaitMode::Locked) {
+            state.draining.back().recorder = recorder->Id();
+            state.draining.back().serial = recorder->OpenSerial();
+        }
     }
 }
 
@@ -3626,6 +3681,10 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     }
 #endif
     const auto [placed, added] = state.imports.emplace(base, entry);
+    if (added && leaseWaitMode() != LeaseWaitMode::Locked) {
+        const auto [from, to] = touchedSpan(placed->second);
+        state.index.Insert(base, from, to);
+    }
     if (added) {
         ++state.inserted;
         importSetChanged();
@@ -3765,6 +3824,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
 #ifdef _WIN32
         drainSettles(state);
 #endif
+        state.index.Clear();
         while (!state.imports.empty()) {
             auto node = state.imports.extract(state.imports.begin());
             if (state.device != VK_NULL_HANDLE && state.destroyBuffer != nullptr && state.freeMemory != nullptr) {
@@ -5382,6 +5442,61 @@ SnapshotStats& Snapshots() {
     return stats;
 }
 
+struct UnlockedLeaseState {
+    AgcDriver::Mutex mutex;
+    UnlockedLeaseStats stats;
+    std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
+    std::atomic<std::uint64_t> lookups{0};
+    std::atomic<std::uint64_t> lookupCandidates{0};
+    std::atomic<std::uint64_t> verified{0};
+    std::atomic<std::uint64_t> mismatched{0};
+};
+
+UnlockedLeaseState& UnlockedLeases() {
+    static UnlockedLeaseState state;
+    return state;
+}
+
+void leaseWaitMismatch(const char* what, std::uint64_t begin, std::uint64_t end) {
+    const auto count = UnlockedLeases().mismatched.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count <= 16 || count % 1024 == 0) std::fprintf(stderr, "[lease-wait] verify: %s over 0x%llx-0x%llx (%llu mismatches)\n", what, static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end), static_cast<unsigned long long>(count));
+}
+
+template<typename Matches>
+std::vector<std::uint64_t> importsMatching(const HostImports& imports, std::uint64_t begin, std::uint64_t end, Matches matches) {
+    std::vector<std::uint64_t> bases;
+    const auto mode = leaseWaitMode();
+    if (mode != LeaseWaitMode::Unlocked) {
+        for (const auto& [base, entry] : imports.imports) {
+            if (matches(entry)) bases.push_back(base);
+        }
+        if (mode == LeaseWaitMode::Locked) return bases;
+    }
+    std::vector<std::uint64_t> indexed;
+    std::uint64_t candidates = 0;
+    imports.index.VisitCandidates(begin, end, [&](std::uint64_t base) {
+        ++candidates;
+        const auto found = imports.imports.find(base);
+        if (found != imports.imports.end() && matches(found->second)) indexed.push_back(base);
+    });
+    auto& counters = UnlockedLeases();
+    counters.lookups.fetch_add(1, std::memory_order_relaxed);
+    counters.lookupCandidates.fetch_add(candidates, std::memory_order_relaxed);
+    std::sort(indexed.begin(), indexed.end());
+    if (mode != LeaseWaitMode::Verify) return indexed;
+    counters.verified.fetch_add(1, std::memory_order_relaxed);
+    if (indexed != bases) leaseWaitMismatch("the import index differs from the imports", begin, end);
+    return bases;
+}
+
+std::vector<std::uint64_t> importsHolding(const HostImports& imports, std::uint64_t begin, std::uint64_t end) {
+    return importsMatching(imports, begin, end, [begin, end](const HostImport& entry) { return holdsRangeOver(entry, begin, end); });
+}
+
+void forgetFreedImports(HostImports& imports) {
+    std::erase_if(imports.draining, [](const DrainingImport& entry) { return entry.freed->load(std::memory_order_acquire); });
+}
+
 bool retireImportsOver(HostImports& imports, std::uint64_t address, std::uint64_t end) {
     GuestAllocations::Lease lease;
     bool leased = false;
@@ -5390,18 +5505,13 @@ bool retireImportsOver(HostImports& imports, std::uint64_t address, std::uint64_
         bool needed = false;
         {
             std::lock_guard importsLock(imports.mutex);
-            for (auto it = imports.imports.begin(); it != imports.imports.end();) {
-                if (!holdsRangeOver(it->second, address, end)) {
-                    ++it;
-                    continue;
-                }
+            for (const auto base : importsHolding(imports, address, end)) {
+                const auto it = imports.imports.find(base);
                 if (!leased && RetireShadowReadsRegistered(it->second)) {
                     needed = true;
                     break;
                 }
-                const auto next = std::next(it);
                 retireImport(imports.device, imports, it, lease, false);
-                it = next;
                 retired = true;
             }
         }
@@ -5423,15 +5533,19 @@ bool retireImportsOver(HostImports& imports, std::uint64_t address, std::uint64_
 bool ImportedSpansCover(std::uintptr_t address, std::size_t bytes) {
     const auto end = static_cast<std::uint64_t>(address) + bytes;
     const auto covers = [&](const HostImport& entry) {
-        const auto base = entry.memoryBase != 0 ? entry.memoryBase : entry.base;
-        const auto pinned = entry.pinnedBytes != 0 ? entry.pinnedBytes : entry.bytes;
-        return base < end && address < base + pinned;
+        const auto [from, to] = pinnedSpan(entry);
+        return from < end && address < to;
     };
     auto& state = Imports();
     if (!state.mutex.try_lock()) return true;
     const std::lock_guard lock(state.mutex, std::adopt_lock);
-    for (const auto& [base, entry] : state.imports) {
-        if (covers(entry)) return true;
+    if (leaseWaitMode() == LeaseWaitMode::Locked) {
+        for (const auto& [base, entry] : state.imports) {
+            if (covers(entry)) return true;
+        }
+    } else {
+        if (!importsMatching(state, address, end, covers).empty()) return true;
+        if (std::any_of(state.draining.begin(), state.draining.end(), [&](const DrainingImport& entry) { return entry.begin < end && address < entry.end && !entry.freed->load(std::memory_order_acquire); })) return true;
     }
     for (const auto& [device, list] : state.parked) {
         for (const auto& retired : list) {
@@ -5515,7 +5629,189 @@ void publishSpace(std::shared_ptr<const GuestBufferMemory::AddressSpace> space) 
     remnant = spaces.remnant.exchange(std::shared_ptr<const GuestBufferMemory::AddressSpace>{});
 }
 
+struct PinWaitOutcome {
+    bool synced = false;
+    bool drained = false;
+    bool retiredImport = false;
+};
+
+void retireImportsLocked(HostImports& imports, Recorder* recorder, std::uint64_t address, std::uint64_t end, PinWaitOutcome& outcome) {
+    const auto drain = [&] {
+        if (recorder == nullptr || recorder->Idle()) return;
+        Recorder::CountSync(4);
+        recorder->Sync();
+        outcome.synced = true;
+        outcome.drained = true;
+    };
+    drain();
+    if (retireImportsOver(imports, address, end)) outcome.retiredImport = true;
+    if (outcome.retiredImport) drain();
+}
+
+void finishLeasesLocked(std::uint64_t address, std::uint64_t end, PinWaitOutcome& outcome) {
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Lease);
+    std::lock_guard lock(GuestMemory::GpuMutex());
+    auto& state = Leases();
+    auto* recorder = Recorder::Active();
+    const auto target = state.newestLeaseSerial;
+    if (recorder != nullptr && recorder == state.leaseRecorder && target > state.finishedLeaseSerial) {
+        Recorder::CountSync(4);
+        recorder->Submit();
+        recorder->FinishUpTo(target);
+        state.finishedLeaseSerial = target;
+        outcome.synced = true;
+    } else if (recorder != nullptr && !recorder->Idle()) {
+        Recorder::CountSync(4);
+        recorder->Sync();
+        outcome.synced = true;
+        outcome.drained = true;
+    } else {
+        std::this_thread::yield();
+    }
+    if (recorder != nullptr) recorder->FlushDeferredReleases();
+    if (recorder != nullptr) GuestBufferMemory::ReleaseRetainedSpaces(recorder->Id(), recorder->CompletedThrough());
+
+    auto& imports = Imports();
+    if (releaseParkedImports(imports, address, end)) outcome.retiredImport = true;
+    bool overlapsImport = false;
+    {
+        std::lock_guard importsLock(imports.mutex);
+        overlapsImport = std::any_of(imports.imports.begin(), imports.imports.end(), [&](const auto& import) { return holdsRangeOver(import.second, address, end); });
+    }
+    if (overlapsImport) retireImportsLocked(imports, recorder, address, end, outcome);
+#ifdef _WIN32
+    if (releaseSettleRetired(imports, address, end)) outcome.retiredImport = true;
+#endif
+}
+
+std::uint64_t drainingSerial(HostImports& imports, const Recorder& recorder, std::uint64_t begin, std::uint64_t end) {
+    std::uint64_t serial = 0;
+    std::lock_guard lock(imports.mutex);
+    forgetFreedImports(imports);
+    for (const auto& entry : imports.draining) {
+        if (entry.recorder == recorder.Id() && entry.serial > recorder.CompletedThrough() && entry.begin < end && begin < entry.end) serial = std::max(serial, entry.serial);
+    }
+    return serial;
+}
+
+void reportLeaseWaits(const UnlockedLeaseStats& stats) {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    if (!profile) return;
+    auto& state = UnlockedLeases();
+    {
+        const auto now = std::chrono::steady_clock::now();
+        std::lock_guard lock(state.mutex);
+        if (now - state.lastReport < std::chrono::seconds(10)) return;
+        state.lastReport = now;
+    }
+    AgcDriver::ProfilePrint_nid_no_patch("[lease-wait] unmap waiter without the GPU mutex (cumulative): %llu calls; %llu unlocked GPU waits %.0f ms, %.0f ms relocking, %llu under the mutex; %llu import rounds (%llu after the first), %llu locked fallbacks, %llu recorders torn down; %llu waits for released imports %.0f ms (%llu timed out); import lookups %llu, %llu candidates; verify %llu checks, %llu mismatches\n", static_cast<unsigned long long>(stats.calls), static_cast<unsigned long long>(stats.unlockedWaits), stats.unlockedMs, stats.relockMs, static_cast<unsigned long long>(stats.lockedWaits), static_cast<unsigned long long>(stats.importRounds), static_cast<unsigned long long>(stats.extraRounds), static_cast<unsigned long long>(stats.lockedFallbacks), static_cast<unsigned long long>(stats.tornDown), static_cast<unsigned long long>(stats.releaseWaits), stats.releaseMs, static_cast<unsigned long long>(stats.releaseTimeouts), static_cast<unsigned long long>(stats.lookups), static_cast<unsigned long long>(stats.lookupCandidates), static_cast<unsigned long long>(stats.verified), static_cast<unsigned long long>(stats.mismatched));
+}
+
+void waitForFreedImports(const std::vector<std::shared_ptr<std::atomic<bool>>>& retired, UnlockedLeaseStats& round) {
+    constexpr auto limit = std::chrono::milliseconds(50);
+    const auto freed = [&] { return std::all_of(retired.begin(), retired.end(), [](const auto& flag) { return flag->load(std::memory_order_acquire); }); };
+    if (freed()) return;
+    const auto start = std::chrono::steady_clock::now();
+    ++round.releaseWaits;
+    while (!freed()) {
+        if (std::chrono::steady_clock::now() - start >= limit) {
+            ++round.releaseTimeouts;
+            break;
+        }
+        if (std::chrono::steady_clock::now() - start < std::chrono::microseconds(500)) std::this_thread::yield();
+        else std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    round.releaseMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+
+void finishLeasesUnlocked(std::uint64_t address, std::uint64_t end, PinWaitOutcome& outcome) {
+    constexpr std::uint64_t Rounds = 4;
+    UnlockedLeaseStats counted;
+    ++counted.calls;
+    auto& imports = Imports();
+    std::vector<std::shared_ptr<std::atomic<bool>>> retired;
+    {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Lease);
+        std::lock_guard lock(GuestMemory::GpuMutex());
+        auto& state = Leases();
+        auto* recorder = Recorder::Active();
+        const auto finish = [&](std::uint64_t serial) {
+            const auto finished = recorder->FinishUpToUnlocked(serial, GuestMemory::GpuLockSite::Lease);
+            ++(finished.unlocked ? counted.unlockedWaits : counted.lockedWaits);
+            counted.unlockedMs += finished.waitedMs;
+            counted.relockMs += finished.relockMs;
+            if (!finished.alive) ++counted.tornDown;
+            outcome.synced = true;
+            return finished.alive;
+        };
+        if (const auto target = state.newestLeaseSerial; recorder != nullptr && recorder == state.leaseRecorder && target > state.finishedLeaseSerial) {
+            if (finish(target) && state.leaseRecorder == recorder) state.finishedLeaseSerial = std::max(state.finishedLeaseSerial, target);
+        } else if (recorder != nullptr && !recorder->Idle()) {
+            outcome.drained = true;
+            finish(recorder->SubmitAndEpoch());
+        }
+        for (std::uint64_t round = 0;; ++round) {
+            recorder = Recorder::Active();
+            if (recorder != nullptr) {
+                recorder->FlushDeferredReleases();
+                GuestBufferMemory::ReleaseRetainedSpaces(recorder->Id(), recorder->CompletedThrough());
+            }
+            if (releaseParkedImports(imports, address, end)) outcome.retiredImport = true;
+            bool overlapsImport = false;
+            {
+                std::lock_guard importsLock(imports.mutex);
+                overlapsImport = !importsHolding(imports, address, end).empty();
+            }
+            const auto owed = recorder != nullptr ? drainingSerial(imports, *recorder, address, end) : 0;
+            if (!overlapsImport && owed == 0) break;
+            ++counted.importRounds;
+            if (round != 0) ++counted.extraRounds;
+            if (round == Rounds) {
+                ++counted.lockedFallbacks;
+                retireImportsLocked(imports, recorder, address, end, outcome);
+                if (recorder != nullptr && !recorder->Idle()) recorder->Sync();
+                break;
+            }
+            if (overlapsImport && retireImportsOver(imports, address, end)) outcome.retiredImport = true;
+            if (recorder == nullptr) continue;
+            if (const auto serial = std::max(owed, drainingSerial(imports, *recorder, address, end)); serial != 0) finish(serial);
+        }
+#ifdef _WIN32
+        if (releaseSettleRetired(imports, address, end)) outcome.retiredImport = true;
+#endif
+        recorder = Recorder::Active();
+        if (leaseWaitMode() == LeaseWaitMode::Verify && recorder != nullptr && drainingSerial(imports, *recorder, address, end) != 0) leaseWaitMismatch("a retired import's batch is still running at the end of the wait", address, end);
+        std::lock_guard importsLock(imports.mutex);
+        if (leaseWaitMode() == LeaseWaitMode::Verify && std::any_of(imports.imports.begin(), imports.imports.end(), [&](const auto& import) { return holdsRangeOver(import.second, address, end); })) leaseWaitMismatch("an import is left at the end of the wait", address, end);
+        forgetFreedImports(imports);
+        for (const auto& entry : imports.draining) {
+            if (entry.begin < end && address < entry.end) retired.push_back(entry.freed);
+        }
+    }
+    waitForFreedImports(retired, counted);
+    if (!outcome.synced && !outcome.retiredImport) std::this_thread::yield();
+    auto& totals = UnlockedLeases();
+    {
+        std::lock_guard lock(totals.mutex);
+        auto& into = totals.stats;
+        into.calls += counted.calls;
+        into.unlockedWaits += counted.unlockedWaits;
+        into.unlockedMs += counted.unlockedMs;
+        into.relockMs += counted.relockMs;
+        into.lockedWaits += counted.lockedWaits;
+        into.tornDown += counted.tornDown;
+        into.importRounds += counted.importRounds;
+        into.extraRounds += counted.extraRounds;
+        into.lockedFallbacks += counted.lockedFallbacks;
+        into.releaseWaits += counted.releaseWaits;
+        into.releaseTimeouts += counted.releaseTimeouts;
+        into.releaseMs += counted.releaseMs;
+    }
+    reportLeaseWaits(UnlockedLeaseCounters());
+}
+
 bool WaitForLeasesAndImports(std::uintptr_t address, std::size_t bytes) {
+    const GuestMemory::GpuWaitScope waitScope("lease and import waiter", address, bytes);
     const auto start = std::chrono::steady_clock::now();
     bool synced = false;
     bool drained = false;
@@ -5595,58 +5891,13 @@ bool WaitForLeasesAndImports(std::uintptr_t address, std::size_t bytes) {
         }
         if (retiredImport && recorder != nullptr) recorder->FlushDeferredReleases();
     } else {
-        std::lock_guard lock(GuestMemory::GpuMutex());
-        auto& state = Leases();
-        auto* recorder = Recorder::Active();
-        const auto target = state.newestLeaseSerial;
-        if (recorder != nullptr && recorder == state.leaseRecorder && target > state.finishedLeaseSerial) {
-            Recorder::CountSync(4);
-            recorder->Submit();
-            recorder->FinishUpTo(target);
-            state.finishedLeaseSerial = target;
-            synced = true;
-        } else if (recorder != nullptr && !recorder->Idle()) {
-            Recorder::CountSync(4);
-            recorder->Sync();
-            synced = true;
-            drained = true;
-        } else {
-            std::this_thread::yield();
-        }
-        if (recorder != nullptr) recorder->FlushDeferredReleases();
-        if (recorder != nullptr) GuestBufferMemory::ReleaseRetainedSpaces(recorder->Id(), recorder->CompletedThrough());
-
+        PinWaitOutcome outcome;
         const auto end = static_cast<std::uint64_t>(address) + bytes;
-        auto& imports = Imports();
-        if (releaseParkedImports(imports, address, end)) retiredImport = true;
-        bool overlapsImport = false;
-        {
-            std::lock_guard importsLock(imports.mutex);
-            for (const auto& [base, entry] : imports.imports) {
-                if (holdsRangeOver(entry, address, end)) {
-                    overlapsImport = true;
-                    break;
-                }
-            }
-        }
-        if (overlapsImport) {
-            if (recorder != nullptr && !recorder->Idle()) {
-                Recorder::CountSync(4);
-                recorder->Sync();
-                synced = true;
-                drained = true;
-            }
-            if (retireImportsOver(imports, address, end)) retiredImport = true;
-            if (retiredImport && recorder != nullptr && !recorder->Idle()) {
-                Recorder::CountSync(4);
-                recorder->Sync();
-                synced = true;
-                drained = true;
-            }
-        }
-#ifdef _WIN32
-        if (releaseSettleRetired(imports, address, end)) retiredImport = true;
-#endif
+        if (leaseWaitMode() == LeaseWaitMode::Locked) finishLeasesLocked(address, end, outcome);
+        else finishLeasesUnlocked(address, end, outcome);
+        synced = outcome.synced;
+        drained = outcome.drained;
+        retiredImport = outcome.retiredImport;
     }
     auto& state = Leases();
     std::lock_guard lock(state.mutex);
@@ -5747,6 +5998,17 @@ LeaseStats LeaseCounters() {
     auto& state = Leases();
     std::lock_guard lock(state.mutex);
     return state.stats;
+}
+
+UnlockedLeaseStats UnlockedLeaseCounters() {
+    auto& state = UnlockedLeases();
+    std::lock_guard lock(state.mutex);
+    auto stats = state.stats;
+    stats.lookups = state.lookups.load(std::memory_order_relaxed);
+    stats.lookupCandidates = state.lookupCandidates.load(std::memory_order_relaxed);
+    stats.verified = state.verified.load(std::memory_order_relaxed);
+    stats.mismatched = state.mismatched.load(std::memory_order_relaxed);
+    return stats;
 }
 
 AddressSpaceStats AddressSpaceCounters() {
@@ -5892,6 +6154,7 @@ void ClearHostImports(VkDevice device) {
 #endif
     }
     state.imports.clear();
+    state.index.Clear();
     rewatchRetired(state, std::move(unwatched));
     state.pendingImports.clear();
     state.growth.clear();

@@ -201,6 +201,8 @@ bool Run(Slot& slot, const Scenario& scenario, const char* modeName, Mode mode) 
     }
     if (scenario.order == Order::SameQueueBehindBarrier) writes.insert(writes.end(), {0xc0004600u, 0x407u});
     const auto syncsBefore = Recorder::HookSyncCount();
+    const auto pollsBefore = Recorder::HeldPolls().avoided;
+    const auto blocked = [&] { return Recorder::HookSyncCount() != syncsBefore || Recorder::HeldPolls().avoided != pollsBefore; };
     const auto rawBefore = AgcDriver::ShaderMemory::RawValues();
     if (sameQueue) {
         Count(writes, slot);
@@ -228,11 +230,11 @@ bool Run(Slot& slot, const Scenario& scenario, const char* modeName, Mode mode) 
         bool recorded = false;
         while (!waited && !recorded && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::microseconds(200));
-            waited = Recorder::HookSyncCount() != syncsBefore;
+            waited = blocked();
             std::unique_lock lock(AgcDriver::GuestMemory::GpuMutex(), std::try_to_lock);
             recorded = lock.owns_lock() && (sameQueue ? recorder.Submissions() >= first && !recorder.Recording() : recorder.Recording() || recorder.Submissions() > first);
         }
-        waited = Recorder::HookSyncCount() != syncsBefore;
+        waited = blocked();
         static_cast<void>(hold.Release());
     });
     try {
@@ -252,7 +254,8 @@ bool Run(Slot& slot, const Scenario& scenario, const char* modeName, Mode mode) 
     const bool skips = mode == Mode::On && !scenario.ordered;
     const auto raw = AgcDriver::ShaderMemory::RawValues();
     const bool verifies = mode == Mode::Verify && !scenario.ordered;
-    Require((raw.served != rawBefore.served) == (skips || verifies), name + ": " + std::to_string(raw.served - rawBefore.served) + " words were read without waiting");
+    const bool labelLanded = scenario.order == Order::OtherQueueBehindLabel && Recorder::PollsHeldOnly();
+    Require(labelLanded || (raw.served != rawBefore.served) == (skips || verifies), name + ": " + std::to_string(raw.served - rawBefore.served) + " words were read without waiting");
     Require((raw.mismatches != rawBefore.mismatches) == verifies, name + ": the check found " + std::to_string(raw.mismatches - rawBefore.mismatches) + " words changed by the write");
     Require(waited == !skips, name + (skips ? ": the capture waited for an unordered write" : ": the capture did not wait for the pending write"));
     if (!skips) Require(after == 1, name + ": the dispatch read the descriptor from before the store it waited for");

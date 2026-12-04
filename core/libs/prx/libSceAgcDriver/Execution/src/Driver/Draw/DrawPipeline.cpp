@@ -587,6 +587,7 @@ void DrawPipeline::report(std::chrono::steady_clock::time_point now) {
 void DrawPipeline::run() {
     committerThread.store(CurrentThreadId(), std::memory_order_release);
     NameDriverThread("draw-commit");
+    GuestMemory::NameGpuLockThread("draw-commit");
     struct CommitterScope {
         explicit CommitterScope(DrawPipeline* self) { committerPipeline = self; }
         ~CommitterScope() { committerPipeline = nullptr; }

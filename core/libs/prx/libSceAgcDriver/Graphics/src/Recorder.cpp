@@ -772,6 +772,42 @@ bool ThreadSnapshotOverlaps(std::uint64_t address, std::size_t bytes) {
 struct ClearAccessesTag {};
 using ClearAccesses = HostThreadSlot<std::uint64_t, ClearAccessesTag>;
 
+struct AccessStoresTag {};
+using AccessStores = HostThreadSlot<std::uint64_t, AccessStoresTag>;
+struct AccessStoreSerialTag {};
+using AccessStoreSerial = HostThreadSlot<std::uint64_t, AccessStoreSerialTag>;
+
+struct HeldPollState {
+    std::atomic<std::uint64_t> polls{0};
+    std::atomic<std::uint64_t> held{0};
+    std::atomic<std::uint64_t> clear{0};
+    std::atomic<std::uint64_t> avoided{0};
+    std::atomic<std::uint64_t> submits{0};
+    std::atomic<std::uint64_t> reaps{0};
+    std::atomic<std::uint64_t> reapsWithWork{0};
+    std::atomic<std::uint64_t> triesFailed{0};
+    std::atomic<std::uint64_t> blockingLocks{0};
+    std::atomic<std::uint64_t> verified{0};
+    std::atomic<std::uint64_t> mismatched{0};
+    std::atomic<std::int64_t> lastReport{0};
+};
+
+HeldPollState& HeldPollTotals() {
+    static HeldPollState state;
+    return state;
+}
+
+enum class HeldPollMode : std::uint8_t { Always, HeldOnly, Verify };
+
+HeldPollMode heldPollMode() {
+    static const HeldPollMode mode = [] {
+        const auto* requested = std::getenv("APS5_LABEL_POLL_HELD_ONLY");
+        if (requested == nullptr) return HeldPollMode::Always;
+        return std::string_view(requested) == "verify" ? HeldPollMode::Verify : HeldPollMode::HeldOnly;
+    }();
+    return mode;
+}
+
 bool ClearAccess(std::uint64_t address, std::size_t bytes) {
     return StorageTexture::PendingClearOnThread(address, bytes) && LiveUnitsClear(address, bytes) && !ThreadSnapshotOverlaps(address, bytes);
 }
@@ -1180,6 +1216,7 @@ void FlushForAccess(std::uint64_t address, std::size_t bytes) {
     // publish is all FlushPending would do (one registry scan, not two).
     bool stored = false;
     std::size_t images = 0, evicted = 0;
+    const auto heldSerial = StorageTexture::PendingSerial();
     const bool deferred = StorageTexture::DeferToMirror(address, bytes);
     const bool kept = !deferred && !HookFlushCpuBlocks() && StorageTexture::AccessKeptByCpu(address, bytes, &images, &evicted);
     if (deferred || kept || (images == 0 && !HookFlushCpuBlocks())) {
@@ -1188,6 +1225,10 @@ void FlushForAccess(std::uint64_t address, std::size_t bytes) {
         if (kept && HookSyncProfiled()) CountRecordedStoreSkip(RecordedStoreKey(), evicted);
     } else {
         stored = StorageTexture::FlushPending(address, bytes, nullptr, "memory access", scope, &published, waited);
+    }
+    if (stored || published) {
+        AccessStores::Set(AccessStores::Get() + 1);
+        AccessStoreSerial::Set(heldSerial);
     }
     const bool publishInProgress = site == GuestMemory::ReadSite::HostWrite && AnyPublishInProgress();
     if (stored || published || publishInProgress || (completionDepth() == 0 && SnapshotOverlaps(address, bytes))) {
@@ -2168,6 +2209,76 @@ void Recorder::DeferDispatchBarrier(std::uint32_t queueKey, std::span<const void
 
 bool Recorder::SnapshotWriteOverlaps(std::uint64_t address, std::size_t bytes) {
     return AgcDriver::Graphics::SnapshotOverlaps(address, bytes);
+}
+
+bool Recorder::PollsHeldOnly() {
+    return heldPollMode() != HeldPollMode::Always;
+}
+
+Recorder::HeldPollCounts Recorder::HeldPolls() {
+    const auto& totals = HeldPollTotals();
+    const auto load = [](const std::atomic<std::uint64_t>& counter) { return counter.load(std::memory_order_relaxed); };
+    return {load(totals.polls), load(totals.held), load(totals.clear), load(totals.avoided), load(totals.submits), load(totals.reaps), load(totals.reapsWithWork), load(totals.triesFailed), load(totals.blockingLocks), load(totals.verified), load(totals.mismatched)};
+}
+
+void Recorder::PollHeldResults(std::uint64_t address, std::size_t bytes, unsigned& failedTries) {
+    constexpr unsigned MaxFailedTries = 8;
+    auto& totals = HeldPollTotals();
+    const auto count = [](std::atomic<std::uint64_t>& counter) { counter.fetch_add(1, std::memory_order_relaxed); };
+    count(totals.polls);
+    struct Report {
+        ~Report() {
+            if (!DrawProfiled()) return;
+            auto& totals = HeldPollTotals();
+            const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            auto last = totals.lastReport.load(std::memory_order_relaxed);
+            if (last != 0 && now - last < 10000) return;
+            if (!totals.lastReport.compare_exchange_strong(last, now, std::memory_order_relaxed) || last == 0) return;
+            const auto counts = Recorder::HeldPolls();
+            AgcDriver::ProfilePrint_nid_no_patch("[label-poll] held results for polled labels (cumulative): %llu polls; %llu over a held image or shadow (full flush), %llu with nothing pending, %llu over recorded writes only (GPU wait avoided); %llu submits of the open batch, %llu reaps (%llu with work), %llu tries failed, %llu blocking locks; verify %llu checks, %llu mismatches\n", static_cast<unsigned long long>(counts.polls), static_cast<unsigned long long>(counts.held), static_cast<unsigned long long>(counts.clear), static_cast<unsigned long long>(counts.avoided), static_cast<unsigned long long>(counts.submits), static_cast<unsigned long long>(counts.reaps), static_cast<unsigned long long>(counts.reapsWithWork), static_cast<unsigned long long>(counts.triesFailed), static_cast<unsigned long long>(counts.blockingLocks), static_cast<unsigned long long>(counts.verified), static_cast<unsigned long long>(counts.mismatched));
+        }
+    } const report;
+    static_cast<void>(RecordQueuedLabelsOver(address, bytes));
+    const auto serial = StorageTexture::PendingSerial();
+    if (StorageTexture::HeldOver(address, bytes) || AnyShadowedOverlaps(address, bytes)) {
+        count(totals.held);
+        GuestMemory::FlushGpuWrites(address, bytes);
+        return;
+    }
+    if (HookSnapshotEnabled() && !AgcDriver::Graphics::SnapshotOverlaps(address, bytes)) {
+        count(totals.clear);
+    } else {
+        count(totals.avoided);
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Wait);
+        std::unique_lock gpu(GuestMemory::GpuMutex(), std::defer_lock);
+        if (failedTries >= MaxFailedTries) {
+            count(totals.blockingLocks);
+            gpu.lock();
+        } else if (!gpu.try_lock()) {
+            ++failedTries;
+            count(totals.triesFailed);
+        }
+        if (gpu.owns_lock()) {
+            failedTries = 0;
+            if (auto* recorder = Active(); recorder != nullptr) {
+                if (recorder->OpenWriteOverlaps(address, bytes)) {
+                    recorder->Submit();
+                    count(totals.submits);
+                }
+                const auto before = recorder->inFlight.size();
+                recorder->Reap();
+                count(totals.reaps);
+                if (recorder->inFlight.size() != before) count(totals.reapsWithWork);
+            }
+        }
+    }
+    if (heldPollMode() != HeldPollMode::Verify) return;
+    const auto stores = AccessStores::Get();
+    GuestMemory::FlushGpuWrites(address, bytes);
+    count(totals.verified);
+    if (AccessStores::Get() == stores || AccessStoreSerial::Get() != serial) return;
+    count(totals.mismatched);
+    std::fprintf(stderr, "[label-poll] verify: the flush of label 0x%llx+0x%zx stored or published results that were not seen as held\n", static_cast<unsigned long long>(address), bytes);
 }
 
 std::shared_ptr<const Recorder::WriteRanges> Recorder::PendingWriteSnapshot() {
@@ -5495,6 +5606,43 @@ void Recorder::FinishUpTo(std::uint64_t serial) {
     activeSyncSite = previousSite;
 }
 
+Recorder::UnlockedFinish Recorder::FinishUpToUnlocked(std::uint64_t serial, GuestMemory::GpuLockSite site) {
+    UnlockedFinish outcome;
+    if (serial == 0) return outcome;
+    if (open != nullptr && serial >= OpenSerial()) Submit();
+    auto& mutex = GuestMemory::GpuMutex();
+    if (timeline == VK_NULL_HANDLE || mutex.DepthOnThisThread() != 1 || completionDepth() != 0 || inFlight.empty() || !unsignaled(std::min(serial, inFlight.back()->serial))) {
+        FinishUpTo(serial);
+        return outcome;
+    }
+    const auto myId = id;
+    const auto device = context.device;
+    const auto semaphore = timeline;
+    const auto waitSemaphores = context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR");
+    const auto target = std::min(serial, inFlight.back()->serial);
+    const auto start = std::chrono::steady_clock::now();
+    VkResult result = VK_SUCCESS;
+    {
+        const UnlockedWaiter waiter{myId};
+        mutex.unlock();
+        result = WaitTimeline(device, semaphore, waitSemaphores, target);
+    }
+    const auto waited = std::chrono::steady_clock::now();
+    GuestMemory::TagGpuLockSite(site);
+    mutex.lock();
+    outcome.unlocked = true;
+    outcome.waitedMs = std::chrono::duration<double, std::milli>(waited - start).count();
+    outcome.relockMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waited).count();
+    if (DrawProfiled()) {
+        unlockedWaits.fetch_add(1, std::memory_order_relaxed);
+        unlockedWaitedUs.fetch_add(static_cast<std::uint64_t>(outcome.waitedMs * 1000.0), std::memory_order_relaxed);
+    }
+    outcome.alive = RecorderAlive(myId);
+    Check(result, "vkWaitSemaphoresKHR recorder");
+    if (outcome.alive) FinishUpTo(target);
+    return outcome;
+}
+
 void Recorder::Sync() {
     PerformanceTimer frameTiming("Recorder.Sync");
     const auto source = std::exchange(announcedSource, 4);
@@ -5518,6 +5666,7 @@ void Recorder::FlushDeferredReleases() {
 
 void Recorder::SyncThrough(std::uint64_t address, std::size_t bytes, bool waitUnlocked) {
     if (bytes == 0) return;
+    const GuestMemory::GpuWaitScope waitScope(nullptr, address, bytes);
     const auto end = address + bytes;
     if (completionDepth() != 0 && !CompletionStoreSyncs()) {
         // A store made by a completion action (a copied buffer's write-back, GuestBufferMemory::

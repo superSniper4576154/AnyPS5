@@ -359,6 +359,7 @@ bool Driver::refreshIndirectSegment(Submission& submission, std::size_t index) {
     const bool pipelineWrites = DrawPipeline::Active() && DrawPipeline::Queue0().Overlaps(address, bytes);
     const bool finisherWrites = DrawFinisher::Busy() && DrawFinisher::Get().PendingOverlaps(address, address + bytes);
     const bool recordedWrites = [&] {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
         std::lock_guard gpu(GuestMemory::GpuMutex());
         const auto* recorder = Graphics::Recorder::Active();
         return recorder != nullptr && recorder->PendingWriterSerial(address, bytes) != 0;

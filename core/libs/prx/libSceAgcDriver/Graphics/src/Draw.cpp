@@ -1981,6 +1981,7 @@ void requireDrawPlanRepeats(const Context& context, const State& state, const Pm
 }
 
 DrawInputs prepareDrawInputs(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, const DrawPlan& drawPlan, DrawTimer& timer, PerformanceTimer& timing) {
+    const GuestMemory::GpuWaitScope waitScope("draw inputs");
     DrawInputs inputs;
     const auto reads = draw.indirect ? std::numeric_limits<std::uint64_t>::max() : static_cast<std::uint64_t>(draw.indexCount) * draw.instanceCount;
     inputs.indexBytes = drawPlan.indexBytes;
@@ -2340,6 +2341,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
 // [draws] target-lookup accounting. `lookup` makes (or finds) the image; DrawWithRecipe refreshes
 // the stored object instead.
 bool materializeMipClear(const Context& context, const ColorTarget& color, std::shared_ptr<StorageTexture>& resident) {
+    const GuestMemory::GpuWaitScope waitScope("mip clear", color.address, color.bytes);
     if (color.dccAddress == 0 || color.mipCount <= 1 || color.mipTail) return false;
     const auto keyCount = std::max<std::size_t>(colorKeyCount(color, color.bytes), 1u);
     const auto landed = LandedDccKeys(color.dccAddress, color.bytes, keyCount);
@@ -2369,6 +2371,7 @@ bool materializeMipClear(const Context& context, const ColorTarget& color, std::
 
 template<typename TLookup>
 std::shared_ptr<StorageTexture> refreshResidentTarget(const Context& context, const State& state, const ColorTarget& color, DrawOutcome& outcome, bool profile, const TLookup& lookup) {
+    const GuestMemory::GpuWaitScope waitScope("refresh resident target", color.address, color.bytes);
     const auto lookupStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto walkedBefore = profile ? GuestMemory::ThreadCollectedBytes() : 0;
     std::shared_ptr<StorageTexture> resident;
@@ -2466,6 +2469,7 @@ bool drawStagingEnabled() {
 }
 
 ResolvedResources resolveDrawResources(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, std::uint64_t indexBytes, bool recordable, const DrawPlan& plan, DrawOutcome& outcome, DrawTimer& timer) {
+    const GuestMemory::GpuWaitScope waitScope("draw resources");
     ResolvedResources resolved;
     APS5_LOG_CHARS_OUT_DEBUG("Creating ShaderResources");
     // A recordable draw whose stages' compiled content repeats an earlier one binds that build's
@@ -3197,6 +3201,7 @@ std::uint64_t timingVariant(std::span<const CompiledShader> shaders) {
 }
 
 void recordDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, DrawInputs& inputs, BorrowedDraw& record, DrawOutcome& outcome, DrawTimer& timer, double& ownWaitedMs, const DrawTraceContext* trace = nullptr) {
+    const GuestMemory::GpuWaitScope waitScope("record draw");
     std::uint32_t subdraw = 0;
     auto* recorder = record.recorder;
     auto& resources = *record.resources;
@@ -4246,6 +4251,7 @@ const char* targetObligation(const Context& context, const State& state, std::sp
 }
 
 bool prepareDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, PreparedDraw& prepared) {
+    const GuestMemory::GpuWaitScope waitScope("prepare draw");
     auto*& recipeOut = prepared.recipeOut;
     auto& stencilReferences = prepared.stencilReferences;
     for (const auto& shader : shaders) {
@@ -4809,6 +4815,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
 }
 
 void recordPreparedDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, PreparedDraw& prepared) {
+    const GuestMemory::GpuWaitScope waitScope("record prepared draw");
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     static const bool traceDraws = std::getenv("APS5_TRACE_DRAWS") != nullptr;
     static AgcDriver::Mutex dumpMutex;
@@ -5425,6 +5432,7 @@ DrawResult Draw(const Context& context, const State& state, const Pm4::DrawParam
 }
 
 DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, const DrawRecipe& recipe, const DrawTraceContext* trace) {
+    const GuestMemory::GpuWaitScope waitScope("draw recipe");
     const DepthCopySourceScope depthCopySource(state.depthCopySource);
     if (context.recorder != nullptr) context.recorder->BoundKeptBytes();
     static_cast<void>(snapshots);
@@ -5614,6 +5622,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> PipelinedColorMetadataPassW
 }
 
 void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass) {
+    const GuestMemory::GpuWaitScope waitScope("color metadata pass");
     if (pass.mode == ColorMetadataPass::Mode::Resolve) {
         Require(pass.source.has_value() && pass.targets.size() == 1, "CB resolve without its source and destination");
         const auto& destination = pass.targets.front();

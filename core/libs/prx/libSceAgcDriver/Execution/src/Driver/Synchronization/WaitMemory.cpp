@@ -545,6 +545,8 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
     } blocked{*this, queue};
     static const bool pauseSpin = std::getenv("APS5_NO_PAUSE_SPIN") == nullptr;
     static const bool storeHeldResults = std::getenv("APS5_NO_QUEUED_DRAW_READ_ORDER") == nullptr;
+    const bool heldOnly = !requireMemory && Graphics::Recorder::PollsHeldOnly();
+    unsigned heldPollTriesFailed = 0;
     const auto spinLimit = queue == 0 ? std::chrono::microseconds(1500) : std::chrono::microseconds(100);
     const auto spinStart = std::chrono::steady_clock::now();
     bool spinning = pauseSpin;
@@ -576,7 +578,10 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
         }
         CheckFailure();
         if (!parked && pollService(!spinning)) return;
-        if (storeHeldResults && !spinning && (polls & 31u) == 0) GuestMemory::FlushGpuWrites(awaited, awaitedBytes);
+        if (storeHeldResults && !spinning && (polls & 31u) == 0) {
+            if (heldOnly) Graphics::Recorder::PollHeldResults(awaited, awaitedBytes, heldPollTriesFailed);
+            else GuestMemory::FlushGpuWrites(awaited, awaitedBytes);
+        }
         noteAwaitingTitle(queue, awaited);
         if (requireMemory && (polls & 15u) == 0) {
             std::unique_lock settleLock(GuestMemory::GpuMutex(), std::try_to_lock);

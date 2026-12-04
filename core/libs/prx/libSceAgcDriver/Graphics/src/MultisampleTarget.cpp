@@ -2028,6 +2028,7 @@ bool TakeMultisampledClear(MultisampledCmask& cmask, MultisampledColorFill& colo
 }
 
 void PrepareMultisampleTargetForDraw_nid_no_patch(const Context& context, const ColorTarget& target) {
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     {
         TargetsLock lock;
@@ -2205,16 +2206,19 @@ void MaterializeMultisampleTargetClear(const Context& context, const ColorTarget
 }
 
 std::vector<std::byte> ReadMultisampleTargetSamples_nid_no_patch(const Context& context, const ColorTarget& target) {
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     return snapshotTarget(context, target)->ReadSamples();
 }
 
 MultisampleColorSnapshot ReadMultisampleTargetColorSnapshot_nid_no_patch(const Context& context, const ColorTarget& target) {
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     return snapshotTarget(context, target)->ColorSnapshot();
 }
 
 void PublishMultisampleTargetColor_nid_no_patch(const Context& context, const ColorTarget& target) {
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     const auto owner = snapshotTarget(context, target);
     const auto retireReusedOwner = [&] {
@@ -2275,6 +2279,7 @@ void SynchronizeMultisampleTargetRead_nid_no_patch(std::uint64_t address, std::s
     }
     if (overlapping.empty()) return;
     Require(!targetsMutexHeld, "native multisample publication while holding the target list lock is not implemented");
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     Require(!Recorder::InCompletion(), "native multisample publication during a recorder completion is not implemented");
     std::vector<std::shared_ptr<MultisampleTarget>> owners;
@@ -2619,6 +2624,7 @@ void SaveMultisampleDccBeforeUnwatch(std::uint64_t address, std::size_t bytes) {
     }
     if (owners.empty()) return;
     RequireGpuLockBeforeImports("the multisample color unwatch hook");
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     for (const auto& owner : owners) owner->SaveDccBeforeUnwatch(address, bytes);
 }

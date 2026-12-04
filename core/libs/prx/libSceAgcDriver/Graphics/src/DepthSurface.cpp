@@ -3583,6 +3583,7 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
 }
 
 std::vector<std::shared_ptr<std::atomic<bool>>> publishWrittenDepth(std::span<const std::shared_ptr<std::atomic<bool>>> written, DepthReadCause cause) {
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());
     std::vector<std::shared_ptr<std::atomic<bool>>> tookGuest;
@@ -3769,6 +3770,7 @@ void forgetCopiesInside(std::uint64_t address, std::size_t bytes) {
 }
 
 VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarget& target) {
+    const GuestMemory::GpuWaitScope waitScope("store back cleared HTILE", target.htileAddress, static_cast<std::size_t>(HtileMetadataBytes(target.extent)));
     if (target.htileAddress == 0) return 0;
     const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(target.extent));
     if (!GuestMemory::Accessible(reinterpret_cast<const void*>(target.htileAddress), bytes, true)) return 0;
@@ -3788,6 +3790,7 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
     }
     static const bool pendingFills = std::getenv("APS5_NO_PENDING_HTILE_FILLS") == nullptr;
     if (pending && pendingFills) {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
         std::lock_guard gpu(GuestMemory::GpuMutex());
         if (const auto landed = htileAfterPendingFills(*recorder, target.htileAddress, bytes)) {
             const VkImageAspectFlags cleared = (VK_IMAGE_ASPECT_DEPTH_BIT | (target.htileStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u)) & HtileFillClears(*landed, target.htileStencil);
@@ -4088,6 +4091,7 @@ std::uint64_t MultisampledDepthBytes_nid_no_patch(VkExtent2D extent, std::uint32
 }
 
 void proveOverwrittenPlanes(std::uint64_t address, std::size_t bytes) {
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());
     for (const auto& surface : surfaces()) {
@@ -4247,6 +4251,7 @@ RetiredDepth RetireReplacedDepth_nid_no_patch(std::uintptr_t address, std::size_
     retired.owners = retireDepthOver(address, bytes, true);
     if (bytes == 0u) return retired;
     const auto end = static_cast<std::uint64_t>(address) + bytes;
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());
     forgetHtileReads(address, bytes);
@@ -4272,6 +4277,7 @@ std::size_t ResidentDepthOwnersOver(std::uint64_t address, std::size_t bytes, bo
             return range.active->load(std::memory_order_acquire) && (!gpuOnly || range.hostWritten->load(std::memory_order_acquire)) && range.address < end && address < range.address + range.bytes;
         }));
     }
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());
     owners += static_cast<std::size_t>(std::ranges::count_if(surfaces(), [&](const auto& surface) {
@@ -4327,6 +4333,7 @@ float HostDepthBiasConstant(const Context& context, VkFormat format, float const
 
 VkImageView RepeatDepthSurfaceView(const Context& context, const DepthTarget& target, bool depthWritten, bool stencilWritten) {
     if (target.depthPartiallyResident || target.stencilPartiallyResident) return VK_NULL_HANDLE;
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());
     auto* surface = drawnDepth;
@@ -4345,6 +4352,7 @@ VkImageView RepeatDepthSurfaceView(const Context& context, const DepthTarget& ta
 }
 
 const char* DepthPlanesObligation(VkDevice device, std::uint64_t address, std::uint64_t bytes) {
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());
     for (const auto& surface : surfaces()) {
@@ -4357,6 +4365,7 @@ const char* DepthPlanesObligation(VkDevice device, std::uint64_t address, std::u
 
 const char* DepthTargetObligation(const Context& context, const DepthTarget& target, bool depthWritten) {
     const bool nativeOwner = RoutesToNativeDepthOwner(target);
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());
     DepthSurface* surface = nullptr;
@@ -4430,6 +4439,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
     if (target.stencilAddress != 0u) ClaimMultisampleTargetMemory(target.stencilAddress, planeBytes(1u));
     if (target.htileAddress != 0u) ClaimMultisampleTargetMemory(target.htileAddress, HtileMetadataBytes(target.extent));
     const auto htileCleared = RoutesToNativeDepthOwner(target) ? VkImageAspectFlags{0} : storeBackClearedHtile(context, target);
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     settlePendingHtileClear(context, target.address);
     std::unique_lock lock(surfacesMutex());
@@ -4533,6 +4543,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
 }
 
 SampleOrderTarget DepthSurfaceOrderTarget(const Context& context, const DepthTarget& target) {
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::unique_lock lock(surfacesMutex());
     for (const auto& candidate : surfaces()) {
@@ -4544,6 +4555,7 @@ SampleOrderTarget DepthSurfaceOrderTarget(const Context& context, const DepthTar
 }
 
 DepthSampleLocations DepthSurfaceSampleLocations(const Context& context, const DepthTarget& target) {
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::unique_lock lock(surfacesMutex());
     for (const auto& candidate : surfaces()) {
@@ -4611,6 +4623,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
     std::vector<StoredStencil> storedStencils;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
         std::lock_guard gpu(GuestMemory::GpuMutex());
         std::lock_guard lock(surfacesMutex());
         std::vector<std::pair<std::uint64_t, std::uint64_t>> remaining;
@@ -4766,6 +4779,7 @@ std::optional<HtileClearedHiZPatch> MatchHtileClearedHiZPatch(std::span<const st
 
 bool SkipNoOpHtileHiZPatch(const HtileClearedHiZPatch& patch) {
     if (patch.bytes == 0u) return false;
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());
     const auto owner = std::find_if(surfaces().begin(), surfaces().end(), [&](const auto& surface) {
@@ -5006,6 +5020,7 @@ void DiscardHtileDepthClear(const HtileClearDispatch& dispatch, std::uint64_t ht
 }
 
 void ClearDepthSurfaces(VkDevice device) {
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     {
         std::lock_guard lock(htileMasksMutex());
@@ -5073,6 +5088,7 @@ std::shared_ptr<Texture> DepthSurfaceTexture(const Context& context, std::span<c
         std::lock_guard lock(surfacesMutex());
         if (std::none_of(surfaces().begin(), surfaces().end(), held)) return nullptr;
     }
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     settlePendingHtileClear(context, resource.baseAddress);
     std::lock_guard lock(surfacesMutex());
@@ -5168,6 +5184,7 @@ std::shared_ptr<Texture> DepthSurfaceTexture(const Context& context, std::span<c
 
 bool DepthSurfaceHolds(const Context& context, const GuestTextureResource& resource, const Texture* texture) {
     if ((resource.dimension != TextureDimension::k2D && resource.dimension != TextureDimension::k2DMsaa) || resource.baseArray != 0) return false;
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     const auto address = resource.baseAddress;
     settlePendingHtileClear(context, address);
@@ -5181,6 +5198,7 @@ bool DepthSurfaceHolds(const Context& context, const GuestTextureResource& resou
 
 void RequireNoNativeDepthFeedback_nid_no_patch(const Context& context, const DepthTarget& target, std::span<const std::shared_ptr<Texture>> sampled) {
     if (target.samples == 1u || sampled.empty()) return;
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());
     for (const auto& surface : surfaces()) {
@@ -5276,6 +5294,7 @@ void NoteDepthMetadataFill(std::uint64_t address, std::size_t bytes, std::uint32
         }
     }
     for (const auto& plane : clearedPlanes) StorageTexture::FlushPending(plane.address, plane.bytes);
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     settleImportsUnderFill(address, bytes);
     std::lock_guard lock(surfacesMutex());
@@ -5389,6 +5408,7 @@ std::size_t DiscardFilledDepthPlanes(std::uint64_t address, std::size_t bytes, s
 }
 
 void NoteDepthRenderControl(const DepthRenderControl& draw) {
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());
     for (const auto& surface : surfaces()) {
@@ -5530,6 +5550,7 @@ bool DepthSurfaceOverlaps(VkDevice device, std::uint64_t address, std::uint64_t 
 }
 
 void RetireDepthSurfaces(VkDevice device, std::uint64_t address, std::uint64_t bytes) {
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());
     for (const auto& surface : surfaces()) {
@@ -5715,6 +5736,7 @@ DepthExpandStatistics DepthExpandCounts() {
 }
 
 void RetireCoveredDepthSurfaces(VkDevice device, std::span<const std::pair<std::uint64_t, std::uint64_t>> written, std::span<const WrittenStorageExtent> extents) {
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());
     for (const auto& surface : surfaces()) {

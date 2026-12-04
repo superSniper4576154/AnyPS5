@@ -291,11 +291,31 @@ std::uint32_t GpuLockThreadTag();
 // as acquisitions; the hold they start is timed under "try". Holds are timed per site as well (the
 // outermost acquisition of a thread until its unlock; APS5_NO_HOLD_PROFILE=1 turns that off), so
 // the line shows who holds the mutex, not only who waits for it.
-enum class GpuLockSite : std::uint8_t { Other = 0, Dispatch, Indirect, Draw, Hook, Wait, Label, Flush, Present, Fill, Copy, End, Try, Count };
+enum class GpuLockSite : std::uint8_t { Other = 0, Dispatch, Indirect, Draw, Hook, Wait, Label, Flush, Present, Fill, Copy, End, Try, Lease, Store, Depth, PresentWait, Count };
 void TagGpuLockSite(GpuLockSite site);
 // A GPU wait (a fence or timeline wait that found its work unfinished) made while the calling
 // thread holds GpuMutex: counted on the thread's [lock] line as 'locked GPU waits' (APS5_PROFILE_DRAW).
 void NoteLockedGpuWait(double ms);
+void NameGpuLockThread(const char* name);
+std::string LockedGpuWaitReport();
+class GpuWaitScope {
+public:
+    explicit GpuWaitScope(const char* work, std::uint64_t address = 0, std::size_t bytes = 0);
+    ~GpuWaitScope();
+    GpuWaitScope(const GpuWaitScope&) = delete;
+    GpuWaitScope& operator=(const GpuWaitScope&) = delete;
+    const GpuWaitScope* Outer() const { return outer; }
+    const char* Work() const { return work; }
+    std::uint64_t Address() const { return address; }
+    std::size_t Bytes() const { return bytes; }
+
+private:
+    const GpuWaitScope* outer = nullptr;
+    const char* work = nullptr;
+    std::uint64_t address = 0;
+    std::size_t bytes = 0;
+    bool active = false;
+};
 // Bytes the calling thread's write-watch collects walked so far (0 without the memory profile):
 // a caller reads the difference across a span of its own work.
 std::uint64_t ThreadCollectedBytes();

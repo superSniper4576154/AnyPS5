@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/BarrierBatch.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PassHazards.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/SubmissionSnapshots.hpp"
 #include <unordered_map>
@@ -428,6 +429,13 @@ public:
     // Under the mutex: finishes (completions, release) the in-flight batches up to `serial`, from the
     // front only; tolerates batches another thread finished meanwhile. Later batches stay in flight.
     void FinishUpTo(std::uint64_t serial);
+    struct UnlockedFinish {
+        bool alive = true;
+        bool unlocked = false;
+        double waitedMs = 0;
+        double relockMs = 0;
+    };
+    UnlockedFinish FinishUpToUnlocked(std::uint64_t serial, GuestMemory::GpuLockSite site);
     // Submits and waits for every batch, running completions in order.
     void Sync();
     void CountSamples();
@@ -609,6 +617,22 @@ public:
     // Whether the lock-free pending-write snapshot (open, in-flight and finishing batches) overlaps
     // the range: false means no recorded work writes it, so a wait on it has nothing to submit.
     static bool SnapshotWriteOverlaps(std::uint64_t address, std::size_t bytes);
+    struct HeldPollCounts {
+        std::uint64_t polls = 0;
+        std::uint64_t held = 0;
+        std::uint64_t clear = 0;
+        std::uint64_t avoided = 0;
+        std::uint64_t submits = 0;
+        std::uint64_t reaps = 0;
+        std::uint64_t reapsWithWork = 0;
+        std::uint64_t triesFailed = 0;
+        std::uint64_t blockingLocks = 0;
+        std::uint64_t verified = 0;
+        std::uint64_t mismatched = 0;
+    };
+    static bool PollsHeldOnly();
+    static void PollHeldResults(std::uint64_t address, std::size_t bytes, unsigned& failedTries);
+    static HeldPollCounts HeldPolls();
     // The snapshot itself (the sorted, merged union of the pending ranges; null when none), for a
     // reader that tests many ranges against one loaded snapshot: one atomic shared_ptr load per
     // validation instead of one per run, and every test sees the same snapshot (design13 R1's p0).

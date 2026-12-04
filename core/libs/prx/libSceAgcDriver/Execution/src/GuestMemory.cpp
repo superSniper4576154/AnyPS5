@@ -3622,7 +3622,7 @@ namespace {
 // Per-thread GpuMutex wait accounting (APS5_PROFILE_DRAW): a queue worker tags its thread, other
 // threads (the presenter) report untagged.
 constexpr std::size_t GpuLockSiteCount = static_cast<std::size_t>(GpuLockSite::Count);
-constexpr const char* GpuLockSiteNames[GpuLockSiteCount] = {"other", "dispatch", "indirect", "draw", "hook", "wait", "label", "flush", "present", "fill", "copy", "end", "try"};
+constexpr const char* GpuLockSiteNames[GpuLockSiteCount] = {"other", "dispatch", "indirect", "draw", "hook", "wait", "label", "flush", "present", "fill", "copy", "end", "try", "lease", "store", "depth", "presentwait"};
 
 // Hold-side holder matrix: nanoseconds held per (holder thread, site), added by EndHold. Column 0
 // is every untagged thread (the presenter, game threads); the queue workers take a column each on
@@ -3692,6 +3692,8 @@ struct GpuLockStats {
     std::uint64_t triesFailed = 0;
     std::uint64_t lockedGpuWaits = 0;
     double lockedGpuWaitMs = 0;
+    const char* name = nullptr;
+    const GpuWaitScope* waitScope = nullptr;
     std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
 };
 
@@ -3735,6 +3737,106 @@ const char* HolderName(std::size_t column, char* text, std::size_t size) {
     else if (tag == PresenterHolderTag) std::snprintf(text, size, "presenter");
     else std::snprintf(text, size, "q0x%x", tag);
     return text;
+}
+
+struct LockedWaitSource {
+    std::uint64_t count = 0;
+    double ms = 0;
+    double maxMs = 0;
+    std::uint64_t low = ~std::uint64_t{0};
+    std::uint64_t high = 0;
+};
+
+struct LockedWaitSources {
+    std::mutex mutex;
+    std::unordered_map<std::string, LockedWaitSource> sources;
+    std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
+};
+
+LockedWaitSources& lockedWaitSources() {
+    static auto* sources = new LockedWaitSources;
+    return *sources;
+}
+
+const char* sizeClassName(std::size_t bytes) {
+    if (bytes == 0) return "no-range";
+    if (bytes <= 4096) return "<=4K";
+    if (bytes <= 65536) return "<=64K";
+    if (bytes <= 1048576) return "<=1M";
+    if (bytes <= 16777216) return "<=16M";
+    return ">16M";
+}
+
+std::string takeWaitReport(LockedWaitSources& shared) {
+    constexpr std::size_t MaxEntries = 20;
+    const auto now = std::chrono::steady_clock::now();
+    const auto seconds = std::chrono::duration<double>(now - shared.lastReport).count();
+    shared.lastReport = now;
+    std::vector<std::pair<std::string, LockedWaitSource>> entries(shared.sources.begin(), shared.sources.end());
+    shared.sources.clear();
+    if (entries.empty()) return {};
+    std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
+    std::uint64_t count = 0;
+    double ms = 0;
+    for (const auto& [key, source] : entries) {
+        count += source.count;
+        ms += source.ms;
+    }
+    char text[224];
+    std::snprintf(text, sizeof(text), "[lockedwait] %.0f s: %llu GPU waits / %.0f ms under the GPU mutex, by thread/hold work read-site size (waits, ms, max ms, addresses)", seconds, static_cast<unsigned long long>(count), ms);
+    std::string report = text;
+    for (std::size_t i = 0; i < entries.size() && i < MaxEntries; ++i) {
+        const auto& [key, source] = entries[i];
+        report += "; " + key;
+        std::snprintf(text, sizeof(text), " %llu %.0f %.1f", static_cast<unsigned long long>(source.count), source.ms, source.maxMs);
+        report += text;
+        if (source.high == 0) continue;
+        std::snprintf(text, sizeof(text), " 0x%llx-0x%llx", static_cast<unsigned long long>(source.low), static_cast<unsigned long long>(source.high));
+        report += text;
+    }
+    if (entries.size() > MaxEntries) report += "; and " + std::to_string(entries.size() - MaxEntries) + " more sources";
+    return report + "\n";
+}
+
+void noteWaitSource(const GpuLockStats& stats, double ms) {
+    std::uint64_t address = 0;
+    std::size_t bytes = 0;
+    std::array<const char*, 8> path{};
+    std::size_t depth = 0;
+    for (const auto* scope = stats.waitScope; scope != nullptr; scope = scope->Outer()) {
+        if (bytes == 0 && scope->Bytes() != 0) {
+            address = scope->Address();
+            bytes = scope->Bytes();
+        }
+        if (scope->Work() != nullptr && depth < path.size()) path[depth++] = scope->Work();
+    }
+    char tag[24];
+    const char* thread = tag;
+    if (stats.tag != 0xffffffffu) std::snprintf(tag, sizeof(tag), "q0x%x", stats.tag);
+    else if (stats.holderColumn == PresenterColumn) thread = "presenter";
+    else thread = stats.name != nullptr ? stats.name : "untagged";
+    std::string key = std::string(thread) + "/" + GpuLockSiteNames[stats.holdSite] + " ";
+    if (depth == 0) key += "-";
+    while (depth != 0) {
+        key += path[--depth];
+        if (depth != 0) key += ">";
+    }
+    key += std::string(" ") + ReadSiteName(CurrentReadSite()) + " " + sizeClassName(bytes);
+    auto& shared = lockedWaitSources();
+    std::string report;
+    {
+        std::lock_guard lock(shared.mutex);
+        auto& source = shared.sources[key];
+        ++source.count;
+        source.ms += ms;
+        source.maxMs = std::max(source.maxMs, ms);
+        if (bytes != 0) {
+            source.low = std::min(source.low, address);
+            source.high = std::max(source.high, address + bytes);
+        }
+        if (std::chrono::steady_clock::now() - shared.lastReport >= std::chrono::seconds(10)) report = takeWaitReport(shared);
+    }
+    if (!report.empty()) AgcDriver::ProfilePrint_nid_no_patch("%s", report.c_str());
 }
 
 // The waiter's matrix as text, largest first, entries of at least a millisecond.
@@ -4097,6 +4199,31 @@ void NoteLockedGpuWait(double ms) {
     auto& stats = LockStats();
     ++stats.lockedGpuWaits;
     stats.lockedGpuWaitMs += ms;
+    noteWaitSource(stats, ms);
+}
+
+void NameGpuLockThread(const char* name) {
+    LockStats().name = name;
+}
+
+std::string LockedGpuWaitReport() {
+    auto& sources = lockedWaitSources();
+    std::lock_guard lock(sources.mutex);
+    return takeWaitReport(sources);
+}
+
+GpuWaitScope::GpuWaitScope(const char* work, std::uint64_t address, std::size_t bytes) {
+    if (!GpuLockProfiled()) return;
+    auto& stats = LockStats();
+    this->work = work;
+    this->address = address;
+    this->bytes = bytes;
+    outer = std::exchange(stats.waitScope, this);
+    active = true;
+}
+
+GpuWaitScope::~GpuWaitScope() {
+    if (active) LockStats().waitScope = outer;
 }
 
 std::uint64_t ThreadCollectedBytes() {

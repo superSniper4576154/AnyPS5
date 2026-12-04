@@ -5220,6 +5220,7 @@ void VulkanDevice::BindlessPresentWait() {
     const auto started = std::chrono::steady_clock::now();
     std::uint64_t serial = 0;
     {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::PresentWait);
         std::lock_guard lock(GuestMemory::GpuMutex());
         serial = state->textureService->PresentSerial(*state->recorder);
         if (serial != 0 && !state->recorder->HasTimeline()) state->recorder->Sync();
@@ -5230,6 +5231,7 @@ void VulkanDevice::BindlessPresentWait() {
     const auto waited = serial != 0 ? static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()) : 0u;
     state->textureService->PrepareRevalidation();
     timing.Mark("early_prepare");
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::PresentWait);
     std::lock_guard lock(GuestMemory::GpuMutex());
     timing.Mark("gpu_mutex_wait");
     if (serial != 0 && state->recorder->HasTimeline()) state->recorder->FinishUpTo(serial);
@@ -6359,6 +6361,7 @@ std::uint64_t VulkanDevice::presync(std::span<const Graphics::PresyncSurface> su
     if (overlaps) {
         // No reap here (SubmitAndEpoch's would run completions, which a compute worker must not do
         // on queue 0's behalf, see SubmitRecorded): the dispatch reaps after the wait.
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Dispatch);
         std::lock_guard lock(GuestMemory::GpuMutex());
         if (state->recorder) {
             bool open = false;

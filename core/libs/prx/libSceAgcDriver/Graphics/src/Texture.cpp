@@ -529,7 +529,10 @@ static VkDeviceSize BindSparseLevels(const Context& context, OwnedImage& owned, 
         std::unique_lock<std::mutex> queueLock;
         std::unique_lock<GuestMemory::GpuMutexType> gpuLock;
         if (ownQueue) queueLock = std::unique_lock(*context.sparseQueueMutex);
-        else gpuLock = std::unique_lock(GuestMemory::GpuMutex());
+        else {
+            GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Store);
+            gpuLock = std::unique_lock(GuestMemory::GpuMutex());
+        }
         submitted = context.Function<PFN_vkQueueBindSparse>("vkQueueBindSparse")(ownQueue ? context.sparseQueue : context.queue, 1, &bind, fence);
         if (submitted == VK_SUCCESS) waited = context.Function<PFN_vkWaitForFences>("vkWaitForFences")(context.device, 1, &fence, VK_TRUE, UINT64_MAX);
     }
@@ -5692,6 +5695,7 @@ void StorageTexture::Flush(const char* reason) {
         pending.textures.remove(this);
         BumpPendingSerial();
     }
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Store);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     const auto previous = std::exchange(flushReason, reason);
     writeBack(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
@@ -5788,6 +5792,7 @@ bool LabelTrapsEnabled() {
 
 void waitForIdlePublish(const char* reason) {
     if (reason == nullptr || std::strcmp(reason, "idle") != 0 || Recorder::InCompletion()) return;
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Store);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     if (auto* recorder = Recorder::Active()) {
         Recorder::CountSync(0);
@@ -5812,6 +5817,7 @@ bool& GpuOrderedSkipped() {
 }
 
 bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, const StorageTexture* except, const char* reason, PublishScope scope, bool* published, bool waited, VkDevice device) {
+    const GuestMemory::GpuWaitScope waitScope(reason != nullptr ? reason : "storage flush", address, bytes);
     if (!FlushDepthPlanes(address, bytes).empty()) waitForIdlePublish(reason);
     if (published != nullptr) *published = false;
     const auto nothingToStore = [&] {
@@ -5929,6 +5935,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
     if (trace) {
         for (const auto& texture : flush) std::fprintf(stderr, "[flush] image 0x%llx+0x%llx for %s 0x%llx+0x%zx\n", static_cast<unsigned long long>(texture->descriptor.baseAddress), static_cast<unsigned long long>(texture->guestBytes), reason, static_cast<unsigned long long>(address), bytes);
     }
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Store);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     if (!ownNotes.empty() && (flush.size() != 1 || std::any_of(flush.begin(), flush.end(), [](const std::shared_ptr<StorageTexture>& texture) { return ExistingHostImportFor(texture->context, texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)) == nullptr; }))) ownNotes.clear();
     auto* const orderedRecorder = Recorder::Active();
@@ -6054,7 +6061,10 @@ bool StorageTexture::WaitForFlushing(std::uint64_t address, std::size_t bytes, c
             std::lock_guard lock(pending.mutex);
             if (std::none_of(pending.flushing.begin(), pending.flushing.end(), [&](const StorageTexture* texture) { return texture != except && texture != exempt && texture->overlaps(address, bytes); })) return waited;
         }
-        { std::lock_guard gpu(GuestMemory::GpuMutex()); }
+        {
+            GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Store);
+            std::lock_guard gpu(GuestMemory::GpuMutex());
+        }
         std::this_thread::yield();
     }
 }
@@ -6172,6 +6182,7 @@ void StorageTexture::SaveBeforeUnwatch(std::uint64_t address, std::size_t bytes)
     }
     if (overlapping.empty() && live.empty()) return;
     RequireGpuLockBeforeImports("the unwatch hook");
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Store);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     for (const auto& texture : live) {
         texture->hashBeforeUnwatch(address, bytes, proven);
@@ -6313,6 +6324,7 @@ void StorageTexture::awaitStoredSave(const std::vector<bool>* layers) {
 
 bool StorageTexture::PublishShadowsOnly(std::uint64_t address, std::size_t bytes, PublishScope scope, const char* reason, bool waited) {
     if (scope == PublishScope::None || !AnyShadowedOverlaps(address, bytes)) return false;
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Store);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     if (PublishShadow(address, bytes, scope, PublishReasonFor(reason), waited) == 0) return false;
     waitForIdlePublish(reason);
@@ -6361,6 +6373,7 @@ void StorageTexture::FlushDumpSelected(const char* reason) {
     if (selector.address == 0 && selector.width == 0) return;
     if (!StorageDumpReady()) return;
     if (std::getenv("APS5_DUMP_STORAGE_GATE") != nullptr) {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Store);
         std::lock_guard gpu(GuestMemory::GpuMutex());
         static std::vector<std::uint64_t> captured;
         std::vector<std::shared_ptr<StorageTexture>> selected;
@@ -6921,6 +6934,17 @@ void StorageTexture::AppendPendingRanges(std::uint64_t address, std::size_t byte
     for (const auto* texture : pending.flushing) {
         if (texture->overlaps(address, bytes)) ranges.emplace_back(texture->descriptor.baseAddress, texture->guestBytes);
     }
+}
+
+bool StorageTexture::HeldOver(std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0) return false;
+    auto& pending = Pending();
+    if (pending.textures.SurelyClear(address, bytes) && pending.flushingCount.load(std::memory_order_acquire) == 0) return false;
+    std::lock_guard lock(pending.mutex);
+    if (std::any_of(pending.flushing.begin(), pending.flushing.end(), [&](const StorageTexture* texture) { return texture->overlaps(address, bytes); })) return true;
+    const auto* exempt = Refreshing::Get();
+    const auto owed = [&](const StorageTexture* texture) { return texture != exempt && texture->overlaps(address, bytes) && texture->pendingUnitInside(address, bytes); };
+    return pending.textures.MayOverlap(address, bytes) && std::any_of(pending.textures.begin(), pending.textures.end(), owed);
 }
 
 bool StorageTexture::AnyPendingUnitsOverlap(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
