@@ -31,6 +31,7 @@ using AgcDriver::DriverDetail::DrawPipeline;
 
 constexpr std::byte Kept{0x40};
 constexpr std::uint32_t BaseVertexLocation = 0x8c;
+constexpr std::uint32_t NoLocation = 0x280;
 constexpr std::uint32_t Clipped = 0x40000000u;
 
 alignas(256) constexpr std::array<std::uint32_t, 20> VertexCode{
@@ -115,8 +116,8 @@ void AppendRecords(std::vector<std::uint32_t>& commands, const void* records) {
     Append(commands, 0x11, {1, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u)});
 }
 
-void AppendIndirect(std::vector<std::uint32_t>& commands) {
-    Append(commands, 0x24, {0, BaseVertexLocation, 0, 2});
+void AppendIndirect(std::vector<std::uint32_t>& commands, bool patched = true) {
+    Append(commands, 0x24, {0, patched ? BaseVertexLocation : NoLocation, patched ? 0u : NoLocation, 2});
 }
 
 void AppendLabel(std::vector<std::uint32_t>& commands, std::uint32_t* target, std::uint32_t value) {
@@ -225,14 +226,27 @@ void IndirectDrawsQueueBehindTheCommitter() {
 void IndirectDrawWaitsForItsQueuedRecordWrite() {
     WrittenMemory.fill(Kept);
     LateRecords = {0, 1, 0, 0};
+    const bool committerReads = std::getenv("APS5_LATE_INDIRECT_DRAIN") != nullptr && std::getenv("APS5_NO_GPU_UNFOLDED_INDIRECT") == nullptr;
     std::vector<std::uint32_t> commands;
     AppendState(commands);
     AppendLabel(commands, &LateRecords[0], 3);
     AppendRecords(commands, LateRecords.data());
-    AppendTarget(commands, WrittenMemory, Clipped);
-    AppendIndirect(commands);
+    AppendTarget(commands, WrittenMemory, committerReads ? 0u : Clipped);
+    AppendIndirect(commands, !committerReads);
     Blocker blocker;
     const auto drainsBefore = DrawPipeline::DrainRequestsByOpcode(0x100);
+    if (committerReads) {
+        const auto queued = SubmitBehind(blocker, commands, 3);
+        const auto drains = DrawPipeline::DrainRequestsByOpcode(0x100) - drainsBefore;
+        blocker.Release();
+        Finish();
+        blocker.Join();
+        Flush(WrittenMemory);
+        Require(drains == 0 && queued >= 3, "a draw whose arguments only the committer reads drained the pipeline (" + std::to_string(drains) + " drains, " + std::to_string(queued) + " items outstanding, expected the label, the draw and the submission's completion)");
+        Require(LateRecords[0] == 3, "the queued label did not store the record's vertex count");
+        SameAsDirect(WrittenMemory, "the queued indirect draw whose record a queued label wrote");
+        return;
+    }
     SubmitBehind(blocker, commands, 1);
     const auto start = std::chrono::steady_clock::now();
     while (DrawPipeline::DrainRequestsByOpcode(0x100) == drainsBefore && std::chrono::steady_clock::now() - start < std::chrono::seconds(10)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
