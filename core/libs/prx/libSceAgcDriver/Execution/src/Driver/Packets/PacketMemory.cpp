@@ -30,6 +30,7 @@ bool gdsWritesPending(std::span<const std::uint32_t> packet, const VulkanDevice*
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{address, address + bytes}}};
     if (Graphics::Recorder::SnapshotWriteOverlaps(address, bytes) || Graphics::StorageTexture::AnyPendingOverlaps(range) || Graphics::AnyShadowedOverlaps(address, bytes)) return true;
     if (localDevice == nullptr || !Pm4::GdsImportable()) return false;
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Copy);
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
     return localDevice->StoresPendingOver(address, bytes);
 }

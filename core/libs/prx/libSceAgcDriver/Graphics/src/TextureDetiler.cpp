@@ -151,6 +151,7 @@ TextureDetiler::~TextureDetiler() {
 
 bool TextureDetiler::retireToRecorders() noexcept {
     try {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Store);
         std::lock_guard gpu(GuestMemory::GpuMutex());
         std::vector<Recorder*> busy;
         for (const auto& [recorder, id] : recorders) {
