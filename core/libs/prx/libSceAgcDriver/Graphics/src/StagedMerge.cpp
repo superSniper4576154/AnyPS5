@@ -3,10 +3,13 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/shaders/PackedMerge_spv.h"
+#include "prx/libSceAgcDriver/Graphics/shaders/PackedMerge_r16ui_spv.h"
+#include "prx/libSceAgcDriver/Graphics/shaders/PackedMerge_r32ui_spv.h"
 #include <array>
 #include <limits>
 #include <map>
 #include <mutex>
+#include <span>
 #include <vector>
 
 namespace AgcDriver::Graphics {
@@ -25,14 +28,15 @@ struct MergePush {
 
 class Temporary final : public StagedTemporary {
 public:
-    Temporary(const Context& context, VkExtent2D extent, std::uint32_t samples) : context(context), extent(extent), samples(samples) {
+    Temporary(const Context& context, VkExtent2D extent, std::uint32_t samples, std::uint32_t layers) : context(context), extent(extent), samples(samples), layers(layers) {
         try {
             VkImageCreateInfo imageInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
             imageInfo.imageType = VK_IMAGE_TYPE_2D;
-            imageInfo.format = VK_FORMAT_R32_UINT;
+            const auto format = samples == 1u ? VK_FORMAT_R32G32_SFLOAT : VK_FORMAT_R32_UINT;
+            imageInfo.format = format;
             imageInfo.extent = {extent.width, extent.height, 1};
             imageInfo.mipLevels = 1;
-            imageInfo.arrayLayers = 1;
+            imageInfo.arrayLayers = layers;
             imageInfo.samples = static_cast<VkSampleCountFlagBits>(samples);
             imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
             imageInfo.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -48,9 +52,9 @@ public:
             Check(context.Function<PFN_vkBindImageMemory>("vkBindImageMemory")(context.device, image, memory, 0), "vkBindImageMemory staged merge");
             VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
             viewInfo.image = image;
-            viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
-            viewInfo.format = VK_FORMAT_R32_UINT;
-            viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            viewInfo.viewType = samples == 1u ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+            viewInfo.format = format;
+            viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
             Check(context.Function<PFN_vkCreateImageView>("vkCreateImageView")(context.device, &viewInfo, nullptr, &view), "vkCreateImageView staged merge");
         } catch (...) {
             release();
@@ -63,10 +67,18 @@ public:
 
     VkImage Image() const override { return image; }
     VkImageView View() const override { return view; }
+    VkClearColorValue Unwritten() const override {
+        VkClearColorValue unwritten{};
+        if (samples == 1u) unwritten.float32[0] = -1.0f;
+        else unwritten.uint32[0] = 0xffffffffu;
+        return unwritten;
+    }
+    std::uint32_t Layers() const override { return layers; }
 
     Context context;
     VkExtent2D extent;
     std::uint32_t samples;
+    std::uint32_t layers;
 
 private:
     void release() noexcept {
@@ -95,12 +107,24 @@ public:
         VkImageFormatProperties supported{};
         const auto result = context.imageFormatProperties(context.physical, VK_FORMAT_R32_UINT, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0, &supported);
         Require(result == VK_SUCCESS && (supported.sampleCounts & samples) != 0, "a partial write of a multisampled packed color target needs a multisampled R32_UINT color and storage image at this sample count");
-        temporaries.push_back(std::make_shared<Temporary>(context, extent, samples));
+        temporaries.push_back(std::make_shared<Temporary>(context, extent, samples, 1u));
         return temporaries.back();
     }
 
-    void Merge(VkCommandBuffer commands, StagedTemporary& temporary, VkImageView target, std::uint32_t mask, std::uint32_t samples, VkRect2D area) {
-        const auto pipeline = mergePipeline();
+    std::shared_ptr<StagedTemporary> AcquireWords(VkExtent2D extent, std::uint32_t layers) {
+        for (const auto& temporary : temporaries) {
+            if (temporary->extent.width == extent.width && temporary->extent.height == extent.height && temporary->samples == 1u && temporary->layers == layers) return temporary;
+        }
+        constexpr VkFormatFeatureFlags needed = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+        VkFormatProperties supported{};
+        context.formatProperties(context.physical, VK_FORMAT_R32G32_SFLOAT, &supported);
+        Require((supported.optimalTilingFeatures & needed) == needed, "a partial write of a packed color target that kills pixels under late tests and writes depth or stencil needs a blendable R32G32_SFLOAT color and storage image");
+        temporaries.push_back(std::make_shared<Temporary>(context, extent, 1u, layers));
+        return temporaries.back();
+    }
+
+    void Merge(VkCommandBuffer commands, StagedTemporary& temporary, VkImageView target, std::uint32_t mask, std::uint32_t samples, VkRect2D area, VkFormat format) {
+        const auto pipeline = mergePipeline(samples > 1u ? 0u : format == VK_FORMAT_R16_UINT ? 1u : 2u);
         const auto set = allocate();
         const std::array<VkDescriptorImageInfo, 2> images{{{VK_NULL_HANDLE, temporary.View(), VK_IMAGE_LAYOUT_GENERAL}, {VK_NULL_HANDLE, target, VK_IMAGE_LAYOUT_GENERAL}}};
         std::array<VkWriteDescriptorSet, 2> writes{};
@@ -119,14 +143,13 @@ public:
         context.BindComputePipeline(commands, pipeline);
         context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, nullptr);
         context.Resolved(&DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-        context.Resolved(&DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, (area.extent.width + 7u) / 8u, (area.extent.height + 7u) / 8u, 1);
+        context.Resolved(&DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, (area.extent.width + 7u) / 8u, (area.extent.height + 7u) / 8u, temporary.Layers());
     }
 
     Context context;
 
 private:
-    VkPipeline mergePipeline() {
-        if (pipeline != VK_NULL_HANDLE) return pipeline;
+    void createLayout() {
         std::array<VkDescriptorSetLayoutBinding, 2> bindings{{{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}, {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}}};
         VkDescriptorSetLayoutCreateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         setInfo.bindingCount = 2;
@@ -139,7 +162,14 @@ private:
         layoutInfo.pushConstantRangeCount = 1;
         layoutInfo.pPushConstantRanges = &range;
         Check(context.Function<PFN_vkCreatePipelineLayout>("vkCreatePipelineLayout")(context.device, &layoutInfo, nullptr, &pipelineLayout), "vkCreatePipelineLayout staged merge");
-        const auto shader = CreateShaderModule(context, PACKED_MERGE_SPV, sizeof(PACKED_MERGE_SPV), "vkCreateShaderModule staged merge");
+    }
+
+    VkPipeline mergePipeline(std::uint32_t variant) {
+        auto& pipeline = pipelines[variant];
+        if (pipeline != VK_NULL_HANDLE) return pipeline;
+        if (pipelineLayout == VK_NULL_HANDLE) createLayout();
+        const std::array<std::span<const std::uint32_t>, 3> modules{PACKED_MERGE_SPV, PACKED_MERGE_R16UI_SPV, PACKED_MERGE_R32UI_SPV};
+        const auto shader = CreateShaderModule(context, modules[variant].data(), modules[variant].size_bytes(), "vkCreateShaderModule staged merge");
         VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
         info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -197,7 +227,9 @@ private:
 
     void release() noexcept {
         temporaries.clear();
-        if (pipeline) context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, pipeline, nullptr);
+        for (const auto pipeline : pipelines) {
+            if (pipeline) context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, pipeline, nullptr);
+        }
         for (const auto pool : pools) context.Function<PFN_vkDestroyDescriptorPool>("vkDestroyDescriptorPool")(context.device, pool, nullptr);
         if (pipelineLayout) context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(context.device, pipelineLayout, nullptr);
         if (setLayout) context.Function<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout")(context.device, setLayout, nullptr);
@@ -206,7 +238,7 @@ private:
     std::vector<std::shared_ptr<Temporary>> temporaries;
     VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
-    VkPipeline pipeline = VK_NULL_HANDLE;
+    std::array<VkPipeline, 3> pipelines{};
     std::vector<VkDescriptorPool> pools;
     std::vector<std::uint64_t> serials;
     std::size_t current = 0;
@@ -238,6 +270,26 @@ std::shared_ptr<StagedTemporary> AcquireStagedTemporary(const Context& context, 
     return mergesFor(context).Acquire(extent, samples);
 }
 
+std::shared_ptr<StagedTemporary> AcquireStagedWords(const Context& context, VkExtent2D extent, std::uint32_t layers) {
+    std::lock_guard lock(mergesMutex());
+    return mergesFor(context).AcquireWords(extent, layers);
+}
+
+StagedMergeView::StagedMergeView(const Context& context, VkImage image, VkFormat format, std::uint32_t mip, std::uint32_t firstLayer, std::uint32_t layers) : context(context), format(format) {
+    Require(format == VK_FORMAT_R16_UINT || format == VK_FORMAT_R32_UINT, "a staged merge needs a target stored as R16_UINT or R32_UINT");
+    const VkImageViewUsageCreateInfo usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, nullptr, VK_IMAGE_USAGE_STORAGE_BIT};
+    VkImageViewCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, &usage};
+    info.image = image;
+    info.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    info.format = format;
+    info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 1, firstLayer, layers};
+    Check(context.Function<PFN_vkCreateImageView>("vkCreateImageView")(context.device, &info, nullptr, &view), "vkCreateImageView staged merge target");
+}
+
+StagedMergeView::~StagedMergeView() {
+    if (view) context.Function<PFN_vkDestroyImageView>("vkDestroyImageView")(context.device, view, nullptr);
+}
+
 void RecordStagedClear(const Context& context, VkCommandBuffer commands, StagedTemporary& temporary) {
     VkImageMemoryBarrier toTransfer{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     toTransfer.srcAccessMask = anyAccess;
@@ -247,22 +299,21 @@ void RecordStagedClear(const Context& context, VkCommandBuffer commands, StagedT
     toTransfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     toTransfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     toTransfer.image = temporary.Image();
-    toTransfer.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    toTransfer.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, temporary.Layers()};
     context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toTransfer);
-    VkClearColorValue unwritten{};
-    unwritten.uint32[0] = 0xffffffffu;
-    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    const auto unwritten = temporary.Unwritten();
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, temporary.Layers()};
     context.Resolved(&DeviceFunctions::cmdClearColorImage, "vkCmdClearColorImage")(commands, temporary.Image(), VK_IMAGE_LAYOUT_GENERAL, &unwritten, 1, &range);
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
     if (Recorder::Active() != nullptr) Recorder::CountBarriers(Recorder::CommandClass::Draw, 2);
 }
 
-void RecordStagedMerge(const Context& context, VkCommandBuffer commands, StagedTemporary& temporary, VkImageView target, std::uint32_t mask, std::uint32_t samples, VkRect2D area) {
+void RecordStagedMerge(const Context& context, VkCommandBuffer commands, StagedTemporary& temporary, VkImageView target, std::uint32_t mask, std::uint32_t samples, VkRect2D area, VkFormat format) {
     if (area.extent.width == 0 || area.extent.height == 0) return;
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, anyWrite, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     {
         std::lock_guard lock(mergesMutex());
-        mergesFor(context).Merge(commands, temporary, target, mask, samples, area);
+        mergesFor(context).Merge(commands, temporary, target, mask, samples, area, format);
     }
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT, anyAccess);
     if (Recorder::Active() != nullptr) Recorder::CountBarriers(Recorder::CommandClass::Draw, 2);
