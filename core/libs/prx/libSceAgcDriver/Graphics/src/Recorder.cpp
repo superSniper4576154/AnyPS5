@@ -38,6 +38,7 @@
 #include "prx/libSceAgcDriver/Graphics/shaders/DispatchArguments_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/StorePageGather_spv.h"
 #include "BdaAbi.hpp"
+#include "Optimization/ShaderStageInputInfo.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -56,6 +57,7 @@
 #include <map>
 #include <mutex>
 #include <new>
+#include <numeric>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -936,6 +938,97 @@ std::string NoteKinds(std::uint32_t kinds) {
     return text.empty() ? "-" : text;
 }
 
+struct TableStoreTotals {
+    std::uint64_t count = 0;
+    double waitedMs = 0;
+};
+
+struct TableStoreProgram {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> tables;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> named;
+    bool read = false;
+    std::size_t descriptors = 0;
+    std::array<TableStoreTotals, 4> totals{};
+    std::uint64_t uses = 0;
+    std::uint64_t usesBehindReach = 0;
+    std::uint64_t usesBehindWrite = 0;
+};
+
+struct TableStoreStats {
+    AgcDriver::Mutex mutex;
+    std::map<std::uint64_t, TableStoreProgram> programs;
+};
+
+TableStoreStats& TableStores() {
+    static TableStoreStats stats;
+    return stats;
+}
+
+void ReadStoreTables(TableStoreProgram& program) {
+    program.read = true;
+    program.descriptors = 0;
+    program.named.clear();
+    for (const auto& [begin, end] : program.tables) {
+        for (auto page = begin; page < end;) {
+            const auto next = std::min(end, (page / 4096u + 1u) * 4096u);
+            std::vector<std::array<std::uint32_t, 4>> entries((next - page) / sizeof(std::array<std::uint32_t, 4>));
+            if (!entries.empty() && GuestMemory::Accessible(reinterpret_cast<const void*>(page), entries.size() * sizeof(entries[0]))) {
+                std::memcpy(entries.data(), reinterpret_cast<const void*>(page), entries.size() * sizeof(entries[0]));
+                for (const auto& words : entries) {
+                    const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
+                    if (descriptor.Type() != 0u || descriptor.Base48() == 0u || descriptor.GetSize() == 0u) continue;
+                    program.named.emplace_back(descriptor.Base48(), descriptor.Base48() + descriptor.GetSize());
+                    ++program.descriptors;
+                }
+            }
+            page += std::max<std::uint64_t>(entries.size() * sizeof(std::array<std::uint32_t, 4>), sizeof(std::array<std::uint32_t, 4>));
+        }
+    }
+    std::sort(program.named.begin(), program.named.end());
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> merged;
+    for (const auto& range : program.named) {
+        if (!merged.empty() && range.first <= merged.back().second) merged.back().second = std::max(merged.back().second, range.second);
+        else merged.push_back(range);
+    }
+    program.named = std::move(merged);
+}
+
+void CountTableStoreWait(const Recorder::PendingNotes& notes, std::uint64_t address, std::size_t bytes, double ms) {
+    if ((notes.waitedFor & Recorder::ReachNote) == 0u || !notes.source.shader || notes.source.program == 0u) return;
+    auto& stats = TableStores();
+    std::lock_guard lock(stats.mutex);
+    const auto found = stats.programs.find(notes.source.program);
+    if (found == stats.programs.end()) return;
+    auto& program = found->second;
+    if (!program.read) ReadStoreTables(program);
+    const auto after = std::partition_point(program.named.begin(), program.named.end(), [&](const auto& range) { return range.second <= address; });
+    const bool inside = after != program.named.end() && after->first < address + bytes;
+    const bool alone = notes.waitedFor == Recorder::ReachNote && notes.older == 0u;
+    auto& totals = program.totals[program.tables.empty() ? 3u : inside ? 2u : alone ? 0u : 1u];
+    ++totals.count;
+    totals.waitedMs += ms;
+}
+
+std::string TableStoreReport() {
+    auto& stats = TableStores();
+    std::lock_guard lock(stats.mutex);
+    std::string report = "[hooktables] pending-write syncs that met the address-store reach of a program with computed descriptors (10 s), by program: the accesses outside every buffer its tables of 16-byte entries name (only that note unfinished / other notes too), inside one, and without a table; uses are the recorded ones, with a write to a table unfinished at recording (only an address-store reach / a named write):";
+    char text[448];
+    const auto count = [](std::uint64_t value) { return static_cast<unsigned long long>(value); };
+    for (auto& [address, program] : stats.programs) {
+        auto& totals = program.totals;
+        if (program.uses != 0 || std::any_of(totals.begin(), totals.end(), [](const auto& entry) { return entry.count != 0; })) {
+            const auto bytes = std::accumulate(program.named.begin(), program.named.end(), std::uint64_t{0}, [](std::uint64_t sum, const auto& range) { return sum + (range.second - range.first); });
+            std::snprintf(text, sizeof(text), " [0x%llx %zu tables, %zu descriptors, %zu ranges, %llu MiB: outside %llu/%.0fms and %llu/%.0fms, inside %llu/%.0fms, no table %llu/%.0fms, uses %llu (%llu/%llu)]", count(address), program.tables.size(), program.descriptors, program.named.size(), count(bytes >> 20u), count(totals[0].count), totals[0].waitedMs, count(totals[1].count), totals[1].waitedMs, count(totals[2].count), totals[2].waitedMs, count(totals[3].count), totals[3].waitedMs, count(program.uses), count(program.usesBehindReach), count(program.usesBehindWrite));
+            report += text;
+        }
+        totals = {};
+        program.uses = program.usesBehindReach = program.usesBehindWrite = 0;
+        program.read = false;
+    }
+    return report;
+}
+
 std::string HookNoteReport(const HookSyncStats& stats) {
     const auto count = [](std::uint64_t value) { return static_cast<unsigned long long>(value); };
     std::string report = "[hooknotes] pending-write syncs by the notes they met in the batch waited for and in older unfinished ones (10 s; e: shader buffer elements, r: address-store reach, f: fills, o: other; count/ms, unchanged open/unsignaled/signaled, changed, stores, unchecked):";
@@ -1000,6 +1093,7 @@ void ReportHookSyncs(HookSyncStats& stats) {
     }
     AgcDriver::ProfilePrint_nid_no_patch("%s\n", report.c_str());
     AgcDriver::ProfilePrint_nid_no_patch("%s\n", HookNoteReport(stats).c_str());
+    AgcDriver::ProfilePrint_nid_no_patch("%s\n", TableStoreReport().c_str());
     stats = HookSyncStats{};
 }
 
@@ -1071,6 +1165,7 @@ public:
             noted->accessBytes += bytes;
             ++(noted->outcomes.*outcome);
         }
+        CountTableStoreWait(notes, address, bytes, ms);
         if (now - stats.lastReport > std::chrono::seconds(10)) ReportHookSyncs(stats);
     }
     HookSyncScope(const HookSyncScope&) = delete;
@@ -4693,6 +4788,50 @@ void Recorder::LogShaderWrites(std::span<const std::pair<std::uint64_t, std::uin
 
 void Recorder::NotePendingWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
     notePendingRanges(ranges, -1);
+}
+
+bool Recorder::CountsTableStores() {
+    return HookSyncProfiled();
+}
+
+std::array<std::uint64_t, 7> Recorder::TableStoreCountsForTest(std::uint64_t program) {
+    auto& stats = TableStores();
+    std::lock_guard lock(stats.mutex);
+    const auto& noted = stats.programs[program];
+    return {noted.totals[0].count, noted.totals[1].count, noted.totals[2].count, noted.totals[3].count, noted.uses, noted.usesBehindReach, noted.usesBehindWrite};
+}
+
+void Recorder::NoteStoreTables(std::uint64_t program, std::vector<std::pair<std::uint64_t, std::uint64_t>> tables) const {
+    std::sort(tables.begin(), tables.end());
+    tables.erase(std::unique(tables.begin(), tables.end()), tables.end());
+    auto& stats = TableStores();
+    std::lock_guard lock(stats.mutex);
+    bool reached = false;
+    bool written = false;
+    const auto overlapsAny = [](const auto& ranges, std::uint64_t begin, std::uint64_t end) { return std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) { return begin < range.second && range.first < end; }); };
+    const auto readsOnly = [&](const WriterSource& source, std::uint64_t begin, std::uint64_t end) {
+        const auto writer = source.shader ? stats.programs.find(source.program) : stats.programs.end();
+        return writer != stats.programs.end() && overlapsAny(writer->second.tables, begin, end);
+    };
+    const auto scan = [&](const Batch& batch) {
+        for (std::size_t index = 0; index < batch.writes.size(); ++index) {
+            const auto& [begin, end] = batch.writes[index];
+            if (!overlapsAny(tables, begin, end)) continue;
+            const bool reach = batch.writeValues[index] == ReachValue || readsOnly(index < batch.writeSources.size() ? batch.writeSources[index] : WriterSource{}, begin, end);
+            (reach ? reached : written) = true;
+        }
+    };
+    if (open != nullptr) scan(*open);
+    for (const auto& batch : inFlight) {
+        if (!gpuDone(*batch)) scan(*batch);
+    }
+    auto& noted = stats.programs[program];
+    ++noted.uses;
+    if (written) ++noted.usesBehindWrite;
+    else if (reached) ++noted.usesBehindReach;
+    if (noted.tables == tables) return;
+    noted.tables = std::move(tables);
+    noted.read = false;
 }
 
 void Recorder::NotePendingReach(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {

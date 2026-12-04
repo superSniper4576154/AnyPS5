@@ -6401,6 +6401,7 @@ std::size_t ShaderResources::addGuestBuffer(std::span<const std::uint32_t> words
         guestMemory.AddReadable(address, size);
         ++readOnlyBuffers;
     }
+    if (!declaredWritten && usesBda && !bdaReadOnly && descriptor.Stride() == 4u * sizeof(std::uint32_t) && Recorder::CountsTableStores()) descriptorTables.emplace_back(address, address + size);
     if (BuildProfiled()) {
         auto& counters = BufferWrites();
         counters.elements.fetch_add(1, std::memory_order_relaxed);
@@ -8591,6 +8592,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
         const auto packet = GuestMemory::CurrentPacket();
         const Recorder::WriterScope writer(packet.opcode == GuestMemory::NoPacket ? Recorder::UnknownWriter : packet.queue, {true, program, writerVariant});
         Recorder::LogShaderWrites(guestMemory.Writes());
+        if (usesBda && !bdaReadOnly && Recorder::CountsTableStores()) recorder.NoteStoreTables(program, descriptorTables);
         recorder.NotePendingWrites(guestMemory.Writes());
         if (usesBda && !bdaReadOnly) {
             std::vector<std::pair<std::uint64_t, std::uint64_t>> reachable;

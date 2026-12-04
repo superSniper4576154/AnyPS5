@@ -758,6 +758,7 @@ private:
     std::vector<std::pair<std::uint32_t, std::uint64_t>> runtimeImageShaders;
     bool usesBda = false;
     bool bdaReadOnly = true;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> descriptorTables;
     bool spaceReuse = false;
     bool faultReportOnly = true;
     std::vector<std::uint64_t> multisampleSources;
