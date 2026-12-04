@@ -183,6 +183,7 @@ public:
         std::uint64_t provenBySerial = 0;
         std::uint64_t replaceKept = 0;
         std::uint64_t replaceRewritten = 0;
+        std::uint64_t sharedLookups = 0;
         std::uint64_t verifyPasses = 0;
         std::uint64_t verifyChecked = 0;
         std::uint64_t verifyNanoseconds = 0;

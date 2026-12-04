@@ -1639,6 +1639,80 @@ std::shared_ptr<Texture> provedSampledLookup(const Context& context, SampledLook
     return texture;
 }
 
+struct SampledPassState {
+    std::uint64_t imports = 0;
+    std::uint64_t allocations = 0;
+    std::uint64_t unwatched = 0;
+    std::uint64_t forgets = 0;
+    std::uint64_t stamp = 0;
+    std::uint64_t note = 0;
+    bool operator==(const SampledPassState&) const = default;
+};
+
+SampledPassState sampledPassState(std::uint64_t address, std::size_t bytes) {
+    const auto* recorder = Recorder::Active();
+    return {HostImportSetGeneration(), GuestAllocations::GuestAllocationsGeneration_nid_postfix(), GuestMemory::UnwatchSerial(), GuestMemory::ForgetSerial(), GuestMemory::NewestStamp(address, bytes), recorder != nullptr ? recorder->NewestWriteNote(address, bytes) : 0};
+}
+
+struct SampledPassProof {
+    std::weak_ptr<Texture> texture;
+    TextureKey cacheKey;
+    LookupRecord record;
+    std::uint64_t pendingSerial = 0;
+    SampledPassState state;
+};
+
+}
+
+struct SampledPassMemo {
+    std::unordered_map<SampledLookupKey, SampledPassProof, SampledLookupKeyHash> proofs;
+    std::uint64_t shared = 0;
+};
+
+thread_local SampledPassMemo* sampledPassSlot = nullptr;
+
+bool SampledLookupPassesEnabled() {
+    static const bool enabled = std::getenv("APS5_NO_PRESENT_LOOKUP_SHARING") == nullptr;
+    return enabled;
+}
+
+SampledLookupPass::SampledLookupPass() {
+    if (!SampledLookupPassesEnabled()) return;
+    memo = std::make_unique<SampledPassMemo>();
+    previous = std::exchange(sampledPassSlot, memo.get());
+}
+
+SampledLookupPass::~SampledLookupPass() {
+    if (memo != nullptr) sampledPassSlot = previous;
+}
+
+std::uint64_t SampledLookupPass::Shared() const {
+    return memo != nullptr ? memo->shared : 0u;
+}
+
+namespace {
+
+bool PassMemoizableSampledLookup(const LookupRecord& record, const Texture& texture) {
+    return record.object == &texture && record.source == nullptr && !record.depth && record.generation == 0 && record.keys == DccKeys::Uncompressed && record.mixedSignature == 0 && record.resource.dccAddress == 0 && record.committed.empty() && texture.SharedStorageSource() == nullptr;
+}
+
+std::shared_ptr<Texture> passProvedSampledLookup(const Context& context, SampledPassProof& proof) {
+    auto texture = proof.texture.lock();
+    if (texture == nullptr || texture->Released()) return nullptr;
+    const auto address = proof.record.resource.baseAddress;
+    const auto bytes = static_cast<std::size_t>(proof.record.bytes);
+    if (sampledPassState(address, bytes) != proof.state) return nullptr;
+    if (Recorder::SnapshotWriteOverlaps(address, bytes) || DepthSurfaceOverlaps(context.device, address, bytes)) return nullptr;
+    if (const auto serial = StorageTexture::PendingSerial(); serial != proof.pendingSerial) {
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{address, address + bytes}}};
+        if (StorageTexture::AnyPendingOverlaps(range) || StorageTexture::PendingSerial() != serial) return nullptr;
+        proof.pendingSerial = serial;
+    }
+    RequireNoMultisampleTarget(address, bytes, "a texture read");
+    if (auto* recorder = Recorder::Active(); recorder != nullptr) recorder->BoundKeptBytes();
+    return texture;
+}
+
 std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, VkComponentMapping components, std::uint64_t guestBytes, bool depthCompare, VkImageViewType multisampleViewType, bool layerRows) {
     auto& memo = ShaderRecompiler::ThreadOwned(sampledLookupMemoSlot);
     struct Nesting {
@@ -1671,14 +1745,34 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
         }
         memo.proofs.erase(found);
     }
+    auto* pass = sampledPassSlot;
+    if (pass != nullptr) {
+        if (const auto found = pass->proofs.find(key); found != pass->proofs.end()) {
+            if (auto texture = passProvedSampledLookup(context, found->second)) {
+                auto& cache = Textures();
+                std::lock_guard lock(cache.mutex);
+                if (const auto it = findTexture(cache, found->second.cacheKey); it != cache.entries.end() && it->texture == texture) {
+                    touchTexture(cache, it);
+                    logLookup(found->second.record);
+                    ++pass->shared;
+                    return texture;
+                }
+            }
+            pass->proofs.erase(found);
+        }
+    }
     const auto pendingSerial = StorageTexture::PendingSerial();
     const auto imports = HostImportSetGeneration();
     const auto allocations = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     const auto unwatched = GuestMemory::UnwatchSerial();
+    const auto passBefore = pass != nullptr && guestBytes != 0 ? sampledPassState(requested.baseAddress, static_cast<std::size_t>(guestBytes)) : SampledPassState{};
     const auto pushes = lookupLogPushes;
     auto texture = lookupSampledTexture(context, words, requested, components, guestBytes, depthCompare, multisampleViewType, layerRows);
     if (texture == nullptr || lookupLogPushes != pushes + 1 || lookupLog().empty()) return texture;
     const auto& record = lookupLog().back();
+    if (pass != nullptr && guestBytes != 0 && (passBefore.forgets & 1u) == 0 && record.resource.baseAddress == requested.baseAddress && record.bytes == guestBytes && PassMemoizableSampledLookup(record, *texture) && StorageTexture::PendingSerial() == pendingSerial && sampledPassState(requested.baseAddress, static_cast<std::size_t>(guestBytes)) == passBefore && !DepthSurfaceOverlaps(context.device, requested.baseAddress, guestBytes)) {
+        pass->proofs.insert_or_assign(key, SampledPassProof{texture, MakeTextureKey(context.device, words, components, depthCompare), record, pendingSerial, passBefore});
+    }
     if (!MemoizableSampledLookup(record, *texture) || StorageTexture::PendingSerial() != pendingSerial || HostImportSetGeneration() != imports || GuestAllocations::GuestAllocationsGeneration_nid_postfix() != allocations || GuestMemory::UnwatchSerial() != unwatched || DepthSurfaceOverlaps(context.device, record.resource.baseAddress, record.bytes)) return texture;
     if (memo.proofs.size() >= SampledLookupMemoEntries) memo.proofs.clear();
     memo.proofs.insert_or_assign(key, SampledLookupProof{texture, MakeTextureKey(context.device, words, components, depthCompare), record, pendingSerial, imports, allocations, unwatched});
