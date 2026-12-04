@@ -274,6 +274,8 @@ struct ResidentShadowCounts {
     std::uint64_t absentMisses = 0;
     std::uint64_t importMisses = 0;
     std::uint64_t captureRefusals = 0;
+    std::uint64_t refusedAliased = 0;
+    std::uint64_t aliasedMisses = 0;
     std::uint64_t gpuDirtyNotes = 0;
     std::uint64_t gpuWriteDrops = 0;
 };
