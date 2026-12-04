@@ -56,6 +56,17 @@ private:
     std::shared_ptr<const Ranges> ranges;
 };
 using Mapped = std::vector<std::weak_ptr<const Range>>;
+using Spans = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+
+enum class DeltaStatus : std::uint32_t { Complete, Truncated, TooManyChanges };
+
+struct RegistryDelta {
+    std::uint64_t generation = 0;
+    Spans changed;
+    Spans retiring;
+    Lease ranges;
+    Lease pin;
+};
 
 enum class BumpSource : std::uint32_t { HeapAllocate, HeapFree, HeapResize, HeapDecommit, Map, Remove, Protect, Unmap, Image, Invalidate, NoChange, Count };
 inline constexpr std::size_t BumpSources = static_cast<std::size_t>(BumpSource::Count);
@@ -105,6 +116,9 @@ std::uint64_t GuestAllocationsGeneration_nid_postfix();
 void GuestAllocationsSetInvalidator_nid_postfix(void (*callback)(std::uintptr_t address, std::size_t bytes));
 void GuestAllocationsInvalidate_nid_postfix(std::uintptr_t address, std::size_t bytes);
 bool GuestAllocationsChangesSince_nid_no_patch(std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, std::uint64_t& current);
+DeltaStatus GuestAllocationsDelta_nid_no_patch(std::uint64_t since, const Spans& around, std::size_t limit, RegistryDelta& delta);
+Lease GuestAllocationsAcquireOver_nid_no_patch(const Spans& spans);
+void GuestAllocationsRetiring_nid_no_patch(Spans& retiring, Lease& pin);
 void GuestAllocationsTagMutation_nid_no_patch(void* mutation, std::uint32_t source);
 void GuestAllocationsInvalidateFrom_nid_no_patch(std::uintptr_t address, std::size_t bytes, std::uint32_t source);
 void GuestAllocationsBumpCounts_nid_no_patch(BumpCounts* counts);

@@ -125,6 +125,70 @@ void Retiring(const Region& region) {
     Require(Since(before, spans, current) && Covers(spans, region.At(0), region.At(0x10000)), "the removal after the lease is not logged");
 }
 
+bool Holds(const GuestAllocations::Lease& lease, std::uint64_t address) {
+    return std::any_of(lease.begin(), lease.end(), [&](const auto& range) { return range->address <= address && address < range->address + range->bytes; });
+}
+
+void Delta(const Region& region) {
+    using GuestAllocations::DeltaStatus;
+    GuestAllocations::RegistryDelta delta;
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(region.base, 0x10000, true, true, true);
+        mutation.Add(region.base + 0x10000, 0x8000, true, true, true);
+        mutation.Add(region.base + 0x20000, 0x10000, true, true, true);
+    }
+    const auto before = Generation();
+    Require(GuestAllocations::GuestAllocationsDelta_nid_no_patch(before, {}, 64, delta) == DeltaStatus::Complete && delta.generation == before && delta.changed.empty() && delta.retiring.empty() && delta.ranges.empty(), "an unchanged registry has a delta");
+    Require(GuestAllocations::GuestAllocationsDelta_nid_no_patch(before, {{region.At(0xf000), region.At(0x10001)}}, 64, delta) == DeltaStatus::Complete && delta.ranges.size() == 2 && Holds(delta.ranges, region.At(0)) && Holds(delta.ranges, region.At(0x10000)), "a delta does not lease the ranges over the spans asked for");
+    delta = {};
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(region.base + 0x10000);
+    }
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(region.base + 0x14000, 0x4000, true, true, true);
+    }
+    Require(GuestAllocations::GuestAllocationsDelta_nid_no_patch(before, {}, 64, delta) == DeltaStatus::Complete && delta.generation == before + 2 && delta.changed.size() == 1 && Covers(delta.changed, region.At(0x10000), region.At(0x18000)), "a delta does not merge the spans changed");
+    Require(delta.ranges.size() == 1 && delta.ranges.front()->address == region.At(0x14000), "a delta leases other ranges than the changed ones");
+    Require(GuestAllocations::GuestAllocationsDelta_nid_no_patch(before, {}, 1, delta) == DeltaStatus::TooManyChanges, "a delta ignores its limit");
+    Require(GuestAllocations::GuestAllocationsDelta_nid_no_patch(0, {}, 64, delta) == DeltaStatus::Truncated, "a delta answers for a generation older than the log");
+    auto over = GuestAllocations::GuestAllocationsAcquireOver_nid_no_patch({{region.At(0x18000), region.At(0x20001)}});
+    Require(over.size() == 1 && over.front()->address == region.At(0x20000), "a lease over a span holds other ranges");
+    over.clear();
+
+    const auto settled = Generation();
+    auto held = GuestAllocations::GuestAllocationsAcquireOver_nid_no_patch({{region.At(0), region.At(1)}});
+    std::atomic<bool> done{false};
+    std::thread remover([&] {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(region.base);
+        done.store(true);
+    });
+    GuestAllocations::Spans retiring;
+    GuestAllocations::Lease pin;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (retiring.empty() && std::chrono::steady_clock::now() < deadline) {
+        GuestAllocations::GuestAllocationsRetiring_nid_no_patch(retiring, pin);
+        if (retiring.empty()) std::this_thread::yield();
+    }
+    Require(Covers(retiring, region.At(0), region.At(0x10000)), "a range waiting for its lease is not reported as retiring");
+    Require(GuestAllocations::GuestAllocationsDelta_nid_no_patch(settled, {{region.At(0x20000), region.At(0x20001)}}, 64, delta) == DeltaStatus::Complete && Covers(delta.changed, region.At(0), region.At(0x10000)) && Covers(delta.retiring, region.At(0), region.At(0x10000)), "a delta does not report a retiring range as changed");
+    Require(!Holds(delta.ranges, region.At(0)) && Holds(delta.ranges, region.At(0x20000)), "a delta leases a retiring range");
+    Require(!Holds(GuestAllocations::GuestAllocationsAcquireOver_nid_no_patch({{region.At(0), region.At(1)}}), region.At(0)), "a lease over a span holds a retiring range");
+    Require(!done.load(), "a range held by a lease over its span was removed");
+    held.clear();
+    delta = {};
+    pin.clear();
+    remover.join();
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(region.base + 0x14000);
+        mutation.Remove(region.base + 0x20000);
+    }
+}
+
 void Untracked() {
     Spans spans;
     std::uint64_t current = 0;
@@ -145,6 +209,7 @@ int main() {
     Logged(region);
     Overflow(region);
     Retiring(region);
+    Delta(region);
     Untracked();
     return 0;
 }

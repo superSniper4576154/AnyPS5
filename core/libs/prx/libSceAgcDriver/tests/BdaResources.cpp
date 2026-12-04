@@ -773,13 +773,16 @@ void spaceGenerationBumpTests(const Context& context) {
     const bool before = SpaceGenerationBump();
     const bool trimmed = SpaceTrimLease();
     const bool stable = StableAddressSpace();
+    const bool incremental = IncrementalAddressSpace();
     SetStableAddressSpace(false);
+    SetIncrementalAddressSpace(false);
     SetSpaceTrimLease(false);
     spaceGenerationBumpScenario(context, false);
     spaceGenerationBumpScenario(context, true);
     SetSpaceGenerationBump(before);
     SetSpaceTrimLease(trimmed);
     SetStableAddressSpace(stable);
+    SetIncrementalAddressSpace(incremental);
 }
 
 void spaceTrimScenario(const Context& context, bool trimming) {
@@ -847,12 +850,15 @@ void spaceTrimLeaseTests(const Context& context) {
     const bool bump = SpaceGenerationBump();
     const bool trim = SpaceTrimLease();
     const bool stable = StableAddressSpace();
+    const bool incremental = IncrementalAddressSpace();
     SetStableAddressSpace(false);
+    SetIncrementalAddressSpace(false);
     spaceTrimScenario(context, false);
     spaceTrimScenario(context, true);
     SetSpaceGenerationBump(bump);
     SetSpaceTrimLease(trim);
     SetStableAddressSpace(stable);
+    SetIncrementalAddressSpace(incremental);
 }
 
 void spacePatchScenario(const Context& context, bool verifying) {
@@ -922,10 +928,13 @@ void spacePatchTests(const Context& context) {
     const bool trim = SpaceTrimLease();
     const bool patch = PatchAddressSpace();
     const bool stable = StableAddressSpace();
+    const bool incremental = IncrementalAddressSpace();
     SetStableAddressSpace(false);
+    SetIncrementalAddressSpace(false);
     spacePatchScenario(context, false);
     spacePatchScenario(context, true);
     SetStableAddressSpace(stable);
+    SetIncrementalAddressSpace(incremental);
     SetPatchAddressSpace(patch);
     SetVerifyPatchAddressSpace(0);
     SetSpaceGenerationBump(bump);
@@ -2620,15 +2629,18 @@ struct SpaceGenerationBumpOff {
     bool was = SpaceGenerationBump();
     bool trimmed = SpaceTrimLease();
     bool stable = StableAddressSpace();
+    bool incremental = IncrementalAddressSpace();
     SpaceGenerationBumpOff() {
         SetSpaceGenerationBump(false);
         SetSpaceTrimLease(false);
         SetStableAddressSpace(false);
+        SetIncrementalAddressSpace(false);
     }
     ~SpaceGenerationBumpOff() {
         SetSpaceGenerationBump(was);
         SetSpaceTrimLease(trimmed);
         SetStableAddressSpace(stable);
+        SetIncrementalAddressSpace(incremental);
     }
 };
 

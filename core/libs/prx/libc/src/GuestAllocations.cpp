@@ -439,6 +439,80 @@ bool GuestAllocationsChangesSince_nid_no_patch(std::uint64_t since, std::vector<
     return true;
 }
 
+namespace {
+
+void mergeSpans(Spans& spans) {
+    std::sort(spans.begin(), spans.end());
+    std::size_t merged = 0;
+    for (const auto& span : spans) {
+        if (span.first >= span.second) continue;
+        if (merged != 0 && span.first <= spans[merged - 1].second) spans[merged - 1].second = std::max(spans[merged - 1].second, span.second);
+        else spans[merged++] = span;
+    }
+    spans.resize(merged);
+}
+
+void appendOver(const Spans& merged, Lease::Ranges& into) {
+    const auto& ranges = registry().ranges;
+    for (const auto& [begin, end] : merged) {
+        auto it = ranges.upper_bound(begin);
+        while (it != ranges.begin()) {
+            const auto previous = std::prev(it);
+            if (previous->second->bytes != 0 && previous->first + previous->second->bytes <= begin) break;
+            it = previous;
+        }
+        for (; it != ranges.end() && it->first < end; ++it) {
+            const auto& range = it->second;
+            if (range->bytes == 0 || range->address + range->bytes <= begin || !range->HostReadable() || isRetiring(*range)) continue;
+            if (into.empty() || into.back()->address < range->address) into.push_back(range);
+        }
+    }
+}
+
+}
+
+DeltaStatus GuestAllocationsDelta_nid_no_patch(std::uint64_t since, const Spans& around, std::size_t limit, RegistryDelta& delta) {
+    delta = {};
+    std::lock_guard lock(registry().mutex);
+    {
+        auto& log = changeLog();
+        std::lock_guard logLock(log.mutex);
+        delta.generation = generation.load(std::memory_order_acquire);
+        if (since < log.incompleteThrough || since > delta.generation) return DeltaStatus::Truncated;
+        const auto first = std::upper_bound(log.entries.begin(), log.entries.end(), since, [](std::uint64_t value, const ChangeEntry& entry) { return value < entry.generation; });
+        if (static_cast<std::size_t>(log.entries.end() - first) > limit) return DeltaStatus::TooManyChanges;
+        delta.changed.reserve(static_cast<std::size_t>(log.entries.end() - first) + registry().retiring.size());
+        for (auto it = first; it != log.entries.end(); ++it) delta.changed.emplace_back(it->begin, it->end);
+    }
+    for (const auto& [begin, end] : registry().retiring) delta.retiring.emplace_back(begin, end);
+    mergeSpans(delta.retiring);
+    delta.changed.insert(delta.changed.end(), delta.retiring.begin(), delta.retiring.end());
+    mergeSpans(delta.changed);
+    auto wanted = delta.changed;
+    wanted.insert(wanted.end(), around.begin(), around.end());
+    mergeSpans(wanted);
+    auto ranges = newSnapshot();
+    appendOver(wanted, *ranges);
+    delta.ranges = Lease(std::move(ranges));
+    delta.pin = Lease(newSnapshot());
+    return DeltaStatus::Complete;
+}
+
+Lease GuestAllocationsAcquireOver_nid_no_patch(const Spans& spans) {
+    auto merged = spans;
+    mergeSpans(merged);
+    std::lock_guard lock(registry().mutex);
+    auto ranges = newSnapshot();
+    appendOver(merged, *ranges);
+    return Lease(std::move(ranges));
+}
+
+void GuestAllocationsRetiring_nid_no_patch(Spans& retiring, Lease& pin) {
+    std::lock_guard lock(registry().mutex);
+    for (const auto& [begin, end] : registry().retiring) retiring.emplace_back(begin, end);
+    pin = Lease(newSnapshot());
+}
+
 void GuestAllocationsSetGpuMapObserver_nid_postfix(void (*callback)(const Mapped& ranges, std::uint64_t generation)) {
     gpuMapObserver.store(callback);
     while (gpuMapObserverCalls.load() != 0) std::this_thread::yield();

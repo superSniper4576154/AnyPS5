@@ -162,6 +162,9 @@ void SetVerifyPatchAddressSpace(std::uint64_t every);
 void SetStableAddressSpace(bool enabled);
 bool StableAddressSpace();
 void SetVerifyStableAddressSpace(bool enabled);
+void SetIncrementalAddressSpace(bool enabled);
+bool IncrementalAddressSpace();
+void SetVerifyIncrementalAddressSpace(std::uint64_t every);
 void SetImportRetireCredit(bool enabled);
 // The larger of 6 GiB and half the physical memory, at most the largest host heap less the larger of 2 GiB and half
 // that heap: the other half stays for the buffers, mirrors and textures that share it.
@@ -219,11 +222,11 @@ struct MirrorPublishEntry {
     std::uint64_t since = 0;
 };
 
-template<typename TRange>
-void OverlappedRanges(std::span<const TRange> sorted, std::size_t first, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::vector<std::size_t>& indices) {
+template<typename TList>
+void OverlappedRanges(const TList& sorted, std::size_t first, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::vector<std::size_t>& indices) {
     indices.clear();
     for (const auto& [begin, end] : writes) {
-        auto it = std::partition_point(sorted.begin() + static_cast<std::ptrdiff_t>(first), sorted.end(), [&](const TRange& range) { return range.end <= begin; });
+        auto it = std::partition_point(sorted.begin() + static_cast<std::ptrdiff_t>(first), sorted.end(), [&](const auto& range) { return range.end <= begin; });
         for (; it != sorted.end() && it->begin < end; ++it) indices.push_back(static_cast<std::size_t>(it - sorted.begin()));
     }
     std::sort(indices.begin(), indices.end());
@@ -418,6 +421,33 @@ struct AddressSpaceStats {
     std::uint64_t waiterDropsSkipped = 0;
 };
 AddressSpaceStats AddressSpaceCounters();
+
+enum class IncrementalFallback : std::uint8_t { NoSpace, Form, Device, Window, HeapRetry, Evicted, Reconcile, LogTruncated, SpanLimit, ImportLog, Unsettled, MirrorPressure, Count };
+inline constexpr std::size_t IncrementalFallbacks = static_cast<std::size_t>(IncrementalFallback::Count);
+const char* IncrementalFallbackName(IncrementalFallback reason);
+
+struct IncrementalSpaceStats {
+    std::uint64_t patches = 0;
+    std::uint64_t patchUs = 0;
+    std::uint64_t importUs = 0;
+    std::uint64_t rangesWalked = 0;
+    std::uint64_t rangesRebuilt = 0;
+    std::uint64_t entriesCopied = 0;
+    std::uint64_t serialsKept = 0;
+    std::uint64_t retries = 0;
+    std::uint64_t keptInPlace = 0;
+    std::uint64_t waiterTrims = 0;
+    std::uint64_t reconciledFromLog = 0;
+    std::uint64_t reconciledWhole = 0;
+    std::uint64_t importsChecked = 0;
+    std::uint64_t resolutionHits = 0;
+    std::uint64_t resolutionMisses = 0;
+    std::uint64_t verified = 0;
+    std::uint64_t mismatched = 0;
+    std::uint64_t verifySkipped = 0;
+    std::array<std::uint64_t, IncrementalFallbacks> fallbacks{};
+};
+IncrementalSpaceStats IncrementalSpaceCounters();
 
 struct MirrorStats {
     std::uint64_t heapMirrors = 0;
@@ -638,7 +668,7 @@ public:
     bool HasCoherentReads() const { return !coherentReads.empty(); }
     // Whether registered allocations are pinned until write-back (address-based shaders): by this
     // build's own lease, or by the cached address space it holds.
-    bool HoldsLease() const { return !lease.empty() || space != nullptr; }
+    bool HoldsLease() const { return !lease.empty() || space != nullptr || leaseSource != nullptr; }
     bool SpaceOnly() const;
     std::shared_ptr<const void> ReleaseSpace();
     bool RetakeSpace();
@@ -745,6 +775,10 @@ private:
     enum class BaseOverlap { None, Inside, Partial };
     BaseOverlap baseOverlap(std::uint64_t begin, std::uint64_t end, const Region** owner) const;
     std::shared_ptr<const AddressSpace> takeCachedSpace(std::uint64_t generation, std::uint64_t expectedSerial, std::optional<SplitFallback>& refused);
+    struct AddressBuild;
+    void buildLeasedRanges(AddressBuild& build);
+    void mergeAdjacentRegions();
+    std::shared_ptr<const AddressSpace> patchIncrementally(const std::shared_ptr<const AddressSpace>& from, AddressBuild& build);
     enum class SpaceMiss : std::uint8_t { None, First, Device, Generation, Epoch, Growth, WaiterDrop, HeapImport, Sparse };
     SpaceMiss spaceMiss = SpaceMiss::None;
     // Copies the space's base regions into this build's own regions (today's per-build form) and
@@ -843,6 +877,7 @@ private:
     // The cached address space this build maps through (its lease pins the ranges); `regions` then
     // holds only the regions outside it (V#s, snapshots, ranges copied per build).
     std::shared_ptr<const AddressSpace> space;
+    std::shared_ptr<const AddressSpace> leaseSource;
     std::weak_ptr<const AddressSpace> releasedSpace;
     std::uint64_t spaceHeldThrough = 0;
     std::uint64_t spaceHeldBy = 0;

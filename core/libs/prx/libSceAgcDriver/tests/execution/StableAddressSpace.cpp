@@ -319,6 +319,7 @@ int main() {
         }
         const bool stable = AgcDriver::Graphics::StableAddressSpace();
         const bool verify = std::getenv("APS5_VERIFY_STABLE_ADDRESS_SPACE") != nullptr;
+        AgcDriver::Graphics::SetIncrementalAddressSpace(false);
         AgcDriver::Graphics::SetSpaceGenerationBump(false);
         AgcDriver::Graphics::SetSpaceTrimLease(true);
         for (const bool on : {false, true}) {
