@@ -105,6 +105,7 @@ public:
                     invalidate(mapped->first, mapped->second);
                 }
                 updateResidentNoAccess(cursor & ~(pageBytes - 1), stop, protection);
+                if (protection != PAGE_READONLY) forget(constantZero, cursor & ~(pageBytes - 1), stop);
                 DWORD previous;
                 if (!VirtualProtect(reinterpret_cast<void*>(cursor), stop - cursor, protection, &previous)) fail("protect guest memory");
                 cursor = stop;
@@ -126,6 +127,7 @@ public:
         for (auto cursor = start; cursor < start + bytes; cursor += pageBytes) {
             split(cursor, pageBytes);
             if (!map(zeroSection, GetCurrentProcess(), reinterpret_cast<void*>(cursor), 0, pageBytes, MEM_REPLACE_PLACEHOLDER, PAGE_READONLY, nullptr, 0)) fail("map the read-only zero guest page");
+            remember(constantZero, cursor, cursor + pageBytes);
         }
     }
 
@@ -250,6 +252,7 @@ public:
         std::lock_guard lock(mutex);
         disown(address, address + bytes);
         collectableRanges.clear();
+        if (protection != PAGE_READONLY) forget(constantZero, address & ~(pageBytes - 1), address + bytes);
         for (auto it = views.lower_bound(address); it != views.end() && it->first < address + bytes; ++it) {
             it->second.protection = protection;
             it->second.armed = 0;
@@ -839,6 +842,10 @@ private:
                     cursor = next == views.end() ? end : std::min(end, next->first);
                     continue;
                 }
+                if (const auto zeroEnd = constantZeroEnd(cursor); zeroEnd != 0) {
+                    cursor = std::min(end, zeroEnd);
+                    continue;
+                }
                 const auto allocationEnd = privateAllocationEnd(cursor);
                 if (allocationEnd == 0) return false;
                 if (capacity == *count) return true;
@@ -1152,6 +1159,10 @@ private:
                 cursor = std::min(end, base + pageBytes);
                 continue;
             }
+            if (const auto zeroEnd = constantZeroEnd(cursor); zeroEnd != 0) {
+                cursor = std::min(end, zeroEnd);
+                continue;
+            }
             const auto allocationEnd = privateAllocationEnd(cursor);
             if (allocationEnd == 0) return false;
             cursor = std::min(end, allocationEnd);
@@ -1181,10 +1192,18 @@ private:
     }
 
     std::uintptr_t privateAllocationEnd(std::uintptr_t address) const {
-        const auto next = privateAllocations.upper_bound(address);
-        if (next == privateAllocations.begin()) return 0;
-        const auto allocation = std::prev(next);
-        return address < allocation->second ? allocation->second : 0;
+        return rangeEnd(privateAllocations, address);
+    }
+
+    std::uintptr_t constantZeroEnd(std::uintptr_t address) const {
+        return rangeEnd(constantZero, address);
+    }
+
+    static std::uintptr_t rangeEnd(const std::map<std::uintptr_t, std::uintptr_t>& ranges, std::uintptr_t address) {
+        const auto next = ranges.upper_bound(address);
+        if (next == ranges.begin()) return 0;
+        const auto range = std::prev(next);
+        return address < range->second ? range->second : 0;
     }
 
     static constexpr std::size_t pageBytes = 0x4000;
@@ -1716,6 +1735,7 @@ private:
         collectableRanges.clear();
         const auto end = address + bytes;
         privateAllocations.erase(privateAllocations.lower_bound(address), privateAllocations.lower_bound(end));
+        forget(constantZero, address, end);
         forgetClean(address, end);
         breakRun(address);
         breakRun(end);
@@ -1818,6 +1838,7 @@ private:
     Ranges cleanRanges;
     Ranges collectableRanges;
     Ranges privateAllocations;
+    Ranges constantZero;
 #ifdef APS5_COUNT_MAPPING_QUERIES
     std::uint64_t collectSystemCalls = 0;
     std::uint64_t collectPieces = 0;
