@@ -358,6 +358,39 @@ void ThreadTests() {
     std::puts("page digests compared on 4 threads at once passed");
 }
 
+void SlowHelperTests() {
+    using namespace AgcDriver::Graphics;
+    struct Job {
+        std::thread::id caller;
+        std::atomic<bool> helped{false};
+        std::atomic<unsigned> finished{0};
+        std::array<std::atomic<unsigned>, 8> runs{};
+    };
+    const DigestHelperScope helpers(CompareThreads);
+    for (int round = 0; round < 5; ++round) {
+        Job job;
+        job.caller = std::this_thread::get_id();
+        Require(RunOnDigestHelpers(job.runs.size(), [](void* context, std::size_t chunk) {
+            auto& current = *static_cast<Job*>(context);
+            current.runs[chunk].fetch_add(1);
+            if (std::this_thread::get_id() == current.caller) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                while (!current.helped.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+            } else {
+                current.helped.store(true);
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            current.finished.fetch_add(1);
+        }, &job), "the helpers refused a small job");
+        const auto finished = job.finished.load();
+        std::this_thread::sleep_for(std::chrono::milliseconds(finished == job.runs.size() ? 0 : 200));
+        Require(job.helped.load(), "no helper took a piece within 10 s");
+        Require(finished == job.runs.size(), "a job returned with " + std::to_string(finished) + " of its pieces finished");
+        for (const auto& runs : job.runs) Require(runs.load() == 1u, "a piece ran " + std::to_string(runs.load()) + " times");
+    }
+    std::puts("slow digest helpers were waited for");
+}
+
 void HelperTests() {
     using AgcDriver::GuestMemory::EqualsCommittedDigestsUnsynced;
     using namespace AgcDriver::Graphics;
@@ -462,6 +495,7 @@ int main() {
         ReleasedPageTests();
         CutPageTests();
         ThreadTests();
+        SlowHelperTests();
         HelperTests();
         std::puts("snapshot page digest tests passed");
         return 0;

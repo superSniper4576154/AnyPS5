@@ -34,6 +34,7 @@ public:
 private:
     std::optional<GuestMemory::DigestRunnerScope> runner;
 };
+bool RunOnDigestHelpers(std::size_t chunks, void (*run)(void* context, std::size_t chunk), void* context);
 DigestHelperCounts DigestHelperTotals();
 void StopCompareHelpers();
 unsigned CompareHelpersRunning();

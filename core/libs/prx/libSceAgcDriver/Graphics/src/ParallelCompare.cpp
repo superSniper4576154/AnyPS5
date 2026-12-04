@@ -262,13 +262,17 @@ ComparePool* sharedPool() {
 
 DigestHelperScope::DigestHelperScope(unsigned threads) {
     if (threads < 2u || !digestPool().Open(std::min(threads, MaxDigestThreads))) return;
-    runner.emplace([](std::size_t chunks, void (*run)(void*, std::size_t), void* context) { return digestPool().Run(chunks, run, context); });
+    runner.emplace(&RunOnDigestHelpers);
 }
 
 DigestHelperScope::~DigestHelperScope() {
     if (!runner.has_value()) return;
     runner.reset();
     digestPool().Close();
+}
+
+bool RunOnDigestHelpers(std::size_t chunks, void (*run)(void* context, std::size_t chunk), void* context) {
+    return digestPool().Run(chunks, run, context);
 }
 
 DigestHelperCounts DigestHelperTotals() {
