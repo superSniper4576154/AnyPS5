@@ -42,6 +42,17 @@ bool EqualsCommitted(std::uint64_t address, std::span<const std::byte> bytes);
 // writing the range need not be waited for (the dispatch-cache validation in Driver.cpp).
 bool EqualsCommittedUnsynced(std::uint64_t address, std::span<const std::byte> bytes);
 void PageDigests(std::uint64_t address, std::span<const std::byte> bytes, std::vector<std::uint64_t>& digests);
+using ChunkRunner = bool (*)(std::size_t chunks, void (*run)(void* context, std::size_t chunk), void* context);
+class DigestRunnerScope {
+public:
+    explicit DigestRunnerScope(ChunkRunner runner);
+    ~DigestRunnerScope();
+    DigestRunnerScope(const DigestRunnerScope&) = delete;
+    DigestRunnerScope& operator=(const DigestRunnerScope&) = delete;
+
+private:
+    ChunkRunner previous;
+};
 bool EqualsCommittedDigests(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> digests);
 bool EqualsCommittedDigestsUnsynced(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> digests);
 // EqualsCommittedUnsynced for a caller that treats an unmapped page as a miss (the dispatch-cache

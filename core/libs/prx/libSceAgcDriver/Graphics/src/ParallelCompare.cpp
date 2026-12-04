@@ -113,6 +113,126 @@ private:
     bool stopping = false;
 };
 
+void relax(unsigned& spins) {
+    if (++spins % 4096u == 0u) {
+        std::this_thread::yield();
+        return;
+    }
+#if defined(__x86_64__)
+    __builtin_ia32_pause();
+#endif
+}
+
+class DigestPool {
+public:
+    bool Open(unsigned threads) {
+        std::lock_guard lock(mutex);
+        if (stopping || open) return false;
+        while (workers.size() + 1u < threads) {
+            workers.push_back(Libc::StartHostThread([this, index = static_cast<unsigned>(workers.size())] { work(index); }));
+            runningHelpers.fetch_add(1, std::memory_order_acq_rel);
+        }
+        open = true;
+        helpers.store(threads - 1u, std::memory_order_relaxed);
+        wake.notify_all();
+        return true;
+    }
+
+    void Close() {
+        std::lock_guard lock(mutex);
+        open = false;
+        helpers.store(0, std::memory_order_relaxed);
+    }
+
+    void Stop() {
+        std::vector<std::thread> joined;
+        {
+            std::lock_guard lock(mutex);
+            stopping = true;
+            helpers.store(0, std::memory_order_relaxed);
+            joined.swap(workers);
+        }
+        wake.notify_all();
+        for (auto& worker : joined) worker.join();
+    }
+
+    bool Run(std::size_t chunks, void (*run)(void*, std::size_t), void* context) {
+        if (chunks > IndexMask) return false;
+        jobRun = run;
+        jobContext = context;
+        jobGpuHolder = GuestMemory::GpuMutex().HeldByThisThread();
+        done.store(0, std::memory_order_relaxed);
+        generation = (generation + 1u) & 0xffffffffu;
+        claim.store(generation << 32u | chunks << 16u, std::memory_order_release);
+        static_cast<void>(drain());
+        for (unsigned spins = 0; done.load(std::memory_order_acquire) != chunks;) relax(spins);
+        compares.fetch_add(1, std::memory_order_relaxed);
+        ran.fetch_add(chunks, std::memory_order_relaxed);
+        return true;
+    }
+
+    DigestHelperCounts Counts() const {
+        return {compares.load(std::memory_order_relaxed), ran.load(std::memory_order_relaxed), helped.load(std::memory_order_relaxed)};
+    }
+
+private:
+    static constexpr std::uint64_t IndexMask = 0xffffu;
+
+    std::size_t drain() {
+        std::size_t taken = 0;
+        auto current = claim.load(std::memory_order_acquire);
+        while ((current & IndexMask) < ((current >> 16u) & IndexMask)) {
+            if (!claim.compare_exchange_weak(current, current + 1u, std::memory_order_acq_rel, std::memory_order_acquire)) continue;
+            servingGpuHolder = jobGpuHolder;
+            jobRun(jobContext, static_cast<std::size_t>(current & IndexMask));
+            servingGpuHolder = false;
+            ++taken;
+            done.fetch_add(1, std::memory_order_acq_rel);
+            current = claim.load(std::memory_order_acquire);
+        }
+        return taken;
+    }
+
+    void work(unsigned index) {
+        std::unique_lock lock(mutex);
+        while (!stopping) {
+            wake.wait(lock, [&] { return stopping || index < helpers.load(std::memory_order_relaxed); });
+            lock.unlock();
+            for (unsigned spins = 0; index < helpers.load(std::memory_order_relaxed);) {
+                if (const auto taken = drain(); taken != 0) {
+                    helped.fetch_add(taken, std::memory_order_relaxed);
+                    spins = 0;
+                } else {
+                    relax(spins);
+                }
+            }
+            lock.lock();
+        }
+        runningHelpers.fetch_sub(1, std::memory_order_acq_rel);
+    }
+
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::vector<std::thread> workers;
+    bool open = false;
+    bool stopping = false;
+    std::atomic<unsigned> helpers{0};
+    std::uint64_t generation = 0;
+    void (*jobRun)(void*, std::size_t) = nullptr;
+    void* jobContext = nullptr;
+    bool jobGpuHolder = false;
+    alignas(64) std::atomic<std::uint64_t> claim{0};
+    alignas(64) std::atomic<std::size_t> done{0};
+    alignas(64) std::atomic<std::uint64_t> compares{0};
+    std::atomic<std::uint64_t> ran{0};
+    std::atomic<std::uint64_t> helped{0};
+};
+
+DigestPool& digestPool() {
+    static auto* const pool = new DigestPool;
+    return *pool;
+}
+
 std::mutex& poolLifecycle() {
     static std::mutex lifecycle;
     return lifecycle;
@@ -140,6 +260,21 @@ ComparePool* sharedPool() {
 
 }
 
+DigestHelperScope::DigestHelperScope(unsigned threads) {
+    if (threads < 2u || !digestPool().Open(std::min(threads, MaxDigestThreads))) return;
+    runner.emplace([](std::size_t chunks, void (*run)(void*, std::size_t), void* context) { return digestPool().Run(chunks, run, context); });
+}
+
+DigestHelperScope::~DigestHelperScope() {
+    if (!runner.has_value()) return;
+    runner.reset();
+    digestPool().Close();
+}
+
+DigestHelperCounts DigestHelperTotals() {
+    return digestPool().Counts();
+}
+
 unsigned CompareHelpers() {
     static const unsigned helpers = std::clamp(std::thread::hardware_concurrency() / 8u, 1u, 4u);
     return helpers;
@@ -162,6 +297,7 @@ void StopCompareHelpers() {
         pool = createdPool().load(std::memory_order_acquire);
     }
     if (pool != nullptr) pool->Stop();
+    digestPool().Stop();
 }
 
 bool CompareHelperServesGpuHolder() {

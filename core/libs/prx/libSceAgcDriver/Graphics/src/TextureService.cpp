@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "BindlessImageAbi.hpp"
 #include "Recompiler.hpp"
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -140,6 +142,9 @@ TextureService::Options TextureService::OptionsFromEnvironment(std::uint64_t def
     options.asyncRevalidation = async != nullptr && std::string_view(async) == "1";
     options.verifyEvery = EnvironmentNumber("APS5_VERIFY_ASYNC_TEXTURE_SERVICE", 0u);
     Require(options.verifyEvery == 0u || options.asyncRevalidation, "APS5_VERIFY_ASYNC_TEXTURE_SERVICE checks the asynchronous texture service and needs APS5_ASYNC_TEXTURE_SERVICE=1");
+    const auto compareThreads = EnvironmentNumber("APS5_TEXTURE_COMPARE_THREADS", 0u);
+    Require(compareThreads <= MaxDigestThreads, "APS5_TEXTURE_COMPARE_THREADS takes at most " + std::to_string(MaxDigestThreads) + " threads");
+    options.compareThreads = static_cast<unsigned>(compareThreads);
     return options;
 }
 
@@ -1068,6 +1073,8 @@ void TextureService::Revalidate(Recorder& recorder) {
         if (reason.has_value()) stale.emplace_back(key, *reason);
     }
     totals.revalidateCheckNanoseconds += Elapsed(checkStarted);
+    std::optional<DigestHelperScope> helpers;
+    if (!stale.empty()) helpers.emplace(options.compareThreads);
     for (const auto& [key, reason] : stale) {
         if (!entries.contains(key)) continue;
         ++totals.stale;
@@ -1081,6 +1088,7 @@ void TextureService::Revalidate(Recorder& recorder) {
         prepared.erase(found);
         replace(key, recorder, lock, &item);
     }
+    helpers.reset();
     totals.earlyDropped += prepared.size();
     std::uint64_t verifyNanoseconds = 0;
     if (verify) {

@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BindlessResolvers.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
@@ -1565,6 +1566,69 @@ void streamedTests(const Device& device, std::uintptr_t fixed = 0) {
     recorder.FlushDeferredReleases();
 }
 
+void compareThreadTests(const Device& device) {
+    using ShaderRecompiler::ResourceMaterializer;
+    constexpr std::uint32_t Side = GuestBlock::SurfaceSide * 2u;
+    constexpr std::size_t SurfaceBytes = GuestBlock::SurfaceBytes * 4u;
+    constexpr std::uint32_t Surfaces = GuestBlock::Surfaces / 4u;
+    auto context = device.GetContext();
+    AgcDriver::Graphics::TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    GuestBlock block;
+    ShaderRecompiler::ImageResource image{};
+    image.resourceClass = ShaderRecompiler::ImageResourceClass::Sampled;
+    image.dimension = ShaderRecompiler::RdnaImageDimension::Dim2D;
+    image.read = true;
+    const std::uint64_t Interface = ResourceMaterializer::RegisterBindlessInterface(image, ResourceMaterializer::RuntimeImageModes(image));
+    std::vector<std::uint32_t> words;
+    for (std::uint32_t surface = 0; surface < Surfaces; ++surface) {
+        const auto descriptor = GuestDescriptor(block.Surface(surface * 4u), Side);
+        words.insert(words.end(), descriptor.begin(), descriptor.end());
+    }
+    struct ClearTextures {
+        VkDevice device;
+        ~ClearTextures() { AgcDriver::Graphics::ClearCachedTextures(device); }
+    } clearTextures{context.device};
+    const auto capacities = DescriptorHeap::DeviceCapacities(context);
+    Recorder recorder(context, device.Timeline());
+    recorder.Activate();
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    for (const unsigned threads : {0u, 1u, 4u}) {
+        AgcDriver::Graphics::ClearCachedTextures(context.device);
+        BindlessTable table(context, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), std::min(capacities.sampledImages, 1024u), std::min(capacities.storageImages, 64u)});
+        TextureService::Options options;
+        options.worker = false;
+        options.compareThreads = threads;
+        TextureService service(table, std::make_shared<AgcDriver::Graphics::DriverBindlessResolver>(context), std::make_shared<AgcDriver::Graphics::GuestBindlessMemory>(), options);
+        const std::array<std::uint64_t, 1> served{service.Register(BindlessTableRegistration{reinterpret_cast<std::uint64_t>(words.data()), Surfaces, 32u, {BindlessUse{Interface, 0u, {}}}})};
+        service.Serve(served, recorder);
+        const auto owner = [&](std::uint32_t surface) { return service.Owner(Abi::MakeKey(std::span<const std::uint32_t, 8>(words.data() + surface * 8u, 8u), Interface, 0u)).get(); };
+        const std::string what = " with " + std::to_string(threads) + " compare threads";
+        const auto present = [&](std::uint64_t rewritten) {
+            const auto before = service.Totals();
+            const auto compares = AgcDriver::Graphics::DigestHelperTotals().compares;
+            service.Revalidate(recorder);
+            const auto after = service.Totals();
+            Require(after.stale - before.stale == Surfaces, std::to_string(after.stale - before.stale) + " surfaces outside the write watch were checked" + what);
+            Require(after.replaceRewritten - before.replaceRewritten == rewritten && after.replaceKept - before.replaceKept == Surfaces - rewritten, std::to_string(after.replaceRewritten - before.replaceRewritten) + " of " + std::to_string(rewritten) + " changed surfaces were replaced" + what);
+            Require(AgcDriver::Graphics::DigestHelperTotals().compares - compares == (threads > 1u ? Surfaces : 0u), std::to_string(AgcDriver::Graphics::DigestHelperTotals().compares - compares) + " surfaces were compared in pieces" + what);
+        };
+        present(0u);
+        for (const std::size_t offset : {std::size_t{0}, SurfaceBytes / 2u, SurfaceBytes - 1u}) {
+            const auto* first = owner(0u);
+            const auto* second = owner(1u);
+            Require(first != nullptr && second != nullptr && first != second, "the surfaces were not resolved" + what);
+            reinterpret_cast<std::uint8_t*>(block.Surface(4u))[offset] ^= 0x10u;
+            present(1u);
+            Require(owner(0u) == first, "an unchanged surface got another texture" + what);
+            present(0u);
+        }
+        recorder.Sync();
+    }
+    recorder.FlushDeferredReleases();
+    std::cout << "compare threads: changed and unchanged surfaces outside the write watch get the serial check's verdicts\n";
+}
+
 int flagTests(bool on) {
     const auto device = [] {
         try {
@@ -1628,6 +1692,7 @@ int main(int argc, char** argv) {
             driverTests(*device);
             r128Tests(*device);
             streamedTests(*device);
+            compareThreadTests(*device);
 #ifdef _WIN32
             std::uintptr_t window = 0;
             std::size_t windowBytes = 0;

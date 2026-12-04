@@ -21,6 +21,7 @@
 #include <array>
 #include <chrono>
 #include <atomic>
+#include <exception>
 #include <algorithm>
 #include <bit>
 #if defined(__x86_64__) || defined(_M_X64)
@@ -4597,7 +4598,9 @@ bool equalsCommittedBytes(std::uint64_t address, const std::byte* expected, std:
 
 static_assert(PageBytes % DigestPageBytes == 0, "a guest page holds whole digest pages");
 
-bool equalsCommittedDigestBytes(std::uint64_t address, std::size_t bytes, std::uint64_t base, std::span<const std::uint64_t> digests) {
+thread_local ChunkRunner digestRunner = nullptr;
+
+bool equalsCommittedDigestRun(std::uint64_t address, std::size_t bytes, std::uint64_t base, std::span<const std::uint64_t> digests) {
     const auto firstPage = base / DigestPageBytes;
     const auto differs = [&](const std::byte* data, std::uint64_t from, std::size_t length) {
         for (std::size_t at = 0; at < length;) {
@@ -4631,6 +4634,50 @@ bool equalsCommittedDigestBytes(std::uint64_t address, std::size_t bytes, std::u
 #else
     return !differs(reinterpret_cast<const std::byte*>(address), address, bytes);
 #endif
+}
+
+struct DigestChunks {
+    static constexpr std::size_t Bytes = 16 * PageBytes;
+    std::uint64_t address;
+    std::size_t bytes;
+    std::uint64_t base;
+    std::span<const std::uint64_t> digests;
+    std::atomic<std::size_t> decided;
+    std::size_t failed;
+    std::mutex mutex{};
+    std::exception_ptr failure{};
+
+    void Decide(std::size_t chunk) {
+        for (auto current = decided.load(std::memory_order_relaxed); chunk < current && !decided.compare_exchange_weak(current, chunk, std::memory_order_relaxed);) {}
+    }
+
+    static void Run(void* context, std::size_t chunk) {
+        auto& chunks = *static_cast<DigestChunks*>(context);
+        if (chunk > chunks.decided.load(std::memory_order_relaxed)) return;
+        const auto skew = static_cast<std::size_t>(chunks.address % PageBytes);
+        const auto begin = chunk == 0 ? 0 : chunk * Bytes - skew;
+        const auto end = std::min(chunks.bytes, (chunk + 1) * Bytes - skew);
+        try {
+            if (!equalsCommittedDigestRun(chunks.address + begin, end - begin, chunks.base, chunks.digests)) chunks.Decide(chunk);
+        } catch (...) {
+            const std::lock_guard lock(chunks.mutex);
+            if (chunk < chunks.failed) {
+                chunks.failed = chunk;
+                chunks.failure = std::current_exception();
+            }
+            chunks.Decide(chunk);
+        }
+    }
+};
+
+bool equalsCommittedDigestBytes(std::uint64_t address, std::size_t bytes, std::uint64_t base, std::span<const std::uint64_t> digests) {
+    const auto count = (static_cast<std::size_t>(address % PageBytes) + bytes + DigestChunks::Bytes - 1) / DigestChunks::Bytes;
+    if (digestRunner == nullptr || count < 2) return equalsCommittedDigestRun(address, bytes, base, digests);
+    DigestChunks chunks{address, bytes, base, digests, count, count};
+    if (!digestRunner(count, &DigestChunks::Run, &chunks)) return equalsCommittedDigestRun(address, bytes, base, digests);
+    const auto decided = chunks.decided.load(std::memory_order_relaxed);
+    if (chunks.failure != nullptr && chunks.failed == decided) std::rethrow_exception(chunks.failure);
+    return decided == count;
 }
 
 void copyCommitted(std::uint64_t address, std::span<std::byte> destination) {
@@ -4675,6 +4722,12 @@ bool EqualsCommittedUnsynced(std::uint64_t address, std::span<const std::byte> b
         if (!equalsCommittedBytes(begin, bytes.data() + (begin - address), static_cast<std::size_t>(end - begin))) return false;
     }
     return true;
+}
+
+DigestRunnerScope::DigestRunnerScope(ChunkRunner runner) : previous(std::exchange(digestRunner, runner)) {}
+
+DigestRunnerScope::~DigestRunnerScope() {
+    digestRunner = previous;
 }
 
 void PageDigests(std::uint64_t address, std::span<const std::byte> bytes, std::vector<std::uint64_t>& digests) {
