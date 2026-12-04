@@ -5495,6 +5495,43 @@ void Recorder::FinishUpTo(std::uint64_t serial) {
     activeSyncSite = previousSite;
 }
 
+Recorder::UnlockedFinish Recorder::FinishUpToUnlocked(std::uint64_t serial, GuestMemory::GpuLockSite site) {
+    UnlockedFinish outcome;
+    if (serial == 0) return outcome;
+    if (open != nullptr && serial >= OpenSerial()) Submit();
+    auto& mutex = GuestMemory::GpuMutex();
+    if (timeline == VK_NULL_HANDLE || mutex.DepthOnThisThread() != 1 || completionDepth() != 0 || inFlight.empty() || !unsignaled(std::min(serial, inFlight.back()->serial))) {
+        FinishUpTo(serial);
+        return outcome;
+    }
+    const auto myId = id;
+    const auto device = context.device;
+    const auto semaphore = timeline;
+    const auto waitSemaphores = context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR");
+    const auto target = std::min(serial, inFlight.back()->serial);
+    const auto start = std::chrono::steady_clock::now();
+    VkResult result = VK_SUCCESS;
+    {
+        const UnlockedWaiter waiter{myId};
+        mutex.unlock();
+        result = WaitTimeline(device, semaphore, waitSemaphores, target);
+    }
+    const auto waited = std::chrono::steady_clock::now();
+    GuestMemory::TagGpuLockSite(site);
+    mutex.lock();
+    outcome.unlocked = true;
+    outcome.waitedMs = std::chrono::duration<double, std::milli>(waited - start).count();
+    outcome.relockMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waited).count();
+    if (DrawProfiled()) {
+        unlockedWaits.fetch_add(1, std::memory_order_relaxed);
+        unlockedWaitedUs.fetch_add(static_cast<std::uint64_t>(outcome.waitedMs * 1000.0), std::memory_order_relaxed);
+    }
+    outcome.alive = RecorderAlive(myId);
+    Check(result, "vkWaitSemaphoresKHR recorder");
+    if (outcome.alive) FinishUpTo(target);
+    return outcome;
+}
+
 void Recorder::Sync() {
     PerformanceTimer frameTiming("Recorder.Sync");
     const auto source = std::exchange(announcedSource, 4);

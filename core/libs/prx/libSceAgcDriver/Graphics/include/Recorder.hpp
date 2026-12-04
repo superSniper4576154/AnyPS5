@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/BarrierBatch.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PassHazards.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/SubmissionSnapshots.hpp"
 #include <unordered_map>
@@ -428,6 +429,13 @@ public:
     // Under the mutex: finishes (completions, release) the in-flight batches up to `serial`, from the
     // front only; tolerates batches another thread finished meanwhile. Later batches stay in flight.
     void FinishUpTo(std::uint64_t serial);
+    struct UnlockedFinish {
+        bool alive = true;
+        bool unlocked = false;
+        double waitedMs = 0;
+        double relockMs = 0;
+    };
+    UnlockedFinish FinishUpToUnlocked(std::uint64_t serial, GuestMemory::GpuLockSite site);
     // Submits and waits for every batch, running completions in order.
     void Sync();
     void CountSamples();

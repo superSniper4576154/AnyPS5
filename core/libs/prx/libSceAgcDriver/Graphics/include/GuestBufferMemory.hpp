@@ -367,6 +367,25 @@ struct LeaseStats {
     std::uint64_t retireSnapshotsSkipped = 0;
 };
 LeaseStats LeaseCounters();
+struct UnlockedLeaseStats {
+    std::uint64_t calls = 0;
+    std::uint64_t unlockedWaits = 0;
+    double unlockedMs = 0;
+    double relockMs = 0;
+    std::uint64_t lockedWaits = 0;
+    std::uint64_t tornDown = 0;
+    std::uint64_t importRounds = 0;
+    std::uint64_t extraRounds = 0;
+    std::uint64_t lockedFallbacks = 0;
+    std::uint64_t releaseWaits = 0;
+    std::uint64_t releaseTimeouts = 0;
+    double releaseMs = 0;
+    std::uint64_t lookups = 0;
+    std::uint64_t lookupCandidates = 0;
+    std::uint64_t verified = 0;
+    std::uint64_t mismatched = 0;
+};
+UnlockedLeaseStats UnlockedLeaseCounters();
 
 // The cached address space of address-based builds (see GuestBufferMemory.cpp): builds served by
 // the cached space, rebuilds by reason, builds whose space could not be published (an import
