@@ -333,6 +333,31 @@ void FinishLeaseWritesBeforeRead() {
     Graphics::FinishLeaseWrites();
 }
 
+bool LateIndirectDrain() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_LATE_INDIRECT_DRAIN");
+        return text != nullptr && *text != '\0' && *text != '0';
+    }();
+    return enabled;
+}
+
+bool PipelinedIndirect() {
+    static const bool enabled = std::getenv("APS5_NO_PIPELINED_INDIRECT") == nullptr;
+    return enabled;
+}
+
+bool ArgumentsQueued(const Pm4::DrawParameters::IndirectDraw& indirect) {
+    auto& pipeline = DrawPipeline::Queue0();
+    if (!pipeline.Busy()) return false;
+    const auto bytes = static_cast<std::size_t>(std::max<std::uint64_t>(indirect.RangeBytes(), indirect.recordBytes));
+    return pipeline.Overlaps(indirect.arguments, bytes) || (indirect.countIndirect && pipeline.Overlaps(indirect.countAddress, 4));
+}
+
+void DrainQueuedArgumentsBeforeRead(bool pipelined, const Pm4::DrawParameters::IndirectDraw& indirect) {
+    if (!pipelined || !LateIndirectDrain() || !ArgumentsQueued(indirect)) return;
+    DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Indirect, 0x100, "arguments_read");
+}
+
 struct CpuIndirectProgramsStorage {};
 
 std::unordered_map<std::uint64_t, bool>& CpuIndirectPrograms() {
@@ -381,12 +406,9 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     }
     tail.pipelined = DrawPipeline::Active();
     const bool pipelined = tail.pipelined;
-    static const bool pipelinedIndirect = std::getenv("APS5_NO_PIPELINED_INDIRECT") == nullptr;
-    if (pipelined && drawParameters.indirect) {
-        const auto& indirect = *drawParameters.indirect;
-        auto& pipeline = DrawPipeline::Queue0();
-        const bool overlaps = pipeline.Busy() && (pipeline.Overlaps(indirect.arguments, static_cast<std::size_t>(std::max<std::uint64_t>(indirect.RangeBytes(), indirect.recordBytes))) || (indirect.countIndirect && pipeline.Overlaps(indirect.countAddress, 4)));
-        if (!pipelinedIndirect || overlaps) pipeline.Drain(DrawPipeline::DrainReason::Indirect, 0x100, overlaps ? "arguments_queued" : "unpipelined");
+    if (pipelined && drawParameters.indirect && !(PipelinedIndirect() && LateIndirectDrain())) {
+        const bool overlaps = ArgumentsQueued(*drawParameters.indirect);
+        if (!PipelinedIndirect() || overlaps) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Indirect, 0x100, overlaps ? "arguments_queued" : "unpipelined");
     }
     auto& traceIndirect = tail.traceIndirect;
     if (const auto verdict = precheckDraw(queue, submission, packetOffset, packet, drawParameters, rejected, traceIndirect)) {
@@ -606,6 +628,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         const auto known = cpuIndirectPrograms.find(programs.front().binary.codeAddress);
         if (known != cpuIndirectPrograms.end() && known->second) {
             const auto& indirect = *drawParameters.indirect;
+            DrainQueuedArgumentsBeforeRead(pipelined, indirect);
             recordQueuedLabelsBeforeRead(submission.queue);
             const auto readStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             FinishLeaseWritesBeforeRead();
@@ -908,7 +931,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
     auto& phaseTiming = tail.phaseTiming;
     auto& drawParameters = tail.drawParameters;
     const bool pipelined = tail.pipelined;
-    static const bool pipelinedIndirect = std::getenv("APS5_NO_PIPELINED_INDIRECT") == nullptr;
+    const bool pipelinedIndirect = PipelinedIndirect();
     const auto drainBeforeInline = [&] {
         if (pipelined && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Indirect, 0x100, "inline");
     };
@@ -1314,6 +1337,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
             }
             programResults[i] = &results[resultIndex[i]];
         }
+        DrainQueuedArgumentsBeforeRead(pipelined, indirect);
         recordQueuedLabelsBeforeRead(submission.queue);
         const auto readStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         FinishLeaseWritesBeforeRead();

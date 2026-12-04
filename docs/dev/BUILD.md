@@ -477,7 +477,7 @@ Every drain of queue 0's pipelined draws that has to wait for queued items is a 
 - `packet`, elsewhere: `group_ahead` (group capture ahead of the packet), `metadata_pass`, `depth_render_control`, `indirect_buffer_written` and `indirect_buffer_changed`.
 - `flush`: `record`, `capped` or `submit`. `labels`: `draw_capture`.
 - `capture`: `variant_runs`, `decode_reads`, `fill_inputs`, `known_value_verify`, `unknown_write` and `shader_code`.
-- `indirect`: `arguments_queued`, `unpipelined` (`APS5_NO_PIPELINED_INDIRECT`) and `inline`.
+- `indirect`: `arguments_queued`, `arguments_read` (`APS5_LATE_INDIRECT_DRAIN`), `unpipelined` (`APS5_NO_PIPELINED_INDIRECT`) and `inline`.
 - `submission`: `end`, `suspend`, `unordered_completion` and `exception`.
 
 A drain with no site has no `.<site>` part. A drain that finds the pipeline idle records nothing, so these slices count the drains of the `[draw] pipelined` line. The `label_*` lookup runs only while the trace records, and none of this changes when a drain happens.
