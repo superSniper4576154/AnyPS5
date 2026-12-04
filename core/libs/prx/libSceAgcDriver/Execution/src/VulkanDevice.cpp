@@ -7103,7 +7103,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         const auto htileClear = *record.htileClear;
         recorder.ChangeUndoneOnDiscard([htileClear] { Graphics::ArmHtileDepthClear(htileClear.first, htileClear.second); }, [htileClear, htileDispatch] { Graphics::DiscardHtileDepthClear(*htileDispatch, htileClear.first, htileClear.second); });
     }
-    resources.MarkGpuWrites(recorder);
+    resources.MarkGpuWrites(recorder, record.programAddress);
     if (UndeclaredWriteTrace()) TraceUndeclaredWrites(recorder, resources, record.programAddress, record.shader->program->variantId);
     if (record.htileClear.has_value()) {
         Graphics::QueueHtileDepthClear(*htileDispatch, record.htileClear->first, record.htileClear->second);
