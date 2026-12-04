@@ -4592,6 +4592,7 @@ void Recorder::NotePendingWordFill(std::uint64_t address, std::size_t bytes, std
 namespace {
 
 thread_local Recorder::WriteLog* activeWriteLog = nullptr;
+std::atomic<std::uint64_t> loggedShaderWrites{0};
 
 }
 
@@ -4601,8 +4602,18 @@ Recorder::WriteLogScope::~WriteLogScope() {
     activeWriteLog = previous;
 }
 
+bool Recorder::LogsShaderWrites() {
+    return activeWriteLog != nullptr;
+}
+
+std::uint64_t Recorder::LoggedShaderWrites() {
+    return loggedShaderWrites.load(std::memory_order_relaxed);
+}
+
 void Recorder::LogShaderWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
-    if (activeWriteLog != nullptr) activeWriteLog->insert(activeWriteLog->end(), ranges.begin(), ranges.end());
+    if (activeWriteLog == nullptr) return;
+    activeWriteLog->insert(activeWriteLog->end(), ranges.begin(), ranges.end());
+    loggedShaderWrites.fetch_add(ranges.size(), std::memory_order_relaxed);
 }
 
 void Recorder::NotePendingWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {

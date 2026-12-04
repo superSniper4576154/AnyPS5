@@ -7181,6 +7181,24 @@ bool ComparedHostImportCovers(const Context& context, std::uint64_t address, std
 
 GuestBufferMemory::GuestBufferMemory(const Context& context) : context(context) {}
 
+std::vector<std::pair<std::uint64_t, std::uint64_t>> StoredBufferSpans(std::vector<BufferElementRange> elements) {
+    for (auto& element : elements) {
+        element.begin &= ~std::uint64_t{3};
+        element.end = (element.end + 3u) & ~std::uint64_t{3};
+    }
+    std::sort(elements.begin(), elements.end(), [](const auto& left, const auto& right) { return left.begin < right.begin; });
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+    for (std::size_t first = 0; first < elements.size();) {
+        auto span = elements[first++];
+        for (; first < elements.size() && elements[first].begin < span.end; ++first) {
+            span.end = std::max(span.end, elements[first].end);
+            span.written = span.written || elements[first].written;
+        }
+        if (span.written) spans.emplace_back(span.begin, span.end);
+    }
+    return spans;
+}
+
 bool GuestBufferMemory::WritesOverlap(std::uint64_t address, std::size_t bytes) const {
     return std::any_of(writes.begin(), writes.end(), [&](const auto& range) { return address < range.second && range.first < address + bytes; });
 }
@@ -9723,14 +9741,18 @@ void GuestBufferMemory::UploadPrepare(bool addressable) {
     regions = std::move(merged);
     static const bool wholeRegionWrites = std::getenv("APS5_NO_WHOLE_REGION_WRITES") == nullptr;
     if (wholeRegionWrites && !writes.empty()) {
-        const auto declared = writes.size();
-        for (const auto& region : regions) {
-            if (region.mirror != nullptr || region.sparse || !region.writable) continue;
-            const auto first = writes.begin();
-            const auto last = writes.begin() + static_cast<std::ptrdiff_t>(declared);
-            const bool written = std::any_of(first, last, [&](const auto& range) { return range.first < region.end && region.begin < range.second; });
-            const bool covered = std::any_of(first, last, [&](const auto& range) { return range.first <= region.begin && region.end <= range.second; });
-            if (written && !covered) writes.emplace_back(region.begin, region.end);
+        const auto declaredStores = writes;
+        std::vector<BufferElementRange> elements;
+        elements.reserve(reads.size() + declaredStores.size());
+        for (const auto& [begin, end] : reads) elements.push_back({begin, end, false});
+        for (const auto& [begin, end] : declaredStores) elements.push_back({begin, end, true});
+        for (const auto& [begin, end] : StoredBufferSpans(std::move(elements))) {
+            if (std::any_of(declaredStores.begin(), declaredStores.end(), [&](const auto& range) { return range.first <= begin && end <= range.second; })) continue;
+            const auto after = std::upper_bound(regions.begin(), regions.end(), begin, [](std::uint64_t value, const Region& region) { return value < region.begin; });
+            if (after == regions.begin()) continue;
+            const auto& region = *std::prev(after);
+            if (region.mirror != nullptr || region.sparse || !region.writable || end > region.end) continue;
+            writes.emplace_back(begin, end);
         }
     }
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;

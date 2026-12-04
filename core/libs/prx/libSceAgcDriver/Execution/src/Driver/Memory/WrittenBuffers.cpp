@@ -1,9 +1,12 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
@@ -34,6 +37,67 @@ void visitWrittenBuffers(const ShaderRecompiler::RecompileResult& compiled, TVis
     }
 }
 
+void appendBufferElements(const ShaderRecompiler::RecompileResult& compiled, std::vector<Graphics::BufferElementRange>& elements) {
+    visitWrittenBuffers(compiled, [&](std::uint32_t, std::uint64_t begin, std::uint64_t end, bool) { elements.push_back({begin, end, true}); });
+    for (const auto& binding : compiled.bindings) {
+        if (binding.role != ShaderRecompiler::DescriptorRole::GuestBuffers) continue;
+        for (std::uint32_t element = 0; element < binding.count; ++element) {
+            if (element >= binding.bufferWritten.size() || binding.bufferWritten[element] || binding.guestDescriptor.size() < (static_cast<std::size_t>(element) + 1) * 4) continue;
+            const auto* words = binding.guestDescriptor.data() + static_cast<std::size_t>(element) * 4u;
+            const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
+            const bool atomic = element < binding.bufferAtomic.size() && binding.bufferAtomic[element];
+            const auto size = Graphics::ReadBoundBytes(descriptor.GetSize(), false, atomic, element < binding.bufferReadBound.size() ? binding.bufferReadBound[element] : 0u);
+            if (descriptor.Base48() != 0 && size != 0) elements.push_back({descriptor.Base48(), descriptor.Base48() + size, false});
+        }
+    }
+    for (const auto& [base, bytes] : Graphics::BindlessReadableRanges(compiled)) elements.push_back({base, base + bytes, false});
+}
+
+void appendStoredImage(const Graphics::GuestTextureResource& resource, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
+    constexpr std::uint64_t UnknownImageBytes = 64ull * 1024 * 1024;
+    if (resource.baseAddress == 0) return;
+    const auto surfaceBytes = Graphics::SurfaceGuestBytes(resource);
+    ranges.emplace_back(resource.baseAddress, resource.baseAddress + (surfaceBytes != 0 ? surfaceBytes : UnknownImageBytes));
+    if (resource.dccAddress == 0) return;
+    const auto keys = surfaceBytes != 0 ? std::max<std::uint64_t>(surfaceBytes / 256 + 1, Graphics::DccKeyCount(resource, surfaceBytes)) : UnknownImageBytes;
+    ranges.emplace_back(resource.dccAddress, resource.dccAddress + keys);
+}
+
+bool appendStoredImages(const ShaderRecompiler::RecompileResult& compiled, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
+    bool bounded = true;
+    for (const auto& binding : compiled.bindings) {
+        const bool table = binding.role == ShaderRecompiler::DescriptorRole::ImageTable;
+        if (!table && (binding.role != ShaderRecompiler::DescriptorRole::GuestImages || binding.kind != ShaderRecompiler::DescriptorKind::StorageImage)) continue;
+        const auto count = table ? static_cast<std::uint32_t>(binding.imageWritten.size()) : binding.count;
+        for (std::uint32_t element = 0; element < count; ++element) {
+            if (element < binding.imageWritten.size() && !binding.imageWritten[element]) continue;
+            if (binding.guestDescriptor.size() < (static_cast<std::size_t>(element) + 1) * 8) {
+                bounded = false;
+                continue;
+            }
+            const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8, 8);
+            if (Graphics::IsNullTextureResource(words)) continue;
+            if (!table) {
+                appendStoredImage(Graphics::DecodeTextureResource(words), ranges);
+                continue;
+            }
+            const auto decoded = Graphics::TryDecodeTextureResource(words);
+            if (decoded.rejection) continue;
+            try {
+                appendStoredImage(decoded.resource, ranges);
+            } catch (const std::runtime_error&) {
+                bounded = false;
+            }
+        }
+    }
+    return bounded;
+}
+
+void appendStoredBuffers(std::vector<Graphics::BufferElementRange> elements, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
+    const auto spans = Graphics::StoredBufferSpans(std::move(elements));
+    ranges.insert(ranges.end(), spans.begin(), spans.end());
+}
+
 }
 
 template<typename TVisit>
@@ -56,27 +120,14 @@ void Driver::noteWrittenBuffers(std::uint64_t program, std::uint32_t queue, cons
 std::vector<std::pair<std::uint64_t, std::uint64_t>> DispatchWriteRanges(const ShaderRecompiler::RecompileResult& compiled, bool& bounded) {
     bounded = true;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
-    constexpr std::uint64_t UnknownImageBytes = 64ull * 1024 * 1024;
     for (const auto& binding : compiled.bindings) {
         if (binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable && (compiled.bdaWrites || Graphics::ShaderStoresThroughAddresses(compiled.spirv))) bounded = false;
         if (binding.role == ShaderRecompiler::DescriptorRole::Gds) ranges.emplace_back(Pm4::GdsAddress(), Pm4::GdsAddress() + Pm4::GdsBytes);
-        if (binding.role != ShaderRecompiler::DescriptorRole::GuestImages || binding.kind != ShaderRecompiler::DescriptorKind::StorageImage) continue;
-        for (std::uint32_t element = 0; element < binding.count; ++element) {
-            const bool written = element >= binding.imageWritten.size() || binding.imageWritten[element];
-            if (!written) continue;
-            if (binding.guestDescriptor.size() < (static_cast<std::size_t>(element) + 1) * 8) {
-                bounded = false;
-                continue;
-            }
-            const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8, 8);
-            if (Graphics::IsNullTextureResource(words)) continue;
-            const auto resource = Graphics::DecodeTextureResource(words);
-            const auto surfaceBytes = Graphics::SurfaceGuestBytes(resource);
-            ranges.emplace_back(resource.baseAddress, resource.baseAddress + (surfaceBytes != 0 ? surfaceBytes : UnknownImageBytes));
-            if (resource.dccAddress != 0) ranges.emplace_back(resource.dccAddress, resource.dccAddress + (surfaceBytes != 0 ? surfaceBytes / 256 + 1 : UnknownImageBytes));
-        }
     }
-    visitWrittenBuffers(compiled, [&](std::uint32_t, std::uint64_t begin, std::uint64_t end, bool) { ranges.emplace_back(begin, end); });
+    if (!appendStoredImages(compiled, ranges)) bounded = false;
+    std::vector<Graphics::BufferElementRange> elements;
+    appendBufferElements(compiled, elements);
+    appendStoredBuffers(std::move(elements), ranges);
     return ranges;
 }
 
@@ -121,24 +172,13 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> DrawWriteRanges(const Graph
     const auto add = [&](std::uint64_t begin, std::uint64_t bytes) {
         if (begin != 0) ranges.emplace_back(begin, begin + bytes);
     };
+    std::vector<Graphics::BufferElementRange> elements;
     for (const auto& stage : stages) {
         if (stage.program == nullptr) continue;
-        visitWrittenBuffers(*stage.program, [&](std::uint32_t, std::uint64_t begin, std::uint64_t end, bool) { ranges.emplace_back(begin, end); });
-        for (const auto& binding : stage.program->bindings) {
-            if (binding.role != ShaderRecompiler::DescriptorRole::GuestImages || binding.kind != ShaderRecompiler::DescriptorKind::StorageImage) continue;
-            for (std::uint32_t element = 0; element < binding.count; ++element) {
-                const bool written = element >= binding.imageWritten.size() || binding.imageWritten[element];
-                if (!written || binding.guestDescriptor.size() < (static_cast<std::size_t>(element) + 1) * 8) continue;
-                const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8, 8);
-                if (Graphics::IsNullTextureResource(words)) continue;
-                const auto resource = Graphics::DecodeTextureResource(words);
-                if (resource.baseAddress == 0) continue;
-                const auto surfaceBytes = Graphics::SurfaceGuestBytes(resource);
-                add(resource.baseAddress, surfaceBytes != 0 ? surfaceBytes : UnknownBytes);
-                add(resource.dccAddress, surfaceBytes != 0 ? surfaceBytes / 256 + 1 : UnknownBytes);
-            }
-        }
+        appendBufferElements(*stage.program, elements);
+        if (!appendStoredImages(*stage.program, ranges)) ranges.emplace_back(0, std::numeric_limits<std::uint64_t>::max());
     }
+    appendStoredBuffers(std::move(elements), ranges);
     const auto addColor = [&](const Graphics::ColorTarget& color) {
         if (exact && color.bytes != 0) {
             const auto slices = static_cast<std::uint64_t>(std::max<std::uint32_t>(color.depth, 1));

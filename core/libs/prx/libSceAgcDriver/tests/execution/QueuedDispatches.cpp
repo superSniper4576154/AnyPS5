@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -52,6 +53,7 @@ alignas(256) constexpr std::array<std::uint32_t, 9> ScalarCode{0xf4000200u, 0xfa
 alignas(256) constexpr std::array<std::uint32_t, 11> TableCode{0xf4080200u, 0xfa000000u, 0xbf8cc07fu, 0x34020082u, 0xe0301000u, 0x80020201u, 0xbf8c3f70u, 0x4a060481u, 0xe0701000u, 0x80010301u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 9> WriterCode{0xf4080200u, 0xfa000000u, 0xbf8cc07fu, 0x7e000202u, 0x7e020203u, 0x7e040204u, 0xe07c0000u, 0x80020000u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 7> CounterCode{0xf4080200u, 0xfa000000u, 0xbf8cc07fu, 0x7e000281u, 0xe0c80000u, 0x80020000u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 5> ImageStoreCode{0x7e020280u, 0x7e040281u, 0xf0201108u, 0x00000200u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 16> VertexCode{
     0x7e000d05u, 0x080200f4u, 0x10020300u, 0x100202f4u, 0x060202f3u, 0x060400f3u, 0x10040500u, 0x060404f3u,
     0x7e060280u, 0x7e0802f2u, 0xf80008cfu, 0x04030201u, 0xbf810000u,
@@ -63,7 +65,7 @@ struct Header {
     ShaderUserData userData{};
 };
 
-std::array<Header, 7> Headers;
+std::array<Header, 8> Headers;
 std::size_t HeadersUsed = 0;
 
 void Require(bool condition, const std::string& what) {
@@ -453,6 +455,47 @@ void UnqueuedCopy() {
     }
 }
 
+void StoredInsideRead(bool direct) {
+    auto* block = NewBlock();
+    const auto* const read = block;
+    auto* const written = block + 1024;
+    Words seed;
+    Fill(seed, 0xa000u, read, BufferBytes);
+    Settle(seed);
+    const auto input = Descriptor(read, 16384);
+    const auto output = Descriptor(written, BufferBytes);
+    const std::array<std::uint32_t, 8> data{input[0], input[1], input[2], input[3], output[0], output[1], output[2], output[3]};
+    Words words;
+    Program(words, CopyCode.data(), Lanes, data);
+    Dispatch(words);
+    const auto outcome = Behind(words, 1, "a dispatch that stores inside a buffer it reads");
+    Require(!direct || outcome.queued == 1, "a dispatch that stores inside a buffer it reads was not queued");
+    RequireFilled(written, 0xa001u, "a dispatch that stores inside a buffer it reads");
+}
+
+void StoredImage(bool direct, bool verify) {
+    auto* block = NewBlock();
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(block));
+    constexpr std::uint32_t side = 64;
+    const std::array<std::uint32_t, 8> image{
+        static_cast<std::uint32_t>(address >> 8u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (20u << 20u) | (((side - 1u) & 3u) << 30u),
+        ((side - 1u) >> 2u) | ((side - 1u) << 14u),
+        4u | (5u << 3u) | (6u << 6u) | (7u << 9u) | (9u << 28u),
+        0u, 0u, 0u, 0u,
+    };
+    Words words;
+    Program(words, ImageStoreCode.data(), Lanes, image);
+    Dispatch(words);
+    const auto logged = AgcDriver::Graphics::Recorder::LoggedShaderWrites();
+    const auto outcome = Behind(words, 1, "a dispatch that stores to an image");
+    Require(!direct || outcome.queued == 1, "a dispatch that stores to an image was not queued");
+    Require(!verify || !direct || AgcDriver::Graphics::Recorder::LoggedShaderWrites() != logged, "the verification did not see the stored image");
+    AgcDriverWaitIdle_nid_postfix();
+    Flush(block, BlockBytes);
+    Require(std::count(block, block + BlockBytes / 4, 1u) == Lanes, "the image store left " + std::to_string(std::count(block, block + BlockBytes / 4, 1u)) + " texels");
+}
+
 void Indirect(bool indirect, bool verify) {
     auto* arguments = NewBlock();
     auto* counter = NewBlock();
@@ -581,6 +624,7 @@ int main(int argc, char** argv) {
         Register(WriterCode.data(), sizeof(WriterCode), 0);
         Register(CounterCode.data(), sizeof(CounterCode), 0);
         Register(VertexCode.data(), sizeof(VertexCode), 2);
+        Register(ImageStoreCode.data(), sizeof(ImageStoreCode), 0);
         Register(PixelCode.data(), sizeof(PixelCode), 1);
         if (mode == "fail") {
             FailedCommit(direct);
@@ -603,6 +647,8 @@ int main(int argc, char** argv) {
             Labels(direct);
             UnqueuedCopy();
         }
+        StoredInsideRead(direct);
+        StoredImage(direct, verify);
         Indirect(indirect, verify);
         QueuedTable();
         DrawThenDispatch();

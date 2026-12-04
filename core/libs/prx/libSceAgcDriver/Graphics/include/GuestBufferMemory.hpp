@@ -347,6 +347,12 @@ std::uint64_t ImageMirrorSerial(const Context& context, std::uint64_t address, s
 bool SyncLeaseWork();
 void CountLeaseOutcome(bool synced, std::uint64_t batchSerial, bool writes);
 void FinishLeaseWork();
+struct BufferElementRange {
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    bool written = false;
+};
+std::vector<std::pair<std::uint64_t, std::uint64_t>> StoredBufferSpans(std::vector<BufferElementRange> elements);
 void FinishLeaseWrites();
 bool LeaseWorkPending();
 bool LeaseWritesMayBePending();

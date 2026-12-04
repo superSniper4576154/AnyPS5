@@ -99,6 +99,25 @@ void Expect(const Built& built, bool shared, std::uint32_t first, std::uint32_t 
     Require(built.shared == (shared ? 1u : 0u), "epoch uploads: " + what + (shared ? " did not share the copy" : " shared a stale copy"));
 }
 
+void StoredElements(const AgcDriver::Graphics::Context& context, const std::uint32_t* block) {
+    const auto widest = [&](std::span<const std::pair<std::uint64_t, std::uint64_t>> reads) {
+        GuestBufferMemory memory(context);
+        memory.AcquireRegistered();
+        memory.AddWritable(Address(block) + 0x10000, 0x1000);
+        for (const auto& [offset, bytes] : reads) memory.AddReadable(Address(block) + offset, static_cast<std::size_t>(bytes));
+        memory.Upload(true);
+        std::pair<std::uint64_t, std::uint64_t> range{0, 0};
+        for (const auto& [begin, end] : memory.Writes()) {
+            if (end - begin > range.second) range = {begin - Address(block), end - begin};
+        }
+        std::printf("epoch uploads: an address-based build that stores 0x1000 bytes notes 0x%llx+0x%llx\n", static_cast<unsigned long long>(range.first), static_cast<unsigned long long>(range.second));
+        return range;
+    };
+    Require(widest({}) == std::pair<std::uint64_t, std::uint64_t>{0x10000, 0x1000}, "epoch uploads: a registered range was noted as written because one element inside it is");
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 2> reads{{{0x8000, 0x9000}, {0x20000, 0x1000}}};
+    Require(widest(reads) == std::pair<std::uint64_t, std::uint64_t>{0x8000, 0x9000}, "epoch uploads: a read element merged with a stored one is not noted as written");
+}
+
 void NoteWrite(AgcDriver::Graphics::Recorder& recorder, std::uint64_t address, std::size_t bytes) {
     std::lock_guard lock(GuestMemory::GpuMutex());
     recorder.NotePendingWrite(address, bytes);
@@ -133,6 +152,7 @@ int main() {
         Expect(Build(context, block), false, 1u, 1u, "a build on a thread without an epoch");
         Expect(Build(context, block), false, 1u, 1u, "a second build on a thread without an epoch");
 
+        StoredElements(context, block);
         GuestMemory::BumpCollectEpoch();
         const auto first = Build(context, block);
         Expect(first, false, 1u, 1u, "the first build of an epoch");

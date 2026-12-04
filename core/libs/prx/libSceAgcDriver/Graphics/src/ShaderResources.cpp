@@ -6348,7 +6348,7 @@ std::uint64_t ShaderResources::BytesUpToTarget(std::uint64_t address, std::uint6
     return target->MemoryAddress() - address;
 }
 
-static std::uint64_t ReadBoundBytes(std::uint64_t declared, bool written, bool atomic, std::uint32_t readBound) {
+std::uint64_t ReadBoundBytes(std::uint64_t declared, bool written, bool atomic, std::uint32_t readBound) {
     static const bool boundReads = std::getenv("APS5_NO_BUFFER_READ_BOUND") == nullptr;
     if (!boundReads || written || atomic || readBound == 0u) return declared;
     return std::min(declared, (static_cast<std::uint64_t>(readBound) + 3u) & ~std::uint64_t{3});
@@ -8556,6 +8556,13 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder) {
     for (std::size_t index = 0; index < storageTextures.size(); ++index) {
         if (!storageWritten[index] || storageTextures[index] == nullptr) continue;
         storageTextures[index]->MarkDirty();
+        if (Recorder::LogsShaderWrites()) {
+            const auto& image = *storageTextures[index];
+            const auto& surface = image.Descriptor();
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> stored{{surface.baseAddress, surface.baseAddress + image.GuestBytes()}};
+            if (surface.dccAddress != 0) stored.emplace_back(surface.dccAddress, surface.dccAddress + DccKeyCount(surface, image.GuestBytes()));
+            Recorder::LogShaderWrites(stored);
+        }
         static_cast<void>(DepthSurfaceStoreBack(context, *storageTextures[index]));
     }
     // Written sub-ranges of buffers the GPU copied out of a host import go back into it by the GPU,
