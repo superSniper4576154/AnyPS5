@@ -7,8 +7,12 @@ if(BUILD_TESTING)
     set_tests_properties(agc_driver_draw_wait_compile_drop PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_ASYNC_DRAW_COMPILE=1" TIMEOUT 120 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     add_test(NAME agc_driver_async_draw_compile_draw_wait COMMAND agc_driver_async_draw_compile_tests)
     set_tests_properties(agc_driver_async_draw_compile_draw_wait PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_ASYNC_DRAW_COMPILE=1;APS5_ASYNC_DRAW_WAIT=1;APS5_ASYNC_DISPATCH_WAIT_MS=0" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    add_test(NAME agc_driver_async_draw_compile_pipeline_wait COMMAND agc_driver_async_draw_compile_tests)
+    set_tests_properties(agc_driver_async_draw_compile_pipeline_wait PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_ASYNC_DRAW_COMPILE=1;APS5_ASYNC_DRAW_WAIT=1;APS5_ASYNC_COMPUTE_WORDS=0" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    add_test(NAME agc_driver_async_draw_compile_compute_wait COMMAND agc_driver_async_draw_compile_tests)
+    set_tests_properties(agc_driver_async_draw_compile_compute_wait PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_ASYNC_DRAW_COMPILE=1;APS5_ASYNC_COMPUTE_WAIT=1;APS5_ASYNC_COMPUTE_WORDS=0;APS5_ASYNC_DISPATCH_WAIT_MS=20000" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     if(WIN32)
-        set_tests_properties(agc_driver_draw_wait_compile_wait agc_driver_draw_wait_compile_wait_finisher agc_driver_draw_wait_compile_drop agc_driver_async_draw_compile_draw_wait PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_driver_draw_wait_compile_wait agc_driver_draw_wait_compile_wait_finisher agc_driver_draw_wait_compile_drop agc_driver_async_draw_compile_draw_wait agc_driver_async_draw_compile_pipeline_wait agc_driver_async_draw_compile_compute_wait PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()
