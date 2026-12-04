@@ -117,6 +117,8 @@ struct GuestTextureResource {
     std::uint64_t fmaskCmaskAddress = 0;
 };
 
+std::string DescribeSurface(const GuestTextureResource& surface, std::uint64_t bytes);
+
 constexpr bool IsGcnMicroTiled(TextureTileMode mode) {
     return mode == TextureTileMode::kGcnThin1D || mode == TextureTileMode::kGcnDisplay1D || mode == TextureTileMode::kGcnThick1D;
 }

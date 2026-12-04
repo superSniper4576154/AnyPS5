@@ -603,6 +603,7 @@ public:
     static const char* CopyRefusal(const Context& context, const StorageTexture* destination, const StorageTexture& source, std::uint64_t address);
     VkImage Image() const { return image; }
     const GuestTextureResource& Descriptor() const { return descriptor; }
+    std::chrono::steady_clock::time_point CreatedAt() const { return createdAt; }
     std::size_t GuestCopyCapacity() const { return original.capacity(); }
     std::uint32_t ImageLayers() const { return geometry.imageLayers; }
     std::uint32_t ImageDepth() const { return geometry.imageDepth; }
@@ -921,6 +922,7 @@ private:
     Context context;
     TextureDetiler& detiler;
     GuestTextureResource descriptor;
+    const std::chrono::steady_clock::time_point createdAt = std::chrono::steady_clock::now();
     std::vector<TileMipLayout> mips;
     std::uint32_t arrayLayers = 1;
     std::uint64_t guestBytes = 0;

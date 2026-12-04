@@ -519,6 +519,12 @@ bool MatchesGuestDimension(ShaderRecompiler::DescriptorImageShape shape, Texture
     throw std::runtime_error("AGC graphics: MatchesGuestDimension encountered an unknown descriptor image shape");
 }
 
+std::string DescribeSurface(const GuestTextureResource& surface, std::uint64_t bytes) {
+    char text[320];
+    std::snprintf(text, sizeof(text), "image 0x%llx+0x%llx %ux%u depth/last layer %u first layer %u levels %u of %u shown %u..%u format %u tile %u dimension %u samples %u DCC 0x%llx%s", static_cast<unsigned long long>(surface.baseAddress), static_cast<unsigned long long>(bytes), surface.width, surface.height, surface.depthOrLastArray, surface.baseArray, surface.mipCount, surface.allocatedMipCount, surface.baseLevel, surface.lastLevel, surface.format, static_cast<std::uint32_t>(surface.tileMode), static_cast<std::uint32_t>(surface.dimension), surface.samples, static_cast<unsigned long long>(surface.dccAddress), surface.dccPipeAligned ? " pipe aligned" : "");
+    return text;
+}
+
 bool ArrayLayersServeView(const GuestTextureResource& surface, const GuestTextureResource& view) {
     if (view.dimension == surface.dimension && view.depthOrLastArray == surface.depthOrLastArray) return true;
     if (surface.dimension != TextureDimension::k2DArray) return false;

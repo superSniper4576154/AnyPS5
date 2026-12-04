@@ -4685,10 +4685,10 @@ std::uint64_t Recorder::LoggedShaderWrites() {
     return loggedShaderWrites.load(std::memory_order_relaxed);
 }
 
-void Recorder::LogShaderWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+void Recorder::LogShaderWrites(std::span<const LoggedWrite> writes) {
     if (activeWriteLog == nullptr) return;
-    activeWriteLog->insert(activeWriteLog->end(), ranges.begin(), ranges.end());
-    loggedShaderWrites.fetch_add(ranges.size(), std::memory_order_relaxed);
+    activeWriteLog->insert(activeWriteLog->end(), writes.begin(), writes.end());
+    loggedShaderWrites.fetch_add(writes.size(), std::memory_order_relaxed);
 }
 
 void Recorder::NotePendingWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
