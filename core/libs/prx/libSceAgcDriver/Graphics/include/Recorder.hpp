@@ -361,6 +361,15 @@ public:
     enum class OrderedReads : std::uint8_t { Off, On, Verify };
     static void SetReadOrder(const ReadOrder& order);
     static ReadOrder ThreadReadOrder();
+    class ReadOrderScope {
+    public:
+        explicit ReadOrderScope(const ReadOrder& order) : previous(ThreadReadOrder()) { SetReadOrder(order); }
+        ~ReadOrderScope() { SetReadOrder(previous); }
+        ReadOrderScope(const ReadOrderScope&) = delete;
+        ReadOrderScope& operator=(const ReadOrderScope&) = delete;
+    private:
+        ReadOrder previous;
+    };
     static std::uint64_t NotedWrites();
     static OrderedReads OrderedReadMode();
     static void SetOrderedReadModeForTest(std::optional<OrderedReads> mode);

@@ -27,6 +27,10 @@ struct HtileSettleStatistics {
     std::uint64_t settled = 0;
     std::uint64_t taken = 0;
     double waitedMs = 0;
+    std::uint64_t unordered = 0;
+    std::uint64_t unorderedTaken = 0;
+    std::uint64_t unorderedRefused = 0;
+    std::uint64_t unorderedVerified = 0;
 };
 HtileSettleStatistics HtileSettleCounts();
 std::string TakeHtileSettleWriters();
