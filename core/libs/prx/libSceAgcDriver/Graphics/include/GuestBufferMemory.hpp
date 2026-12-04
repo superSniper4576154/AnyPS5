@@ -720,6 +720,10 @@ public:
         std::uint64_t verified = 0;
         std::uint64_t mismatched = 0;
         std::uint64_t hostDropped = 0;
+        std::uint64_t servedFirst = 0;
+        std::uint64_t refusedFirst = 0;
+        std::uint64_t firstBuilds = 0;
+        std::uint64_t firstUs = 0;
     };
     static EpochUploadCounts EpochUploadTotals();
     static void CheckPageCoherenceAtSubmit(Recorder& recorder, VkCommandBuffer commands);
@@ -829,6 +833,7 @@ private:
         std::uint32_t elements = 1;
         bool adaptiveInPlace = false;
         bool sharedShadow = false;
+        bool epochHeld = false;
         std::shared_ptr<void> passShadow;
     };
 
@@ -858,6 +863,10 @@ private:
         bool writable;
     };
     void addCopiedRange(const CopiedRange& range);
+    static std::uint64_t copiedEnd(const Region& region);
+    bool epochShareable(const Region& region) const;
+    void findEpochHeld(bool addressable);
+    void serveEpochHeld(bool addressable);
     // The BDA table entry of an uploaded region.
     static ShaderRecompiler::BdaAbi::Range addressRange(const Region& region);
     static std::uint64_t servedEnd(const Region& region);

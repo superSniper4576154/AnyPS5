@@ -3525,6 +3525,14 @@ std::uint64_t NewestStamp(std::uint64_t address, std::size_t bytes) {
     return bytes == 0 ? 0 : tracker.newestStamp(address, address + bytes);
 }
 
+void NewestStamps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::span<std::uint64_t> stamps) {
+    require(ranges.size() == stamps.size(), "one stamp is needed for each guest range");
+    auto& tracker = Tracker();
+    const auto lock = lockTracker(tracker);
+    tracker.initialize();
+    for (std::size_t index = 0; index < ranges.size(); ++index) stamps[index] = ranges[index].first == ranges[index].second ? 0 : tracker.newestStamp(ranges[index].first, ranges[index].second);
+}
+
 #ifdef _WIN32
 namespace {
 

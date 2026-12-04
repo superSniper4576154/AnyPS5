@@ -118,6 +118,24 @@ void StoredElements(const AgcDriver::Graphics::Context& context, const std::uint
     Require(widest(reads) == std::pair<std::uint64_t, std::uint64_t>{0x8000, 0x9000}, "epoch uploads: a read element merged with a stored one is not noted as written");
 }
 
+std::uint32_t* landing = nullptr;
+
+void LandOnAccess(std::uint64_t address, std::size_t bytes) {
+    if (landing == nullptr || address > Address(landing) || address + bytes <= Address(landing)) return;
+    auto* const target = landing;
+    landing = nullptr;
+    *target = 7u;
+    static_cast<void>(GuestMemory::MarkWritten(Address(target), 4));
+}
+
+VkBuffer BuildWritable(const AgcDriver::Graphics::Context& context, const std::uint32_t* block) {
+    GuestBufferMemory memory(context);
+    memory.AddWritable(Address(block), BlockBytes);
+    memory.Upload(false);
+    std::uint32_t adjustment = 0;
+    return memory.Descriptor(Address(block), BlockBytes, adjustment).buffer;
+}
+
 void NoteWrite(AgcDriver::Graphics::Recorder& recorder, std::uint64_t address, std::size_t bytes) {
     std::lock_guard lock(GuestMemory::GpuMutex());
     recorder.NotePendingWrite(address, bytes);
@@ -140,6 +158,8 @@ int main() {
         }
         const char* text = std::getenv("APS5_EPOCH_UPLOADS");
         const bool enabled = text != nullptr && text[0] != '\0' && text[0] != '0';
+        const char* firstText = std::getenv("APS5_EPOCH_UPLOADS_FIRST");
+        const bool servesFirst = enabled && firstText != nullptr && firstText[0] != '\0' && firstText[0] != '0';
         const bool verify = std::getenv("APS5_VERIFY_EPOCH_UPLOADS") != nullptr;
         auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
         context.hostImportAlignment = 0;
@@ -220,7 +240,36 @@ int main() {
         Require(GuestMemory::ThreadCollectEpoch() == epoch, "epoch uploads: another thread moved this thread's epoch");
         Expect(Build(context, block), enabled, 6u, 3u, "a build of an older epoch over a newer copy");
 
+        const auto held = Build(context, block);
+        Expect(held, enabled, 6u, 3u, "a build before a descriptor writes the range");
+        Require(!enabled || BuildWritable(context, block) != held.buffer, "epoch uploads: a written descriptor bound the shared copy");
+
+        GuestMemory::BumpCollectEpoch();
+        Expect(Build(context, block), false, 6u, 3u, "the first build before a result lands");
+        Expect(Build(context, block), enabled, 6u, 3u, "the second build before a result lands");
+        {
+            const auto hook = GuestMemory::CurrentFlushHook();
+            landing = block;
+            GuestMemory::SetFlushHook(&LandOnAccess);
+            const auto landed = Build(context, block);
+            GuestMemory::SetFlushHook(hook);
+            Expect(landed, false, 7u, 3u, "a build whose access lands a pending result");
+            Require(!enabled || landing == nullptr, "epoch uploads: the build did not ask for pending results");
+            landing = nullptr;
+        }
+        Expect(Build(context, block), enabled, 7u, 3u, "a build after the pending result landed");
+
+        static_cast<void>(NewBlock());
+        Expect(Build(context, block), false, 7u, 3u, "a build after the guest registered another range");
+        Expect(Build(context, block), enabled, 7u, 3u, "a second build after the guest registered another range");
+
+        GuestAllocations::GuestAllocationsInvalidate_nid_postfix(static_cast<std::uintptr_t>(Address(block)), BlockBytes);
+        GuestMemory::Unwatch(Address(block), BlockBytes);
+        Expect(Build(context, block), false, 7u, 3u, "a build after the mapping of the range changed");
+        Expect(Build(context, block), enabled, 7u, 3u, "a second build after the mapping of the range changed");
+
         const auto totals = GuestBufferMemory::EpochUploadTotals();
+        Require(totals.servedFirst == (servesFirst ? totals.shared : 0u), "epoch uploads: " + std::to_string(totals.servedFirst) + " of " + std::to_string(totals.shared) + " shared copies were taken before the import search");
         Require(enabled || (totals.shared == 0 && totals.copied == 0), "epoch uploads: copies were counted with APS5_EPOCH_UPLOADS off");
         std::puts("epoch uploads tests passed");
         return 0;
