@@ -148,6 +148,34 @@ void checkAgainstModel(bool summarize) {
     }
 }
 
+void checkSpans(bool summarize) {
+    using AgcDriver::GuestMemory::WatchLoss;
+    constexpr std::uint64_t arena = 0x10000;
+    constexpr std::size_t arenaBytes = 8 * ModelBlock;
+    constexpr std::uint64_t window = 0x80000000000;
+    constexpr std::size_t windowBytes = 4 * ModelBlock;
+    AgcDriver::GuestMemory::WriteWatchSpans spans;
+    require(!spans.Covers(arena, 1) && !spans.Covers(window, 1), "uninitialized spans are watched");
+    spans.Initialize(arena, arenaBytes, window, windowBytes, summarize);
+    require(spans.Covers(arena, arenaBytes) && spans.Covers(window, windowBytes), "the arena or the window beside it is not watched");
+    require(!spans.Covers(arena + arenaBytes, 1) && !spans.Covers(window - 1, 1) && !spans.Covers(window + windowBytes, 1), "memory between or behind the spans is watched");
+    require(!spans.Covers(arena, static_cast<std::size_t>(window + windowBytes - arena)) && !spans.Covers(window - 1, 2), "a range across the gap is watched");
+    require(!spans.Loss(arena, arenaBytes).has_value() && !spans.Loss(window, windowBytes).has_value(), "a watched span names a lost watch");
+    require(!spans.Exclude(arena + arenaBytes, ModelBlock) && !spans.Restore(arena + arenaBytes, ModelBlock), "a change in the gap changed coverage");
+    require(spans.Exclude(window + ModelBlock, ModelPage, 4, WatchLoss::StoreWalk) && !spans.Covers(window, windowBytes) && spans.Covers(arena, arenaBytes), "an exclusion in the window changed the arena or left the window watched");
+    require(!spans.Exclude(window + ModelBlock, ModelPage, 5, WatchLoss::Import) && spans.Loss(window, windowBytes) == WatchLoss::StoreWalk, "a repeated exclusion replaced the reason the watch was lost for");
+    require(!spans.Loss(window + ModelBlock + ModelPage, ModelPage).has_value(), "a watched page beside an excluded one names a lost watch");
+    require(spans.Exclude(arena + ModelBlock, ModelPage, 4, WatchLoss::Import) && spans.Loss(arena, arenaBytes) == WatchLoss::Import, "an exclusion in the arena lost its reason");
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    require(spans.ExcludedSpan(window + ModelBlock, 1, &begin, &end) && begin == window + ModelBlock && end == window + 2 * ModelBlock, "the span of a window import is not its whole block");
+    require(spans.ExcludedSpan(arena + ModelBlock, static_cast<std::size_t>(window + 1 - arena - ModelBlock), &begin, &end) && begin == arena + ModelBlock && end == window + ModelBlock, "the span of an import over the gap does not reach into both spans");
+    require(!spans.ExcludedSpan(arena + arenaBytes, ModelBlock, &begin, &end), "an import in the gap has a span");
+    require(!spans.Restore(window + ModelBlock, ModelPage, 5) && spans.Restore(window + ModelBlock, ModelPage, 6) && spans.Covers(window, windowBytes) && !spans.Covers(arena, arenaBytes), "a fresh mapping in the window did not restore only the window");
+    spans.Initialize(arena, arenaBytes, 0, 0, summarize);
+    require(spans.Covers(arena, arenaBytes) && !spans.Covers(0, 1) && !spans.Covers(window, 1), "spans without a window do not watch exactly the arena");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -273,6 +301,7 @@ int main(int argc, char** argv) {
         }
         require(coverage.ExcludedSpan(base + 3 * page, page, &spanBegin, &spanEnd) && spanBegin == base && spanEnd == base + block, "the span of an excluded page is not its whole block");
         checkAgainstModel(summarize);
+        checkSpans(summarize);
         std::cout << "write watch coverage passed\n";
         return 0;
     } catch (const std::exception& error) {

@@ -79,6 +79,20 @@ bool GuestBindlessMemory::Unchanged(std::uint64_t address, std::size_t bytes, st
     return generation != 0 && GuestMemory::UnchangedSince(address, bytes, generation);
 }
 
+BindlessStaleReason GuestBindlessMemory::Untracked(std::uint64_t address, std::size_t bytes) {
+    using enum GuestMemory::UntrackedReason;
+    switch (GuestMemory::WhyUntracked(address, bytes)) {
+        case Outside: return BindlessStaleReason::OutsideWatch;
+        case HostRegion: return BindlessStaleReason::HostRegion;
+        case Unwatched: return BindlessStaleReason::Unwatched;
+        case Import: return BindlessStaleReason::ImportUnwatched;
+        case ImportWalk: return BindlessStaleReason::ImportWalk;
+        case StoreWalk: return BindlessStaleReason::StoreWalk;
+        case Walk: break;
+    }
+    return BindlessStaleReason::WalkRefused;
+}
+
 std::uint64_t GuestBindlessMemory::MappingSerial() {
     return GuestMemory::ForgetSerial();
 }
