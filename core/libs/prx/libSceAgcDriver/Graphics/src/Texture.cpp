@@ -5026,6 +5026,7 @@ std::uint64_t StorageTexture::writeBackWindows(std::span<const ImportSegment> se
         recorder->MarkCovered(storedAccess);
         // Only the pieces written into the import are stores a CPU reader must wait for; the
         // shadowed ones reach it through a publish, which notes its own.
+        const Recorder::NoteOriginScope origin(Recorder::NoteOrigin::Image);
         if (!imported.empty()) recorder->NoteStampedWrites(imported);
     }
     partialWriteBacks.fetch_add(1, std::memory_order_relaxed);
@@ -5685,6 +5686,7 @@ std::uint64_t StorageTexture::storeDrawnRect(const DrawnArea& area, std::span<co
     }
     recorder->EndGpuTiming(timing, storedBytes);
     recorder->MarkShaderReadsCovered();
+    const Recorder::NoteOriginScope origin(Recorder::NoteOrigin::Image);
     recorder->NotePendingWrite(hullBegin, hullBytes);
     noteStore(recorder->LastWriteNote(hullBegin, hullBytes));
     return storedBytes;
@@ -9104,6 +9106,7 @@ void StorageTexture::writeBackLayers(const std::vector<bool>& layers) {
             recorder->EndGpuTiming(timing, storedBytes);
             recorder->MarkShaderReadsCovered();
             const std::array stamped{std::pair{firstStored, lastStored}};
+            const Recorder::NoteOriginScope origin(Recorder::NoteOrigin::Image);
             recorder->NoteStampedWrites(stamped);
             if (drawn.drawn) noteStore(recorder->LastWriteNote(firstStored, static_cast<std::size_t>(lastStored - firstStored)));
         }

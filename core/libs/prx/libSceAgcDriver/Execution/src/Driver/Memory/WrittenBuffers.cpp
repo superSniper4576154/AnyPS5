@@ -53,6 +53,19 @@ void appendBufferElements(const ShaderRecompiler::RecompileResult& compiled, std
     for (const auto& [base, bytes] : Graphics::BindlessReadableRanges(compiled)) elements.push_back({base, base + bytes, false});
 }
 
+bool imageTable(const ShaderRecompiler::DescriptorBinding& binding) {
+    return binding.role == ShaderRecompiler::DescriptorRole::ImageTable || binding.role == ShaderRecompiler::DescriptorRole::ImageStorageTable;
+}
+
+bool storageImages(const ShaderRecompiler::DescriptorBinding& binding) {
+    return binding.role == ShaderRecompiler::DescriptorRole::GuestImages && binding.kind == ShaderRecompiler::DescriptorKind::StorageImage;
+}
+
+bool undeclaredStores(const ShaderRecompiler::DescriptorBinding& binding) {
+    const auto any = [](const ShaderRecompiler::ElementFlags& written) { return std::find(written.begin(), written.end(), true) != written.end(); };
+    return (binding.role != ShaderRecompiler::DescriptorRole::GuestBuffers && any(binding.bufferWritten)) || (!imageTable(binding) && !storageImages(binding) && any(binding.imageWritten));
+}
+
 [[nodiscard]] bool appendStoredImage(const Graphics::GuestTextureResource& resource, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
     constexpr std::uint64_t UnknownImageBytes = 64ull * 1024 * 1024;
     if (resource.baseAddress == 0) return true;
@@ -67,8 +80,9 @@ void appendBufferElements(const ShaderRecompiler::RecompileResult& compiled, std
 bool appendStoredImages(const ShaderRecompiler::RecompileResult& compiled, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
     bool bounded = true;
     for (const auto& binding : compiled.bindings) {
-        const bool table = binding.role == ShaderRecompiler::DescriptorRole::ImageTable;
-        if (!table && (binding.role != ShaderRecompiler::DescriptorRole::GuestImages || binding.kind != ShaderRecompiler::DescriptorKind::StorageImage)) continue;
+        if (undeclaredStores(binding)) bounded = false;
+        const bool table = imageTable(binding);
+        if (!table && !storageImages(binding)) continue;
         const auto count = table ? static_cast<std::uint32_t>(binding.imageWritten.size()) : binding.count;
         for (std::uint32_t element = 0; element < count; ++element) {
             if (element < binding.imageWritten.size() && !binding.imageWritten[element]) continue;
@@ -145,11 +159,16 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> DispatchWriteRanges(const S
     return ranges;
 }
 
+bool StoresToImages(const ShaderRecompiler::DescriptorBinding& binding) {
+    if (!imageTable(binding) && !storageImages(binding)) return false;
+    return (storageImages(binding) && binding.imageWritten.size() < binding.count) || std::find(binding.imageWritten.begin(), binding.imageWritten.end(), true) != binding.imageWritten.end();
+}
+
 std::string DescribeStoredImages(const ShaderRecompiler::RecompileResult& compiled) {
     std::string text;
     for (const auto& binding : compiled.bindings) {
-        const bool table = binding.role == ShaderRecompiler::DescriptorRole::ImageTable;
-        if (!table && (binding.role != ShaderRecompiler::DescriptorRole::GuestImages || binding.kind != ShaderRecompiler::DescriptorKind::StorageImage)) continue;
+        const bool table = imageTable(binding);
+        if (!table && !storageImages(binding)) continue;
         const auto count = std::min<std::size_t>(table ? binding.imageWritten.size() : binding.count, binding.guestDescriptor.size() / 8);
         for (std::size_t element = 0; element < count; ++element) {
             if (element < binding.imageWritten.size() && !binding.imageWritten[element]) continue;
@@ -166,7 +185,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> DispatchStoreOrderRanges(co
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     const auto everything = [] { return std::vector<std::pair<std::uint64_t, std::uint64_t>>{{0, std::numeric_limits<std::uint64_t>::max()}}; };
     for (const auto& binding : compiled.bindings) {
-        if (binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable || binding.role == ShaderRecompiler::DescriptorRole::GuestImages) return everything();
+        if (binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable || binding.role == ShaderRecompiler::DescriptorRole::GuestImages || imageTable(binding)) return everything();
         if (binding.role != ShaderRecompiler::DescriptorRole::GuestBuffers) continue;
         if (binding.guestDescriptor.size() < static_cast<std::size_t>(binding.count) * 4u) return everything();
         for (std::uint32_t element = 0; element < binding.count; ++element) {

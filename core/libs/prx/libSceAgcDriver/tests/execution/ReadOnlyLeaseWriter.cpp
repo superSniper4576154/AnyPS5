@@ -148,6 +148,21 @@ void CheckNotes(std::uint64_t address, std::uint64_t program, std::uint64_t vari
     Require(notes.waitedFor == Recorder::FillNote && notes.source == Recorder::WriterSource{} && notes.sourceBytes == 128u, "pending notes: a fill in a later batch is not what a sync waits for");
     recorder->NotePendingWrite(address, 64u);
     Require(recorder->DescribePendingNotes(address, 64u).waitedFor == (Recorder::FillNote | Recorder::OtherNote), "pending notes: a copy is not told from a fill");
+    const auto expectOrigin = [&](Recorder::NoteOrigin origin, std::uint64_t copySource, const std::string& what) {
+        const auto described = recorder->DescribePendingNotes(address, 64u);
+        const Recorder::WriterSource expected{false, 0, 0, profiled ? origin : Recorder::NoteOrigin::Unnamed};
+        Require(described.source == expected && described.copySource == (profiled ? copySource : 0), "pending notes: " + what + " is not named");
+    };
+    {
+        const Recorder::NoteOriginScope copy(Recorder::NoteOrigin::Copy, address + 2u * BlockBytes);
+        recorder->NotePendingWrite(address, 64u);
+    }
+    expectOrigin(Recorder::NoteOrigin::Copy, address + 2u * BlockBytes, "a copy");
+    recorder->NotePendingWrite(address, 64u);
+    expectOrigin(Recorder::NoteOrigin::Unnamed, 0, "a note after a copy's scope");
+    const std::array<std::byte, 64> stored{};
+    recorder->NoteLabel(address, stored, 1, 0);
+    expectOrigin(Recorder::NoteOrigin::Label, 0, "a label");
     Require(recorder->DescribePendingNotes(address + BlockBytes, 64u).waitedFor == 0, "pending notes: memory outside every note has one");
 }
 

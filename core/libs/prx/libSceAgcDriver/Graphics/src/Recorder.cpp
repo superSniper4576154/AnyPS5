@@ -875,6 +875,7 @@ struct HookSyncTotals {
     HookSyncOutcomes outcomes;
     std::uint64_t rangeBytes = 0;
     std::uint64_t accessBytes = 0;
+    std::uint64_t copySourceSettled = 0;
     double waitedMs = 0;
 };
 
@@ -936,6 +937,14 @@ std::string NoteKinds(std::uint32_t kinds) {
     return text.empty() ? "-" : text;
 }
 
+std::string NoteWriter(const Recorder::WriterSource& source) {
+    constexpr std::array names{"no shader", "label", "copy", "sample dump", "image publication", "unit shadow", "CMASK clear", "HTILE clear"};
+    if (!source.shader) return names[static_cast<std::size_t>(source.origin)];
+    char text[64];
+    std::snprintf(text, sizeof(text), "%s 0x%llx v%llu", source.program != 0 ? "dispatch" : "draw", static_cast<unsigned long long>(source.program), static_cast<unsigned long long>(source.variant));
+    return text;
+}
+
 std::string HookNoteReport(const HookSyncStats& stats) {
     const auto count = [](std::uint64_t value) { return static_cast<unsigned long long>(value); };
     std::string report = "[hooknotes] pending-write syncs by the notes they met in the batch waited for and in older unfinished ones (10 s; e: shader buffer elements, r: address-store reach, f: fills, o: other; count/ms, unchanged open/unsignaled/signaled, changed, stores, unchecked):";
@@ -955,9 +964,11 @@ std::string HookNoteReport(const HookSyncStats& stats) {
     for (std::size_t i = 0; i < hot.size() && i < 16; ++i) {
         const auto& [queue, kinds, source] = *hot[i].first;
         const auto& totals = *hot[i].second;
-        std::snprintf(text, sizeof(text), " [0x%x %s %s 0x%llx v%llu %.0fK: ", queue, NoteKinds(kinds).c_str(), !source.shader ? "no shader" : source.program != 0 ? "dispatch" : "draw", count(source.program), count(source.variant), totals.rangeBytes / 1024.0 / totals.count);
+        std::snprintf(text, sizeof(text), " [0x%x %s %s %.0fK: ", queue, NoteKinds(kinds).c_str(), NoteWriter(source).c_str(), totals.rangeBytes / 1024.0 / totals.count);
         report += text;
-        report += outcomes(totals) + "]";
+        report += outcomes(totals);
+        if (source.origin == Recorder::NoteOrigin::Copy) report += " copied bytes already final at their source " + std::to_string(totals.copySourceSettled);
+        report += "]";
     }
     return report;
 }
@@ -1011,6 +1022,7 @@ public:
         if (!enabled) return;
         info = recorder.DescribePendingWrite(address, bytes);
         notes = recorder.DescribePendingNotes(address, bytes);
+        copySourceSettled = notes.copySource != 0 && (!recorder.PendingWriteOverlaps(notes.copySource, notes.sourceBytes) || recorder.PendingWriteSettled(notes.copySource, notes.sourceBytes));
         auto order = Recorder::ThreadReadOrder();
         if (order.queue == Recorder::UnknownWriter) order.queue = GuestMemory::CurrentPacket().queue;
         const auto kinds = recorder.PendingWriterKinds(address, bytes, order);
@@ -1069,6 +1081,7 @@ public:
             noted->waitedMs += ms;
             noted->rangeBytes += notes.sourceBytes;
             noted->accessBytes += bytes;
+            if (copySourceSettled) ++noted->copySourceSettled;
             ++(noted->outcomes.*outcome);
         }
         if (now - stats.lastReport > std::chrono::seconds(10)) ReportHookSyncs(stats);
@@ -1084,6 +1097,7 @@ private:
     std::size_t bytes;
     std::optional<Recorder::PendingWriteInfo> info;
     Recorder::PendingNotes notes;
+    bool copySourceSettled = false;
     HookSyncKey key{};
     std::vector<std::byte> before;
     std::chrono::steady_clock::time_point start;
@@ -4599,6 +4613,7 @@ void Recorder::noteOrder(const Batch& batch, std::uint64_t begin, std::uint64_t 
 
 void Recorder::noteWriteOn(Batch& batch, std::uint64_t address, std::size_t bytes, bool ownLabel) {
     if (bytes == 0) return;
+    const NoteOriginScope origin(NoteOrigin::Label);
     if (&batch != open.get()) {
         GuestMemory::ForgetKnownZero(address, bytes);
         GuestBufferMemory::NoteGpuStore(address, address + bytes);
@@ -4620,7 +4635,7 @@ void Recorder::noteWriteOn(Batch& batch, std::uint64_t address, std::size_t byte
     batch.writeQueues.push_back(UnknownWriter);
     noteOrder(batch, address, address + bytes, UnknownWriter);
     batch.writeWords.push_back(-1);
-    if (HookSyncProfiled()) batch.writeSources.push_back({});
+    if (HookSyncProfiled()) batch.writeSources.push_back(writerSource);
     if (!ownLabel) markOverwritten(address, address + bytes);
     if (activeRecorder == this) writeGeneration.fetch_add(1, std::memory_order_release);
     if (!SnapshotCovers(address, address + bytes)) {
@@ -4793,6 +4808,12 @@ Recorder::WriterScope::WriterScope(std::uint32_t queue, const WriterSource& sour
 Recorder::WriterScope::~WriterScope() {
     writerQueue = previous;
     writerSource = previousSource;
+}
+
+Recorder::NoteOriginScope::NoteOriginScope(NoteOrigin origin, std::uint64_t copySource) : previous(std::exchange(writerSource, WriterSource{false, copySource, 0, origin})) {}
+
+Recorder::NoteOriginScope::~NoteOriginScope() {
+    writerSource = previous;
 }
 
 void Recorder::SetReadOrder(const ReadOrder& order) {
@@ -5226,6 +5247,7 @@ Recorder::PendingNotes Recorder::DescribePendingNotes(std::uint64_t address, std
             if (notes.waitedFor == 0 && (kinds == 0 || (kinds == ReachNote && kind != ReachNote))) {
                 notes.source = source;
                 notes.sourceBytes = finish - begin;
+                notes.copySource = source.origin == NoteOrigin::Copy ? std::exchange(notes.source.program, 0) : 0;
             }
             kinds |= kind;
         }

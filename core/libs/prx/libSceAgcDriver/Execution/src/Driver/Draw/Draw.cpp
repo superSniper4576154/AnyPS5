@@ -243,11 +243,7 @@ std::optional<HeldReason> writesBeyondTargets(const ShaderRecompiler::RecompileR
                 if (element >= binding.bufferWritten.size() || binding.bufferWritten[element]) return HeldReason::Buffer;
             }
         }
-        if (binding.role == Role::GuestImages && binding.kind == ShaderRecompiler::DescriptorKind::StorageImage) {
-            for (std::uint32_t element = 0; element < binding.count; ++element) {
-                if (element >= binding.imageWritten.size() || binding.imageWritten[element]) return HeldReason::Storage;
-            }
-        }
+        if (StoresToImages(binding)) return HeldReason::Storage;
     }
     return std::nullopt;
 }
