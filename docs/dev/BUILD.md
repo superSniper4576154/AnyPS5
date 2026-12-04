@@ -471,7 +471,9 @@ Every drain of queue 0's pipelined draws that has to wait for queued items is a 
   - `cache_miss`, `cache_unchecked` (the dispatch cache is off or stamp-validated) and `verify_data`.
   - `reads_queued`: a queued item writes what the dispatch reads.
   - `writes_unbounded` and `no_recipe`.
-  - `not_plain`, `item_not_plain`, `item_reads_queued` and `item_writes_unbounded`: a dispatch that `APS5_PIPELINE_DISPATCH_MISSES` would have queued.
+  - `not_plain`, `item_not_plain`, `item_reads_queued` and `item_writes_unbounded`: a dispatch that `APS5_PIPELINE_DISPATCH_MISSES` or `APS5_QUEUED_DISPATCHES` would have queued.
+  - `head_match` (a clear, fill or split table call matched a queueable dispatch), `stamp_reads_queued` (a queued item writes what a stamp hit captured) and `verify_queued` (`APS5_VERIFY_QUEUED_DISPATCHES`).
+  - `indirect_fill` and `indirect_cpu`: an indirect dispatch whose arguments the CPU reads while decoding.
 - `packet`, elsewhere: `group_ahead` (group capture ahead of the packet), `metadata_pass`, `depth_render_control`, `indirect_buffer_written` and `indirect_buffer_changed`.
 - `flush`: `record`, `capped` or `submit`. `labels`: `draw_capture`.
 - `capture`: `variant_runs`, `decode_reads`, `fill_inputs`, `known_value_verify`, `unknown_write` and `shader_code`.
@@ -556,6 +558,10 @@ Set `APS5_TIME_SCALE=<factor>` to scale `sceKernelGetProcessTime`, `sceKernelGet
 ## Driver profile lines
 
 With `APS5_PROFILE_DRAW` set (any value), the driver prints a profile line on stderr at most every 10 s. A line either counts the last 10 s (its counters are read and cleared when it is printed; the text says `(10 s)` or `over 10 s`) or counts from the start of the process (the text says `(cumulative)`). A rate is the difference of two cumulative lines divided by the time between them.
+
+With `APS5_QUEUED_DISPATCHES` or `APS5_QUEUED_INDIRECT_DISPATCHES`, `[queued-dispatch] (10 s)` counts the dispatches queued for the committer, those whose capture write stamps proved, and those that found the committer busy and drained it first, by reason. Its last three counters (`verified`, `captures changed by queued work`, `writes outside the queued ranges`) are cumulative and only move with `APS5_VERIFY_QUEUED_DISPATCHES`; the last two must stay 0. The committer's cost is in the `dispatch` and `dispatchindirect` entries of the `[commits]` line, and the `[dispatch]` phase rows then hold the worker's part only.
+
+With `APS5_EPOCH_UPLOADS`, `[epoch-uploads] (10 s)` counts the copies of unwatched guest ranges that were shared and those that were made, by reason, and `[import-failures] (cumulative)` counts the host imports refused by cause with the last range of each. Shared copies leave the `cpu-copy` count of the `[persistent]` line unchanged, because it counts requests; the `[buffers] ... completed CPU-copy operations` line counts only copies that were made.
 
 With `APS5_DRAW_PIPELINE=1` as well, `[draw] driver phases` keeps counting every draw packet once on the queue worker: a draw handed to the draw finisher is drawn there, and its worker rows stop at the hand-off, with the enqueue in `epilogue`. The line then ends with `; draw finisher (N handed draws, N drawn, N captures), us per handed draw: queue wait X` and the same rows for the part each handed draw ran on the finisher, timed from when the finisher started it; `queue wait` is the time from the hand-off to that start and is not part of the finisher total.
 

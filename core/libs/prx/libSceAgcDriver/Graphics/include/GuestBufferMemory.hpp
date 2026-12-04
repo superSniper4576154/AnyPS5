@@ -698,6 +698,22 @@ public:
     static std::uint64_t CarriedShadowReadDrops();
     static std::uint64_t CarriedShadowCopies();
     static void NoteGpuStore(std::uint64_t begin, std::uint64_t end, bool reach = false);
+    struct EpochUploadCounts {
+        std::uint64_t shared = 0;
+        std::uint64_t sharedBytes = 0;
+        std::uint64_t copied = 0;
+        std::uint64_t copiedBytes = 0;
+        std::uint64_t absent = 0;
+        std::uint64_t epochPassed = 0;
+        std::uint64_t stored = 0;
+        std::uint64_t remapped = 0;
+        std::uint64_t dropped = 0;
+        std::uint64_t evicted = 0;
+        std::uint64_t unpublished = 0;
+        std::uint64_t verified = 0;
+        std::uint64_t mismatched = 0;
+    };
+    static EpochUploadCounts EpochUploadTotals();
     static void CheckPageCoherenceAtSubmit(Recorder& recorder, VkCommandBuffer commands);
     bool HasCoherentReads() const { return !coherentReads.empty(); }
     // Whether registered allocations are pinned until write-back (address-based shaders): by this

@@ -292,10 +292,21 @@ public:
     void OnDiscard(std::function<void()> action);
     void ChangeUndoneOnDiscard(const std::function<void()>& change, std::function<void()> undo);
     void OnWriteComplete(std::uint64_t address, std::size_t bytes, std::function<void()> action);
+    using WriteLog = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+    class WriteLogScope {
+    public:
+        explicit WriteLogScope(WriteLog* log);
+        ~WriteLogScope();
+        WriteLogScope(const WriteLogScope&) = delete;
+        WriteLogScope& operator=(const WriteLogScope&) = delete;
+    private:
+        WriteLog* previous;
+    };
     void NotePendingWrite(std::uint64_t address, std::size_t bytes);
     void NotePendingFill(std::uint64_t address, std::size_t bytes, std::uint8_t value);
     void NotePendingWordFill(std::uint64_t address, std::size_t bytes, std::uint32_t word);
     // Notes several [begin, end) ranges and publishes the snapshot once (a dispatch writes many buffers).
+    static void LogShaderWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     void NotePendingWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     void NoteStampedWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static constexpr std::int16_t ReachValue = -2;

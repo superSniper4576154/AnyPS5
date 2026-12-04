@@ -80,6 +80,23 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> DispatchWriteRanges(const S
     return ranges;
 }
 
+std::vector<std::pair<std::uint64_t, std::uint64_t>> DispatchStoreOrderRanges(const ShaderRecompiler::RecompileResult& compiled, std::uint64_t indirectArguments) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    const auto everything = [] { return std::vector<std::pair<std::uint64_t, std::uint64_t>>{{0, std::numeric_limits<std::uint64_t>::max()}}; };
+    for (const auto& binding : compiled.bindings) {
+        if (binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable || binding.role == ShaderRecompiler::DescriptorRole::GuestImages) return everything();
+        if (binding.role != ShaderRecompiler::DescriptorRole::GuestBuffers) continue;
+        if (binding.guestDescriptor.size() < static_cast<std::size_t>(binding.count) * 4u) return everything();
+        for (std::uint32_t element = 0; element < binding.count; ++element) {
+            const auto* words = binding.guestDescriptor.data() + static_cast<std::size_t>(element) * 4u;
+            const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
+            if (descriptor.Base48() != 0 && descriptor.GetSize() != 0) ranges.emplace_back(descriptor.Base48(), descriptor.Base48() + descriptor.GetSize());
+        }
+    }
+    if (indirectArguments != 0) ranges.emplace_back(indirectArguments, indirectArguments + 12);
+    return ranges;
+}
+
 void Driver::noteForeignWriter(std::uint64_t begin, std::uint64_t end, std::uint32_t queue) {
     if (!foreignWriters() || !(writeEvidenceEnabled() || traceCapSync()) || end <= begin) return;
     std::lock_guard lock(writtenBuffersMutex);
