@@ -1,3 +1,4 @@
+#include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
@@ -82,6 +83,38 @@ std::uint64_t ResidentUses() {
     return counts.fromResident + counts.keptResident;
 }
 
+void AliasTest(bool later) {
+    const std::string what = later ? "a view mapped after the capture" : "a view mapped before the capture";
+    std::int64_t physical = 0;
+    check(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, RegionBytes, 65536, 0, &physical) == 0, "cannot allocate direct memory");
+    void* first = nullptr;
+    void* second = nullptr;
+    check(sceKernelMapDirectMemory(&first, RegionBytes, 0x33, 0, physical, 65536) == 0, "cannot map direct memory");
+    auto* data = static_cast<std::uint32_t*>(first);
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) data[lane] = lane;
+    const auto before = AgcDriver::Graphics::ResidentShadowCountsForTests();
+    const auto mapSecond = [&] { check(sceKernelMapDirectMemory(&second, RegionBytes, 0x33, 0, physical, 65536) == 0 && second != first, "cannot map the second view of direct memory"); };
+    if (!later) mapSecond();
+    Dispatch(IncrementCode.data(), data, RegionBytes);
+    Expect(data, 1, what + ": first use");
+    if (later) mapSecond();
+    const auto captured = AgcDriver::Graphics::ResidentShadowCountsForTests();
+    check((captured.captures > before.captures) == later && (captured.refusedAliased > before.refusedAliased) == !later, what + ": a region with two views was captured, or one with a single view was not");
+    auto* other = static_cast<std::uint32_t*>(second);
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) std::atomic_ref<std::uint32_t>(other[lane]).store(500u + lane, std::memory_order_release);
+    Dispatch(IncrementCode.data(), data, RegionBytes);
+    Expect(data, 501, what + ": a use after CPU stores through the other view");
+    const auto after = AgcDriver::Graphics::ResidentShadowCountsForTests();
+    check(after.fromResident + after.keptResident == captured.fromResident + captured.keptResident, what + ": a resident shadow was used although the memory has another view");
+    Dispatch(StoreCode.data(), other, Lanes * 4u);
+    Dispatch(IncrementCode.data(), data, RegionBytes);
+    Expect(data, 8, what + ": a use after a GPU store through the other view");
+    AgcDriver::Graphics::StorageTexture::FlushPending(reinterpret_cast<std::uint64_t>(first), RegionBytes, nullptr, "test release");
+    check(sceKernelMunmap(reinterpret_cast<std::uintptr_t>(second), RegionBytes) == 0 && sceKernelMunmap(reinterpret_cast<std::uintptr_t>(first), RegionBytes) == 0, "cannot unmap the views of direct memory");
+    check(sceKernelReleaseDirectMemory(physical, RegionBytes) == 0, "cannot release direct memory");
+    std::printf("staging dirty blocks: stores through %s reached the next use\n", what.c_str());
+}
+
 }
 
 int main() {
@@ -143,6 +176,8 @@ int main() {
         Expect(data, 8, "a use after another build's GPU store into its range");
         check(AgcDriver::Graphics::ResidentShadowCountsForTests().gpuDirtyNotes > notesBefore, "another build's GPU store marked no resident shadow");
         std::puts("staging dirty blocks: another build's GPU store reached the next use through its write note");
+        AliasTest(false);
+        AliasTest(true);
 
         AgcDriver::Graphics::StorageTexture::FlushPending(reinterpret_cast<std::uint64_t>(block), RegionBytes, nullptr, "test release");
         GuestAllocations::Mutation().Remove(block);

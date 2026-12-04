@@ -840,6 +840,9 @@ public:
     // StorageTexture's write-back hysteresis.
     static std::uint64_t Presents();
     static void NoteFrameGpuBusy(double milliseconds);
+    static void NoteStagingFrame(double milliseconds);
+    static std::pair<std::uint64_t, double> StagingFrameBusy();
+    static bool StagingAllFrames();
     static std::pair<std::uint64_t, double> FrameGpuBusy();
     static void RequestBatchStamps();
 
@@ -862,8 +865,9 @@ public:
     // The entries with serial in (afterSerial, throughSerial], oldest first; `missing` counts the
     // serials of that range not in the ring (not finished yet, or overwritten by newer batches).
     // An entry is overwritten once the batch CompletedRingSize serials later finishes.
-    static constexpr std::size_t CompletedRingSize = 512;
-    std::vector<Completed> CompletedBatches(std::uint64_t afterSerial, std::uint64_t throughSerial, std::size_t& missing) const;
+    static constexpr std::size_t CompletedRingSize = 4096;
+    static constexpr std::size_t StagingFrameWindow = 512;
+    std::vector<Completed> CompletedBatches(std::uint64_t afterSerial, std::uint64_t throughSerial, std::size_t& missing, std::size_t window = CompletedRingSize) const;
     // The newest submitted serial and its vkQueueSubmit time (ring mutex only).
     std::uint64_t NewestSubmitted(std::chrono::steady_clock::time_point* submittedAt = nullptr) const;
     // In-flight batches whose fence has not signaled (one status query each); under the mutex.
@@ -1257,7 +1261,7 @@ private:
     std::vector<std::pair<VkQueryPool, std::uint32_t>> sparePools;
     std::uint32_t timingHighWater = 0;
     mutable AgcDriver::Mutex completedMutex;
-    std::array<Completed, CompletedRingSize> completed;
+    std::vector<Completed> completed = std::vector<Completed>(CompletedRingSize);
     std::uint64_t newestSubmitted = 0;
     std::chrono::steady_clock::time_point newestSubmittedAt{};
     using DrawSnapshotKey = std::tuple<std::uint64_t, SnapshotUse, std::size_t>;
