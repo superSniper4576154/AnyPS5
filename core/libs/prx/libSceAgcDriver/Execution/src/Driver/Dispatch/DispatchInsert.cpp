@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchInsertGuard.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/AppendWords.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "Optimization/ResourceProgram.hpp"
@@ -157,6 +158,10 @@ void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDis
     const bool shape = DispatchShapeKey() && (!stampValidate() || ShapeKeys());
     if (!noDispatchCache && !(shape && capture == nullptr)) {
         if (shape && ShapeKeys() && !ShapeInsertDue(ShapeKeyKind::Dispatch, key)) {
+            phaseTiming.Phase(PhaseInsert);
+            return;
+        }
+        if (!shape && DispatchInsertGuardEnabled() && !GlobalDispatchInsertGuard().AllowInsert(address)) {
             phaseTiming.Phase(PhaseInsert);
             return;
         }

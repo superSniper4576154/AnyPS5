@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchInsertGuard.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "ControlFlow/GraphBuilder.hpp"
@@ -178,6 +179,19 @@ bool DispatchShapeKey() {
         return ShapeKeys() || (text != nullptr && text[0] != '\0' && text[0] != '0');
     }();
     return enabled;
+}
+
+bool DispatchInsertGuardEnabled() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_DISPATCH_INSERT_GUARD");
+        return text != nullptr && text[0] != '\0' && text[0] != '0';
+    }();
+    return enabled;
+}
+
+DispatchInsertGuard& GlobalDispatchInsertGuard() {
+    static DispatchInsertGuard guard;
+    return guard;
 }
 
 ShapeKeyStats& ShapeKeyCounters(ShapeKeyKind kind) {
