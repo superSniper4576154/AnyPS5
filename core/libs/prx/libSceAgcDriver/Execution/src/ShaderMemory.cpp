@@ -79,6 +79,7 @@ struct CaptureProfile {
 };
 
 constexpr std::uint64_t WordWaitNanoseconds = 50000;
+constexpr std::uint64_t LoggedWordMismatches = 50;
 
 std::uint64_t imageViewGeneration(void*) {
     return GuestAllocations::GuestAllocationsGeneration_nid_postfix();
@@ -514,6 +515,8 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
                 if ((spanPolicy == PendingWrite::KnownValue || spanPolicy == PendingWrite::VerifyKnownValue) && GuestMemory::Accessible(reinterpret_cast<const void*>(address), sizeof(word))) {
                     policy = spanPolicy;
                     std::memcpy(&word, span.data(), sizeof(word));
+                } else if (spanPolicy == PendingWrite::VerifyRaw && GuestMemory::Accessible(reinterpret_cast<const void*>(address), sizeof(word))) {
+                    policy = PendingWrite::VerifyRaw;
                 } else {
                     policy = PendingWrite::Sync;
                     forcedRaw = self.forceSync != 0u && !spanNeedsSync(TracedQuery(self.pendingSpan, address, self.descriptorSpanBytes, {}));
@@ -557,9 +560,10 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
             if (policy == PendingWrite::VerifyRaw) {
                 std::uint32_t verifiedWord = 0;
                 const auto waitsBefore = hookWaits();
+                if (self.descriptorSpanBytes > sizeof(word)) GuestMemory::FlushGpuWrites(address, self.descriptorSpanBytes);
                 GuestMemory::Read(address, std::as_writable_bytes(std::span(&verifiedWord, 1)), alignof(std::uint32_t));
                 ++CaptureTotals().wordsVerified;
-                if (verifiedWord != word) ++CaptureTotals().wordMismatches;
+                if (verifiedWord != word && ++CaptureTotals().wordMismatches <= LoggedWordMismatches) std::fprintf(stderr, "[capture] word 0x%llx read 0x%x before the pending GPU write and 0x%x after it\n", static_cast<unsigned long long>(address), word, verifiedWord);
                 if (self.observe != nullptr) report(waitsBefore, verifiedWord == word);
                 waited = page.wordwise && (self.hookWaits != nullptr ? self.hookWaits() != waitsBefore : true);
                 word = verifiedWord;
@@ -995,6 +999,11 @@ bool ShaderMemory::supplyWords(void* context, const std::shared_ptr<const Shader
 ShaderMemory::KnownValueCounts ShaderMemory::KnownValues() {
     auto& totals = CaptureTotals();
     return {totals.wordsKnown.load(std::memory_order_relaxed), totals.wordsKnownVerified.load(std::memory_order_relaxed), totals.wordsKnownMismatches.load(std::memory_order_relaxed)};
+}
+
+ShaderMemory::KnownValueCounts ShaderMemory::RawValues() {
+    auto& totals = CaptureTotals();
+    return {totals.wordsRaw.load(std::memory_order_relaxed), totals.wordsVerified.load(std::memory_order_relaxed), totals.wordMismatches.load(std::memory_order_relaxed)};
 }
 
 void ShaderMemory::CountHandleMemo(bool hit) {

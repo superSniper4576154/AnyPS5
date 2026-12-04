@@ -48,6 +48,7 @@ public:
         std::uint64_t served, verified, mismatches;
     };
     static KnownValueCounts KnownValues();
+    static KnownValueCounts RawValues();
     struct CaptureTrace {
         std::chrono::steady_clock::time_point begin{};
         std::chrono::steady_clock::time_point firstRead{};

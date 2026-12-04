@@ -70,6 +70,15 @@ bool waitTakesPendingLabel(std::span<const std::uint32_t> packet) {
     return value.has_value() && Pm4::WaitComparesValue(packet, *value);
 }
 
+bool ordersOtherQueues(std::uint32_t header, std::uint32_t opcode) {
+    if (header == FlipPacketHeader || header == RenderingWaitPacketHeader) return true;
+    if (Pm4::DrawOpcode(opcode)) return false;
+    switch (opcode) {
+        case 0x10: case 0x11: case 0x13: case 0x15: case 0x16: case 0x26: case 0x2a: case 0x2f: case 0x37: case 0x3c: case 0x46: case 0x49: case 0x58: case 0x69: case 0x76: case 0x79: case 0x93: return false;
+        default: return true;
+    }
+}
+
 bool keepsDrawPipeline(std::span<const std::uint32_t> packet, std::uint32_t header, std::uint32_t opcode) {
     if (header == FlipPacketHeader || header == RenderingWaitPacketHeader) return false;
     if (Pm4::DrawOpcode(opcode)) return true;
@@ -302,6 +311,15 @@ void Driver::execute(Submission& submission) {
     } settleFinisher{submission.queue == 0};
     std::size_t nextSegment = 0;
     auto* const executingPacket = workerPacket();
+    struct ReadOrdering {
+        bool pending = false;
+        void Settle() {
+            if (!pending) return;
+            pending = false;
+            orderReads();
+        }
+        ~ReadOrdering() { Settle(); }
+    } ordering;
     for (std::size_t cursor = 0; cursor < submission.commands.size();) {
         if (packetEpoch()) bumpEpoch(&EpochBumps::packets);
         CheckFailure();
@@ -321,6 +339,8 @@ void Driver::execute(Submission& submission) {
         if (executingPacket != nullptr) executingPacket->store((static_cast<std::uint64_t>(cursor + 1) << 8u) | opcode, std::memory_order_relaxed);
         auto nextCursor = cursor + count;
         const bool predicated = Pm4::Predicated(header) && queue.predication.operation != 0;
+        ordering.Settle();
+        ordering.pending = predicated || submission.flips.contains(cursor) || ordersOtherQueues(header, opcode);
         if (submission.queue == 0 && DrawFinisher::Busy() && !keepsDrawFinisher(header, opcode)) {
             const bool queuesLabel = pipelined && !predicated && header != FlipPacketHeader && header != RenderingWaitPacketHeader && !submission.flips.contains(cursor) && labelPacketQueues(packet, opcode);
             const bool heldLabelWait = pipelined && !predicated && orderedWaits && (opcode == 0x3c || opcode == 0x93) && header != RenderingWaitPacketHeader && waitTakesPendingLabel(packet);

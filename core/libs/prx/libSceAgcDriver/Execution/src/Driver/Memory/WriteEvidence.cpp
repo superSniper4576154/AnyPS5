@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
+#include "Optimization/SrtWalker.hpp"
 #include <cstdlib>
 #include <cstring>
 
@@ -167,6 +168,9 @@ ShaderMemory::PendingWrite Driver::classifyPendingWrite(std::uint64_t address, s
         return Policy::Sync;
     }
     if (storedKnownValues() && !known.empty() && known.size() == bytes && Graphics::Recorder::LookupStoredBytes(address, known)) return knownValueVerify() ? Policy::VerifyKnownValue : Policy::KnownValue;
+    if (const auto mode = Graphics::Recorder::OrderedReadMode(); mode != Graphics::Recorder::OrderedReads::Off && !ShaderRecompiler::SrtEvaluatingBranch() && Graphics::Recorder::PendingWritesUnordered(address, bytes)) {
+        return mode == Graphics::Recorder::OrderedReads::Verify ? Policy::VerifyRaw : Policy::Raw;
+    }
     reason = &ValidateCounters::syncedOff;
     if (!writeEvidenceEnabled()) return Policy::Sync;
     const auto writer = newestWriter(address, address + bytes);

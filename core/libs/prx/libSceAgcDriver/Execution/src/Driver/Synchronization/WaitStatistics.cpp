@@ -71,6 +71,10 @@ void Driver::publishReadPoint() {
     publishQueuePoint(epochQueue(), GuestMemory::SteadyNanoseconds());
 }
 
+void Driver::orderReads() {
+    Graphics::Recorder::SetReadOrder({epochQueue(), Graphics::Recorder::NotedWrites()});
+}
+
 std::uint32_t& Driver::epochQueue() {
     static thread_local std::uint32_t queue = 0xffffffffu;
     return queue;

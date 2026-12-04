@@ -254,6 +254,7 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
         ~EpochPoint() {
             if (bump && since == 0 && inherit) since = driver->storeOrderingSince(packet, address, bytes, received, queue);
             if (bump) bumpWaitEpoch(address, bytes, since);
+            if (bump && !Pm4::WaitSatisfiedUnchecked(packet)) orderReads();
         }
     } epochPoint{this, queue, awaited, awaitedBytes, packet, received, !requireMemory};
     const auto orderedBy = [&](std::uint32_t writer) {

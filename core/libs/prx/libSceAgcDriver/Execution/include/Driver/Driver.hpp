@@ -459,6 +459,7 @@ private:
     static WaitOutcomes& waitOutcomes();
     static Graphics::Recorder::LateStatistics& lateCountsSeen();
     static EpochBumps& epochBumps();
+    static void orderReads();
     static void bumpEpoch(std::uint64_t EpochBumps::*counter);
     static void bumpEpochSince(std::uint64_t EpochBumps::*counter, std::uint64_t since);
     static void raiseEpochSince(std::uint64_t since);

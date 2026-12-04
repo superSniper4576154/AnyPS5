@@ -548,7 +548,51 @@ constexpr BarrierMask PassEndBarrier{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPE
 constexpr BarrierMask LabelLeadingBarrier{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
 std::atomic<std::int64_t> pendingLabelSince{NoPendingLabel};
 std::atomic<std::uint64_t> writeGeneration{0};
+std::atomic<std::uint64_t> notedWrites{0};
+thread_local std::uint32_t writerQueue = Recorder::UnknownWriter;
+thread_local Recorder::ReadOrder readOrder{};
 std::atomic<std::uint64_t> publishGeneration{0};
+
+struct OrderedWrite {
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    std::uint32_t writer = Recorder::UnknownWriter;
+    std::vector<std::pair<const void*, std::uint64_t>> oldestByBatch;
+};
+
+struct OrderedWrites {
+    std::mutex mutex;
+    std::vector<OrderedWrite> entries;
+};
+
+OrderedWrites& OrderedWriteIndex() {
+    static OrderedWrites index;
+    return index;
+}
+
+void IndexOrderedWrite(const void* batch, std::uint64_t begin, std::uint64_t end, std::uint32_t writer, std::uint64_t note) {
+    auto& index = OrderedWriteIndex();
+    std::lock_guard lock(index.mutex);
+    auto found = std::find_if(index.entries.begin(), index.entries.end(), [&](const OrderedWrite& entry) { return entry.begin == begin && entry.end == end && entry.writer == writer; });
+    if (found == index.entries.end()) found = index.entries.insert(index.entries.end(), OrderedWrite{begin, end, writer, {}});
+    const bool noted = std::any_of(found->oldestByBatch.begin(), found->oldestByBatch.end(), [&](const auto& oldest) { return oldest.first == batch; });
+    if (!noted) found->oldestByBatch.emplace_back(batch, note);
+}
+
+void DropOrderedWrites(const void* batch) noexcept {
+    if (Recorder::OrderedReadMode() == Recorder::OrderedReads::Off) return;
+    auto& index = OrderedWriteIndex();
+    std::lock_guard lock(index.mutex);
+    for (auto& entry : index.entries) std::erase_if(entry.oldestByBatch, [&](const auto& oldest) { return oldest.first == batch; });
+    std::erase_if(index.entries, [](const OrderedWrite& entry) { return entry.oldestByBatch.empty(); });
+}
+
+void ClearOrderedWrites() {
+    auto& index = OrderedWriteIndex();
+    std::lock_guard lock(index.mutex);
+    index.entries.clear();
+}
+
 std::atomic<std::uint64_t> completionLabels{0};
 std::atomic<std::uint64_t> completionStores{0};
 std::atomic<std::uint64_t> writeBackCompletions{0};
@@ -811,6 +855,7 @@ std::size_t SizeBucket(std::uint64_t bytes) {
 }
 
 struct HookSyncStats {
+    std::map<std::array<std::uint32_t, 3>, std::pair<std::uint64_t, double>> byWriters;
     std::map<HookSyncKey, HookSyncTotals> byKey;
     std::uint64_t count = 0, openTargets = 0, signaledTargets = 0, batchesFinished = 0;
     HookSyncOutcomes outcomes;
@@ -875,6 +920,12 @@ void ReportHookSyncs(HookSyncStats& stats) {
         report += text;
     }
     AgcDriver::ProfilePrint_nid_no_patch("%s\n", report.c_str());
+    report = "[hookorder] pending-write syncs by queue, read site and unfinished writers over the access (10 s; u: without a known queue, r: the queue's own computed-address stores, o: its other own writes, f: other queues' before the last unlanded label it passed, l: other queues' later or unordered):";
+    for (const auto& [key, totals] : stats.byWriters) {
+        std::snprintf(text, sizeof(text), " [0x%x %s %s%s%s%s%s: %llu/%.0fms]", key[0], GuestMemory::ReadSiteName(static_cast<GuestMemory::ReadSite>(key[1])), (key[2] & 1u) != 0u ? "u" : "", (key[2] & 2u) != 0u ? "r" : "", (key[2] & 4u) != 0u ? "o" : "", (key[2] & 8u) != 0u ? "f" : "", (key[2] & 16u) != 0u ? "l" : "", static_cast<unsigned long long>(totals.first), totals.second);
+        report += text;
+    }
+    AgcDriver::ProfilePrint_nid_no_patch("%s\n", report.c_str());
     stats = HookSyncStats{};
 }
 
@@ -885,6 +936,10 @@ public:
     HookSyncScope(const Recorder& recorder, std::uint64_t address, std::size_t bytes) : enabled(HookSyncProfiled()), address(address), bytes(bytes) {
         if (!enabled) return;
         info = recorder.DescribePendingWrite(address, bytes);
+        auto order = Recorder::ThreadReadOrder();
+        if (order.queue == Recorder::UnknownWriter) order.queue = GuestMemory::CurrentPacket().queue;
+        const auto kinds = recorder.PendingWriterKinds(address, bytes, order);
+        for (std::size_t kind = 0; kind < kinds.size(); ++kind) writers |= kinds[kind] ? 1u << kind : 0u;
         const auto packet = GuestMemory::CurrentPacket();
         key = HookSyncKey{packet.queue, packet.opcode, GuestMemory::CurrentReadSite(), {}};
         // Frame 0 is the hook's caller (the GuestMemory entry, or the driver code when the entry
@@ -907,6 +962,9 @@ public:
         auto& totals = stats.byKey[key];
         ++totals.count;
         totals.waitedMs += ms;
+        auto& byWriters = stats.byWriters[{key.queue, static_cast<std::uint32_t>(key.site), writers}];
+        ++byWriters.first;
+        byWriters.second += ms;
         totals.accessBytes += bytes;
         ++stats.count;
         stats.waitedMs += ms;
@@ -939,6 +997,7 @@ public:
 private:
     static constexpr std::size_t CompareLimit = 65536;
     bool enabled;
+    std::uint32_t writers = 0;
     std::uint64_t address;
     std::size_t bytes;
     std::optional<Recorder::PendingWriteInfo> info;
@@ -1444,6 +1503,7 @@ Recorder::~Recorder() {
     holdKept.clear();
     if (activeRecorder == this) {
         activeRecorder = nullptr;
+        ClearOrderedWrites();
         pendingWrites.store(nullptr, std::memory_order_release);
         publishGeneration.fetch_add(1, std::memory_order_release);
         pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
@@ -4331,6 +4391,8 @@ bool Recorder::noteWrite(std::uint64_t address, std::size_t bytes, bool ownLabel
     open->writeNotes.push_back(++writeNoteCount);
     if (published != nullptr && !SnapshotCovers(published.get(), address, end)) published = nullptr;
     open->writeValues.push_back(static_cast<std::int16_t>(value));
+    open->writeQueues.push_back(writerQueue);
+    noteOrder(*open, address, end, writerQueue);
     open->writeWords.push_back(word);
     if (!ownLabel) markOverwritten(address, end);
     // A poller waiting on this range learns that the open batch may now hold its producer.
@@ -4342,6 +4404,12 @@ bool Recorder::noteWrite(std::uint64_t address, std::size_t bytes, bool ownLabel
         return false;
     }
     return true;
+}
+
+void Recorder::noteOrder(const Batch& batch, std::uint64_t begin, std::uint64_t end, std::uint32_t writer) const {
+    if (activeRecorder != this) return;
+    if (OrderedReadMode() != OrderedReads::Off) IndexOrderedWrite(&batch, begin, end, writer, writeNoteCount);
+    notedWrites.store(writeNoteCount, std::memory_order_release);
 }
 
 void Recorder::noteWriteOn(Batch& batch, std::uint64_t address, std::size_t bytes, bool ownLabel) {
@@ -4364,6 +4432,8 @@ void Recorder::noteWriteOn(Batch& batch, std::uint64_t address, std::size_t byte
     batch.writeNotes.push_back(++writeNoteCount);
     if (published != nullptr && !SnapshotCovers(published.get(), address, address + bytes)) published = nullptr;
     batch.writeValues.push_back(-1);
+    batch.writeQueues.push_back(UnknownWriter);
+    noteOrder(batch, address, address + bytes, UnknownWriter);
     batch.writeWords.push_back(-1);
     if (!ownLabel) markOverwritten(address, address + bytes);
     if (activeRecorder == this) writeGeneration.fetch_add(1, std::memory_order_release);
@@ -4501,6 +4571,113 @@ bool Recorder::PendingWriteOverlaps(std::uint64_t address, std::size_t bytes) co
         if (overlaps(*batch, address, end)) return true;
     }
     return false;
+}
+
+Recorder::WriterScope::WriterScope(std::uint32_t queue) : previous(std::exchange(writerQueue, queue)) {}
+
+Recorder::WriterScope::~WriterScope() {
+    writerQueue = previous;
+}
+
+void Recorder::SetReadOrder(const ReadOrder& order) {
+    readOrder = order;
+}
+
+Recorder::ReadOrder Recorder::ThreadReadOrder() {
+    return readOrder;
+}
+
+std::uint64_t Recorder::NotedWrites() {
+    return notedWrites.load(std::memory_order_acquire);
+}
+
+namespace {
+
+enum class WriterKind : std::uint8_t { Unknown, OwnReach, Own, ForeignOrdered, ForeignUnordered, Count };
+
+WriterKind ClassifyWriter(std::uint32_t writer, std::uint64_t note, const Recorder::ReadOrder& order) {
+    if (writer == Recorder::UnknownWriter || order.queue == Recorder::UnknownWriter) return WriterKind::Unknown;
+    if (writer == order.queue) return WriterKind::Own;
+    return note <= order.notes ? WriterKind::ForeignOrdered : WriterKind::ForeignUnordered;
+}
+
+struct OrderedReadCounters {
+    std::atomic<std::uint64_t> unordered{0}, own{0}, ordered{0}, unknown{0}, unlanded{0};
+    std::atomic<std::int64_t> reportedMs{0};
+};
+
+void CountOrderedRead(std::atomic<std::uint64_t> OrderedReadCounters::* counter) {
+    static OrderedReadCounters counters;
+    (counters.*counter).fetch_add(1, std::memory_order_relaxed);
+    const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    auto last = counters.reportedMs.load(std::memory_order_relaxed);
+    if (nowMs - last < 10000 || !counters.reportedMs.compare_exchange_strong(last, nowMs)) return;
+    const auto take = [](std::atomic<std::uint64_t>& value) { return static_cast<unsigned long long>(value.exchange(0, std::memory_order_relaxed)); };
+    AgcDriver::ProfilePrint_nid_no_patch("[ordered-reads] queue reads over pending GPU writes (10 s): under other queues' unordered writes only %llu; waiting for the queue's own write %llu, another queue's ordered write %llu, a write without a known queue %llu, an unlanded label or image %llu\n", take(counters.unordered), take(counters.own), take(counters.ordered), take(counters.unknown), take(counters.unlanded));
+}
+
+std::atomic<int> orderedReadsForTest{-1};
+
+}
+
+Recorder::OrderedReads Recorder::OrderedReadMode() {
+    static const OrderedReads mode = [] {
+        const char* text = std::getenv("APS5_ORDERED_READS");
+        if (text == nullptr || std::strcmp(text, "0") == 0) return OrderedReads::Off;
+        return std::strcmp(text, "verify") == 0 ? OrderedReads::Verify : OrderedReads::On;
+    }();
+    const auto forced = orderedReadsForTest.load(std::memory_order_relaxed);
+    return forced < 0 ? mode : static_cast<OrderedReads>(forced);
+}
+
+void Recorder::SetOrderedReadModeForTest(std::optional<OrderedReads> mode) {
+    orderedReadsForTest.store(mode.has_value() ? static_cast<int>(*mode) : -1, std::memory_order_relaxed);
+}
+
+bool Recorder::PendingWritesUnordered(std::uint64_t address, std::size_t bytes) {
+    const auto& order = readOrder;
+    if (bytes == 0 || order.queue == UnknownWriter) return false;
+    const auto count = [](std::atomic<std::uint64_t> OrderedReadCounters::* counter) {
+        if (DrawProfiled()) CountOrderedRead(counter);
+    };
+    if ((QueuedLabelsOnThread::Get() && QueuedLabelOverlaps(address, bytes)) || !StorageTexture::PendingClearOnThread(address, bytes) || !LiveUnitsClear(address, bytes)) {
+        count(&OrderedReadCounters::unlanded);
+        return false;
+    }
+    const auto end = address + bytes;
+    {
+        auto& index = OrderedWriteIndex();
+        std::lock_guard lock(index.mutex);
+        for (const auto& entry : index.entries) {
+            if (address >= entry.end || entry.begin >= end) continue;
+            for (const auto& [batch, note] : entry.oldestByBatch) {
+                const auto kind = ClassifyWriter(entry.writer, note, order);
+                if (kind == WriterKind::ForeignUnordered) continue;
+                count(kind == WriterKind::Unknown ? &OrderedReadCounters::unknown : kind == WriterKind::Own ? &OrderedReadCounters::own : &OrderedReadCounters::ordered);
+                return false;
+            }
+        }
+    }
+    count(&OrderedReadCounters::unordered);
+    return true;
+}
+
+std::array<bool, 5> Recorder::PendingWriterKinds(std::uint64_t address, std::size_t bytes, const ReadOrder& order) const {
+    static_assert(static_cast<std::size_t>(WriterKind::Count) == 5);
+    std::array<bool, 5> kinds{};
+    const auto end = address + bytes;
+    const auto scan = [&](const Batch& batch) {
+        if (&batch != open.get() && gpuDone(batch)) return;
+        for (std::size_t index = 0; index < batch.writes.size(); ++index) {
+            if (address >= batch.writes[index].second || batch.writes[index].first >= end) continue;
+            auto kind = ClassifyWriter(batch.writeQueues[index], batch.writeNotes[index], order);
+            if (kind == WriterKind::Own && batch.writeValues[index] == ReachValue) kind = WriterKind::OwnReach;
+            kinds[static_cast<std::size_t>(kind)] = true;
+        }
+    };
+    if (open != nullptr) scan(*open);
+    for (const auto& batch : inFlight) scan(*batch);
+    return kinds;
 }
 
 bool Recorder::PendingStoreOverlaps(std::uint64_t address, std::size_t bytes) const {
@@ -5635,6 +5812,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
                 recorder.publishPendingWrites();
             } catch (...) {
             }
+            DropOrderedWrites(batch);
             try {
                 BdaResources::NoteFinished(recorder.context.device, batch->serial);
             } catch (...) {
@@ -5806,6 +5984,7 @@ void Recorder::discard(std::unique_ptr<Batch> batch) noexcept {
         publishPendingWrites();
     } catch (...) {
     }
+    DropOrderedWrites(batch.get());
 }
 
 void Recorder::removeLabels(Batch& batch) {

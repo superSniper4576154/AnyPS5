@@ -299,6 +299,29 @@ public:
     void NoteStampedWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static constexpr std::int16_t ReachValue = -2;
     void NotePendingReach(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+    static constexpr std::uint32_t UnknownWriter = 0xffffffffu;
+    class WriterScope {
+    public:
+        explicit WriterScope(std::uint32_t queue);
+        ~WriterScope();
+        WriterScope(const WriterScope&) = delete;
+        WriterScope& operator=(const WriterScope&) = delete;
+
+    private:
+        std::uint32_t previous;
+    };
+    struct ReadOrder {
+        std::uint32_t queue = UnknownWriter;
+        std::uint64_t notes = 0;
+    };
+    enum class OrderedReads : std::uint8_t { Off, On, Verify };
+    static void SetReadOrder(const ReadOrder& order);
+    static ReadOrder ThreadReadOrder();
+    static std::uint64_t NotedWrites();
+    static OrderedReads OrderedReadMode();
+    static void SetOrderedReadModeForTest(std::optional<OrderedReads> mode);
+    static bool PendingWritesUnordered(std::uint64_t address, std::size_t bytes);
+    std::array<bool, 5> PendingWriterKinds(std::uint64_t address, std::size_t bytes, const ReadOrder& order) const;
     bool PendingWriteOverlaps(std::uint64_t address, std::size_t bytes) const;
     bool PendingStoreOverlaps(std::uint64_t address, std::size_t bytes) const;
     bool PendingReachOverlaps(std::uint64_t address, std::size_t bytes) const;
@@ -821,6 +844,7 @@ private:
         std::vector<std::uint64_t> writeNotes;
         std::vector<std::uint64_t> stampedNotes;
         std::vector<std::int16_t> writeValues;
+        std::vector<std::uint32_t> writeQueues;
         std::vector<std::int64_t> writeWords;
         // In-place reads (see NotePendingRead), dying with the batch: a finished batch's reads are done.
         struct Read {
@@ -1093,6 +1117,7 @@ private:
     bool noteWrite(std::uint64_t address, std::size_t bytes, bool ownLabel = false, int value = -1, std::int64_t word = -1);
     void notePendingRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, int value);
     std::uint64_t newestNote(std::uint64_t address, std::size_t bytes, bool reach) const;
+    void noteOrder(const Batch& batch, std::uint64_t begin, std::uint64_t end, std::uint32_t writer) const;
     // Appends one range to `batch` (open or in flight) and publishes the snapshot if needed.
     void noteWriteOn(Batch& batch, std::uint64_t address, std::size_t bytes, bool ownLabel = false);
     void noteLabelOn(Batch& batch, std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool behindCompletion = false);
