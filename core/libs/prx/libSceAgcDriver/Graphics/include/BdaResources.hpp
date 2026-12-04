@@ -30,6 +30,13 @@ public:
     std::span<const std::byte> TableBytes() const;
     bool TableGuardCurrent(VkDevice device, std::span<const ShaderRecompiler::BdaAbi::Range> ranges);
     VkDescriptorBufferInfo Fault() const;
+    struct StoreFreeShader {
+        std::uint32_t stage = 0;
+        std::uint64_t variant = 0;
+        ShaderRecompiler::SharedSpirv spirv;
+    };
+    void ForbidStores(std::vector<StoreFreeShader> shaders) { storeFreeShaders = std::move(shaders); }
+    void NameProgram(std::uint64_t address) { program = address; }
     void CheckFault() const;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> TakeWrittenPages() const;
     std::vector<GuestBufferMemory::StorePage> TakeStorePages() const;
@@ -105,6 +112,8 @@ private:
     // BdaResources.cpp, which refers to it weakly).
     void checkFault(const BdaResources& record) const;
     void markWrittenPages(const BdaResources& record) const;
+    void checkStoreFault(const ShaderRecompiler::BdaAbi::Fault& report) const;
+    [[noreturn]] void failStoreProof(std::uint64_t address, std::uint64_t bytes, const StoreFreeShader* shader, const char* outcome) const;
     void collectStorePages() const;
     void attachStorePages() const;
     void checkSrtGuard(const BdaResources& faults) const;
@@ -114,6 +123,8 @@ private:
     std::shared_ptr<BdaFaultChunk> faultChunk;
     VkDeviceSize faultOffset = 0;
     bool reportOnly = false;
+    std::uint64_t program = 0;
+    std::vector<StoreFreeShader> storeFreeShaders;
     const TextureService* textureService = nullptr;
     std::uint64_t lastUse = 0;
     bool privateSlot = false;

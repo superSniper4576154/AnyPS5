@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/SpirvStoreProof.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
@@ -132,6 +133,7 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, Guest
     };
     request.useCache = false;
     auto result = ShaderRecompiler::Recompile(request);
+    Require(!AgcDriver::Graphics::SpirvStoresOutsideGuestMemory(result.spirv.Words()), "runtime formatted store: a store through a descriptor loaded at run time was proven to miss guest memory");
     Require((FindFunction(result, "store_formatted_gpu_buffer_x" + std::to_string(components)) != 0u) == (format == 0u), "runtime formatted store: the runtime and constant-format shaders did not take distinct store paths");
     return result;
 }

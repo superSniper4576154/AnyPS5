@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/SpirvStoreProof.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "BdaAbi.hpp"
 #include "Recompiler.hpp"
@@ -129,7 +130,7 @@ int main() {
         auto storingTable = readingTable;
         storingTable.bdaWrites = true;
         static_cast<void>(AgcDriver::DriverDetail::DispatchWriteRanges(storingTable, bounded));
-        Require(!bounded, "a dispatch that stores through its address table is bounded");
+        Require(bounded == AgcDriver::Graphics::StoreProofEnabled(), "a dispatch that stores through its address table is bounded, or one whose module makes no store is not with the store proof");
         auto tables = program;
         auto& table = tables.bindings[0];
         table.role = ShaderRecompiler::DescriptorRole::ImageTable;

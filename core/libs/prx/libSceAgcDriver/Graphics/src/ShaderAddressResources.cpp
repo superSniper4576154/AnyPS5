@@ -1,7 +1,11 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
-#include "BindlessImageAbi.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/SpirvStoreProof.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include "SpirvStoredPointers.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
+#include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdlib>
 #include <map>
@@ -14,41 +18,6 @@
 namespace AgcDriver::Graphics {
 
 namespace {
-
-std::uint32_t pointerOperandStored(std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
-    switch (static_cast<spv::Op>(opcode)) {
-    case spv::OpStore:
-    case spv::OpCopyMemory:
-    case spv::OpCopyMemorySized:
-    case spv::OpAtomicStore:
-    case spv::OpAtomicFlagClear:
-    case spv::OpCooperativeMatrixStoreKHR:
-    case spv::OpCooperativeMatrixStoreNV:
-    case spv::OpCooperativeMatrixStoreTensorNV:
-        return instruction.size() > 1 ? instruction[1] : 0u;
-    case spv::OpAtomicExchange:
-    case spv::OpAtomicCompareExchange:
-    case spv::OpAtomicCompareExchangeWeak:
-    case spv::OpAtomicIIncrement:
-    case spv::OpAtomicIDecrement:
-    case spv::OpAtomicIAdd:
-    case spv::OpAtomicISub:
-    case spv::OpAtomicSMin:
-    case spv::OpAtomicUMin:
-    case spv::OpAtomicSMax:
-    case spv::OpAtomicUMax:
-    case spv::OpAtomicAnd:
-    case spv::OpAtomicOr:
-    case spv::OpAtomicXor:
-    case spv::OpAtomicFlagTestAndSet:
-    case spv::OpAtomicFMinEXT:
-    case spv::OpAtomicFMaxEXT:
-    case spv::OpAtomicFAddEXT:
-        return instruction.size() > 3 ? instruction[3] : 0u;
-    default:
-        return 0u;
-    }
-}
 
 bool definesNoPointerValue(std::uint32_t opcode) {
     switch (static_cast<spv::Op>(opcode)) {
@@ -99,62 +68,20 @@ bool referencesNoValue(std::uint32_t opcode) {
     }
 }
 
-template<typename TVisit>
-bool forEachInstruction(std::span<const std::uint32_t> words, const TVisit& visit) {
-    for (std::size_t at = 5; at < words.size();) {
-        const auto count = words[at] >> 16u;
-        if (count == 0 || at + count > words.size()) return false;
-        visit(words[at] & 0xffffu, words.subspan(at, count));
-        at += count;
-    }
-    return true;
-}
-
-std::unordered_set<std::uint32_t> heapHeaderPointers(std::span<const std::uint32_t> words) {
-    std::unordered_map<std::uint32_t, std::uint32_t> sets;
-    std::unordered_map<std::uint32_t, std::uint32_t> bindings;
-    std::unordered_map<std::uint32_t, std::span<const std::uint32_t>> definitions;
-    forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
-        if (opcode == spv::OpDecorate && instruction.size() == 4 && instruction[2] == spv::DecorationDescriptorSet) sets[instruction[1]] = instruction[3];
-        if (opcode == spv::OpDecorate && instruction.size() == 4 && instruction[2] == spv::DecorationBinding) bindings[instruction[1]] = instruction[3];
-        const bool defined = opcode == spv::OpAccessChain || opcode == spv::OpInBoundsAccessChain || opcode == spv::OpLoad || opcode == spv::OpUConvert || opcode == spv::OpShiftLeftLogical || opcode == spv::OpBitwiseOr || opcode == spv::OpIAdd || opcode == spv::OpConvertUToPtr;
-        if (defined && instruction.size() > 3) definitions[instruction[2]] = instruction;
-    });
-    const auto definition = [&](std::uint32_t id, spv::Op opcode, std::size_t operands) -> std::span<const std::uint32_t> {
-        const auto found = definitions.find(id);
-        if (found == definitions.end() || (found->second[0] & 0xffffu) != static_cast<std::uint32_t>(opcode) || found->second.size() != 3u + operands) return {};
-        return found->second;
-    };
-    const auto headerVariable = [&](std::uint32_t id) {
-        const auto set = sets.find(id);
-        const auto binding = bindings.find(id);
-        return set != sets.end() && binding != bindings.end() && set->second == ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet && binding->second == ShaderRecompiler::BindlessImageAbi::HeaderBinding;
-    };
-    const auto headerWide = [&](std::uint32_t id) {
-        const auto widened = definition(id, spv::OpUConvert, 1u);
-        if (widened.empty()) return false;
-        const auto load = definitions.find(widened[3]);
-        if (load == definitions.end() || (load->second[0] & 0xffffu) != spv::OpLoad || load->second.size() < 4u) return false;
-        const auto chain = definitions.find(load->second[3]);
-        if (chain == definitions.end() || ((chain->second[0] & 0xffffu) != spv::OpAccessChain && (chain->second[0] & 0xffffu) != spv::OpInBoundsAccessChain)) return false;
-        return headerVariable(chain->second[3]);
-    };
-    const auto headerAddress = [&](std::uint32_t id) {
-        const auto joined = definition(id, spv::OpBitwiseOr, 2u);
-        if (joined.empty()) return false;
-        for (std::size_t low = 3; low < 5; ++low) {
-            const auto high = definition(joined[low == 3 ? 4 : 3], spv::OpShiftLeftLogical, 2u);
-            if (headerWide(joined[low]) && !high.empty() && headerWide(high[3])) return true;
-        }
-        return false;
-    };
-    std::unordered_set<std::uint32_t> result;
-    for (const auto& [id, instruction] : definitions) {
-        if ((instruction[0] & 0xffffu) != spv::OpConvertUToPtr || instruction.size() != 4u) continue;
-        const auto sum = definition(instruction[3], spv::OpIAdd, 2u);
-        if (!sum.empty() && (headerAddress(sum[3]) || headerAddress(sum[4]))) result.insert(id);
-    }
-    return result;
+bool storesProvenOutsideGuestMemory(const ShaderRecompiler::SharedSpirv& spirv, std::uint64_t hash) {
+    const auto started = std::chrono::steady_clock::now();
+    const bool proven = SpirvStoresOutsideGuestMemory(spirv.Words()) || StoresProvenForTest();
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    if (!profile) return proven;
+    static std::atomic<std::uint64_t> examined{0};
+    static std::atomic<std::uint64_t> found{0};
+    static std::atomic<std::uint64_t> microseconds{0};
+    const auto us = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count());
+    const auto count = examined.fetch_add(1, std::memory_order_relaxed) + 1u;
+    const auto provenCount = found.fetch_add(proven ? 1u : 0u, std::memory_order_relaxed) + (proven ? 1u : 0u);
+    const auto total = microseconds.fetch_add(us, std::memory_order_relaxed) + us;
+    if (proven || std::has_single_bit(count)) AgcDriver::ProfilePrint_nid_no_patch("[store-proof] module %016llx (%zu words) %s in %.2f ms; %llu of %llu storing modules proven to store outside guest memory, %.1f ms in all\n", static_cast<unsigned long long>(hash), spirv.Words().size(), proven ? "proven" : "open", static_cast<double>(us) / 1000.0, static_cast<unsigned long long>(provenCount), static_cast<unsigned long long>(count), static_cast<double>(total) / 1000.0);
+    return proven;
 }
 
 bool storesThroughAddressesCached(const ShaderRecompiler::SharedSpirv& spirv) {
@@ -166,7 +93,7 @@ bool storesThroughAddressesCached(const ShaderRecompiler::SharedSpirv& spirv) {
         std::lock_guard lock(mutex);
         if (const auto found = known.find(key); found != known.end()) return found->second;
     }
-    const bool stores = SpirvStoresThroughAddresses(spirv.Words());
+    const bool stores = SpirvStoresThroughAddresses(spirv.Words()) && !(StoreProofEnabled() && storesProvenOutsideGuestMemory(spirv, hash.low));
     std::lock_guard lock(mutex);
     known.emplace(key, stores);
     return stores;
@@ -196,19 +123,19 @@ bool ShaderStoresThroughAddresses(const ShaderRecompiler::SharedSpirv& spirv) {
 bool SpirvStoresThroughAddresses(std::span<const std::uint32_t> words) {
     if (words.size() < 5 || words[0] != spv::MagicNumber) return true;
     std::unordered_set<std::uint32_t> pointerTypes;
-    const bool readable = forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
+    const bool readable = ForEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
         if ((opcode == spv::OpTypePointer || opcode == spv::OpTypeUntypedPointerKHR) && instruction.size() > 2 && instruction[2] == spv::StorageClassPhysicalStorageBuffer) pointerTypes.insert(instruction[1]);
     });
     if (!readable) return true;
     if (pointerTypes.empty()) return false;
     std::unordered_set<std::uint32_t> pointers;
-    forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
+    ForEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
         if (instruction.size() > 2 && !definesNoPointerValue(opcode) && pointerTypes.contains(instruction[1])) pointers.insert(instruction[2]);
     });
-    const auto heapHeader = heapHeaderPointers(words);
+    const auto heapHeader = HeapHeaderPointers(words);
     bool stores = false;
-    forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
-        const auto pointer = pointerOperandStored(opcode, instruction);
+    ForEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
+        const auto pointer = PointerOperandStored(opcode, instruction);
         const bool extendedWithPointer = opcode == spv::OpExtInst && std::any_of(instruction.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(5u, instruction.size())), instruction.end(), [&](std::uint32_t operand) { return pointers.contains(operand); });
         stores = stores || extendedWithPointer || (pointer != 0 && pointers.contains(pointer) && !heapHeader.contains(pointer));
     });
@@ -222,7 +149,7 @@ bool SpirvFaultReportOnly(std::span<const std::uint32_t> words, std::uint32_t se
     std::unordered_map<std::uint32_t, std::uint32_t> bindings;
     std::unordered_map<std::uint32_t, std::uint32_t> constants;
     std::unordered_map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> selects;
-    const bool readable = forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
+    const bool readable = ForEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
         if (opcode == spv::OpDecorate && instruction.size() == 4 && instruction[2] == spv::DecorationDescriptorSet) sets[instruction[1]] = instruction[3];
         if (opcode == spv::OpDecorate && instruction.size() == 4 && instruction[2] == spv::DecorationBinding) bindings[instruction[1]] = instruction[3];
         if (opcode == spv::OpConstant && instruction.size() == 4) constants[instruction[2]] = instruction[3];
@@ -246,14 +173,14 @@ bool SpirvFaultReportOnly(std::span<const std::uint32_t> words, std::uint32_t se
     };
     bool reportOnly = !buffers.empty();
     std::unordered_set<std::uint32_t> reportPointers;
-    forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
+    ForEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
         if (!chainsBuffer(opcode, instruction)) return;
         reportOnly = reportOnly && instruction.size() == 6 && constantBelow(instruction[4], 1) && constantBelow(instruction[5], reportWords);
         reportPointers.insert(instruction[2]);
     });
-    forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
+    ForEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
         if (!reportOnly || referencesNoValue(opcode) || chainsBuffer(opcode, instruction) || (opcode == spv::OpVariable && instruction.size() > 2 && buffers.contains(instruction[2]))) return;
-        const auto accessed = opcode == spv::OpLoad || opcode == spv::OpAtomicLoad ? (instruction.size() > 3 ? instruction[3] : 0u) : pointerOperandStored(opcode, instruction);
+        const auto accessed = opcode == spv::OpLoad || opcode == spv::OpAtomicLoad ? (instruction.size() > 3 ? instruction[3] : 0u) : PointerOperandStored(opcode, instruction);
         const auto references = std::count_if(instruction.begin() + 1, instruction.end(), [&](std::uint32_t word) { return buffers.contains(word) || reportPointers.contains(word); });
         reportOnly = references == (reportPointers.contains(accessed) ? 1 : 0);
     });
