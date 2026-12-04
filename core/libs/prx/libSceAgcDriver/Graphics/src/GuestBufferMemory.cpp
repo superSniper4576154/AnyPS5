@@ -9481,7 +9481,7 @@ public:
             policy.report = [](const std::string& line) { AgcDriver::ProfilePrint_nid_no_patch("%s\n", line.c_str()); };
             stampsRequested = true;
         }
-        const auto [frames, busyMs] = Recorder::FrameGpuBusy();
+        const auto [frames, busyMs] = Recorder::StagingFrameBusy();
         const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
         return policy.InPlace(begin, end, use, frames, busyMs, nowMs);
     }

@@ -2982,6 +2982,30 @@ void Recorder::NoteFrameGpuBusy(double milliseconds) {
     settledFrames.fetch_add(1, std::memory_order_release);
 }
 
+namespace {
+std::atomic<std::uint64_t> stagingFrames{0};
+std::atomic<std::uint64_t> stagingFrameBusyNs{0};
+}
+
+bool Recorder::StagingAllFrames() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_STAGING_ALL_FRAMES");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    return enabled;
+}
+
+void Recorder::NoteStagingFrame(double milliseconds) {
+    stagingFrameBusyNs.fetch_add(static_cast<std::uint64_t>(milliseconds * 1e6), std::memory_order_relaxed);
+    stagingFrames.fetch_add(1, std::memory_order_release);
+}
+
+std::pair<std::uint64_t, double> Recorder::StagingFrameBusy() {
+    if (StagingAllFrames()) return FrameGpuBusy();
+    const auto frames = stagingFrames.load(std::memory_order_acquire);
+    return {frames, static_cast<double>(stagingFrameBusyNs.load(std::memory_order_relaxed)) / 1e6};
+}
+
 std::pair<std::uint64_t, double> Recorder::FrameGpuBusy() {
     const auto frames = settledFrames.load(std::memory_order_acquire);
     return {frames, static_cast<double>(settledFrameBusyNs.load(std::memory_order_relaxed)) / 1e6};
@@ -3980,15 +4004,17 @@ bool Recorder::FlipReadCheck() {
     return enabled;
 }
 
-std::vector<Recorder::Completed> Recorder::CompletedBatches(std::uint64_t afterSerial, std::uint64_t throughSerial, std::size_t& missing) const {
+std::vector<Recorder::Completed> Recorder::CompletedBatches(std::uint64_t afterSerial, std::uint64_t throughSerial, std::size_t& missing, std::size_t window) const {
     std::vector<Completed> found;
     missing = 0;
     if (throughSerial <= afterSerial) return found;
     std::lock_guard lock(completedMutex);
     for (auto serial = afterSerial + 1; serial <= throughSerial; ++serial) {
         const auto& entry = completed[serial % completed.size()];
-        if (entry.serial == serial) found.push_back(entry);
-        else ++missing;
+        bool dropped = entry.serial != serial;
+        for (auto later = serial + window; !dropped && later < serial + completed.size(); later += window) dropped = completed[later % completed.size()].serial == later;
+        if (dropped) ++missing;
+        else found.push_back(entry);
     }
     return found;
 }

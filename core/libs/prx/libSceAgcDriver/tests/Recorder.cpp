@@ -2081,6 +2081,22 @@ void batchStampTests(Recorder& recorder) {
             Require(batch.gpuStartNs == 0 && batch.gpuEndNs == 0, "batch stamps were written with profiling off");
         }
     }
+    constexpr std::size_t FrameBatches = 1200;
+    const auto before = recorder.Submissions();
+    for (std::size_t index = 0; index < FrameBatches; ++index) {
+        recorder.NotePendingWrite(0x60000, 0x100);
+        recorder.Submit();
+    }
+    recorder.Sync();
+    std::size_t missing = 0;
+    const auto frame = recorder.CompletedBatches(before, before + FrameBatches, missing);
+    Require(missing == 0 && frame.size() == FrameBatches, "a frame of " + std::to_string(FrameBatches) + " batches lost " + std::to_string(missing) + " completion records");
+    const auto kept = recorder.CompletedBatches(before, before + FrameBatches, missing, Recorder::StagingFrameWindow);
+    Require(kept.size() == Recorder::StagingFrameWindow && missing == FrameBatches - Recorder::StagingFrameWindow && kept.front().serial == before + FrameBatches - Recorder::StagingFrameWindow + 1, "the staging policy's window of " + std::to_string(Recorder::StagingFrameWindow) + " batches kept " + std::to_string(kept.size()));
+    const auto busy = Recorder::FrameGpuBusy();
+    const auto staging = Recorder::StagingFrameBusy();
+    Recorder::NoteFrameGpuBusy(1.0);
+    Require(Recorder::FrameGpuBusy().first == busy.first + 1 && Recorder::StagingFrameBusy().first == staging.first + (Recorder::StagingAllFrames() ? 1u : 0u), "a frame outside the staging policy's window reached the policy, or its switch did not pass it");
     std::cout << "batch stamps " << (Recorder::BatchStampsEnabled() ? "checked" : "off") << '\n';
 }
 

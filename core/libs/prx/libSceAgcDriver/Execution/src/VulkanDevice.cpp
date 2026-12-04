@@ -902,6 +902,7 @@ struct VulkanDevice::State {
         std::uint64_t throughSerial;
     };
     std::deque<RetiredRange> retiredRanges;
+    std::deque<RetiredRange> stagingRanges;
     AgcDriver::Mutex presentMutex;
     // The presentation present() submitted and QueuePresent has not handed to the swapchain.
     bool queuePending = false;
@@ -1172,7 +1173,9 @@ struct VulkanDevice::State {
         presentCounters.batchesAfterFlip += afterFlip;
         if (auto* frame = PerformanceContext::Current()) frame->NoteRetired(afterFlip, 0, 0);
         retiredRanges.push_back({slot.previousSerial, slot.recorderSerial});
+        if (!Graphics::Recorder::StagingAllFrames()) stagingRanges.push_back({slot.previousSerial, slot.recorderSerial});
         SettleRetired(false);
+        SettleStagingFrames();
     }
 
     // The GPU accounting of retired slots ([present] line, frame record): a batch's completion
@@ -1213,6 +1216,26 @@ struct VulkanDevice::State {
             presentCounters.gpuUnread += missing;
             presentCounters.readsChecked += checked;
             presentCounters.readsOverwritten += overwritten;
+        }
+    }
+
+    void SettleStagingFrames() {
+        constexpr auto window = Graphics::Recorder::StagingFrameWindow;
+        const auto newest = recorder->NewestSubmitted();
+        while (!stagingRanges.empty()) {
+            const auto range = stagingRanges.front();
+            std::size_t missing = 0;
+            const auto batches = recorder->CompletedBatches(range.afterSerial, range.throughSerial, missing, window);
+            if (missing != 0 && newest < range.afterSerial + window / 2) break;
+            stagingRanges.pop_front();
+            double busyMs = 0;
+            bool stamped = false;
+            for (const auto& batch : batches) {
+                if (batch.gpuEndNs <= batch.gpuStartNs) continue;
+                busyMs += (batch.gpuEndNs - batch.gpuStartNs) / 1e6;
+                stamped = true;
+            }
+            if (stamped && missing == 0) Graphics::Recorder::NoteStagingFrame(busyMs);
         }
     }
 
