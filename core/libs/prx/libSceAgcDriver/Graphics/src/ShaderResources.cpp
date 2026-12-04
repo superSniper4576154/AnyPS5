@@ -8577,6 +8577,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder) {
     {
         const auto packet = GuestMemory::CurrentPacket();
         const Recorder::WriterScope writer(packet.opcode == GuestMemory::NoPacket ? Recorder::UnknownWriter : packet.queue);
+        Recorder::LogShaderWrites(guestMemory.Writes());
         recorder.NotePendingWrites(guestMemory.Writes());
         if (usesBda && !bdaReadOnly) {
             std::vector<std::pair<std::uint64_t, std::uint64_t>> reachable;

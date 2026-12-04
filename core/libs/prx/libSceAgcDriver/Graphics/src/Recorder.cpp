@@ -4601,8 +4601,11 @@ Recorder::WriteLogScope::~WriteLogScope() {
     activeWriteLog = previous;
 }
 
-void Recorder::NotePendingWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+void Recorder::LogShaderWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
     if (activeWriteLog != nullptr) activeWriteLog->insert(activeWriteLog->end(), ranges.begin(), ranges.end());
+}
+
+void Recorder::NotePendingWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
     notePendingRanges(ranges, -1);
 }
 
