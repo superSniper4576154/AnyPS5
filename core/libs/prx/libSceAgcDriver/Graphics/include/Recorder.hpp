@@ -248,7 +248,9 @@ public:
     void FlushDeferredReleases();
     static constexpr std::size_t KeptBytesBudget = std::size_t{512} << 20u;
     void BoundKeptBytes();
+    bool SettleKeptBytesUnlocked(GuestMemory::GpuLockSite site);
     std::size_t InFlightKeptBytes() const { return inFlightKeptBytes; }
+    std::size_t InFlightKeptBytesPerBatch() const { return perBatchKeptBytes; }
     enum class SnapshotUse : std::uint8_t { Storage, Vertex, Index16, Index32, Index16Restart, Index32Restart, PaddedVertex };
     static constexpr std::size_t DrawSnapshotBudget = std::size_t{1024} << 20u;
     static constexpr std::size_t DrawSnapshotEntries = 1024;
@@ -922,7 +924,8 @@ private:
         VkFence fence = VK_NULL_HANDLE;
         std::vector<std::shared_ptr<void>> kept;
         std::size_t keptBytes = 0;
-        std::unordered_set<const void*> keptOwners;
+        std::unordered_map<const void*, std::size_t> keptOwners;
+        bool ownersShared = false;
         std::array<std::shared_ptr<DeviceBuffer>, static_cast<std::size_t>(UploadScratch::Count)> uploadScratch;
         std::vector<std::function<void()>> completions;
         std::vector<std::function<void()>> discards;
@@ -1188,6 +1191,10 @@ private:
     // it is the target), the timeline wait with the mutex released, then the completions up to it.
     // Returns false when the locked path must run instead (no timeline, nested acquisition, off).
     bool syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int source, const void* site);
+    UnlockedFinish waitUnlocked(std::uint64_t target, GuestMemory::GpuLockSite site);
+    void countInFlight(Batch& batch);
+    void uncountInFlight(const Batch& batch);
+    std::uint64_t keptBytesTarget() const;
     // `source` is the CountSync source the wait is attributed to.
     void finish(std::unique_ptr<Batch> batch, bool wait, int source, bool releaseNow = false);
     void discard(std::unique_ptr<Batch> batch) noexcept;
@@ -1278,6 +1285,12 @@ private:
     mutable std::shared_ptr<const WriteRanges> published;
     std::uint64_t submissions = 0;
     std::size_t inFlightKeptBytes = 0;
+    std::size_t perBatchKeptBytes = 0;
+    struct InFlightOwner {
+        std::size_t batches = 0;
+        std::size_t bytes = 0;
+    };
+    std::unordered_map<const void*, InFlightOwner> inFlightOwners;
     std::uint64_t writeNoteCount = 0;
     std::shared_ptr<Buffer> drawUpload;
     VkDeviceSize drawUploadUsed = 0;

@@ -271,6 +271,60 @@ void SharedOwnerCountsOncePerBatch() {
     recorder.Sync();
 }
 
+void SharedOwnerCountsOnceInFlight() {
+    const bool perBatch = std::getenv("APS5_KEPT_BYTES_PER_BATCH") != nullptr;
+    mock = MockDevice{};
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Recorder recorder(mockContext());
+    auto shared = std::make_shared<int>(0);
+    for (int batch = 0; batch < 5; ++batch) {
+        recorder.Keep(shared);
+        recorder.KeepBytes(shared.get(), Budget);
+        recorder.Submit();
+    }
+    Expect(recorder.InFlightKeptBytesPerBatch() == 5 * Budget, "five batches keeping one owner's budget count " + std::to_string(recorder.InFlightKeptBytesPerBatch()) + " bytes per batch");
+    Expect(recorder.InFlightKeptBytes() == (perBatch ? 5 * Budget : Budget), "five batches keeping one owner's budget count " + std::to_string(recorder.InFlightKeptBytes()) + " kept bytes in flight");
+    recorder.BoundKeptBytes();
+    Expect(mock.fenceWaits == (perBatch ? 3u : 0u) && recorder.InFlightBatches() == (perBatch ? 2u : 5u), "the bound waited for " + std::to_string(mock.fenceWaits) + " batches that keep one owner's budget and left " + std::to_string(recorder.InFlightBatches()) + " in flight");
+    auto first = std::make_shared<int>(1);
+    auto second = std::make_shared<int>(2);
+    recorder.Keep(first);
+    recorder.KeepBytes(first.get(), Budget);
+    recorder.Submit();
+    recorder.Keep(second);
+    recorder.KeepBytes(second.get(), Budget);
+    recorder.Keep(std::make_shared<int>(3), Budget / 2);
+    recorder.Submit();
+    mock.fenceWaits = 0;
+    recorder.BoundKeptBytes();
+    Expect(recorder.InFlightKeptBytes() <= 2 * Budget, "the bound left " + std::to_string(recorder.InFlightKeptBytes()) + " kept bytes in flight over distinct owners");
+    if (!perBatch) {
+        Expect(mock.fenceWaits == 6 && recorder.InFlightBatches() == 1 && recorder.InFlightKeptBytes() == Budget + Budget / 2, "the bound over a shared owner and two distinct ones waited for " + std::to_string(mock.fenceWaits) + " batches and left " + std::to_string(recorder.InFlightKeptBytes()) + " kept bytes in flight");
+    }
+    recorder.Sync();
+    Expect(recorder.InFlightKeptBytes() == 0 && recorder.InFlightKeptBytesPerBatch() == 0, "a synced recorder still counts kept bytes in flight");
+}
+
+void OwnerKeptAgainWithMoreBytes() {
+    const bool perBatch = std::getenv("APS5_KEPT_BYTES_PER_BATCH") != nullptr;
+    mock = MockDevice{};
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Recorder recorder(mockContext());
+    auto shared = std::make_shared<int>(0);
+    recorder.Keep(shared);
+    recorder.KeepBytes(shared.get(), Budget);
+    recorder.Submit();
+    recorder.Keep(shared);
+    recorder.KeepBytes(shared.get(), 2 * Budget);
+    recorder.Submit();
+    Expect(recorder.InFlightKeptBytes() == (perBatch ? 3 * Budget : 2 * Budget), "an owner kept again with more bytes counts " + std::to_string(recorder.InFlightKeptBytes()) + " kept bytes in flight");
+    mock.signaled.begin()->second = true;
+    Expect(!recorder.Reap() && recorder.InFlightBatches() == 1, "a reap did not retire exactly the finished batch");
+    Expect(recorder.InFlightKeptBytes() == 2 * Budget, "the owner a batch in flight still keeps counts " + std::to_string(recorder.InFlightKeptBytes()) + " kept bytes after the older batch was reaped");
+    for (auto& [fence, signaled] : mock.signaled) signaled = true;
+    Expect(recorder.Reap() && recorder.InFlightKeptBytes() == 0 && recorder.InFlightKeptBytesPerBatch() == 0, "the last batch keeping the owner was reaped and its bytes still count");
+}
+
 template<typename Condition>
 bool EventuallyTrue(Condition&& condition) {
     for (int attempt = 0; attempt < 5000 && !condition(); ++attempt) {
@@ -460,6 +514,8 @@ int main() {
         SyncedWithinTwiceTheBudget();
         CountFollowsEveryPath();
         SharedOwnerCountsOncePerBatch();
+        SharedOwnerCountsOnceInFlight();
+        OwnerKeptAgainWithMoreBytes();
         RetentionGrowsWithoutDuplicates();
         RetentionAfterFailedSubmission();
         SubmittedWorkRunningFollowsTheLastBatch();

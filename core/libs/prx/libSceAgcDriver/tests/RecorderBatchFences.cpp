@@ -67,9 +67,18 @@ struct MockDevice {
     VkResult waitResult = VK_SUCCESS;
     VkResult pollResult = VK_SUCCESS;
     VkResult idleResult = VK_SUCCESS;
+    std::uint64_t lockedGpuWaits = 0;
+    std::uint64_t unlockedGpuWaits = 0;
+    std::function<void()> duringWait;
 };
 
 MockDevice mock;
+
+void CountGpuWait(bool pending) {
+    if (!pending) return;
+    if (AgcDriver::GuestMemory::GpuMutex().HeldByThisThread()) ++mock.lockedGpuWaits;
+    else ++mock.unlockedGpuWaits;
+}
 std::mutex mockLock;
 
 bool Owner() {
@@ -141,6 +150,7 @@ VKAPI_ATTR VkResult VKAPI_CALL mockWaitForFences(VkDevice, std::uint32_t, const 
     ++mock.fenceWaits;
     if (mock.waitResult != VK_SUCCESS) return mock.waitResult;
     const auto fence = fences[0];
+    CountGpuWait(!mock.signaled.at(fence));
     if (!mock.signaled.at(fence)) CompleteUntil([&](const Entry& entry) { return entry.fence == fence; });
     return mock.signaled.at(fence) ? VK_SUCCESS : VK_TIMEOUT;
 }
@@ -181,10 +191,12 @@ VKAPI_ATTR VkResult VKAPI_CALL mockWaitSemaphores(VkDevice, const VkSemaphoreWai
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         return VK_TIMEOUT;
     }
+    if (mock.duringWait) mock.duringWait();
     std::lock_guard lock(mockLock);
     ++mock.semaphoreWaits;
     if (mock.waitResult != VK_SUCCESS) return mock.waitResult;
     const auto target = info->pValues[0];
+    CountGpuWait(mock.timelineValue < target);
     if (mock.timelineValue < target) CompleteUntil([&](const Entry& entry) { return entry.signal >= target; });
     return mock.timelineValue >= target ? VK_SUCCESS : VK_TIMEOUT;
 }
@@ -524,6 +536,62 @@ void FailedPoll(Mode mode) {
     ExpectNoLeaks(mode);
 }
 
+void KeptBytesSettle(Mode mode) {
+    const bool lockedWait = std::getenv("APS5_LOCKED_KEPT_BYTES_WAIT") != nullptr;
+    const bool expectSettle = mode != Mode::NoTimeline && !lockedWait;
+    constexpr auto Budget = Recorder::KeptBytesBudget;
+    constexpr auto site = AgcDriver::GuestMemory::GpuLockSite::Dispatch;
+    Begin(mode);
+    auto& gpu = AgcDriver::GuestMemory::GpuMutex();
+    std::lock_guard hold(gpu);
+    {
+        const auto recorder = Make(mode);
+        std::vector<std::weak_ptr<int>> kept;
+        std::vector<int> completed;
+        const auto submit = [&](int index) {
+            auto object = std::make_shared<int>(index);
+            kept.push_back(object);
+            recorder->Keep(std::move(object), Budget);
+            recorder->OnComplete([&completed, index] { completed.push_back(index); });
+            recorder->Submit();
+        };
+        for (int index = 0; index < 2; ++index) submit(index);
+        Expect(mode, !recorder->SettleKeptBytesUnlocked(site) && mock.lockedGpuWaits + mock.unlockedGpuWaits == 0, "a settle with twice the budget in flight waited for the GPU");
+        for (int index = 2; index < 4; ++index) submit(index);
+        bool otherTook = false;
+        mock.duringWait = [&] {
+            std::thread other([&] {
+                if (!gpu.try_lock()) return;
+                otherTook = true;
+                gpu.unlock();
+            });
+            other.join();
+        };
+        const bool settled = recorder->SettleKeptBytesUnlocked(site);
+        mock.duringWait = nullptr;
+        Expect(mode, settled == expectSettle, std::string("the settle with four budgets in flight ") + (settled ? "waited" : "did not wait") + " without the mutex");
+        Expect(mode, otherTook == expectSettle, std::string("another thread ") + (otherTook ? "took" : "could not take") + " the GPU mutex during the settle's wait");
+        Expect(mode, gpu.HeldByThisThread() && gpu.DepthOnThisThread() == 1, "the settle did not take the GPU mutex back at the caller's depth");
+        Expect(mode, mock.lockedGpuWaits == 0 && mock.unlockedGpuWaits == (expectSettle ? 1u : 0u), "the settle made " + Count(mock.lockedGpuWaits) + " GPU waits under the mutex and " + Count(mock.unlockedGpuWaits) + " without it");
+        Expect(mode, completed.empty() && recorder->InFlightBatches() == 4 && recorder->InFlightKeptBytes() == 4 * Budget, "the settle finished batches or ran completions; the bound finishes them where it did before");
+        Expect(mode, std::none_of(kept.begin(), kept.end(), [](const auto& object) { return object.expired(); }), "the settle released kept objects");
+        recorder->BoundKeptBytes();
+        Expect(mode, completed == std::vector<int>{0, 1}, "the bound did not run the completions of the two oldest batches in order");
+        Expect(mode, recorder->InFlightBatches() == 2 && recorder->InFlightKeptBytes() == 2 * Budget, "the bound left " + Count(recorder->InFlightBatches()) + " batches and " + Count(recorder->InFlightKeptBytes()) + " kept bytes in flight");
+        Expect(mode, kept[0].expired() && kept[1].expired() && !kept[2].expired() && !kept[3].expired(), "the bound did not release exactly the two oldest batches' objects");
+        Expect(mode, mock.lockedGpuWaits == (expectSettle ? 0u : 2u), "the bound made " + Count(mock.lockedGpuWaits) + " GPU waits under the mutex after the settle");
+        for (int index = 4; index < 6; ++index) submit(index);
+        mock.lockedGpuWaits = mock.unlockedGpuWaits = 0;
+        {
+            std::lock_guard nested(gpu);
+            Expect(mode, !recorder->SettleKeptBytesUnlocked(site) && gpu.DepthOnThisThread() == 2 && mock.lockedGpuWaits + mock.unlockedGpuWaits == 0, "a settle inside a nested hold gave up the caller's mutex or waited");
+        }
+        recorder->Sync();
+        Expect(mode, completed == std::vector<int>{0, 1, 2, 3, 4, 5} && recorder->InFlightKeptBytes() == 0, "the sync after the settles did not complete every batch in order");
+    }
+    ExpectNoLeaks(mode);
+}
+
 void TimelineCreationFails() {
     const auto mode = Mode::NoTimeline;
     Begin(mode);
@@ -622,6 +690,7 @@ int main() {
             FailedWait(mode, VK_ERROR_DEVICE_LOST);
             FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY);
             FailedPoll(mode);
+            KeptBytesSettle(mode);
         }
         TimelineCreationFails();
         WalksAgree();

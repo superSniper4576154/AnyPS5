@@ -1604,8 +1604,10 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 phaseMs[PhasePrepareOther] += std::max(0.0, prepareMs - parts);
             }
         }
-        GuestMemory::TagGpuLockSite(indirectArguments != 0 ? GuestMemory::GpuLockSite::Indirect : GuestMemory::GpuLockSite::Dispatch);
+        const auto lockSite = indirectArguments != 0 ? GuestMemory::GpuLockSite::Indirect : GuestMemory::GpuLockSite::Dispatch;
+        GuestMemory::TagGpuLockSite(lockSite);
         std::unique_lock gpuLock(GuestMemory::GpuMutex());
+        localDevice->SettleKeptBytesUnlocked(lockSite);
         phaseTiming.Phase(PhaseLockWait);
         HeldTiming held(profile && Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::ShortGpuLock), indirectArguments != 0, submission.queue);
         if (!captureChecked) {
