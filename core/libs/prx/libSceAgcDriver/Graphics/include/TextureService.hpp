@@ -42,6 +42,8 @@ public:
 
 enum class BindlessRefusalKind : std::uint32_t { Storage, Multisample, ColorCompare, Unmapped, NoMode, Sampler, Interface, Other, Count };
 
+enum class BindlessStaleReason : std::uint32_t { Released, Remapped, Uncollected, NoGeneration, Written, Count };
+
 BindlessRefusalKind ClassifyBindlessRefusal(std::string_view reason);
 
 struct BindlessPrepared {
@@ -51,6 +53,7 @@ struct BindlessPrepared {
     bool permanent = false;
     std::uint64_t address = 0;
     std::uint64_t bytes = 0;
+    std::uint64_t mapping = 0;
     std::uint64_t generation = 0;
     std::shared_ptr<void> state;
 };
@@ -64,6 +67,7 @@ struct BindlessResolution {
     VkSampler sampler = VK_NULL_HANDLE;
     std::uint64_t address = 0;
     std::uint64_t bytes = 0;
+    std::uint64_t mapping = 0;
     std::uint64_t generation = 0;
     bool perUse = false;
     bool dcc = false;
@@ -92,6 +96,11 @@ public:
     virtual std::uint64_t Collect(std::uint64_t address, std::size_t bytes) = 0;
     virtual bool Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) = 0;
     virtual std::uint64_t MappingSerial() = 0;
+    virtual std::uint64_t MappingStamp(std::uint64_t address, std::size_t bytes) {
+        static_cast<void>(address);
+        static_cast<void>(bytes);
+        return 0u;
+    }
     virtual bool Mapped(std::uint64_t address, std::size_t bytes) = 0;
 };
 
@@ -130,8 +139,10 @@ public:
         std::uint64_t recordsChanged = 0;
         std::uint64_t revalidated = 0;
         std::uint64_t stale = 0;
+        std::array<std::uint64_t, static_cast<std::size_t>(BindlessStaleReason::Count)> staleReasons{};
         std::uint64_t servedChecked = 0;
         std::uint64_t servedStale = 0;
+        std::array<std::uint64_t, static_cast<std::size_t>(BindlessStaleReason::Count)> servedStaleReasons{};
         std::uint64_t refreshed = 0;
         std::uint64_t dccRefreshed = 0;
         std::uint64_t retired = 0;
@@ -197,6 +208,7 @@ public:
     std::string TakeFrameLine(std::uint64_t oldPathNanoseconds);
 
 private:
+    using Ranges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
     enum class TableState { Queued, Reading, Prepared, Done };
     struct Tracked {
         std::uint64_t id = 0;
@@ -212,7 +224,7 @@ private:
         std::uint64_t evictionEpoch = 0;
         std::uint64_t surfaceEpoch = ~std::uint64_t{0};
         std::vector<DeviceImageKeys::Key> surfaceKeys;
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> surfaces;
+        Ranges surfaces;
         std::uint64_t registeredAt = 0;
         std::uint64_t primerNanoseconds = 0;
         bool unmapped = false;
@@ -261,8 +273,11 @@ private:
     void reverify(Tracked& table, Recorder& recorder, Lock& lock);
     void revalidateServed(Tracked& table, Recorder& recorder, Lock& lock);
     bool provenBySerial(Entry& entry);
+    Ranges collectSurfaces(const Ranges& surfaces);
+    std::optional<BindlessStaleReason> staleness(const BindlessResolution& resolution, const Ranges& uncollected);
+    std::optional<BindlessStaleReason> unproven(Entry& entry, const Ranges& uncollected);
     void verifyRevalidation(std::span<const DeviceImageKeys::Key> keys, Recorder& recorder, Lock& lock);
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> surfaceRanges() const;
+    Ranges surfaceRanges() const;
     void resolveMisses(Recorder& recorder, Lock& lock);
     std::vector<DeviceImageMiss> unresolved(std::span<const DeviceImageMiss> misses) const;
     void refreshPerUse(std::span<const std::uint64_t> served, Recorder& recorder, Lock& lock);

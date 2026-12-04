@@ -10,6 +10,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "BindlessImageAbi.hpp"
 #include "BindlessLookup_spv.h"
@@ -19,6 +21,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <sys/mman.h>
 #endif
 #include <algorithm>
 #include <array>
@@ -46,6 +50,7 @@ using AgcDriver::Graphics::BindlessPrepared;
 using AgcDriver::Graphics::BindlessResolution;
 using AgcDriver::Graphics::BindlessResolver;
 using AgcDriver::Graphics::BindlessTable;
+using AgcDriver::Graphics::BindlessStaleReason;
 using AgcDriver::Graphics::BindlessTableRegistration;
 using AgcDriver::Graphics::BindlessUse;
 using AgcDriver::Graphics::Buffer;
@@ -1377,6 +1382,163 @@ void r128Tests(const Device& device) {
     recorder.FlushDeferredReleases();
 }
 
+class StreamedSurfaces {
+public:
+    static constexpr std::uint32_t Surfaces = 2u;
+    static constexpr std::uint32_t Side = 256u;
+    static constexpr std::size_t BlockBytes = 65536u;
+    static constexpr std::size_t SurfaceBytes = std::size_t{Side} * Side * 4u;
+    static constexpr std::size_t Bytes = SurfaceBytes * Surfaces;
+
+    StreamedSurfaces() {
+#ifdef _WIN32
+        memory = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocateAtOrAbove_nid_postfix(GuestArena::GuestArenaHighestFree_nid_no_patch(Bytes, SurfaceBytes), Bytes, SurfaceBytes));
+#else
+        void* raw = mmap(nullptr, Bytes + SurfaceBytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        Require(raw != MAP_FAILED, "cannot reserve the streamed surfaces");
+        reservation = raw;
+        memory = reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(raw) + SurfaceBytes - 1u) & ~static_cast<std::uintptr_t>(SurfaceBytes - 1u));
+#endif
+        Require(memory != nullptr, "cannot reserve the streamed surfaces");
+    }
+    ~StreamedSurfaces() {
+#ifdef _WIN32
+        GuestArena::GuestArenaReset_nid_postfix(memory, Bytes);
+        GuestAllocations::GuestAllocationsInvalidate_nid_postfix(Surface(0u), Bytes);
+        GuestArena::GuestArenaRelease_nid_postfix(memory, Bytes);
+#else
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(memory, Bytes);
+        munmap(reservation, Bytes + SurfaceBytes);
+        GuestAllocations::GuestAllocationsInvalidate_nid_postfix(Surface(0u), Bytes);
+#endif
+    }
+    StreamedSurfaces(const StreamedSurfaces&) = delete;
+    StreamedSurfaces& operator=(const StreamedSurfaces&) = delete;
+
+    void Back(std::size_t block, std::uint32_t seed) {
+#ifdef _WIN32
+        GuestArena::GuestArenaReset_nid_postfix(Block(block), BlockBytes);
+        GuestArena::GuestArenaCommit_nid_postfix(Block(block), BlockBytes, PAGE_READWRITE, BlockBytes);
+#else
+        map(block, PROT_READ | PROT_WRITE);
+#endif
+        invalidate(block);
+        auto* texels = reinterpret_cast<std::uint32_t*>(Block(block));
+        for (std::size_t texel = 0; texel < BlockBytes / 4u; ++texel) texels[texel] = static_cast<std::uint32_t>(texel * 2654435761u) + seed;
+    }
+    void Zero(std::size_t block) {
+#ifdef _WIN32
+        GuestArena::GuestArenaMapZero_nid_postfix(Block(block), BlockBytes);
+#else
+        map(block, PROT_READ);
+#endif
+        invalidate(block);
+    }
+    void Unmap(std::size_t block) {
+#ifdef _WIN32
+        GuestArena::GuestArenaReset_nid_postfix(Block(block), BlockBytes);
+#else
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(Block(block), BlockBytes);
+        Require(mmap(Block(block), BlockBytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) != MAP_FAILED, "cannot unmap a block of the streamed surfaces");
+#endif
+        invalidate(block);
+    }
+    std::uint8_t* Block(std::size_t block) const { return memory + block * BlockBytes; }
+    std::uint64_t Surface(std::uint32_t surface) const { return reinterpret_cast<std::uint64_t>(memory) + surface * SurfaceBytes; }
+
+private:
+    void invalidate(std::size_t block) { GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uint64_t>(Block(block)), BlockBytes); }
+#ifndef _WIN32
+    void map(std::size_t block, int protection) {
+        Require(mmap(Block(block), BlockBytes, protection, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED, "cannot map a block of the streamed surfaces");
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(Block(block), BlockBytes);
+    }
+    void* reservation = nullptr;
+#endif
+    std::uint8_t* memory = nullptr;
+};
+
+void streamedTests(const Device& device) {
+    using ShaderRecompiler::ResourceMaterializer;
+    if (!AgcDriver::GuestMemory::WriteWatched()) {
+        std::cout << "streamed surfaces: skipped, guest memory is not write watched\n";
+        return;
+    }
+    auto context = device.GetContext();
+    AgcDriver::Graphics::TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    StreamedSurfaces surfaces;
+    for (const auto block : {0u, 2u, 4u, 5u, 6u, 7u}) surfaces.Back(block, block);
+    for (const auto block : {1u, 3u}) surfaces.Zero(block);
+    ShaderRecompiler::ImageResource image{};
+    image.resourceClass = ShaderRecompiler::ImageResourceClass::Sampled;
+    image.dimension = ShaderRecompiler::RdnaImageDimension::Dim2D;
+    image.read = true;
+    const auto modes = ResourceMaterializer::RuntimeImageModes(image);
+    const std::uint64_t Interface = ResourceMaterializer::RegisterBindlessInterface(image, modes);
+    std::vector<std::uint32_t> words(std::size_t{StreamedSurfaces::Surfaces} * 8u, 0u);
+    for (std::uint32_t surface = 0; surface < StreamedSurfaces::Surfaces; ++surface) {
+        const auto descriptor = GuestDescriptor(surfaces.Surface(surface), StreamedSurfaces::Side);
+        std::copy(descriptor.begin(), descriptor.end(), words.begin() + static_cast<std::ptrdiff_t>(surface) * 8);
+    }
+    struct ClearTextures {
+        VkDevice device;
+        ~ClearTextures() { AgcDriver::Graphics::ClearCachedTextures(device); }
+    } clearTextures{context.device};
+    const auto capacities = DescriptorHeap::DeviceCapacities(context);
+    BindlessTable table(context, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), std::min(capacities.sampledImages, 1024u), std::min(capacities.storageImages, 64u)});
+    Recorder recorder(context, device.Timeline());
+    recorder.Activate();
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    {
+        TextureService::Options options;
+        options.worker = false;
+        TextureService service(table, std::make_shared<AgcDriver::Graphics::DriverBindlessResolver>(context), std::make_shared<AgcDriver::Graphics::GuestBindlessMemory>(), options);
+        const std::array<std::uint64_t, 1> served{service.Register(BindlessTableRegistration{reinterpret_cast<std::uint64_t>(words.data()), StreamedSurfaces::Surfaces, 32u, {BindlessUse{Interface, 0u, {}}}})};
+        service.Serve(served, recorder);
+        Require(service.Totals().created == StreamedSurfaces::Surfaces && service.Totals().refused == 0u, "the streamed surfaces were not resolved");
+        service.Revalidate(recorder);
+        const auto present = [&](std::initializer_list<BindlessStaleReason> reasons, const char* what) {
+            const std::uint64_t expected = reasons.size();
+            const auto before = service.Totals();
+            service.Revalidate(recorder);
+            const auto after = service.Totals();
+            Require(after.revalidated - before.revalidated == StreamedSurfaces::Surfaces && after.stale - before.stale == expected, std::string(what) + ": " + std::to_string(after.stale - before.stale) + " of " + std::to_string(after.revalidated - before.revalidated) + " entries were resolved again, expected " + std::to_string(expected));
+            auto counts = before.staleReasons;
+            for (const auto reason : reasons) ++counts[static_cast<std::size_t>(reason)];
+            Require(counts == after.staleReasons, std::string(what) + ": an entry was resolved again for another reason than expected");
+        };
+        using enum BindlessStaleReason;
+        present({}, "unwritten surfaces with unbacked zero pages");
+        surfaces.Block(2u)[100] ^= 0xffu;
+        present({Written}, "a CPU write to the partly resident surface");
+        present({}, "the present after that write");
+        surfaces.Block(5u)[100] ^= 0xffu;
+        present({Written}, "a CPU write to the resident neighbour");
+        surfaces.Back(1u, 100u);
+        present({Remapped}, "an unbacked block that became backed");
+        present({}, "the present after it became backed");
+        surfaces.Zero(0u);
+        present({Remapped}, "a backed block that became unbacked");
+        present({}, "the present after it became unbacked");
+        Require(AgcDriver::GuestMemory::MarkWritten(surfaces.Surface(0u) + 2u * StreamedSurfaces::BlockBytes, 64u) != 0u, "a driver store was not stamped");
+        present({Written}, "a driver store into the partly resident surface");
+        present({}, "the present after the driver store");
+        surfaces.Unmap(3u);
+        present({Remapped}, "an unmapped block");
+        present({Uncollected}, "the present after a block was unmapped, which write tracking cannot follow");
+        surfaces.Block(5u)[200] ^= 0xffu;
+        present({Uncollected, Written}, "a CPU write to the resident neighbour of a surface write tracking cannot follow");
+        surfaces.Back(3u, 200u);
+        present({Remapped}, "a block mapped again");
+        present({}, "the present after it was mapped again");
+        recorder.Sync();
+        std::cout << "streamed surfaces: entries with unbacked zero pages are kept, and resolved again after a write, a driver store, a page that became backed, unbacked, unmapped or mapped again\n";
+    }
+    recorder.Sync();
+    recorder.FlushDeferredReleases();
+}
+
 int flagTests(bool on) {
     const auto device = [] {
         try {
@@ -1439,6 +1601,7 @@ int main(int argc, char** argv) {
         if (mode == "--driver") {
             driverTests(*device);
             r128Tests(*device);
+            streamedTests(*device);
             return 0;
         }
         serviceTests(*device);

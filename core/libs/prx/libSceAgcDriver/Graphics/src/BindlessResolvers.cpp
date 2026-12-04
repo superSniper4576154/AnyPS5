@@ -83,6 +83,10 @@ std::uint64_t GuestBindlessMemory::MappingSerial() {
     return GuestMemory::ForgetSerial();
 }
 
+std::uint64_t GuestBindlessMemory::MappingStamp(std::uint64_t address, std::size_t bytes) {
+    return GuestMemory::ForgetStamp(address, bytes);
+}
+
 bool GuestBindlessMemory::Mapped(std::uint64_t address, std::size_t bytes) {
     return GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes) || !GuestMemory::CommittedRanges(address, bytes).empty();
 }
@@ -165,6 +169,7 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
     }
     prepared.address = address;
     prepared.bytes = state->guestBytes;
+    prepared.mapping = GuestMemory::ForgetStamp(address, bytes);
     prepared.generation = GuestMemory::CollectWrites(address, bytes);
     prepared.state = std::move(state);
     return prepared;
@@ -183,6 +188,7 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
     resolution.value = DeviceImageValue{0u, state->mode, 0u, 0u};
     resolution.address = prepared.address;
     resolution.bytes = prepared.bytes;
+    resolution.mapping = prepared.mapping;
     resolution.generation = prepared.generation;
     resolution.dcc = state->resource.dccAddress != 0u;
     resolution.perUse = texture->IsDepthCopy() || texture->RefreshedPerUse() || resolution.dcc;
@@ -214,6 +220,7 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
 bool DriverBindlessResolver::RefreshGeneration(BindlessPrepared& prepared) {
     if (prepared.settled.has_value() || !prepared.refusal.empty()) return prepared.refusal.empty();
     if (prepared.state == nullptr || prepared.bytes == 0u) return false;
+    prepared.mapping = GuestMemory::ForgetStamp(prepared.address, static_cast<std::size_t>(prepared.bytes));
     prepared.generation = GuestMemory::CollectWrites(prepared.address, static_cast<std::size_t>(prepared.bytes));
     return true;
 }

@@ -173,6 +173,61 @@ void CheckPrivate() {
     VirtualFree(memory, 0, MEM_RELEASE);
 }
 
+void CheckZeroPagesBesideBackedPages() {
+    auto& mappings = Mappings::Get();
+    constexpr std::size_t Page = 16384;
+    constexpr std::size_t Span = 4 * Bytes;
+    auto* memory = static_cast<unsigned char*>(mappings.Reserve(nullptr, Span));
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, Bytes, nullptr);
+    Require(memory != nullptr && section != nullptr, "zero page reservation failed");
+    const auto address = reinterpret_cast<std::uintptr_t>(memory);
+    const auto collect = [&](std::set<std::size_t>& written, Collection mode = Collection::All) {
+        std::array<void*, Span / Small> pages{};
+        std::size_t count = pages.size();
+        written.clear();
+        if (!mappings.Collect(address, Span, pages.data(), &count, true, mode)) return false;
+        for (std::size_t index = 0; index < count; ++index) written.insert((reinterpret_cast<std::uintptr_t>(pages[index]) - address) / Small);
+        return true;
+    };
+    std::set<std::size_t> written;
+    mappings.Commit(memory, Bytes, PAGE_READWRITE, Bytes, true);
+    mappings.MapZero(memory + Bytes, Bytes);
+    mappings.Map(memory + 2 * Bytes, Bytes, section, 0, PAGE_READWRITE, true, true);
+    mappings.MapZero(memory + 3 * Bytes, Bytes);
+    Require(collect(written), "read-only zero pages refused a collect of the range around them");
+    Require(written == Pages(32, 48), "the first collect around zero pages did not report exactly the fresh resident pages");
+    Require(collect(written) && written.empty(), "unwritten memory around zero pages was reported");
+    memory[Small] = 1;
+    memory[2 * Bytes + 5 * Small] = 2;
+    Require(collect(written, Collection::Armed) && written == std::set<std::size_t>({1, 37}), "writes beside zero pages were not reported exactly");
+    Require(collect(written, Collection::Fresh) && written.empty(), "zero pages were reported as fresh");
+
+    mappings.Reset(memory + Bytes + Page, Page);
+    Require(!collect(written), "an unmapped page between zero pages was collected");
+    mappings.MapZero(memory + Bytes + Page, Page);
+    Require(collect(written) && written.empty(), "a zero page mapped again refused the collect");
+
+    mappings.Reset(memory + Bytes, Bytes);
+    mappings.Commit(memory + Bytes, Bytes, PAGE_READWRITE, Bytes, true);
+    Require(collect(written) && written.empty(), "private memory committed over zero pages refused the collect");
+    memory[Bytes + 3 * Small] = 3;
+    Require(collect(written) && written == Pages(19, 20), "a write to private memory committed over zero pages was missed");
+    mappings.MapZero(memory + Bytes, Bytes);
+    Require(memory[Bytes + 3 * Small] == 0 && collect(written) && written.empty(), "zero pages mapped over private memory refused the collect");
+
+    mappings.SetProtection(address + 3 * Bytes, Page, PAGE_READONLY);
+    Require(collect(written) && written.empty(), "a zero page kept read-only refused the collect");
+    mappings.SetProtection(address + 3 * Bytes, Page, PAGE_NOACCESS);
+    Require(!collect(written), "a zero page whose protection changed was still taken as constant");
+    mappings.MapZero(memory + 3 * Bytes, Bytes);
+    Require(collect(written), "zero pages mapped over a protected one refused the collect");
+    mappings.Reset(memory, Span);
+    Require(!collect(written), "an unmapped range was collected");
+    mappings.ForgetSection(section);
+    VirtualFree(memory, 0, MEM_RELEASE);
+    CloseHandle(section);
+}
+
 MEMORY_BASIC_INFORMATION RegionAt(const void* address) {
     MEMORY_BASIC_INFORMATION info{};
     Require(VirtualQuery(address, &info, sizeof(info)) == sizeof(info), "private commit query failed");
@@ -1151,6 +1206,7 @@ int main(int argc, char** argv) {
         CheckPinsAndHostWrites();
         CheckFailureAndHoles();
         CheckPrivate();
+        CheckZeroPagesBesideBackedPages();
         CheckConcurrentWrites();
         CheckSplitRunReportsRacingStores();
         CheckForgottenSectionKeepsNoPages();

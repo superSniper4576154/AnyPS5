@@ -19,6 +19,7 @@ public:
     std::uint64_t Collect(std::uint64_t address, std::size_t bytes) override;
     bool Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) override;
     std::uint64_t MappingSerial() override;
+    std::uint64_t MappingStamp(std::uint64_t address, std::size_t bytes) override;
     bool Mapped(std::uint64_t address, std::size_t bytes) override;
 };
 

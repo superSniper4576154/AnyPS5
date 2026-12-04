@@ -2742,6 +2742,16 @@ public:
         GuestAllocations::GuestAllocationsInvalidate_nid_postfix(Address(block), Block);
     }
 
+    void MapZero(std::size_t block) {
+#ifdef _WIN32
+        GuestArena::GuestArenaMapZero_nid_postfix(memory + block * Block, Block);
+#else
+        Require(mmap(memory + block * Block, Block, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED, "cannot map a zero block of the partly committed range");
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(memory + block * Block, Block);
+#endif
+        GuestAllocations::GuestAllocationsInvalidate_nid_postfix(Address(block), Block);
+    }
+
     std::uint8_t* Data() const { return memory; }
     std::uint64_t Address(std::size_t block = 0) const { return reinterpret_cast<std::uint64_t>(memory) + block * Block; }
 
@@ -2822,6 +2832,50 @@ void CheckCommittedRanges() {
     range.Decommit(0);
     Require(CollectCommitted(range, runs) != 0 && runs.empty() && UnchangedCommittedSince(runs, TrackerGeneration()), "a range with no committed page did not collect as empty");
     Require(!UnchangedCommittedSince(first, 0), "an unknown generation was accepted for the committed parts");
+}
+
+void CheckZeroPages() {
+    PartlyCommitted range;
+    const auto base = range.Address();
+    const auto collect = [&] {
+        BumpCollectEpoch();
+        return CollectWrites(base, PartlyCommitted::Bytes);
+    };
+    const auto unchanged = [&](std::uint64_t generation) {
+        return UnchangedSince(base, PartlyCommitted::Bytes, generation);
+    };
+    range.Commit(0);
+    range.MapZero(1);
+    range.Commit(2);
+    range.MapZero(3);
+    std::memset(range.Data(), 0x11, Block);
+    std::memset(range.Data() + 2 * Block, 0x33, Block);
+    const auto synced = collect();
+    Require(synced != 0, "a range of backed and unbacked zero pages was not collected");
+    Require(collect() != 0 && unchanged(synced), "unwritten backed and unbacked zero pages read as changed");
+    Runs runs;
+    const auto committed = CollectCommitted(range, runs);
+    Require(committed != 0 && runs == Runs{{base, base + PartlyCommitted::Bytes}} && UnchangedCommittedSince(runs, committed), "unbacked zero pages are not a committed, unchanged part of their range");
+
+    range.Data()[2 * Block + 8] = 0x44;
+    const auto written = collect();
+    Require(written > synced && !unchanged(synced) && unchanged(written), "a CPU write beside unbacked zero pages was missed");
+    Require(MarkWritten(base + 16, 4) != 0 && !unchanged(written), "a driver store beside unbacked zero pages was missed");
+
+    const auto unbacked = collect();
+    Require(unchanged(unbacked), "a collect after a driver store reads as changed");
+    range.Decommit(1);
+    range.Commit(1);
+    range.Data()[Block + 8] = 0x55;
+    const auto backed = collect();
+    Require(backed != 0 && !unchanged(unbacked) && unchanged(backed), "backing an unbacked zero block was missed");
+    range.MapZero(1);
+    const auto dropped = collect();
+    Require(dropped != 0 && range.Data()[Block + 8] == 0 && !unchanged(backed) && unchanged(dropped), "a backed block replaced by unbacked zero pages was missed");
+
+    const auto stamp = ForgetStamp(base, PartlyCommitted::Bytes);
+    range.Decommit(3);
+    Require(collect() == 0 && ForgetStamp(base, PartlyCommitted::Bytes) > stamp, "a range with an unmapped block was collected, or its mapping stamp did not move");
 }
 
 void CheckAdoptLatestEpoch() {
@@ -3076,6 +3130,7 @@ int main(int argc, char** argv) {
         CheckImportWalkHookKeepsLaterWindows();
         CheckUnwatchHooks();
         CheckCommittedRanges();
+        CheckZeroPages();
         CheckAdoptLatestEpoch();
 #ifndef _WIN32
         CheckOwnStoreImages();
