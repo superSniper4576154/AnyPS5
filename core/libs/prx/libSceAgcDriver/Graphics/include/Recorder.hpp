@@ -540,6 +540,7 @@ public:
     // batch's completion action no wait is made at all: every batch still in flight was recorded
     // after the completing one, and its store is that batch's in-order write (see Recorder.cpp).
     void SyncThrough(std::uint64_t address, std::size_t bytes, bool waitUnlocked = false);
+    bool WaitThroughUnlocked(std::uint64_t address, std::size_t bytes);
     // Completes batches that already finished; returns whether nothing is in flight.
     bool Reap();
     std::uint64_t Submissions() const { return submissions; }

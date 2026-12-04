@@ -21,6 +21,13 @@ class StorageTexture;
 VkImageView DepthSurfaceView(const Context& context, const DepthTarget& target, bool depthWritten = true, bool stencilTested = false);
 VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const DepthTarget& target, bool depthWritten, bool stencilTested, bool stencilWritten, std::optional<std::uint8_t> overwrittenStencil = std::nullopt);
 VkImageView RepeatDepthSurfaceView(const Context& context, const DepthTarget& target, bool depthWritten, bool stencilWritten);
+bool SettleClearedHtileUnlocked(const Context& context, const DepthTarget& target);
+struct HtileSettleStatistics {
+    std::uint64_t settled = 0;
+    std::uint64_t taken = 0;
+    double waitedMs = 0;
+};
+HtileSettleStatistics HtileSettleCounts();
 bool DepthTargetOverlaps(const DepthTarget& target, std::uint64_t address, std::uint64_t bytes);
 const char* DepthPlanesObligation(VkDevice device, std::uint64_t address, std::uint64_t bytes);
 const char* DepthTargetObligation(const Context& context, const DepthTarget& target, bool depthWritten);

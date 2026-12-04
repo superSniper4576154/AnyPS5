@@ -31,6 +31,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <shared_mutex>
@@ -3769,17 +3770,58 @@ void forgetCopiesInside(std::uint64_t address, std::size_t bytes) {
     std::erase_if(copyDestinations(), [&](const auto& range) { return address <= range.first && range.second <= address + bytes; });
 }
 
+bool pendingHtileFills() {
+    static const bool enabled = std::getenv("APS5_NO_PENDING_HTILE_FILLS") == nullptr;
+    return enabled;
+}
+
+bool unlockedHtileSettle() {
+    static const bool enabled = std::getenv("APS5_LOCKED_HTILE_SETTLE") == nullptr;
+    return enabled;
+}
+
+struct SettledHtile {
+    std::uint64_t address = 0;
+    std::size_t bytes = 0;
+};
+
+SettledHtile& settledHtile() {
+    thread_local SettledHtile settled;
+    return settled;
+}
+
+struct HtileSettleCounters {
+    std::atomic<std::uint64_t> settled{0};
+    std::atomic<std::uint64_t> taken{0};
+    std::atomic<std::uint64_t> waitedUs{0};
+};
+
+HtileSettleCounters& htileSettleCounters() {
+    static HtileSettleCounters counters;
+    return counters;
+}
+
+bool takeSettledHtile(std::uint64_t address, std::size_t bytes) {
+    auto& settled = settledHtile();
+    if (settled.address == 0 || settled.address != address) return false;
+    const bool same = settled.bytes == bytes;
+    settled = {};
+    if (same) htileSettleCounters().taken.fetch_add(1, std::memory_order_relaxed);
+    return same;
+}
+
 VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarget& target) {
     const GuestMemory::GpuWaitScope waitScope("store back cleared HTILE", target.htileAddress, static_cast<std::size_t>(HtileMetadataBytes(target.extent)));
     if (target.htileAddress == 0) return 0;
     const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(target.extent));
+    const bool settled = takeSettledHtile(target.htileAddress, bytes);
     if (!GuestMemory::Accessible(reinterpret_cast<const void*>(target.htileAddress), bytes, true)) return 0;
     if (copiedOver(target.htileAddress, bytes)) return 0;
     const auto collected = GuestMemory::CollectWrites(target.htileAddress, bytes);
     auto* recorder = RecorderFor(context);
     const bool pending = recorder != nullptr && recorder->PendingWriteOverlaps(target.htileAddress, bytes);
-    const auto untracked = !pending && collected == 0 ? untrackedHtileStamp(recorder, target.htileAddress, bytes) : std::nullopt;
-    if (!pending) {
+    const auto untracked = !pending && !settled && collected == 0 ? untrackedHtileStamp(recorder, target.htileAddress, bytes) : std::nullopt;
+    if (!pending && !settled) {
         std::lock_guard lock(htileReadsMutex());
         const auto found = htileReads().find(target.htileAddress);
         if (found != htileReads().end() && found->second.bytes == bytes && found->second.generation != 0 && GuestMemory::UnchangedSince(target.htileAddress, bytes, found->second.generation)) return 0;
@@ -3788,8 +3830,7 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
             if (scanned != untrackedHtileScans().end() && scanned->second.bytes == bytes && scanned->second.stencil == target.htileStencil && scanned->second.stamp == *untracked) return 0;
         }
     }
-    static const bool pendingFills = std::getenv("APS5_NO_PENDING_HTILE_FILLS") == nullptr;
-    if (pending && pendingFills) {
+    if (pending && pendingHtileFills()) {
         GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
         std::lock_guard gpu(GuestMemory::GpuMutex());
         if (const auto landed = htileAfterPendingFills(*recorder, target.htileAddress, bytes)) {
@@ -4349,6 +4390,32 @@ VkImageView RepeatDepthSurfaceView(const Context& context, const DepthTarget& ta
     }
     if (stencilWritten) surface->MarkStencilStale(true);
     return surface->view;
+}
+
+bool SettleClearedHtileUnlocked(const Context& context, const DepthTarget& target) {
+    settledHtile() = {};
+    if (!unlockedHtileSettle() || target.htileAddress == 0 || GuestMemory::GpuMutex().HeldByThisThread() || Recorder::InCompletion() || RoutesToNativeDepthOwner(target)) return false;
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(target.extent));
+    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(target.htileAddress), bytes, true) || copiedOver(target.htileAddress, bytes)) return false;
+    const auto start = std::chrono::steady_clock::now();
+    {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
+        std::lock_guard gpu(GuestMemory::GpuMutex());
+        auto* recorder = RecorderFor(context);
+        if (recorder == nullptr || !recorder->PendingWriteOverlaps(target.htileAddress, bytes)) return false;
+        if (pendingHtileFills() && (htileAfterPendingFills(*recorder, target.htileAddress, bytes).has_value() || htileAfterMaskClear(*recorder, target, bytes).has_value())) return false;
+        if (!recorder->WaitThroughUnlocked(target.htileAddress, bytes)) return false;
+    }
+    settledHtile() = {target.htileAddress, bytes};
+    auto& counters = htileSettleCounters();
+    counters.settled.fetch_add(1, std::memory_order_relaxed);
+    counters.waitedUs.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed);
+    return true;
+}
+
+HtileSettleStatistics HtileSettleCounts() {
+    auto& counters = htileSettleCounters();
+    return {counters.settled.load(std::memory_order_relaxed), counters.taken.load(std::memory_order_relaxed), static_cast<double>(counters.waitedUs.load(std::memory_order_relaxed)) / 1000.0};
 }
 
 const char* DepthPlanesObligation(VkDevice device, std::uint64_t address, std::uint64_t bytes) {

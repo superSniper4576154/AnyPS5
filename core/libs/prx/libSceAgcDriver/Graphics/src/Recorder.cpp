@@ -5957,6 +5957,12 @@ void Recorder::FlushDeferredReleases() {
     ReleaseDeferredKeeps();
 }
 
+bool Recorder::WaitThroughUnlocked(std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0 || completionDepth() != 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
+    const GuestMemory::GpuWaitScope waitScope(nullptr, address, bytes);
+    return syncThroughUnlocked(address, address + bytes, 1, __builtin_return_address(0));
+}
+
 void Recorder::SyncThrough(std::uint64_t address, std::size_t bytes, bool waitUnlocked) {
     if (bytes == 0) return;
     const GuestMemory::GpuWaitScope waitScope(nullptr, address, bytes);
