@@ -4369,6 +4369,14 @@ bool epochUploadsEnabled() {
     return enabled;
 }
 
+bool epochUploadsFirstEnabled() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_EPOCH_UPLOADS_FIRST");
+        return text != nullptr && text[0] != '\0' && text[0] != '0' && epochUploadsEnabled();
+    }();
+    return enabled;
+}
+
 std::uint64_t verifyEpochUploadsEvery() {
     static const std::uint64_t every = [] {
         const char* text = std::getenv("APS5_VERIFY_EPOCH_UPLOADS");
@@ -4390,6 +4398,9 @@ struct EpochUploads {
         UploadCopies::Pieces pieces;
         std::uint64_t ticket = 0;
         std::list<UploadCopies::Key>::iterator recent;
+
+        bool Remapped(const UploadCopies::Pieces& now, const State& at) const { return pieces != now || state.forgotten != at.forgotten || state.registered != at.registered; }
+        bool Holds(const UploadCopies::Pieces& now, const State& at, std::uint64_t epoch) const { return buffer != nullptr && !Remapped(now, at) && state.stored == at.stored && state.tick >= epoch; }
     };
     using Entries = std::map<UploadCopies::Key, Entry>;
     static constexpr std::size_t MaxEntries = 4096;
@@ -4401,7 +4412,7 @@ struct EpochUploads {
     std::uint64_t longest = 0;
     std::uint64_t tickets = 0;
     std::atomic<std::size_t> live{0};
-    std::atomic<std::uint64_t> shared{0}, sharedBytes{0}, copied{0}, copiedBytes{0}, absent{0}, epochPassed{0}, stored{0}, remapped{0}, dropped{0}, evicted{0}, unpublished{0}, verified{0}, mismatched{0}, hostDropped{0};
+    std::atomic<std::uint64_t> shared{0}, sharedBytes{0}, copied{0}, copiedBytes{0}, absent{0}, epochPassed{0}, stored{0}, remapped{0}, dropped{0}, evicted{0}, unpublished{0}, verified{0}, mismatched{0}, hostDropped{0}, servedFirst{0}, refusedFirst{0}, firstBuilds{0}, firstUs{0};
 
     Entries::iterator Erase(Entries::iterator entry, std::vector<std::shared_ptr<Buffer>>& released) {
         bytes -= std::get<1>(entry->first);
@@ -4434,8 +4445,8 @@ std::shared_ptr<Buffer> findEpochUpload(const Context& context, const UploadCopi
     }
     if (const auto found = uploads.entries.find(key); found != uploads.entries.end()) {
         const auto& entry = found->second;
-        const bool remapped = entry.pieces != pieces || entry.state.forgotten != now.forgotten || entry.state.registered != now.registered;
-        if (entry.buffer != nullptr && !remapped && entry.state.stored == now.stored && entry.state.tick >= epoch) {
+        const bool remapped = entry.Remapped(pieces, now);
+        if (entry.Holds(pieces, now, epoch)) {
             uploads.recency.splice(uploads.recency.end(), uploads.recency, entry.recent);
             return entry.buffer;
         }
@@ -4488,6 +4499,15 @@ bool epochUploadCurrent(const UploadCopies::Key& key, const UploadCopies::Pieces
     return std::all_of(pieces.begin(), pieces.end(), [&](const auto& piece) { return equal(piece.first, piece.second); });
 }
 
+void noteEpochMismatch(const UploadCopies::Key& key) {
+    const auto seen = EpochUploadCache().mismatched.fetch_add(1, std::memory_order_relaxed);
+    if (seen < 32) std::fprintf(stderr, "[epoch-uploads] MISMATCH 0x%llx+0x%llx changed after it was copied in this epoch, with no driver store, GPU write or mapping change noted over it\n", static_cast<unsigned long long>(std::get<0>(key)), static_cast<unsigned long long>(std::get<1>(key)));
+}
+
+VkBufferUsageFlags uploadUsage(bool addressable) {
+    return VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | (addressable ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0u);
+}
+
 void reportEpochUploads() {
     static AgcDriver::Mutex mutex;
     static auto last = std::chrono::steady_clock::now();
@@ -4508,6 +4528,7 @@ void reportEpochUploads() {
     const auto over = [&](std::uint64_t GuestBufferMemory::EpochUploadCounts::*count) { return static_cast<unsigned long long>(counts.*count - reported.*count); };
     using Counts = GuestBufferMemory::EpochUploadCounts;
     AgcDriver::ProfilePrint_nid_no_patch("[epoch-uploads] (10 s): shared %llu copies of unwatched ranges (%.0f MiB), copied %llu (%.0f MiB); copied because: absent %llu, new epoch %llu, driver store %llu, remapped %llu, still copying %llu; dropped for a GPU write %llu, for a host write %llu, evicted %llu; %zu held (%.0f MiB); cumulative: verified %llu, changed by the CPU within an epoch %llu\n", over(&Counts::shared), static_cast<double>(counts.sharedBytes - reported.sharedBytes) / 1048576.0, over(&Counts::copied), static_cast<double>(counts.copiedBytes - reported.copiedBytes) / 1048576.0, over(&Counts::absent), over(&Counts::epochPassed), over(&Counts::stored), over(&Counts::remapped), over(&Counts::unpublished), over(&Counts::dropped), over(&Counts::hostDropped), over(&Counts::evicted), entries, static_cast<double>(bytes) / 1048576.0, static_cast<unsigned long long>(counts.verified), static_cast<unsigned long long>(counts.mismatched));
+    if (const auto builds = over(&Counts::firstBuilds); builds != 0) AgcDriver::ProfilePrint_nid_no_patch("[epoch-uploads] before the import search (10 s): %llu builds took %llu copies, %llu refused, %.1f us per build\n", builds, over(&Counts::servedFirst), over(&Counts::refusedFirst), static_cast<double>(over(&Counts::firstUs)) / static_cast<double>(builds));
     AgcDriver::ProfilePrint_nid_no_patch("[import-failures] (cumulative) %s\n", describeImportFailures().c_str());
     reported = counts;
 }
@@ -9757,10 +9778,11 @@ void GuestBufferMemory::UploadPrepare(bool addressable) {
     }
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto started = std::chrono::steady_clock::now();
+    if (epochUploadsFirstEnabled()) findEpochHeld(addressable);
     for (auto& region : regions) {
         Require(region.end - region.begin <= std::numeric_limits<std::size_t>::max(), "guest GPU allocation size overflow");
         // Served by a lease mirror, brought up to date when it was acquired.
-        if (region.mirror != nullptr || region.direct != nullptr || !mirrorsEnabled()) continue;
+        if (region.epochHeld || region.mirror != nullptr || region.direct != nullptr || !mirrorsEnabled()) continue;
         // A descriptor range inside a mirrored image range binds the mirror's sub-range. Looked up
         // before the imports: the image can never be imported, and the import fallback would acquire
         // a registry lease for it on nearly every descriptor upload.
@@ -9792,7 +9814,7 @@ void GuestBufferMemory::UploadPrepare(bool addressable) {
         if (importFloor == 0) importFloor = state.useCounter + 1;
         const bool stale = importsStale(context, state);
         for (auto& region : regions) {
-            if (region.mirror != nullptr) continue;
+            if (region.epochHeld || region.mirror != nullptr) continue;
             if (sparseHeapCandidate(region)) {
                 region.direct = nullptr;
                 region.pending = true;
@@ -9958,6 +9980,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
         std::lock_guard lock(Mirrors().mutex);
         ++Mirrors().subranges;
     }
+    if (epochUploadsFirstEnabled()) serveEpochHeld(addressable);
     bool importsRefreshed = false;
     if (context.hostImportAlignment != 0) {
         auto& state = Imports();
@@ -10175,10 +10198,119 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     }
 }
 
+std::uint64_t GuestBufferMemory::copiedEnd(const Region& region) {
+    if (!region.sparse || region.buffer != nullptr || (!region.hostBacked && !region.writable)) return region.bufferEnd;
+    const auto backedEnd = region.backed.empty() ? region.begin : region.backed.back().second;
+    const auto viewEnd = std::max(region.lastView, region.begin) + 4u;
+    constexpr std::uint64_t granule = 256;
+    const auto extent = std::max(backedEnd, viewEnd) - region.begin;
+    const auto end = region.begin + std::min<std::uint64_t>((extent + granule - 1) / granule * granule, region.end - region.begin);
+    return end < region.end ? end : 0;
+}
+
+bool GuestBufferMemory::epochShareable(const Region& region) const {
+    if (region.buffer != nullptr || region.mirror != nullptr || (!region.hostBacked && !region.writable)) return false;
+    return !region.writable || !WritesOverlap(region.begin, static_cast<std::size_t>(region.end - region.begin));
+}
+
+void GuestBufferMemory::findEpochHeld(bool addressable) {
+    auto& uploads = EpochUploadCache();
+    if (uploads.live.load(std::memory_order_acquire) == 0) return;
+    const auto usage = uploadUsage(addressable);
+    std::lock_guard lock(uploads.mutex);
+    if (uploads.device != context.device) return;
+    for (auto& region : regions) {
+        if (region.pending || !epochShareable(region)) continue;
+        const auto bufferEnd = copiedEnd(region);
+        const auto found = uploads.entries.find({region.begin, static_cast<std::size_t>((bufferEnd != 0 ? bufferEnd : region.end) - region.begin), usage});
+        if (found == uploads.entries.end() || found->second.buffer == nullptr || found->second.pieces != region.backed) continue;
+        region.epochHeld = true;
+        region.pending = true;
+        region.direct = nullptr;
+    }
+}
+
+void GuestBufferMemory::serveEpochHeld(bool addressable) {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    const auto started = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    struct Candidate {
+        Region* region;
+        std::uint64_t bufferEnd;
+        UploadCopies::Key key;
+    };
+    const auto epoch = GuestMemory::ThreadCollectEpoch();
+    const auto usage = uploadUsage(addressable);
+    std::vector<Candidate> candidates;
+    for (auto& region : regions) {
+        if (!region.epochHeld) continue;
+        region.epochHeld = false;
+        if (epoch == 0 || !epochShareable(region)) continue;
+        const auto bufferEnd = copiedEnd(region);
+        candidates.push_back({&region, bufferEnd, {region.begin, static_cast<std::size_t>((bufferEnd != 0 ? bufferEnd : region.end) - region.begin), usage}});
+    }
+    if (candidates.empty()) return;
+    const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::BufferUpload);
+    if (const auto hook = GuestMemory::CurrentFlushHook()) {
+        for (const auto& candidate : candidates) {
+            if (!candidate.region->sparse) hook(candidate.region->begin, std::get<1>(candidate.key));
+            else for (const auto& [first, last] : candidate.region->backed) hook(first, static_cast<std::size_t>(last - first));
+        }
+    }
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    ranges.reserve(candidates.size());
+    for (const auto& candidate : candidates) ranges.emplace_back(candidate.region->begin, candidate.region->begin + std::get<1>(candidate.key));
+    std::vector<std::uint64_t> stamps(ranges.size());
+    GuestMemory::NewestStamps(ranges, stamps);
+    const auto registered = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    auto& uploads = EpochUploadCache();
+    {
+        std::lock_guard lock(uploads.mutex);
+        for (std::size_t index = 0; index < candidates.size() && uploads.device == context.device; ++index) {
+            const auto& [region, bufferEnd, key] = candidates[index];
+            const EpochUploads::State now{0, stamps[index], GuestMemory::ForgetStamp(region->begin, std::get<1>(key)), registered};
+            const auto found = uploads.entries.find(key);
+            if (found == uploads.entries.end() || !found->second.Holds(region->backed, now, epoch)) continue;
+            uploads.recency.splice(uploads.recency.end(), uploads.recency, found->second.recent);
+            region->buffer = found->second.buffer;
+            region->bufferEnd = bufferEnd;
+        }
+    }
+    const auto every = verifyEpochUploadsEvery();
+    const auto sharedBefore = uploads.shared.load(std::memory_order_relaxed);
+    std::uint64_t served = 0;
+    std::uint64_t servedBytes = 0;
+    for (const auto& [region, bufferEnd, key] : candidates) {
+        if (region->buffer == nullptr) continue;
+        if (every != 0 && (sharedBefore + served) % every == 0) {
+            uploads.verified.fetch_add(1, std::memory_order_relaxed);
+            if (!epochUploadCurrent(key, region->backed, region->sparse, *region->buffer)) {
+                noteEpochMismatch(key);
+                dropEpochUploads(region->begin, region->end);
+                region->buffer.reset();
+                region->bufferEnd = 0;
+                continue;
+            }
+        }
+        region->pending = false;
+        region->snapshot.clear();
+        ++served;
+        servedBytes += std::get<1>(key);
+        countStageReason(StageReason::CpuCopy, region->end - region->begin);
+    }
+    uploads.shared.fetch_add(served, std::memory_order_relaxed);
+    uploads.sharedBytes.fetch_add(servedBytes, std::memory_order_relaxed);
+    uploads.servedFirst.fetch_add(served, std::memory_order_relaxed);
+    uploads.refusedFirst.fetch_add(candidates.size() - served, std::memory_order_relaxed);
+    uploads.firstBuilds.fetch_add(1, std::memory_order_relaxed);
+    if (!profile) return;
+    uploads.firstUs.fetch_add(microsecondsSince(started), std::memory_order_relaxed);
+    reportEpochUploads();
+}
+
 void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto bytes = region.end - region.begin;
-    const auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | (addressable ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0u);
+    const auto usage = uploadUsage(addressable);
     std::uint64_t readBytes = 0;
     bool inImport = false;
     if (profile && context.hostImportAlignment != 0) {
@@ -10187,14 +10319,7 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
         inImport = peekImport(state, region.begin, region.end) != nullptr;
     }
     const auto allocateStart = std::chrono::steady_clock::now();
-    if (region.sparse && region.buffer == nullptr && (region.hostBacked || region.writable)) {
-        const auto backedEnd = region.backed.empty() ? region.begin : region.backed.back().second;
-        const auto viewEnd = std::max(region.lastView, region.begin) + 4u;
-        constexpr std::uint64_t granule = 256;
-        const auto extent = std::max(backedEnd, viewEnd) - region.begin;
-        const auto end = region.begin + std::min<std::uint64_t>((extent + granule - 1) / granule * granule, bytes);
-        region.bufferEnd = end < region.end ? end : 0;
-    }
+    region.bufferEnd = copiedEnd(region);
     const auto allocated = region.bufferEnd != 0 ? region.bufferEnd - region.begin : bytes;
     const bool written = region.writable && WritesOverlap(region.begin, static_cast<std::size_t>(bytes));
     const bool cacheable = region.buffer == nullptr && (region.hostBacked || region.writable) && !written;
@@ -10243,8 +10368,7 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
         if (held != nullptr && verifyEpochUploadsEvery() != 0 && uploads.shared.load(std::memory_order_relaxed) % verifyEpochUploadsEvery() == 0) {
             uploads.verified.fetch_add(1, std::memory_order_relaxed);
             if (!epochUploadCurrent(epochKey, region.backed, region.sparse, *held)) {
-                const auto seen = uploads.mismatched.fetch_add(1, std::memory_order_relaxed);
-                if (seen < 32) std::fprintf(stderr, "[epoch-uploads] MISMATCH 0x%llx+0x%llx changed after it was copied in this epoch, with no driver store, GPU write or mapping change noted over it\n", static_cast<unsigned long long>(region.begin), static_cast<unsigned long long>(allocated));
+                noteEpochMismatch(epochKey);
                 held = nullptr;
             }
         }
@@ -11374,7 +11498,7 @@ void GuestBufferMemory::NotePassShadows(const Recorder& recorder) {
 GuestBufferMemory::EpochUploadCounts GuestBufferMemory::EpochUploadTotals() {
     const auto& uploads = EpochUploadCache();
     const auto read = [](const std::atomic<std::uint64_t>& count) { return count.load(std::memory_order_relaxed); };
-    return {read(uploads.shared), read(uploads.sharedBytes), read(uploads.copied), read(uploads.copiedBytes), read(uploads.absent), read(uploads.epochPassed), read(uploads.stored), read(uploads.remapped), read(uploads.dropped), read(uploads.evicted), read(uploads.unpublished), read(uploads.verified), read(uploads.mismatched), read(uploads.hostDropped)};
+    return {read(uploads.shared), read(uploads.sharedBytes), read(uploads.copied), read(uploads.copiedBytes), read(uploads.absent), read(uploads.epochPassed), read(uploads.stored), read(uploads.remapped), read(uploads.dropped), read(uploads.evicted), read(uploads.unpublished), read(uploads.verified), read(uploads.mismatched), read(uploads.hostDropped), read(uploads.servedFirst), read(uploads.refusedFirst), read(uploads.firstBuilds), read(uploads.firstUs)};
 }
 
 void GuestBufferMemory::NoteHostWrite(std::uintptr_t address, std::size_t bytes) {

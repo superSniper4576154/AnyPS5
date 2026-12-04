@@ -214,6 +214,7 @@ void SetObservationHookForTest(void (*hook)(int point));
 std::uint64_t TrackerGeneration();
 void AdvanceTrackerGenerationForTest(std::uint64_t generation);
 std::uint64_t NewestStamp(std::uint64_t address, std::size_t bytes);
+void NewestStamps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::span<std::uint64_t> stamps);
 std::uint64_t UntrackedHint(std::uint64_t address, std::size_t bytes);
 // Whether no CPU write touched the range since `generation`: an uncached resetting collect of the
 // range's pages first (a game store not collected yet becomes a block stamp), then the compare over
