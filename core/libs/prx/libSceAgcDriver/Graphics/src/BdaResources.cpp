@@ -6,16 +6,19 @@
 #include "ImageTableAbi.hpp"
 #include "RuntimeImageDescriptors.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <list>
 #include <mutex>
+#include <optional>
 #include <iomanip>
 #include <span>
 #include <sstream>
@@ -28,10 +31,124 @@ namespace AgcDriver::Graphics {
 
 namespace {
 
+constexpr VkMemoryPropertyFlags TableMemory = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+constexpr std::int64_t TableRetryMs = 1000;
+
+struct TableMemoryTally {
+    std::atomic<std::uint64_t> deviceTables{0};
+    std::atomic<std::uint64_t> deviceBytes{0};
+    std::atomic<std::uint64_t> hostTables{0};
+    std::atomic<std::uint64_t> hostBytes{0};
+    std::atomic<std::uint64_t> deviceMade{0};
+    std::atomic<std::uint64_t> hostMade{0};
+    std::atomic<std::uint64_t> madeBytes{0};
+    std::atomic<std::uint64_t> unavailable{0};
+    std::atomic<std::uint64_t> refused{0};
+    std::atomic<std::uint64_t> failed{0};
+    std::atomic<std::int64_t> retryAt{0};
+    std::atomic<std::uint64_t> type{0};
+    std::atomic<BdaResources::TableMemoryFault> fault{BdaResources::TableMemoryFault::None};
+};
+
+TableMemoryTally& TableMemoryTallies() {
+    static TableMemoryTally tally;
+    return tally;
+}
+
+bool deviceTablesEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_BDA_TABLE_DEVICE_LOCAL");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    return enabled;
+}
+
+std::optional<std::uint32_t> deviceTableType(const Context& context) {
+    for (std::uint32_t type = 0; type < context.memory.memoryTypeCount; ++type) {
+        if ((context.memory.memoryTypes[type].propertyFlags & TableMemory) == TableMemory) return type;
+    }
+    return std::nullopt;
+}
+
+std::shared_ptr<Buffer> deviceTableBuffer(const Context& context, std::size_t bytes) {
+    if (!deviceTablesEnabled()) return nullptr;
+    auto& tally = TableMemoryTallies();
+    const auto fault = tally.fault.load(std::memory_order_relaxed);
+    const auto type = fault == BdaResources::TableMemoryFault::NoType ? std::nullopt : deviceTableType(context);
+    if (!type.has_value()) {
+        tally.unavailable.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+    const auto heap = context.memory.memoryTypes[*type].heapIndex;
+    tally.type.store((*type + 1u) | heap << 8u | (context.memory.memoryHeaps[heap].size >> 20u) << 16u, std::memory_order_relaxed);
+    const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (nowMs < tally.retryAt.load(std::memory_order_relaxed)) {
+        tally.refused.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+    try {
+        Require(fault != BdaResources::TableMemoryFault::AllocationFails, "a test refuses the allocation");
+        auto buffer = fault == BdaResources::TableMemoryFault::NoHeadroom ? nullptr : Buffer::WithinDeviceLocalHeadroom(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, TableMemory);
+        if (buffer == nullptr) {
+            tally.retryAt.store(nowMs + TableRetryMs, std::memory_order_relaxed);
+            tally.refused.fetch_add(1, std::memory_order_relaxed);
+        }
+        return buffer;
+    } catch (const std::exception& error) {
+        tally.retryAt.store(nowMs + TableRetryMs, std::memory_order_relaxed);
+        if (tally.failed.fetch_add(1, std::memory_order_relaxed) < 4) std::fprintf(stderr, "[bda-table] no device-local memory for an address table of %zu bytes: %s; it is made in host memory\n", bytes, error.what());
+        return nullptr;
+    }
+}
+
+}
+
+struct BdaTable {
+    BdaTable(const Context& context, std::span<const ShaderRecompiler::BdaAbi::Range> ranges) : bytes(sizeof(ShaderRecompiler::BdaAbi::Header) + ranges.size_bytes()), buffer(deviceTableBuffer(context, bytes)), deviceLocal(buffer != nullptr) {
+        const ShaderRecompiler::BdaAbi::Header header{ShaderRecompiler::BdaAbi::Version, static_cast<std::uint32_t>(ranges.size()), sizeof(ShaderRecompiler::BdaAbi::Range), 0};
+        if (deviceLocal) copy.resize(bytes);
+        else buffer = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        auto* words = deviceLocal ? copy.data() : buffer->Bytes().data();
+        std::memcpy(words, &header, sizeof(header));
+        if (!ranges.empty()) std::memcpy(words + sizeof(header), ranges.data(), ranges.size_bytes());
+        auto& tally = TableMemoryTallies();
+        tally.madeBytes.fetch_add(bytes, std::memory_order_relaxed);
+        if (deviceLocal) {
+            std::memcpy(buffer->Bytes().data(), copy.data(), bytes);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            tally.deviceMade.fetch_add(1, std::memory_order_relaxed);
+            tally.deviceTables.fetch_add(1, std::memory_order_relaxed);
+            tally.deviceBytes.fetch_add(bytes, std::memory_order_relaxed);
+        } else {
+            tally.hostMade.fetch_add(1, std::memory_order_relaxed);
+            tally.hostTables.fetch_add(1, std::memory_order_relaxed);
+            tally.hostBytes.fetch_add(bytes, std::memory_order_relaxed);
+        }
+    }
+
+    ~BdaTable() {
+        auto& tally = TableMemoryTallies();
+        (deviceLocal ? tally.deviceTables : tally.hostTables).fetch_sub(1, std::memory_order_relaxed);
+        (deviceLocal ? tally.deviceBytes : tally.hostBytes).fetch_sub(bytes, std::memory_order_relaxed);
+    }
+
+    BdaTable(const BdaTable&) = delete;
+    BdaTable& operator=(const BdaTable&) = delete;
+
+    std::span<const std::byte> Contents() const { return deviceLocal ? std::span<const std::byte>(copy) : std::span<const std::byte>(buffer->Bytes()); }
+
+    std::size_t bytes;
+    std::shared_ptr<Buffer> buffer;
+    bool deviceLocal;
+    std::vector<std::byte> copy;
+};
+
+namespace {
+
 struct TableEntry {
     std::uint64_t hash;
     std::vector<ShaderRecompiler::BdaAbi::Range> ranges;
-    std::weak_ptr<Buffer> buffer;
+    std::weak_ptr<BdaTable> buffer;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> spaceKeys;
 };
 
@@ -370,7 +487,7 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
             const auto key = std::pair{serial, guardSerial};
             if (std::find(it->spaceKeys.begin(), it->spaceKeys.end(), key) == it->spaceKeys.end()) continue;
             if (auto shared = it->buffer.lock(); shared != nullptr) {
-                tableBytes = shared->Bytes().size();
+                tableBytes = shared->bytes;
                 tableGuardSerial = guardSerial;
                 ++cache.hits;
                 ++cache.classes.spaceTables;
@@ -436,10 +553,7 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
     }
     Require(ShaderRecompiler::BdaAbi::RangesOrdered(ranges.data(), ranges.size()), "BDA table ranges do not ascend by begin");
     for (const auto& range : ranges) Require((range.permissions & ShaderRecompiler::BdaAbi::Write) == 0 || range.end <= ShaderRecompiler::BdaAbi::WrittenAddressLimit, "a writable BDA range ends past the addresses the written-page record can hold");
-    table = std::make_shared<Buffer>(context, tableBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-    const ShaderRecompiler::BdaAbi::Header header{ShaderRecompiler::BdaAbi::Version, static_cast<std::uint32_t>(ranges.size()), sizeof(ShaderRecompiler::BdaAbi::Range), 0};
-    std::memcpy(table->Bytes().data(), &header, sizeof(header));
-    if (!ranges.empty()) std::memcpy(table->Bytes().data() + sizeof(header), ranges.data(), ranges.size() * sizeof(ranges.front()));
+    table = std::make_shared<BdaTable>(context, ranges);
     if (tableCacheEnabled()) {
         std::lock_guard lock(cache.mutex);
         ++cache.misses;
@@ -464,9 +578,37 @@ BdaResources::TableCacheStats BdaResources::TableCacheCounters() {
     return stats;
 }
 
+BdaResources::TableMemoryStats BdaResources::TableMemoryCounters() {
+    const auto& tally = TableMemoryTallies();
+    const auto read = [](const std::atomic<std::uint64_t>& counter) { return counter.load(std::memory_order_relaxed); };
+    return {read(tally.deviceTables), read(tally.deviceBytes), read(tally.hostTables), read(tally.hostBytes), read(tally.deviceMade), read(tally.hostMade), read(tally.madeBytes), read(tally.unavailable), read(tally.refused), read(tally.failed)};
+}
+
+void BdaResources::ReportTableMemory() {
+    static std::mutex mutex;
+    static TableMemoryStats seen;
+    std::lock_guard lock(mutex);
+    const auto now = TableMemoryCounters();
+    const auto delta = [&](std::uint64_t TableMemoryStats::*counter) { return static_cast<unsigned long long>(now.*counter - seen.*counter); };
+    std::string type = "none";
+    if (const auto found = TableMemoryTallies().type.load(std::memory_order_relaxed); found != 0) type = std::to_string((found & 0xffu) - 1) + " in heap " + std::to_string(found >> 8u & 0xffu) + " of " + std::to_string(found >> 16u) + " MiB";
+    AgcDriver::ProfilePrint_nid_no_patch("[bda-table] memory (10 s, APS5_BDA_TABLE_DEVICE_LOCAL=%d, device-local host-visible type used %s): made device-local %llu, in host memory %llu, %.1f MiB written; host fallbacks: no such type %llu, no headroom %llu, allocation failed %llu; live device-local %llu (%.1f MiB), host %llu (%.1f MiB)\n", deviceTablesEnabled() ? 1 : 0, type.c_str(), delta(&TableMemoryStats::deviceMade), delta(&TableMemoryStats::hostMade), static_cast<double>(now.madeBytes - seen.madeBytes) / 1048576.0, delta(&TableMemoryStats::unavailable), delta(&TableMemoryStats::refused), delta(&TableMemoryStats::failed), static_cast<unsigned long long>(now.deviceTables), static_cast<double>(now.deviceBytes) / 1048576.0, static_cast<unsigned long long>(now.hostTables), static_cast<double>(now.hostBytes) / 1048576.0);
+    seen = now;
+}
+
+void BdaResources::SetTableMemoryFault(TableMemoryFault fault) {
+    auto& tally = TableMemoryTallies();
+    tally.fault.store(fault, std::memory_order_relaxed);
+    tally.retryAt.store(0, std::memory_order_relaxed);
+}
+
+bool BdaResources::TableInDeviceMemory() const {
+    return table != nullptr && table->deviceLocal;
+}
+
 VkDescriptorBufferInfo BdaResources::Table() const {
     Require(table != nullptr, "BDA page table was not requested");
-    return {table->Handle(), 0, tableBytes};
+    return {table->buffer->Handle(), 0, tableBytes};
 }
 
 void BdaResources::attachStorePages() const {
@@ -518,7 +660,7 @@ void BdaResources::collectStorePages() const {
 
 std::span<const std::byte> BdaResources::TableBytes() const {
     if (table == nullptr) return {};
-    return table->Bytes().first(tableBytes);
+    return table->Contents().first(tableBytes);
 }
 
 bool BdaResources::TableGuardCurrent(VkDevice device, std::span<const ShaderRecompiler::BdaAbi::Range> ranges) {
@@ -654,7 +796,7 @@ void BdaResources::checkFault(const BdaResources& record) const {
     }
     message << "BDA access failed: address=0x" << std::hex << report.address << " instruction=0x" << report.instruction << std::dec << " bytes=" << report.bytes << " stage=" << report.stage << " reason=" << static_cast<std::uint32_t>(report.reason);
     if (report.reason == ShaderRecompiler::BdaAbi::FaultReason::Permission && table != nullptr) {
-        const auto bytes = table->Bytes();
+        const auto bytes = table->Contents();
         ShaderRecompiler::BdaAbi::Header header{};
         std::memcpy(&header, bytes.data(), sizeof(header));
         for (std::uint32_t index = 0; index < header.count; ++index) {

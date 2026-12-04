@@ -16,6 +16,7 @@ namespace AgcDriver::Graphics {
 bool LoopGuardTripped();
 
 struct BdaFaultChunk;
+struct BdaTable;
 class TextureService;
 
 class BdaResources {
@@ -80,6 +81,23 @@ public:
         std::uint64_t firstEmpty = 0;
     };
     static TableCacheStats TableCacheCounters();
+    struct TableMemoryStats {
+        std::uint64_t deviceTables = 0;
+        std::uint64_t deviceBytes = 0;
+        std::uint64_t hostTables = 0;
+        std::uint64_t hostBytes = 0;
+        std::uint64_t deviceMade = 0;
+        std::uint64_t hostMade = 0;
+        std::uint64_t madeBytes = 0;
+        std::uint64_t unavailable = 0;
+        std::uint64_t refused = 0;
+        std::uint64_t failed = 0;
+    };
+    static TableMemoryStats TableMemoryCounters();
+    static void ReportTableMemory();
+    enum class TableMemoryFault : std::uint8_t { None, NoType, NoHeadroom, AllocationFails };
+    static void SetTableMemoryFault(TableMemoryFault fault);
+    bool TableInDeviceMemory() const;
 
 private:
     // The page table is read-only to the shader, so consecutive builds mapping the same ranges to the
@@ -91,7 +109,7 @@ private:
     void attachStorePages() const;
     void checkSrtGuard(const BdaResources& faults) const;
     std::span<std::byte> faultBytes() const;
-    std::shared_ptr<Buffer> table;
+    std::shared_ptr<BdaTable> table;
     VkDevice faultDevice = VK_NULL_HANDLE;
     std::shared_ptr<BdaFaultChunk> faultChunk;
     VkDeviceSize faultOffset = 0;
