@@ -38,6 +38,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -1640,6 +1641,165 @@ void compareThreadTests(const Device& device) {
     std::cout << "compare threads: changed and unchanged surfaces outside the write watch get the serial check's verdicts\n";
 }
 
+#ifdef _WIN32
+class DoublyMappedSurfaces {
+public:
+    static constexpr std::uint32_t Surfaces = 2u;
+    static constexpr std::uint32_t Side = 128u;
+    static constexpr std::size_t SurfaceBytes = std::size_t{Side} * Side * 4u;
+    static constexpr std::size_t Bytes = SurfaceBytes * Surfaces;
+
+    DoublyMappedSurfaces() {
+        memory = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(2u * Bytes, SurfaceBytes));
+        Require(memory != nullptr, "cannot reserve the doubly mapped surfaces");
+        section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, static_cast<DWORD>(Bytes), nullptr);
+        Require(section != nullptr, "cannot create the direct memory of the doubly mapped surfaces");
+        GuestArena::GuestArenaForgetSection_nid_postfix(section);
+        GuestArena::GuestArenaMapDirect_nid_postfix(memory, Bytes, section, 0, PAGE_READWRITE);
+        auto* texels = reinterpret_cast<std::uint32_t*>(memory);
+        for (std::size_t texel = 0; texel < Bytes / 4u; ++texel) texels[texel] = static_cast<std::uint32_t>(texel * 2654435761u);
+        const auto base = reinterpret_cast<std::uint64_t>(memory);
+        Require(AgcDriver::GuestMemory::ImportWatched(base, Bytes, [] { return true; }) && AgcDriver::GuestMemory::Watched(base, Bytes), "a watched import of resident direct memory left the write watch");
+        GuestArena::GuestArenaMapDirect_nid_postfix(memory + Bytes, Bytes, section, 0, PAGE_READWRITE);
+        MEMORY_BASIC_INFORMATION info{};
+        Require(VirtualQuery(memory, &info, sizeof(info)) == sizeof(info) && info.Type == MEM_MAPPED, "a second mapping kept the surfaces resident");
+        Require(AgcDriver::GuestMemory::ImportWatched(base, Bytes, [] { return true; }), "the import of the doubly mapped surfaces failed");
+        Require(!AgcDriver::GuestMemory::Watched(base, Bytes), "the import walk over doubly mapped direct memory kept it in the write watch");
+    }
+    ~DoublyMappedSurfaces() {
+        GuestArena::GuestArenaReset_nid_postfix(memory, 2u * Bytes);
+        GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uint64_t>(memory), 2u * Bytes);
+        GuestArena::GuestArenaRelease_nid_postfix(memory, 2u * Bytes);
+        GuestArena::GuestArenaForgetSection_nid_postfix(section);
+        CloseHandle(section);
+    }
+    DoublyMappedSurfaces(const DoublyMappedSurfaces&) = delete;
+    DoublyMappedSurfaces& operator=(const DoublyMappedSurfaces&) = delete;
+
+    std::uint64_t Surface(std::uint32_t surface) const { return reinterpret_cast<std::uint64_t>(memory) + surface * SurfaceBytes; }
+    std::uint8_t* Alias(std::uint32_t surface) const { return memory + Bytes + surface * SurfaceBytes; }
+
+private:
+    std::uint8_t* memory = nullptr;
+    HANDLE section = nullptr;
+};
+#endif
+
+void sharedLookupTests(const Device& device) {
+    using ShaderRecompiler::ResourceMaterializer;
+    using enum BindlessStaleReason;
+    constexpr std::uint32_t Format32Float = 22u;
+    const bool sharing = std::getenv("APS5_NO_PRESENT_LOOKUP_SHARING") == nullptr;
+#ifdef _WIN32
+    if (!AgcDriver::GuestMemory::WriteWatched()) {
+        std::cout << "shared lookups: skipped, guest memory is not write watched\n";
+        return;
+    }
+    DoublyMappedSurfaces surfaces;
+    constexpr std::uint32_t Surfaces = DoublyMappedSurfaces::Surfaces;
+    constexpr std::uint32_t Side = DoublyMappedSurfaces::Side;
+    const auto address = [&](std::uint32_t surface) { return surfaces.Surface(surface); };
+    const auto write = [&](std::uint32_t surface, std::size_t offset) {
+        volatile auto* alias = surfaces.Alias(surface);
+        const volatile auto* first = reinterpret_cast<const volatile std::uint8_t*>(address(surface));
+        const auto before = first[offset];
+        alias[offset] = static_cast<std::uint8_t>(alias[offset] ^ 0x10u);
+        Require(first[offset] == static_cast<std::uint8_t>(before ^ 0x10u), "the first mapping does not show a store through the second");
+    };
+    const std::optional<BindlessStaleReason> reason = ImportWalk;
+#else
+    GuestBlock block;
+    constexpr std::uint32_t Surfaces = 2u;
+    constexpr std::uint32_t Side = GuestBlock::SurfaceSide;
+    const auto address = [&](std::uint32_t surface) { return block.Surface(surface); };
+    const auto write = [&](std::uint32_t surface, std::size_t offset) { reinterpret_cast<std::uint8_t*>(address(surface))[offset] ^= 0x10u; };
+    const std::optional<BindlessStaleReason> reason;
+#endif
+    constexpr std::size_t SurfaceBytes = std::size_t{Side} * Side * 4u;
+    const std::array<std::array<std::uint32_t, 4>, 3> samplers{{{0x92u, 0u, 0u, 0u}, {0x92u, 0u, (1u << 20u) | (1u << 22u), 0u}, {0x92u, 0u, 256u, 0u}}};
+    constexpr std::uint64_t Entries = std::uint64_t{Surfaces} * 3u;
+    auto context = device.GetContext();
+    AgcDriver::Graphics::TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    AgcDriver::Graphics::SamplerCache samplerCache;
+    context.samplerCache = &samplerCache;
+    ShaderRecompiler::ImageResource image{};
+    image.resourceClass = ShaderRecompiler::ImageResourceClass::Sampled;
+    image.dimension = ShaderRecompiler::RdnaImageDimension::Dim2D;
+    image.read = true;
+    const std::uint64_t Interface = ResourceMaterializer::RegisterBindlessInterface(image, ResourceMaterializer::RuntimeImageModes(image));
+    std::vector<std::uint32_t> words;
+    for (std::uint32_t surface = 0; surface < Surfaces; ++surface) {
+        const auto descriptor = GuestDescriptor(address(surface), Side, Format32Float);
+        words.insert(words.end(), descriptor.begin(), descriptor.end());
+    }
+    struct ClearTextures {
+        VkDevice device;
+        ~ClearTextures() { AgcDriver::Graphics::ClearCachedTextures(device); }
+    } clearTextures{context.device};
+    const auto capacities = DescriptorHeap::DeviceCapacities(context);
+    Recorder recorder(context, device.Timeline());
+    recorder.Activate();
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    {
+        BindlessTable table(context, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), std::min(capacities.sampledImages, 1024u), std::min(capacities.storageImages, 64u)});
+        TextureService::Options options;
+        options.worker = false;
+        TextureService service(table, std::make_shared<AgcDriver::Graphics::DriverBindlessResolver>(context), std::make_shared<AgcDriver::Graphics::GuestBindlessMemory>(), options);
+        BindlessTableRegistration registration{reinterpret_cast<std::uint64_t>(words.data()), Surfaces, 32u, {}};
+        for (const auto& sampler : samplers) registration.uses.push_back(BindlessUse{Interface, Abi::TableSamplerClass, sampler});
+        const std::array<std::uint64_t, 1> served{service.Register(registration)};
+        service.Serve(served, recorder);
+        Require(service.Totals().created == Entries && service.Totals().refused == 0u && service.Totals().imageSlots == Surfaces, "the surfaces were not resolved into one image slot per surface");
+        const auto owner = [&](std::uint32_t surface, std::size_t use) { return service.Owner(Abi::MakeKey(std::span<const std::uint32_t, 8>(words.data() + surface * 8u, 8u), Interface, Abi::TableSamplerClass, samplers[use])).get(); };
+        const auto present = [&](std::uint64_t rewritten, const char* what) {
+            const auto before = service.Totals();
+            service.Revalidate(recorder);
+            const auto after = service.Totals();
+            const auto delta = [&](auto field) { return after.*field - before.*field; };
+            Require(delta(&TextureService::Counts::stale) == Entries, std::string(what) + ": " + std::to_string(delta(&TextureService::Counts::stale)) + " entries were checked again, expected every entry");
+            Require(!reason.has_value() || after.staleReasons[static_cast<std::size_t>(*reason)] - before.staleReasons[static_cast<std::size_t>(*reason)] == Entries, std::string(what) + ": the entries were not checked again as unwatched by a failed import walk");
+            Require(delta(&TextureService::Counts::replaceRewritten) == rewritten && delta(&TextureService::Counts::replaceKept) == Entries - rewritten, std::string(what) + ": " + std::to_string(delta(&TextureService::Counts::replaceRewritten)) + " entries were re-written, expected " + std::to_string(rewritten));
+            const auto shared = sharing ? Entries - Surfaces : 0u;
+            Require(delta(&TextureService::Counts::sharedLookups) == shared, std::string(what) + ": " + std::to_string(delta(&TextureService::Counts::sharedLookups)) + " lookups were shared, expected " + std::to_string(shared));
+            for (std::uint32_t surface = 0; surface < Surfaces; ++surface) {
+                for (std::size_t use = 1; use < samplers.size(); ++use) Require(owner(surface, use) == owner(surface, 0u) && owner(surface, 0u) != nullptr, std::string(what) + ": the entries of one surface hold different textures");
+            }
+        };
+        service.Revalidate(recorder);
+        present(0u, "unchanged doubly mapped surfaces");
+        for (const std::size_t offset : {std::size_t{0}, SurfaceBytes / 2u, SurfaceBytes - 1u}) {
+            const auto* first = owner(0u, 0u);
+            const auto* second = owner(1u, 0u);
+            write(0u, offset);
+            present(3u, "a guest write through the second mapping");
+            Require(owner(0u, 0u) != first && owner(1u, 0u) == second, "the written surface kept its texture, or the unchanged one lost it");
+            const auto descriptor = std::span<const std::uint32_t, 8>(words.data(), 8u);
+            Require(owner(0u, 0u) == AgcDriver::Graphics::CachedSampledTexture(context, descriptor).get(), "the written surface's entries do not hold the texture a draw's lookup returns");
+            present(0u, "the present after the write");
+        }
+        recorder.Sync();
+    }
+    {
+        const auto descriptor = std::span<const std::uint32_t, 8>(words.data(), 8u);
+        const auto resource = AgcDriver::Graphics::DecodeTextureResource(descriptor);
+        const auto bytes = AgcDriver::Graphics::DescribeSurface(resource).guestBytes;
+        const AgcDriver::Graphics::SampledLookupPass pass;
+        const auto first = AgcDriver::Graphics::CachedTableTexture(context, descriptor, resource, bytes, false);
+        const auto again = AgcDriver::Graphics::CachedTableTexture(context, descriptor, resource, bytes, false);
+        Require(again == first && pass.Shared() == (sharing ? 1u : 0u), "a repeated lookup in one pass was not shared once");
+        write(0u, 64u);
+        Require(AgcDriver::GuestMemory::MarkWritten(address(0u) + 64u, 4u) == 0u, "a driver store into the doubly mapped surface was stamped as watched");
+        const auto stored = AgcDriver::Graphics::CachedTableTexture(context, descriptor, resource, bytes, false);
+        Require(pass.Shared() == (sharing ? 1u : 0u) && stored != first, "a lookup after a driver store in the same pass was shared");
+        const auto after = AgcDriver::Graphics::CachedTableTexture(context, descriptor, resource, bytes, false);
+        Require(after == stored && pass.Shared() == (sharing ? 2u : 0u), "the lookup after the driver store was not shared with the next one");
+        recorder.Sync();
+    }
+    recorder.FlushDeferredReleases();
+    std::cout << "shared lookups" << (sharing ? "" : " (off)") << ": entries over one doubly mapped surface " << (sharing ? "share one lookup per present" : "each look up their surface") << ", a guest write through the second mapping re-writes them all to the next draw's texture, unchanged entries are kept, a driver store ends the sharing\n";
+}
+
 int flagTests(bool on) {
     const auto device = [] {
         try {
@@ -1698,6 +1858,10 @@ int main(int argc, char** argv) {
             if (std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr) throw;
             std::cout << "skipped, no usable bindless Vulkan device: " << error.what() << '\n';
             return Skipped;
+        }
+        if (mode == "--shared-lookups") {
+            sharedLookupTests(*device);
+            return 0;
         }
         if (mode == "--driver") {
             driverTests(*device);
