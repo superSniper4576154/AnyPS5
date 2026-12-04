@@ -1559,6 +1559,17 @@ void streamedTests(const Device& device, std::uintptr_t fixed = 0) {
         surfaces.Back(0u, 300u);
         present({Remapped}, "the unwatched block mapped again");
         present({}, "the present after the unwatched block was mapped again");
+        const auto key = Abi::MakeKey(std::span<const std::uint32_t, 8>(words.data(), 8u), Interface, 0u);
+        surfaces.Unmap(0u);
+        service.Revalidate(recorder);
+        const auto refused = service.Find(key);
+        Require(refused.has_value() && refused->fault != 0u && service.Owner(key) == nullptr, "a surface whose base block was unmapped, with other blocks mapped, is still served");
+        Require(service.Rejection(refused->fault).value_or("").find("is not mapped at its base address") != std::string::npos, "a surface whose base block was unmapped was refused for another reason");
+        surfaces.Back(0u, 400u);
+        service.Revalidate(recorder);
+        service.Serve(served, recorder);
+        const auto again = service.Find(key);
+        Require(again.has_value() && again->fault == 0u && service.Owner(key) != nullptr, "a surface whose base block was mapped again is still refused");
         recorder.Sync();
         std::cout << "streamed surfaces" << (fixed != 0 ? " in the AMM virtual address range" : "") << ": entries with unbacked zero pages are kept, and resolved again after a write, a driver store, a page that became backed, unbacked, unmapped or mapped again\n";
     }
