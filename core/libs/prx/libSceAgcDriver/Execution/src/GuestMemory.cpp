@@ -2696,6 +2696,10 @@ std::uint64_t ThreadCollectEpoch() {
     return collectMemoEnabled() ? HostThreadSlot<std::uint64_t, CollectEpochSlot>::Get() : 0;
 }
 
+std::uint64_t NewestCollectEpoch() {
+    return nextCollectEpoch.load(std::memory_order_acquire);
+}
+
 std::uint64_t UnwatchSerial() {
     return unwatchSerial.load(std::memory_order_acquire);
 }
