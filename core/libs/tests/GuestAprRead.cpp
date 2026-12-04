@@ -494,6 +494,51 @@ void TestSubmitOrder() {
     Require(LoadValue(&idSlot) == written, "APR wrote the submission id after the commands that write the same memory ran");
 }
 
+void TestSignalReuse() {
+    constexpr std::uint64_t signalled = 0xA5A5A5A5A5A5A5A5ull;
+    constexpr std::uint32_t rounds = 5000;
+    const DirectBuffer storage;
+    auto* signal = reinterpret_cast<std::uint64_t*>(storage.Data());
+    std::atomic<std::uint32_t> consumed{0};
+    std::atomic<std::uint32_t> partial{0};
+    std::atomic<bool> stop{false};
+    std::thread consumer([&] {
+        const std::atomic_ref<std::uint64_t> value(*signal);
+        while (!stop.load(std::memory_order_relaxed)) {
+            const auto seen = value.load(std::memory_order_acquire);
+            if (seen == 0) continue;
+            if (seen != signalled) {
+                partial.fetch_add(1, std::memory_order_relaxed);
+                while (value.load(std::memory_order_acquire) != signalled && !stop.load(std::memory_order_relaxed)) {}
+            }
+            value.store(0, std::memory_order_release);
+            consumed.fetch_add(1, std::memory_order_release);
+        }
+    });
+    std::vector<std::uint8_t> commands;
+    Append(commands, WriteValue(signal, signalled));
+    const Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, static_cast<std::uint32_t>(commands.size()), 1, static_cast<std::uint32_t>(commands.size()), commands.data()};
+    std::uint32_t repeated = 0;
+    bool submitted = true;
+    bool answered = true;
+    for (std::uint32_t round = 0; round < rounds && submitted && answered; ++round) {
+        const auto before = consumed.load(std::memory_order_acquire);
+        std::uint32_t id = 0;
+        submitted = sceKernelAprSubmitCommandBufferAndGetId(&buffer, 3, &id) == 0 && sceKernelAprWaitCommandBuffer(id) == 0;
+        if (!submitted) break;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (consumed.load(std::memory_order_acquire) == before && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        answered = consumed.load(std::memory_order_acquire) != before;
+        if (LoadValue(signal) != 0 || consumed.load(std::memory_order_acquire) != before + 1) ++repeated;
+    }
+    stop.store(true, std::memory_order_relaxed);
+    consumer.join();
+    Require(submitted, "an APR buffer with one address write was not run");
+    Require(answered, "an APR address write was not seen");
+    if (repeated != 0) throw std::runtime_error("an APR address write was repeated after the guest had consumed it, in " + std::to_string(repeated) + " of " + std::to_string(rounds) + " buffers");
+    if (partial.load() != 0) throw std::runtime_error("an APR address write was seen in parts " + std::to_string(partial.load()) + " times");
+}
+
 void TestNativeReadFailures(const Fixture& fixture) {
     constexpr int Enoent = static_cast<int>(0x80020002);
     constexpr int Efault = static_cast<int>(0x8002000E);
@@ -768,6 +813,8 @@ int main(int argc, char** argv) {
             TestPriorities();
         } else if (mode == "order") {
             TestSubmitOrder();
+        } else if (mode == "signal") {
+            TestSignalReuse();
         } else if (mode == "native") {
             TestNativeReadFailures(fixture);
             TestNativeReads();

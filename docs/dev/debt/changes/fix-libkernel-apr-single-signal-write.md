@@ -1,0 +1,5 @@
+# libkernel
+
+## change [APR submit and command memory]
+
+- [APR submit and command memory](../../../core/libs/prx/libkernel/Apr/src/Apr.cpp) (libkernel) - the console's answers for an unreadable command buffer object or command range, a cursor past the buffer's capacity, an unwritable id or result, and a write, wait or counter-write address that is not usable guest memory are not known; the submit forms return EFAULT, the executor refuses the address with a throw like its read commands, and every check runs on the host only. The id and result are written when the id is assigned, before the buffer runs or is queued, so a buffer whose last command signals completion cannot finish before them; PPSA03912 reuses the memory they point to once that signal arrives and crashed when they were written after the buffer ran. An address write is one 8-byte store: a title that clears the signal as soon as it sees it (PPSA38500) must not see it again. The console's order of these writes is not measured

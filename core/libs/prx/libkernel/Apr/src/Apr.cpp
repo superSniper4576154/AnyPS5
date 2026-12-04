@@ -598,9 +598,11 @@ std::string _addressText(std::uint64_t address) {
 }
 
 void _storeGuestAddress(std::uint64_t address, std::uint64_t value) {
-    if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(address), &value, sizeof(value)))
+    auto* target = reinterpret_cast<std::uint64_t*>(address);
+    const GuestArena::HostWrite destination(target, sizeof(*target));
+    if (!destination.Open() || !GuestWritable_nid_no_patch(target, sizeof(*target)))
         throw std::runtime_error("APR: the write address " + _addressText(address) + " is not writable guest memory");
-    std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(address)).store(value, std::memory_order_release);
+    std::atomic_ref<std::uint64_t>(*target).store(value, std::memory_order_release);
 }
 
 std::uint64_t _loadGuestAddress(std::uint64_t address) {
