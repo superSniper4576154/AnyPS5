@@ -5688,6 +5688,11 @@ bool VulkanDevice::PrebuildGraphicsLibrariesOnFirstVisit(const Graphics::ShaderS
     return built;
 }
 
+bool VulkanDevice::SettleKeptBytesUnlocked(GuestMemory::GpuLockSite site) {
+    if (!state->contextReady || state->recorder == nullptr) return false;
+    return state->recorder->SettleKeptBytesUnlocked(site);
+}
+
 bool VulkanDevice::SettleDrawTargetsUnlocked(const Graphics::State& graphics) {
     if (!state->contextReady || !graphics.depth) return false;
     return Graphics::SettleClearedHtileUnlocked(state->context, *graphics.depth);

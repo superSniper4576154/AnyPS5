@@ -423,6 +423,7 @@ public:
     bool PrebuildGraphicsLibraries(const Graphics::ShaderStages& stages, std::span<const Graphics::CompiledShader> shaders);
     bool PrebuildGraphicsLibrariesOnFirstVisit(const Graphics::ShaderStages& stages, std::span<const Graphics::CompiledShader> shaders);
     bool SettleDrawTargetsUnlocked(const Graphics::State& graphics);
+    bool SettleKeptBytesUnlocked(GuestMemory::GpuLockSite site);
 
 public:
     // The device's Graphics::Context: a copy of the one built at setup (its instance functions
