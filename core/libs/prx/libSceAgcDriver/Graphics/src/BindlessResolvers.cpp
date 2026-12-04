@@ -151,7 +151,7 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
     const auto address = state->resource.baseAddress;
     const auto bytes = static_cast<std::size_t>(state->guestBytes);
     prepared.mapping = GuestMemory::ForgetStamp(address, bytes);
-    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes) && GuestMemory::CommittedRanges(address, bytes, false).empty()) throw std::runtime_error("AGC graphics: the bindless entry's surface at " + Hex(address) + " (" + Hex(state->guestBytes) + " bytes) is not mapped");
+    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), 1u)) throw std::runtime_error("AGC graphics: the bindless entry's surface at " + Hex(address) + " (" + Hex(state->guestBytes) + " bytes) is not mapped at its base address");
     state->depthCompare = mode.depthCompare;
     state->mode = *match.mode;
     state->samplerClass = key[Abi::SamplerClassWord];
@@ -171,11 +171,12 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
             if (((state->sampler[0] >> 29u) & 3u) != 0u) throw BindlessKeyRefusal("AGC graphics: a sampler table entry with a min or max reduction is not implemented for table images");
             const auto guest = DecodeSamplerResource(state->sampler);
             if (guest.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || guest.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || guest.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) {
+                if (Sampler::ReadsOpaqueBlackBorder(guest)) throw BindlessKeyRefusal("AGC graphics: a sampler table entry with an opaque black border needs dynamic texture BC-swizzle pairing, which is not implemented");
                 for (const auto shift : {0u, 3u, 6u}) {
                     const auto clamp = (state->sampler[0] >> shift) & 7u;
                     if (clamp > 3u && clamp != 6u) throw BindlessKeyRefusal("AGC graphics: a sampler table entry using half-border or mirrored-border addressing needs guest border coordinate handling, which is not implemented");
                 }
-                if (guest.borderColor != VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK) throw BindlessKeyRefusal("AGC graphics: a sampler table entry with a border other than transparent black needs texture-format-aware border conversion, which is not implemented");
+                if (guest.borderColor != VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK) throw BindlessKeyRefusal("AGC graphics: a sampler table entry with an opaque white border needs texture-format-aware border conversion, which is not implemented");
             }
         } else if (state->samplerClass != Heap::DirectSamplerClass) {
             throw BindlessKeyRefusal("AGC graphics: a bindless key names the unknown sampler class " + Hex(state->samplerClass));
