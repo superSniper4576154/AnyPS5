@@ -2692,10 +2692,11 @@ class PartlyCommitted {
 public:
     static constexpr std::size_t Bytes = 4 * Block;
 
-    PartlyCommitted() {
+    explicit PartlyCommitted(std::uintptr_t fixed = 0) : fixed(fixed) {
 #ifdef _WIN32
-        memory = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocateAtOrAbove_nid_postfix(GuestArena::GuestArenaHighestFree_nid_no_patch(Bytes, Block), Bytes, Block));
+        memory = fixed != 0 ? reinterpret_cast<std::uint8_t*>(fixed) : static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocateAtOrAbove_nid_postfix(GuestArena::GuestArenaHighestFree_nid_no_patch(Bytes, Block), Bytes, Block));
 #else
+        Require(fixed == 0, "a partly committed range at a fixed address is only placed on Windows");
         void* raw = mmap(nullptr, Bytes + Block, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         Require(raw != MAP_FAILED, "cannot reserve the partly committed range");
         const auto begin = reinterpret_cast<std::uintptr_t>(raw);
@@ -2711,7 +2712,7 @@ public:
 #ifdef _WIN32
         GuestArena::GuestArenaReset_nid_postfix(memory, Bytes);
         GuestAllocations::GuestAllocationsInvalidate_nid_postfix(Address(), Bytes);
-        GuestArena::GuestArenaRelease_nid_postfix(memory, Bytes);
+        if (fixed == 0) GuestArena::GuestArenaRelease_nid_postfix(memory, Bytes);
 #else
         GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(memory, Bytes);
         munmap(memory, Bytes);
@@ -2756,6 +2757,7 @@ public:
     std::uint64_t Address(std::size_t block = 0) const { return reinterpret_cast<std::uint64_t>(memory) + block * Block; }
 
 private:
+    std::uintptr_t fixed = 0;
     std::uint8_t* memory = nullptr;
 };
 
@@ -2766,8 +2768,8 @@ std::uint64_t CollectCommitted(const PartlyCommitted& range, Runs& runs) {
     return CollectCommittedWrites(range.Address(), PartlyCommitted::Bytes, runs);
 }
 
-void CheckCommittedRanges() {
-    PartlyCommitted range;
+void CheckCommittedRanges(std::uintptr_t fixed = 0) {
+    PartlyCommitted range(fixed);
     const auto base = range.Address();
     range.Commit(0);
     std::memset(range.Data(), 0x11, Block);
@@ -2834,8 +2836,8 @@ void CheckCommittedRanges() {
     Require(!UnchangedCommittedSince(first, 0), "an unknown generation was accepted for the committed parts");
 }
 
-void CheckZeroPages() {
-    PartlyCommitted range;
+void CheckZeroPages(std::uintptr_t fixed = 0) {
+    PartlyCommitted range(fixed);
     const auto base = range.Address();
     const auto collect = [&] {
         BumpCollectEpoch();
@@ -2877,6 +2879,95 @@ void CheckZeroPages() {
     range.Decommit(3);
     Require(collect() == 0 && ForgetStamp(base, PartlyCommitted::Bytes) > stamp, "a range with an unmapped block was collected, or its mapping stamp did not move");
 }
+
+#ifdef _WIN32
+void CheckMapperWindow() {
+    std::uintptr_t arena = 0;
+    std::size_t arenaBytes = 0;
+    GuestArena::GuestArenaRange_nid_postfix(&arena, &arenaBytes);
+    std::uintptr_t window = 0;
+    std::size_t windowBytes = 0;
+    int error = 0;
+    GuestArena::GuestArenaMapperWindow_nid_no_patch(&window, &windowBytes, &error);
+    Require(windowBytes != 0, "the host did not reserve the AMM virtual address range");
+    const auto leaf = window + (std::uintptr_t{1} << 32) - 2 * Block;
+    for (const auto base : {window, leaf, window + windowBytes - PartlyCommitted::Bytes}) {
+        CheckCommittedRanges(base);
+        CheckZeroPages(base);
+    }
+    Require(!Watched(arena + arenaBytes, Block) && !Watched(window - Block, 2 * Block) && !Watched(window + windowBytes, Block), "memory beside the AMM virtual address range is tracked");
+    Require(WhyUntracked(arena + arenaBytes, Block) == UntrackedReason::Outside && WhyUntracked(window - Block, 2 * Block) == UntrackedReason::Outside, "memory between the arena and the AMM virtual address range is not named as outside");
+
+    PartlyCommitted range(window + 16 * Block);
+    const auto base = range.Address();
+    const auto collect = [&] {
+        BumpCollectEpoch();
+        return CollectWrites(base, Block);
+    };
+    range.Commit(0);
+    std::memset(range.Data(), 0x11, Block);
+    const auto synced = collect();
+    Require(synced != 0 && WhyUntracked(base, Block) == UntrackedReason::Walk, "committed memory in the AMM virtual address range was not collected");
+    bool imported = false;
+    Require(ImportWatched(base, Block, [&] { return imported = true; }) && imported && Watched(base, Block), "a tracked import of AMM memory lost its watch");
+    Require(collect() != 0 && UnchangedSince(base, Block, synced), "a tracked import of AMM memory reads as a write");
+    Require(StoreOwnBytes(base + 64, 4, [&] { range.Data()[64] = 0x22; }) != 0 && !UnchangedSince(base, Block, synced), "an own store into AMM memory was not stamped");
+
+    SetFreshCollectHook([](std::uintptr_t, std::size_t, void (*)(void*, std::uintptr_t, std::uintptr_t), void*) { return false; });
+    const auto marked = MarkWritten(base, 4);
+    SetFreshCollectHook(nullptr);
+    Require(marked == 0 && collect() == 0 && !UnchangedSince(base, Block, TrackerGeneration()) && WhyUntracked(base, Block) == UntrackedReason::StoreWalk, "a driver store whose walk failed did not name itself as the lost watch");
+    const std::pair<std::uint64_t, std::uint64_t> rewatched{base, base + Block};
+    Rewatch({&rewatched, 1});
+    Require(Watched(base, Block) && collect() != 0, "AMM memory was not watched again");
+    Require(ImportWatched(base, Block, [] { return true; }, false) && WhyUntracked(base, Block) == UntrackedReason::Import, "an import that leaves the watch did not name itself as the lost watch");
+    range.Decommit(0);
+    range.Commit(0);
+    Require(Watched(base, Block) && collect() != 0, "fresh AMM backing stayed unwatched");
+    Unwatch(base, Block);
+    Require(WhyUntracked(base, Block) == UntrackedReason::Unwatched, "an unwatched range did not name itself");
+    Rewatch({&rewatched, 1});
+    SetImportWalkFailureForTest(1);
+    const bool failedWalk = ImportWatched(base, Block, [] { return true; });
+    SetImportWalkFailureForTest(0);
+    Require(failedWalk && WhyUntracked(base, Block) == UntrackedReason::ImportWalk, "an import whose walk failed did not name itself as the lost watch");
+}
+
+void CheckMapperWindowAlias() {
+    std::uintptr_t window = 0;
+    std::size_t windowBytes = 0;
+    int error = 0;
+    GuestArena::GuestArenaMapperWindow_nid_no_patch(&window, &windowBytes, &error);
+    Require(windowBytes != 0, "the host did not reserve the AMM virtual address range");
+    PartlyCommitted surface(window + 32 * Block);
+    PartlyCommitted alias;
+    struct Section {
+        HANDLE handle = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, 2 * Block, nullptr);
+        ~Section() { if (handle != nullptr) CloseHandle(handle); }
+    } section;
+    Require(section.handle != nullptr, "cannot create the direct memory of the AMM surface");
+    const auto base = surface.Address();
+    const auto collect = [&] {
+        BumpCollectEpoch();
+        return CollectWrites(base, 2 * Block);
+    };
+    GuestArena::GuestArenaMapDirect_nid_postfix(surface.Data(), 2 * Block, section.handle, 0, PAGE_READWRITE);
+    GuestAllocations::GuestAllocationsInvalidate_nid_postfix(base, 2 * Block);
+    std::memset(surface.Data(), 0x11, 2 * Block);
+    const auto synced = collect();
+    Require(synced != 0 && collect() != 0 && UnchangedSince(base, 2 * Block, synced), "direct memory mapped by the AMM was not tracked");
+    surface.Data()[Block + 4] = 0x22;
+    const auto written = collect();
+    Require(written != 0 && !UnchangedSince(base, 2 * Block, synced) && UnchangedSince(base, 2 * Block, written), "a CPU write to direct memory mapped by the AMM was missed");
+    GuestArena::GuestArenaMapDirect_nid_postfix(alias.Data(), 2 * Block, section.handle, 0, PAGE_READWRITE);
+    GuestAllocations::GuestAllocationsInvalidate_nid_postfix(alias.Address(), 2 * Block);
+    Require(alias.Data()[Block + 4] == 0x22, "the arena view does not share the AMM surface's direct memory");
+    const auto shared = collect();
+    alias.Data()[8] = 0x33;
+    const auto aliased = collect();
+    Require(surface.Data()[8] == 0x33 && (shared == 0 || aliased == 0 || !UnchangedSince(base, 2 * Block, shared)), "a write through an arena view of the AMM surface's direct memory was missed");
+}
+#endif
 
 void CheckAdoptLatestEpoch() {
     std::uint64_t bumped = 0;
@@ -3131,6 +3222,10 @@ int main(int argc, char** argv) {
         CheckUnwatchHooks();
         CheckCommittedRanges();
         CheckZeroPages();
+#ifdef _WIN32
+        CheckMapperWindow();
+        CheckMapperWindowAlias();
+#endif
         CheckAdoptLatestEpoch();
 #ifndef _WIN32
         CheckOwnStoreImages();

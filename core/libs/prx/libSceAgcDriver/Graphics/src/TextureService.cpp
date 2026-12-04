@@ -40,7 +40,7 @@ double Milliseconds(std::uint64_t nanoseconds) {
 }
 
 constexpr std::array<const char*, static_cast<std::size_t>(BindlessRefusalKind::Count)> RefusalKindNames{"storage", "msaa", "compare", "unmapped", "no-mode", "sampler", "interface", "other"};
-constexpr std::array<const char*, static_cast<std::size_t>(BindlessStaleReason::Count)> StaleReasonNames{"owner released", "remapped", "write tracking refused", "no generation", "written"};
+constexpr std::array<const char*, static_cast<std::size_t>(BindlessStaleReason::Count)> StaleReasonNames{"owner released", "remapped", "refused by the write walk", "outside the tracked ranges", "host region", "unwatched", "unwatched by an import", "unwatched by a failed import walk", "unwatched by a failed store walk", "no generation", "written"};
 
 static_assert(TextureService::MaxRejectionDetails + 1u < Abi::FaultFlag, "a fault record must be able to name every retained rejection");
 
@@ -523,7 +523,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     bool reused = false;
     if (early != nullptr) {
         prepared = *early;
-        reused = resolver->RefreshGeneration(prepared);
+        reused = resolver->RefreshGeneration(prepared) && prepared.mapping == early->mapping;
     }
     if (!reused) prepared = prepare(key);
     const auto prepareNanoseconds = Elapsed(started);
@@ -542,7 +542,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     lock.lock();
     totals.replacePrepareNanoseconds += prepareNanoseconds;
     totals.replaceCommitNanoseconds += commitNanoseconds;
-    if (reused) ++totals.earlyUsed;
+    if (early != nullptr) ++(reused ? totals.earlyUsed : totals.earlyDropped);
     auto found = entries.find(key);
     if (found == entries.end()) {
         discard(fresh, recorder);
@@ -951,7 +951,7 @@ std::optional<BindlessStaleReason> TextureService::staleness(const BindlessResol
     if (resolution.bytes == 0u) return std::nullopt;
     const auto bytes = static_cast<std::size_t>(resolution.bytes);
     if (memory->MappingStamp(resolution.address, bytes) != resolution.mapping) return BindlessStaleReason::Remapped;
-    if (std::binary_search(uncollected.begin(), uncollected.end(), std::make_pair(resolution.address, resolution.address + resolution.bytes))) return BindlessStaleReason::Uncollected;
+    if (std::binary_search(uncollected.begin(), uncollected.end(), std::make_pair(resolution.address, resolution.address + resolution.bytes))) return memory->Untracked(resolution.address, bytes);
     if (memory->Unchanged(resolution.address, bytes, resolution.generation)) return std::nullopt;
     return resolution.generation == 0u ? BindlessStaleReason::NoGeneration : BindlessStaleReason::Written;
 }
@@ -1017,7 +1017,6 @@ void TextureService::PrepareRevalidation() {
         std::uint64_t generation = 0;
     };
     std::vector<Candidate> candidates;
-    const auto mapping = memory->MappingSerial();
     {
         Lock lock(mutex);
         early.clear();
@@ -1040,7 +1039,6 @@ void TextureService::PrepareRevalidation() {
         const auto key = item.key;
         early.insert_or_assign(key, std::move(item));
     }
-    earlyMapping = mapping;
     totals.earlyPrepared += early.size();
     totals.earlyNanoseconds += Elapsed(started);
 }
@@ -1049,10 +1047,6 @@ void TextureService::Revalidate(Recorder& recorder) {
     const auto started = std::chrono::steady_clock::now();
     Lock lock(mutex);
     auto prepared = std::exchange(early, {});
-    if (!prepared.empty() && memory->MappingSerial() != earlyMapping) {
-        totals.earlyDropped += prepared.size();
-        prepared.clear();
-    }
     checkMapping(recorder);
     const auto surfaces = surfaceRanges();
     lock.unlock();
@@ -1207,7 +1201,7 @@ std::string TextureService::TakeFrameLine(std::uint64_t oldPathNanoseconds) {
     };
     const auto staleReasons = reasons(now.staleReasons, reported.staleReasons);
     const auto servedReasons = reasons(now.servedStaleReasons, reported.servedStaleReasons);
-    char text[3072];
+    char text[4096];
     std::snprintf(text, sizeof(text), "[bindless] frame %llu: misses %llu (%llu dropped), created %llu, refused %llu, primed %llu tables (%llu records, %llu new keys, primer %.1f ms), re-decoded %llu pages (%llu records changed), served-checked %llu (%llu stale), queue %llu, revalidated %llu (%llu stale, %llu per-use, %llu dcc), retired %llu (%llu unmapped, %llu evicted, %llu full), serve %.1f ms over %llu calls, present wait %.1f ms, entries %llu, slots %llu+%llu, pinned %.1f MiB of a %llu MiB budget, old-path resolve %.1f ms, refusals (%s), kept refusals %llu, host: tables %llu (%.1f MiB), entries %.1f MiB, rejections %llu (%.1f MiB), miss ring: %llu records, %llu set clears; revalidate %.1f ms under the GPU lock (collect %.1f, check %.1f, prepare %.1f, commit %.1f), publish %.1f ms, early prepare %.1f ms off the lock (%llu prepared, %llu used, %llu dropped), replaced %llu (%llu kept, %llu re-written), proven by serial %llu, verify %llu passes (%llu entries, %.1f ms under the GPU lock), stale by reason (%s), served-stale by reason (%s)",
         static_cast<unsigned long long>(frame), delta(now.misses, reported.misses), static_cast<unsigned long long>(dropped), delta(now.created, reported.created), delta(now.refused, reported.refused), delta(now.primed, reported.primed), delta(now.primedRecords, reported.primedRecords), delta(now.primedKeys, reported.primedKeys), Milliseconds(now.primerNanoseconds - reported.primerNanoseconds), delta(now.pagesChanged, reported.pagesChanged), delta(now.recordsChanged, reported.recordsChanged), delta(now.servedChecked, reported.servedChecked), delta(now.servedStale, reported.servedStale), static_cast<unsigned long long>(now.queued), delta(now.revalidated, reported.revalidated), delta(now.stale, reported.stale), delta(now.refreshed, reported.refreshed), delta(now.dccRefreshed, reported.dccRefreshed), delta(now.retired, reported.retired), delta(now.unmapped, reported.unmapped), delta(now.evicted, reported.evicted), delta(now.fullEvictions, reported.fullEvictions), Milliseconds(now.serveNanoseconds - reported.serveNanoseconds), delta(now.serves, reported.serves), Milliseconds(now.presentWaitNanoseconds - reported.presentWaitNanoseconds), static_cast<unsigned long long>(now.entries), static_cast<unsigned long long>(now.imageSlots), static_cast<unsigned long long>(now.samplerSlots), static_cast<double>(now.pinnedBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(now.budgetBytes >> 20u), Milliseconds(oldPath), refusals.c_str(), delta(now.keptRefusals, reported.keptRefusals), static_cast<unsigned long long>(now.tables), static_cast<double>(now.tableHostBytes) / static_cast<double>(1u << 20u), static_cast<double>(now.entryHostBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(now.rejections), static_cast<double>(now.rejectionHostBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(records), static_cast<unsigned long long>(clears), Milliseconds(now.revalidateNanoseconds - reported.revalidateNanoseconds), Milliseconds(now.revalidateCollectNanoseconds - reported.revalidateCollectNanoseconds), Milliseconds(now.revalidateCheckNanoseconds - reported.revalidateCheckNanoseconds), Milliseconds(now.replacePrepareNanoseconds - reported.replacePrepareNanoseconds), Milliseconds(now.replaceCommitNanoseconds - reported.replaceCommitNanoseconds), Milliseconds(now.publishNanoseconds - reported.publishNanoseconds), Milliseconds(now.earlyNanoseconds - reported.earlyNanoseconds), delta(now.earlyPrepared, reported.earlyPrepared), delta(now.earlyUsed, reported.earlyUsed), delta(now.earlyDropped, reported.earlyDropped), delta(now.replaceKept + now.replaceRewritten, reported.replaceKept + reported.replaceRewritten), delta(now.replaceKept, reported.replaceKept), delta(now.replaceRewritten, reported.replaceRewritten), delta(now.provenBySerial, reported.provenBySerial), delta(now.verifyPasses, reported.verifyPasses), delta(now.verifyChecked, reported.verifyChecked), Milliseconds(now.verifyNanoseconds - reported.verifyNanoseconds), staleReasons.c_str(), servedReasons.c_str());
     reported = now;

@@ -1447,7 +1447,7 @@ struct WriteTracker {
 #ifdef _WIN32
     std::uintptr_t base = 0;
     std::size_t size = 0;
-    WriteWatchCoverage coverage;
+    WriteWatchSpans coverage;
 #else
     static constexpr std::size_t LeafCount = std::size_t{1} << 15;
 #endif
@@ -1507,8 +1507,14 @@ struct WriteTracker {
         GuestArena::GuestArenaRange_nid_postfix(&base, &size);
         watched = size != 0 && GuestArena::GuestArenaWriteWatched_nid_postfix();
         if (!watched) return;
+        std::uintptr_t window = 0;
+        std::size_t windowBytes = 0;
+        int windowError = 0;
+        GuestArena::GuestArenaMapperWindow_nid_no_patch(&window, &windowBytes, &windowError);
+        if (windowBytes != 0 && (window < base + size || (window - base) % WriteBlockBytes != 0)) throw std::runtime_error("write tracking: the AMM virtual address range is not block aligned above the guest arena");
+        coverage.Initialize(base, size, window, windowBytes, std::getenv("APS5_NO_COVERAGE_SUMMARY") == nullptr);
+        if (windowBytes != 0) size = window + windowBytes - base;
         leaves.resize((size / WriteBlockBytes + LeafBlocks) / LeafBlocks);
-        coverage.Initialize(base, size, std::getenv("APS5_NO_COVERAGE_SUMMARY") == nullptr);
         pages.resize(1u << 16);
         GuestArena::GuestArenaSetPrivateMappingObserver_nid_postfix(&watchPrivateMapping);
 #else
@@ -2847,11 +2853,11 @@ void beforeUnwatchUnproven(std::uint64_t address, std::size_t bytes) {
     beforeUnwatch(address, bytes);
 }
 
-void unwatchLocked(WriteTracker& tracker, std::uint64_t address, std::size_t bytes) {
+void unwatchLocked(WriteTracker& tracker, std::uint64_t address, std::size_t bytes, WatchLoss loss = WatchLoss::Unwatched) {
     if (!tracker.watched) return;
 #ifdef _WIN32
     tracker.startHints(address, bytes);
-    if (tracker.coverage.Exclude(address, bytes, GuestArena::GuestArenaCommitGeneration_nid_postfix())) {
+    if (tracker.coverage.Exclude(address, bytes, GuestArena::GuestArenaCommitGeneration_nid_postfix(), loss)) {
         unwatchSerial.fetch_add(1, std::memory_order_release);
         bumpSubscriptions(address, bytes, WriteBumpSource::Unwatch);
         noteLeftWatch(address, bytes);
@@ -2863,6 +2869,7 @@ void unwatchLocked(WriteTracker& tracker, std::uint64_t address, std::size_t byt
         }
     }
 #else
+    static_cast<void>(loss);
     if (GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(reinterpret_cast<const void*>(address), bytes)) {
         unwatchSerial.fetch_add(1, std::memory_order_release);
         bumpSubscriptions(address, bytes, WriteBumpSource::Unwatch);
@@ -3043,8 +3050,8 @@ bool ImportWatched(std::uint64_t address, std::size_t bytes, const std::function
         const bool before = covered && walkWrites(tracker, first, stop, StampKind::Cpu, true);
         if (!runImport()) return false;
         bumpSubscriptions(first, stop - first, WriteBumpSource::Import);
-        if (!before || !walkWrites(tracker, first, stop, StampKind::ImportWindow, true)) unwatchLocked(tracker, first, static_cast<std::size_t>(stop - first));
-        unwatchLocked(tracker, address, bytes);
+        if (!before || !walkWrites(tracker, first, stop, StampKind::ImportWindow, true)) unwatchLocked(tracker, first, static_cast<std::size_t>(stop - first), WatchLoss::Import);
+        unwatchLocked(tracker, address, bytes, WatchLoss::Import);
         return true;
     }
     std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
@@ -3097,10 +3104,10 @@ bool ImportWatched(std::uint64_t address, std::size_t bytes, const std::function
     leave(leaving);
     auto unwatchedFrom = first;
     for (const auto& [begin, end] : spans) {
-        if (unwatchedFrom < begin) unwatchLocked(tracker, unwatchedFrom, static_cast<std::size_t>(begin - unwatchedFrom));
+        if (unwatchedFrom < begin) unwatchLocked(tracker, unwatchedFrom, static_cast<std::size_t>(begin - unwatchedFrom), WatchLoss::ImportWalk);
         unwatchedFrom = end;
     }
-    if (unwatchedFrom < stop) unwatchLocked(tracker, unwatchedFrom, static_cast<std::size_t>(stop - unwatchedFrom));
+    if (unwatchedFrom < stop) unwatchLocked(tracker, unwatchedFrom, static_cast<std::size_t>(stop - unwatchedFrom), WatchLoss::ImportWalk);
     return true;
 }
 
@@ -3173,6 +3180,28 @@ bool Watched(std::uint64_t address, std::size_t bytes) {
     const auto lock = lockTracker(tracker);
     tracker.initialize();
     return tracker.watched && bytes != 0 && bytes <= std::numeric_limits<std::uint64_t>::max() - address && tracker.covers(address, bytes);
+}
+
+UntrackedReason WhyUntracked(std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return UntrackedReason::Outside;
+    auto& tracker = Tracker();
+    const auto lock = lockTracker(tracker);
+    tracker.initialize();
+    if (!tracker.watched) return UntrackedReason::Outside;
+    if (tracker.covers(address, bytes)) return UntrackedReason::Walk;
+#ifdef _WIN32
+    if (const auto loss = tracker.coverage.Loss(address, bytes)) {
+        switch (*loss) {
+            case WatchLoss::Unwatched: return UntrackedReason::Unwatched;
+            case WatchLoss::Import: return UntrackedReason::Import;
+            case WatchLoss::ImportWalk: return UntrackedReason::ImportWalk;
+            case WatchLoss::StoreWalk: return UntrackedReason::StoreWalk;
+        }
+    }
+    return tracker.coverage.Covers(address, bytes) ? UntrackedReason::HostRegion : UntrackedReason::Outside;
+#else
+    return address + bytes <= WriteTracker::LeafCount * WriteTracker::LeafBlocks * WriteBlockBytes ? UntrackedReason::Unwatched : UntrackedReason::Outside;
+#endif
 }
 
 std::shared_ptr<WriteSubscription> SubscribeWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
@@ -3392,7 +3421,7 @@ static std::uint64_t markWritten(std::uint64_t address, std::size_t bytes, bool 
                 beforeUnwatchUnproven(blockFirst, static_cast<std::size_t>(blockStop - blockFirst));
             }
             ++tracker.generation;
-            unwatchLocked(tracker, blockFirst, static_cast<std::size_t>(blockStop - blockFirst));
+            unwatchLocked(tracker, blockFirst, static_cast<std::size_t>(blockStop - blockFirst), WatchLoss::StoreWalk);
             tracker.noteUnstampedStore(address, address + bytes);
             if (order != nullptr) *order = tracker.generation.load(std::memory_order_relaxed);
             return 0;
@@ -4685,10 +4714,7 @@ Compare CompareMapped(std::uint64_t address, std::span<const std::byte> bytes) {
     if (bytes.empty()) return Compare::Equal;
     if (address == 0 || bytes.size() > std::numeric_limits<std::uintptr_t>::max() - address) return Compare::Unmapped;
 #ifdef _WIN32
-    std::uintptr_t arenaBase = 0;
-    std::size_t arenaBytes = 0;
-    GuestArena::GuestArenaRange_nid_postfix(&arenaBase, &arenaBytes);
-    if (address >= arenaBase && bytes.size() <= arenaBytes && address - arenaBase <= arenaBytes - bytes.size() && !GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(static_cast<std::uintptr_t>(address), bytes.size())) {
+    if (GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), bytes.size()) && !GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(static_cast<std::uintptr_t>(address), bytes.size())) {
         if (compareMappedHookArmed()) compareMappedHook(address, bytes.size());
         bool same = false;
         if (!GuestArena::GuestArenaCompareOwned_nid_no_patch(address, bytes.data(), bytes.size(), &same)) return Compare::Unmapped;

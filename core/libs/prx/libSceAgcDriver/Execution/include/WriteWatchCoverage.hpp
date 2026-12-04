@@ -7,9 +7,12 @@
 #include <cstdint>
 #include <vector>
 #include <limits>
+#include <optional>
 #include <unordered_map>
 
 namespace AgcDriver::GuestMemory {
+
+enum class WatchLoss : std::uint8_t { Unwatched, Import, ImportWalk, StoreWalk };
 
 class WriteWatchCoverage {
 public:
@@ -44,7 +47,7 @@ public:
         *end = std::min<std::uint64_t>(base + (last + 1) * BlockBytes, base + size);
         return true;
     }
-    bool Exclude(std::uint64_t address, std::size_t bytes, std::uint64_t generation = 1) {
+    bool Exclude(std::uint64_t address, std::size_t bytes, std::uint64_t generation = 1, WatchLoss loss = WatchLoss::Unwatched) {
         std::size_t first = 0;
         std::size_t last = 0;
         if (!excludedBlocks(address, bytes, first, last)) return false;
@@ -56,9 +59,12 @@ public:
             const auto from = block == first ? firstPage % PagesPerBlock : 0;
             const auto to = block == last ? (endPage - 1) % PagesPerBlock + 1 : PagesPerBlock;
             const auto mask = pageMask(from, to);
-            changed = changed || (excluded[block] & mask) != mask;
-            auto& stamps = excludedGenerations[block];
-            for (auto page = from; page < to; ++page) stamps[page] = std::max(stamps[page], std::max<std::uint64_t>(generation, 1));
+            auto& exclusion = excludedGenerations[block];
+            if ((excluded[block] & mask) != mask) {
+                changed = true;
+                exclusion.loss = loss;
+            }
+            for (auto page = from; page < to; ++page) exclusion.stamps[page] = std::max(exclusion.stamps[page], std::max<std::uint64_t>(generation, 1));
             excluded[block] |= mask;
             updateSummary(block);
         }
@@ -86,7 +92,7 @@ public:
             const auto from = block == first ? firstPage % PagesPerBlock : 0;
             const auto to = block == last ? (endPage - 1) % PagesPerBlock + 1 : PagesPerBlock;
             if ((excluded[block] & pageMask(from, to)) == 0) continue;
-            const auto& stamps = excludedGenerations.at(block);
+            const auto& stamps = excludedGenerations.at(block).stamps;
             for (auto page = from; page < to; ++page) {
                 const auto bit = static_cast<std::uint16_t>(1u << page);
                 if ((excluded[block] & bit) == 0 || stamps[page] >= generation) continue;
@@ -97,6 +103,20 @@ public:
             updateSummary(block);
         }
         return changed;
+    }
+
+    std::optional<WatchLoss> Loss(std::uint64_t address, std::size_t bytes) const {
+        std::size_t first = 0;
+        std::size_t last = 0;
+        if (!excludedBlocks(address, bytes, first, last)) return std::nullopt;
+        const auto offset = std::max(address, base) - base;
+        const auto stop = std::min<std::uint64_t>(address + bytes - base, size);
+        for (auto block = first; block <= last; ++block) {
+            const auto from = block == first ? offset % BlockBytes / PageBytes : 0;
+            const auto to = block == last ? (stop - 1) % BlockBytes / PageBytes + 1 : PagesPerBlock;
+            if ((excluded[block] & pageMask(from, to)) != 0) return excludedGenerations.at(block).loss;
+        }
+        return std::nullopt;
     }
 
 private:
@@ -141,7 +161,51 @@ private:
     std::size_t size = 0;
     std::vector<std::uint16_t> excluded;
     std::vector<std::uint64_t> summary;
-    std::unordered_map<std::uint64_t, std::array<std::uint64_t, PagesPerBlock>> excludedGenerations;
+    struct Exclusion {
+        std::array<std::uint64_t, PagesPerBlock> stamps{};
+        WatchLoss loss = WatchLoss::Unwatched;
+    };
+    std::unordered_map<std::uint64_t, Exclusion> excludedGenerations;
+};
+
+class WriteWatchSpans {
+public:
+    void Initialize(std::uint64_t arena, std::size_t arenaBytes, std::uint64_t window, std::size_t windowBytes, bool summarize = true) {
+        spans[0].Initialize(arena, arenaBytes, summarize);
+        spans[1].Initialize(window, windowBytes, summarize);
+    }
+
+    bool Covers(std::uint64_t address, std::size_t bytes) const {
+        return spans[0].Covers(address, bytes) || spans[1].Covers(address, bytes);
+    }
+
+    bool ExcludedSpan(std::uint64_t address, std::size_t bytes, std::uint64_t* begin, std::uint64_t* end) const {
+        std::uint64_t windowBegin = 0;
+        std::uint64_t windowEnd = 0;
+        const bool arena = spans[0].ExcludedSpan(address, bytes, begin, end);
+        if (!spans[1].ExcludedSpan(address, bytes, &windowBegin, &windowEnd)) return arena;
+        if (!arena) *begin = windowBegin;
+        *end = windowEnd;
+        return true;
+    }
+
+    bool Exclude(std::uint64_t address, std::size_t bytes, std::uint64_t generation = 1, WatchLoss loss = WatchLoss::Unwatched) {
+        const bool arena = spans[0].Exclude(address, bytes, generation, loss);
+        return spans[1].Exclude(address, bytes, generation, loss) || arena;
+    }
+
+    bool Restore(std::uint64_t address, std::size_t bytes, std::uint64_t generation = std::numeric_limits<std::uint64_t>::max()) {
+        const bool arena = spans[0].Restore(address, bytes, generation);
+        return spans[1].Restore(address, bytes, generation) || arena;
+    }
+
+    std::optional<WatchLoss> Loss(std::uint64_t address, std::size_t bytes) const {
+        const auto arena = spans[0].Loss(address, bytes);
+        return arena.has_value() ? arena : spans[1].Loss(address, bytes);
+    }
+
+private:
+    std::array<WriteWatchCoverage, 2> spans;
 };
 
 }
