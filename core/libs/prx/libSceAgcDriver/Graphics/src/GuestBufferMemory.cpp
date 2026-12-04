@@ -4401,7 +4401,7 @@ struct EpochUploads {
     std::uint64_t longest = 0;
     std::uint64_t tickets = 0;
     std::atomic<std::size_t> live{0};
-    std::atomic<std::uint64_t> shared{0}, sharedBytes{0}, copied{0}, copiedBytes{0}, absent{0}, epochPassed{0}, stored{0}, remapped{0}, dropped{0}, evicted{0}, unpublished{0}, verified{0}, mismatched{0};
+    std::atomic<std::uint64_t> shared{0}, sharedBytes{0}, copied{0}, copiedBytes{0}, absent{0}, epochPassed{0}, stored{0}, remapped{0}, dropped{0}, evicted{0}, unpublished{0}, verified{0}, mismatched{0}, hostDropped{0};
 
     Entries::iterator Erase(Entries::iterator entry, std::vector<std::shared_ptr<Buffer>>& released) {
         bytes -= std::get<1>(entry->first);
@@ -4464,7 +4464,7 @@ void publishEpochUpload(const UploadCopies::Key& key, std::uint64_t ticket, cons
     else uploads.unpublished.fetch_add(1, std::memory_order_relaxed);
 }
 
-void dropEpochUploads(std::uint64_t begin, std::uint64_t end) {
+void dropEpochUploads(std::uint64_t begin, std::uint64_t end, bool host = false) {
     auto& uploads = EpochUploadCache();
     if (uploads.live.load(std::memory_order_seq_cst) == 0) return;
     std::vector<std::shared_ptr<Buffer>> released;
@@ -4476,7 +4476,7 @@ void dropEpochUploads(std::uint64_t begin, std::uint64_t end) {
             continue;
         }
         entry = uploads.Erase(entry, released);
-        uploads.dropped.fetch_add(1, std::memory_order_relaxed);
+        (host ? uploads.hostDropped : uploads.dropped).fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -4507,7 +4507,7 @@ void reportEpochUploads() {
     }
     const auto over = [&](std::uint64_t GuestBufferMemory::EpochUploadCounts::*count) { return static_cast<unsigned long long>(counts.*count - reported.*count); };
     using Counts = GuestBufferMemory::EpochUploadCounts;
-    AgcDriver::ProfilePrint_nid_no_patch("[epoch-uploads] (10 s): shared %llu copies of unwatched ranges (%.0f MiB), copied %llu (%.0f MiB); copied because: absent %llu, new epoch %llu, driver store %llu, remapped %llu, still copying %llu; dropped for a GPU write %llu, evicted %llu; %zu held (%.0f MiB); cumulative: verified %llu, changed by the CPU within an epoch %llu\n", over(&Counts::shared), static_cast<double>(counts.sharedBytes - reported.sharedBytes) / 1048576.0, over(&Counts::copied), static_cast<double>(counts.copiedBytes - reported.copiedBytes) / 1048576.0, over(&Counts::absent), over(&Counts::epochPassed), over(&Counts::stored), over(&Counts::remapped), over(&Counts::unpublished), over(&Counts::dropped), over(&Counts::evicted), entries, static_cast<double>(bytes) / 1048576.0, static_cast<unsigned long long>(counts.verified), static_cast<unsigned long long>(counts.mismatched));
+    AgcDriver::ProfilePrint_nid_no_patch("[epoch-uploads] (10 s): shared %llu copies of unwatched ranges (%.0f MiB), copied %llu (%.0f MiB); copied because: absent %llu, new epoch %llu, driver store %llu, remapped %llu, still copying %llu; dropped for a GPU write %llu, for a host write %llu, evicted %llu; %zu held (%.0f MiB); cumulative: verified %llu, changed by the CPU within an epoch %llu\n", over(&Counts::shared), static_cast<double>(counts.sharedBytes - reported.sharedBytes) / 1048576.0, over(&Counts::copied), static_cast<double>(counts.copiedBytes - reported.copiedBytes) / 1048576.0, over(&Counts::absent), over(&Counts::epochPassed), over(&Counts::stored), over(&Counts::remapped), over(&Counts::unpublished), over(&Counts::dropped), over(&Counts::hostDropped), over(&Counts::evicted), entries, static_cast<double>(bytes) / 1048576.0, static_cast<unsigned long long>(counts.verified), static_cast<unsigned long long>(counts.mismatched));
     AgcDriver::ProfilePrint_nid_no_patch("[import-failures] (cumulative) %s\n", describeImportFailures().c_str());
     reported = counts;
 }
@@ -11374,7 +11374,11 @@ void GuestBufferMemory::NotePassShadows(const Recorder& recorder) {
 GuestBufferMemory::EpochUploadCounts GuestBufferMemory::EpochUploadTotals() {
     const auto& uploads = EpochUploadCache();
     const auto read = [](const std::atomic<std::uint64_t>& count) { return count.load(std::memory_order_relaxed); };
-    return {read(uploads.shared), read(uploads.sharedBytes), read(uploads.copied), read(uploads.copiedBytes), read(uploads.absent), read(uploads.epochPassed), read(uploads.stored), read(uploads.remapped), read(uploads.dropped), read(uploads.evicted), read(uploads.unpublished), read(uploads.verified), read(uploads.mismatched)};
+    return {read(uploads.shared), read(uploads.sharedBytes), read(uploads.copied), read(uploads.copiedBytes), read(uploads.absent), read(uploads.epochPassed), read(uploads.stored), read(uploads.remapped), read(uploads.dropped), read(uploads.evicted), read(uploads.unpublished), read(uploads.verified), read(uploads.mismatched), read(uploads.hostDropped)};
+}
+
+void GuestBufferMemory::NoteHostWrite(std::uintptr_t address, std::size_t bytes) {
+    if (epochUploadsEnabled() && bytes != 0) dropEpochUploads(address, address + bytes, true);
 }
 
 void GuestBufferMemory::NoteGpuStore(std::uint64_t begin, std::uint64_t end, bool reach) {

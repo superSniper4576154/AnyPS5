@@ -37,6 +37,7 @@ namespace GuestArena {
 namespace {
 
 std::atomic<void (*)(std::uintptr_t, std::size_t)> hostWriteHook{nullptr};
+std::atomic<void (*)(std::uintptr_t, std::size_t)> hostWriteEndHook{nullptr};
 
 std::atomic<void (*)(std::uintptr_t, std::size_t)> hostReadHook{nullptr};
 
@@ -1126,6 +1127,10 @@ void GuestArenaSetHostWriteHook_nid_no_patch(void (*hook)(std::uintptr_t, std::s
     hostWriteHook.store(hook, std::memory_order_release);
 }
 
+void GuestArenaSetHostWriteEndHook_nid_no_patch(void (*hook)(std::uintptr_t, std::size_t)) {
+    hostWriteEndHook.store(hook, std::memory_order_release);
+}
+
 void GuestArenaSetAccessObserver_nid_postfix(void (*callback)(std::uintptr_t address, std::size_t bytes)) {
     accessObserver.store(callback, std::memory_order_release);
 }
@@ -1167,6 +1172,7 @@ void GuestArenaEndHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
     WindowsMappings::Get().EndHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes);
 #endif
     GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
+    if (const auto hook = hostWriteEndHook.load(std::memory_order_acquire); hook != nullptr && bytes != 0) hook(reinterpret_cast<std::uintptr_t>(pointer), bytes);
 }
 
 #ifndef _WIN32

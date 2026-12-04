@@ -704,6 +704,7 @@ public:
     static std::uint64_t CarriedShadowReadDrops();
     static std::uint64_t CarriedShadowCopies();
     static void NoteGpuStore(std::uint64_t begin, std::uint64_t end, bool reach = false);
+    static void NoteHostWrite(std::uintptr_t address, std::size_t bytes);
     struct EpochUploadCounts {
         std::uint64_t shared = 0;
         std::uint64_t sharedBytes = 0;
@@ -718,6 +719,7 @@ public:
         std::uint64_t unpublished = 0;
         std::uint64_t verified = 0;
         std::uint64_t mismatched = 0;
+        std::uint64_t hostDropped = 0;
     };
     static EpochUploadCounts EpochUploadTotals();
     static void CheckPageCoherenceAtSubmit(Recorder& recorder, VkCommandBuffer commands);

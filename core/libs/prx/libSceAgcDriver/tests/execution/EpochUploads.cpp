@@ -193,6 +193,24 @@ int main() {
         device->WaitIdle();
         Expect(Build(context, block), enabled, 5u, 3u, "a build after a recorded GPU write to another range");
 
+        GuestArena::GuestArenaSetHostWriteEndHook_nid_no_patch(&GuestBufferMemory::NoteHostWrite);
+        const auto hostDropped = GuestBufferMemory::EpochUploadTotals().hostDropped;
+        {
+            const GuestArena::HostWrite read(reinterpret_cast<std::byte*>(block) + 0x10000, 0x10000);
+            Require(read.Open(), "epoch uploads: the file read's destination did not open");
+            if (!verify) Expect(Build(context, block), enabled, 5u, 3u, "a build while a file is read into the range");
+            block[0x10000 / 4] = 11u;
+            block[0] = 12u;
+        }
+        Expect(Build(context, block), false, 12u, 3u, "a build after a file read into the range within the epoch");
+        Require(!enabled || GuestBufferMemory::EpochUploadTotals().hostDropped == hostDropped + 1, "epoch uploads: a finished file read did not drop the copy under it");
+        Expect(Build(context, block), enabled, 12u, 3u, "a second build after the file read");
+        {
+            const GuestArena::HostWrite read(other, 64);
+            Require(read.Open(), "epoch uploads: another range did not open for a file read");
+        }
+        Expect(Build(context, block), enabled, 12u, 3u, "a build after a file read into another range");
+
         const auto epoch = GuestMemory::ThreadCollectEpoch();
         std::thread([&] {
             GuestMemory::BumpCollectEpoch();
