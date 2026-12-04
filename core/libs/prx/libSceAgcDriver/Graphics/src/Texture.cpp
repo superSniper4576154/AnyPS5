@@ -6936,6 +6936,17 @@ void StorageTexture::AppendPendingRanges(std::uint64_t address, std::size_t byte
     }
 }
 
+bool StorageTexture::HeldOver(std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0) return false;
+    auto& pending = Pending();
+    if (pending.textures.SurelyClear(address, bytes) && pending.flushingCount.load(std::memory_order_acquire) == 0) return false;
+    std::lock_guard lock(pending.mutex);
+    if (std::any_of(pending.flushing.begin(), pending.flushing.end(), [&](const StorageTexture* texture) { return texture->overlaps(address, bytes); })) return true;
+    const auto* exempt = Refreshing::Get();
+    const auto owed = [&](const StorageTexture* texture) { return texture != exempt && texture->overlaps(address, bytes) && texture->pendingUnitInside(address, bytes); };
+    return pending.textures.MayOverlap(address, bytes) && std::any_of(pending.textures.begin(), pending.textures.end(), owed);
+}
+
 bool StorageTexture::AnyPendingUnitsOverlap(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
     auto& pending = Pending();
     std::lock_guard lock(pending.mutex);
