@@ -1,9 +1,12 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PageDigest.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <span>
@@ -141,10 +144,28 @@ public:
     std::byte* source = nullptr;
 };
 
+bool RunBackwards(std::size_t chunks, void (*run)(void*, std::size_t), void* context) {
+    for (auto chunk = chunks; chunk-- > 0;) run(context, chunk);
+    return true;
+}
+
+bool Refuse(std::size_t, void (*)(void*, std::size_t), void*) {
+    return false;
+}
+
+constexpr unsigned CompareThreads = 4;
+
 bool BothEqual(std::uint64_t address, std::span<const std::byte> snapshot, std::span<const std::uint64_t> digests, const char* what) {
     const bool byBytes = AgcDriver::GuestMemory::EqualsCommittedUnsynced(address, snapshot);
     const bool byDigests = AgcDriver::GuestMemory::EqualsCommittedDigestsUnsynced(address, snapshot.size(), digests);
     Require(byBytes == byDigests, std::string("the digest compare answered ") + (byDigests ? "equal" : "changed") + " where the byte compare answered " + (byBytes ? "equal" : "changed") + ": " + what);
+    const auto compare = [&] { return AgcDriver::GuestMemory::EqualsCommittedDigestsUnsynced(address, snapshot.size(), digests); };
+    for (const auto runner : {&RunBackwards, &Refuse}) {
+        const AgcDriver::GuestMemory::DigestRunnerScope scope(runner);
+        Require(compare() == byDigests, std::string(runner == &Refuse ? "a refused split compare" : "a compare in pieces from the last to the first") + " answered otherwise than the whole compare: " + what);
+    }
+    const AgcDriver::Graphics::DigestHelperScope helpers(CompareThreads);
+    Require(compare() == byDigests, std::string("a compare on several threads answered otherwise than on one: ") + what);
     return byDigests;
 }
 
@@ -337,6 +358,134 @@ void ThreadTests() {
     std::puts("page digests compared on 4 threads at once passed");
 }
 
+void SlowHelperTests() {
+    using namespace AgcDriver::Graphics;
+    struct Job {
+        std::thread::id caller;
+        std::atomic<bool> helped{false};
+        std::atomic<unsigned> finished{0};
+        std::array<std::atomic<unsigned>, 8> runs{};
+    };
+    const DigestHelperScope helpers(CompareThreads);
+    for (int round = 0; round < 5; ++round) {
+        Job job;
+        job.caller = std::this_thread::get_id();
+        Require(RunOnDigestHelpers(job.runs.size(), [](void* context, std::size_t chunk) {
+            auto& current = *static_cast<Job*>(context);
+            current.runs[chunk].fetch_add(1);
+            if (std::this_thread::get_id() == current.caller) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                while (!current.helped.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+            } else {
+                current.helped.store(true);
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            current.finished.fetch_add(1);
+        }, &job), "the helpers refused a small job");
+        const auto finished = job.finished.load();
+        std::this_thread::sleep_for(std::chrono::milliseconds(finished == job.runs.size() ? 0 : 200));
+        Require(job.helped.load(), "no helper took a piece within 10 s");
+        Require(finished == job.runs.size(), "a job returned with " + std::to_string(finished) + " of its pieces finished");
+        for (const auto& runs : job.runs) Require(runs.load() == 1u, "a piece ran " + std::to_string(runs.load()) + " times");
+    }
+    std::puts("slow digest helpers were waited for");
+}
+
+void HelperTests() {
+    using AgcDriver::GuestMemory::EqualsCommittedDigestsUnsynced;
+    using namespace AgcDriver::Graphics;
+    constexpr std::size_t bytes = std::size_t{4} << 20u;
+    Fixture fixture(bytes);
+    struct Entry {
+        std::size_t offset;
+        std::size_t length;
+        bool changed;
+        std::vector<std::uint64_t> digests;
+    };
+    std::vector<Entry> entries;
+    for (std::size_t offset = 0x40, index = 0; offset + 600 * 1024 < bytes; offset += 93 * Page + 0x35, ++index) entries.push_back({offset, (index % 7 + 1) * 83 * 1024 + index, false, {}});
+    for (auto& entry : entries) AgcDriver::GuestMemory::PageDigests(fixture.Address() + entry.offset, std::span<const std::byte>(fixture.pattern).subspan(entry.offset, entry.length), entry.digests);
+    for (const std::size_t change : {std::size_t{200}, bytes / 3, bytes - 900 * 1024}) fixture.source[change] ^= std::byte{1};
+    constexpr std::size_t released = 500 * Page;
+    fixture.Release(released);
+    fixture.AfterRelease();
+    std::size_t changed = 0;
+    std::size_t overReleased = 0;
+    for (auto& entry : entries) {
+        entry.changed = !EqualsCommittedDigestsUnsynced(fixture.Address() + entry.offset, entry.length, entry.digests);
+        if (entry.changed) ++changed;
+        else if (entry.offset <= released && entry.offset + entry.length >= released + Page) ++overReleased;
+    }
+    Require(changed != 0 && overReleased != 0 && changed + overReleased < entries.size(), "the entries are not a mix of equal, changed and partly released ones");
+    const auto pass = [&] {
+        for (const auto& entry : entries) Require(EqualsCommittedDigestsUnsynced(fixture.Address() + entry.offset, entry.length, entry.digests) != entry.changed, "an entry at " + std::to_string(entry.offset) + " compared otherwise on several threads");
+    };
+    const auto before = DigestHelperTotals();
+    pass();
+    Require(DigestHelperTotals().compares == before.compares, "a compare outside a scope used the helpers");
+    {
+        const DigestHelperScope one(1);
+        pass();
+        Require(DigestHelperTotals().compares == before.compares, "one thread used the helpers");
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (int rounds = 0; rounds < 50 || (DigestHelperTotals().helperChunks == before.helperChunks && std::chrono::steady_clock::now() < deadline); ++rounds) {
+        const DigestHelperScope helpers(CompareThreads);
+        const DigestHelperScope second(CompareThreads);
+        pass();
+    }
+    Require(DigestHelperTotals().helperChunks != before.helperChunks, "no helper took a piece of a compare");
+    Require(CompareHelpersRunning() == CompareThreads - 1u, "the scopes left " + std::to_string(CompareHelpersRunning()) + " helpers");
+    fixture.Restore(released);
+    fixture.Fill();
+#ifdef _WIN32
+    {
+        std::memset(fixture.source + released, 0, Page);
+        const auto address = fixture.Address();
+        auto snapshot = fixture.pattern;
+        std::memset(snapshot.data() + released, 0, Page);
+        std::vector<std::uint64_t> zeroed;
+        AgcDriver::GuestMemory::PageDigests(address, snapshot, zeroed);
+        std::atomic<bool> stop{false};
+        std::atomic<unsigned> releases{0};
+        std::thread unmapper([&] {
+            while (!stop.load(std::memory_order_relaxed)) {
+                VirtualFree(fixture.source + released, Page, MEM_DECOMMIT);
+                releases.fetch_add(1, std::memory_order_relaxed);
+                VirtualAlloc(fixture.source + released, Page, MEM_COMMIT, PAGE_READWRITE);
+            }
+        });
+        bool equal = true;
+        {
+            const DigestHelperScope helpers(CompareThreads);
+            for (int round = 0; (round < 300 || releases.load(std::memory_order_relaxed) < 300u) && equal; ++round) equal = EqualsCommittedDigestsUnsynced(address, bytes, zeroed);
+        }
+        stop.store(true, std::memory_order_relaxed);
+        unmapper.join();
+        Require(equal, "a page released while several threads compared it counted as changed");
+        fixture.Restore(released);
+        fixture.Fill();
+    }
+#endif
+    std::vector<std::uint64_t> digests;
+    AgcDriver::GuestMemory::PageDigests(fixture.Address(), fixture.pattern, digests);
+    for (const unsigned threads : {1u, 2u, CompareThreads}) {
+        const DigestHelperScope helpers(threads);
+        const auto started = std::chrono::steady_clock::now();
+        for (std::size_t round = 0; round < 400; ++round) Require(EqualsCommittedDigestsUnsynced(fixture.Address() + round % 4 * 256 * Page, 192 * Page, std::span<const std::uint64_t>(digests).subspan(round % 4 * 256, 192)), "an unchanged window compared as changed");
+        std::printf("page digests on %u threads: 400 compares of 768 KiB in %.1f ms\n", threads, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
+    }
+    StopCompareHelpers();
+    Require(CompareHelpersRunning() == 0, "stopping the compare helpers left digest helpers running");
+    const auto stopped = DigestHelperTotals();
+    {
+        const DigestHelperScope helpers(CompareThreads);
+        Require(EqualsCommittedDigestsUnsynced(fixture.Address(), bytes, digests), "a compare after the helpers stopped answered wrongly");
+    }
+    Require(DigestHelperTotals().compares == stopped.compares && CompareHelpersRunning() == 0, "a compare after the helpers stopped started them again");
+    std::puts("page digests compared by helpers passed");
+}
+
 }
 
 int main() {
@@ -346,6 +495,8 @@ int main() {
         ReleasedPageTests();
         CutPageTests();
         ThreadTests();
+        SlowHelperTests();
+        HelperTests();
         std::puts("snapshot page digest tests passed");
         return 0;
     } catch (const std::exception& error) {

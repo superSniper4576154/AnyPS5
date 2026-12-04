@@ -123,6 +123,7 @@ public:
         std::uint64_t idleSubmits = 64u;
         bool asyncRevalidation = false;
         std::uint64_t verifyEvery = 0;
+        unsigned compareThreads = 0;
     };
 
     struct Counts {
