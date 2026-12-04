@@ -343,7 +343,7 @@ void RecordedMaskKeepingZMaskReadsBack(AgcDriver::VulkanDevice& device, const Sh
     }
 }
 
-void RecordHtileWords(const AgcDriver::Graphics::Context& context, AgcDriver::Graphics::Recorder& recorder, const GuestBlock& htile, std::uint32_t word) {
+void RecordHtileWords(const AgcDriver::Graphics::Context& context, AgcDriver::Graphics::Recorder& recorder, const GuestBlock& htile, std::uint32_t word, bool markWritten = true) {
     using namespace AgcDriver::Graphics;
     recorder.Activate();
     const auto* import = HostImportFor(context, htile.Address(), HtileBytes);
@@ -353,7 +353,7 @@ void RecordHtileWords(const AgcDriver::Graphics::Context& context, AgcDriver::Gr
     context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, import->buffer, htile.Address() - import->base, HtileBytes, word);
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
     recorder.NotePendingWrite(htile.Address(), HtileBytes);
-    AgcDriver::GuestMemory::MarkWritten(htile.Address(), HtileBytes);
+    if (markWritten) AgcDriver::GuestMemory::MarkWritten(htile.Address(), HtileBytes);
 }
 
 void RecreatedRecorderReadsHtile(AgcDriver::VulkanDevice& device, bool clearSurfaces) {
@@ -469,6 +469,141 @@ void MaskCleanupIsolation(AgcDriver::VulkanDevice& device, AgcDriver::VulkanDevi
     if (previous != nullptr) previous->Activate();
 }
 
+struct SettleOutcome {
+    bool settled = false;
+    bool pendingAfterSettle = false;
+    bool waitedUnderMutex = false;
+    std::uint32_t first = 0;
+    bool uniform = false;
+};
+
+AgcDriver::Graphics::DepthTarget SettleTarget(GuestBlock& htile) {
+    return {NewBlock().Address(), 0, {64, 32}, VK_FORMAT_D32_SFLOAT, 1.0f, 0, htile.Address(), false};
+}
+
+SettleOutcome BindAfterRecordedWord(AgcDriver::VulkanDevice& device, GuestBlock& htile, const AgcDriver::Graphics::DepthTarget& target, std::uint32_t word, bool settle, bool markWritten) {
+    using namespace AgcDriver::Graphics;
+    const auto context = device.graphicsContext();
+    SettleOutcome outcome;
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        RecordHtileWords(context, *Recorder::Active(), htile, word, markWritten);
+    }
+    if (settle) {
+        outcome.settled = SettleClearedHtileUnlocked(context, target);
+        Require(!AgcDriver::GuestMemory::GpuMutex().HeldByThisThread(), "the HTILE settle returned holding the GPU mutex");
+    }
+    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    outcome.pendingAfterSettle = Recorder::Active()->PendingWriteOverlaps(htile.Address(), HtileBytes);
+    const auto waits = Recorder::ThreadHookWaits();
+    Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "the depth surface did not bind after the recorded HTILE write");
+    outcome.waitedUnderMutex = Recorder::ThreadHookWaits() != waits;
+    Recorder::Active()->Sync();
+    const auto* words = WordsAt(htile, 0);
+    outcome.first = words[0];
+    outcome.uniform = AllWords(words, words[0]);
+    return outcome;
+}
+
+void SettledBindMatchesLockedBind(AgcDriver::VulkanDevice& device) {
+    for (const std::uint32_t word : {0xf0u, 0x5u}) {
+        for (const bool markWritten : {true, false}) {
+            auto& lockedHtile = NewBlock();
+            auto& settledHtile = NewBlock();
+            const auto lockedTarget = SettleTarget(lockedHtile);
+            const auto settledTarget = SettleTarget(settledHtile);
+            std::fill_n(WordsAt(lockedHtile, 0), HtileFillBytes / 4u, 0x5u);
+            std::fill_n(WordsAt(settledHtile, 0), HtileFillBytes / 4u, 0x5u);
+            AgcDriver::GuestMemory::MarkWritten(lockedHtile.Address(), HtileBytes);
+            AgcDriver::GuestMemory::MarkWritten(settledHtile.Address(), HtileBytes);
+            {
+                std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+                Require(AgcDriver::Graphics::DepthSurfaceView(device.graphicsContext(), lockedTarget) != VK_NULL_HANDLE && AgcDriver::Graphics::DepthSurfaceView(device.graphicsContext(), settledTarget) != VK_NULL_HANDLE, "the depth surfaces did not bind before the recorded HTILE writes");
+            }
+            const auto before = AgcDriver::Graphics::HtileSettleCounts();
+            const auto locked = BindAfterRecordedWord(device, lockedHtile, lockedTarget, word, false, markWritten);
+            const auto settled = BindAfterRecordedWord(device, settledHtile, settledTarget, word, true, markWritten);
+            const auto after = AgcDriver::Graphics::HtileSettleCounts();
+            std::printf("HTILE settle word=0x%x marked=%d: locked first=0x%08x; settled=%d pending=%d waited=%d first=0x%08x\n", word, markWritten, locked.first, settled.settled, settled.pendingAfterSettle, settled.waitedUnderMutex, settled.first);
+            Require(settled.settled, "the HTILE read behind an ordinary recorded write was not settled before the GPU mutex");
+            Require(!settled.pendingAfterSettle, "the settle returned with the recorded HTILE write still pending");
+            Require(!settled.waitedUnderMutex, "the bind after the settle still waited for the GPU under the GPU mutex");
+            Require(after.settled == before.settled + 1u && after.taken == before.taken + 1u, "the store-back did not take the settle made for its HTILE");
+            Require(locked.uniform && settled.uniform && locked.first == settled.first, "the bind after the settle stored back other HTILE words than the bind that waited under the GPU mutex");
+            Require(locked.first == (word == 0xf0u ? 0xfffc000fu : word), "the bind that waited under the GPU mutex did not store back the expected HTILE words");
+        }
+    }
+}
+
+void SettleLeavesFillsToTheGpu(AgcDriver::VulkanDevice& device) {
+    auto& htile = NewBlock();
+    const auto target = SettleTarget(htile);
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint32_t, 4> pattern{0u, 0u, 0u, 0u};
+        Require(device.FillBuffer(htile.Address(), HtileFillBytes, pattern), "the fill of 0 over the HTILE was not recorded on the GPU");
+    }
+    Require(!AgcDriver::Graphics::SettleClearedHtileUnlocked(device.graphicsContext(), target), "the settle waited for a fill the bind stores on the GPU without a wait");
+    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    Require(AgcDriver::Graphics::Recorder::Active()->PendingWriteOverlaps(htile.Address(), HtileBytes), "the refused settle landed the recorded fill");
+    const auto waits = AgcDriver::Graphics::Recorder::ThreadHookWaits();
+    Require(AgcDriver::Graphics::DepthSurfaceView(device.graphicsContext(), target) != VK_NULL_HANDLE, "the depth surface did not bind over the recorded fill");
+    Require(AgcDriver::Graphics::Recorder::ThreadHookWaits() == waits, "the bind over the recorded fill waited for the GPU");
+    AgcDriver::Graphics::Recorder::Active()->Sync();
+    Require(AllWords(WordsAt(htile, 0), 0xfffc000fu), "the bind over the recorded fill did not store it back as expanded");
+}
+
+void SettleRefusedUnderMutex(AgcDriver::VulkanDevice& device) {
+    auto& htile = NewBlock();
+    const auto target = SettleTarget(htile);
+    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    RecordHtileWords(device.graphicsContext(), *AgcDriver::Graphics::Recorder::Active(), htile, 0xf0u);
+    Require(!AgcDriver::Graphics::SettleClearedHtileUnlocked(device.graphicsContext(), target), "a settle under the GPU mutex released the caller's hold");
+    Require(AgcDriver::Graphics::Recorder::Active()->PendingWriteOverlaps(htile.Address(), HtileBytes), "a refused settle landed the recorded HTILE write");
+    AgcDriver::Graphics::Recorder::Active()->Sync();
+}
+
+void WriteAfterSettleIsObserved(AgcDriver::VulkanDevice& device) {
+    using namespace AgcDriver::Graphics;
+    const auto context = device.graphicsContext();
+    auto& htile = NewBlock();
+    auto& other = NewBlock();
+    const auto target = SettleTarget(htile);
+    const auto otherTarget = SettleTarget(other);
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        RecordHtileWords(context, *Recorder::Active(), htile, 0xf0u);
+    }
+    Require(SettleClearedHtileUnlocked(context, target), "the HTILE read behind an ordinary recorded write was not settled");
+    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    const auto before = HtileSettleCounts();
+    Require(DepthSurfaceView(context, otherTarget) != VK_NULL_HANDLE, "another depth surface did not bind");
+    Require(HtileSettleCounts().taken == before.taken, "the bind of another depth surface took the settle of this HTILE");
+    RecordHtileWords(context, *Recorder::Active(), htile, 0x5u);
+    const auto waits = Recorder::ThreadHookWaits();
+    Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "the depth surface did not bind after the later HTILE write");
+    const bool waited = Recorder::ThreadHookWaits() != waits;
+    Recorder::Active()->Sync();
+    std::printf("HTILE write after the settle: waited=%d first=0x%08x\n", waited, WordsAt(htile, 0)[0]);
+    Require(HtileSettleCounts().taken == before.taken + 1u, "the bind did not take the settle of its HTILE");
+    Require(AllWords(WordsAt(htile, 0), 0x5u), "the bind stored back the settled HTILE over a write recorded after the settle");
+}
+
+void SettleSwitchOff(AgcDriver::VulkanDevice& device) {
+    auto& htile = NewBlock();
+    const auto target = SettleTarget(htile);
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        RecordHtileWords(device.graphicsContext(), *AgcDriver::Graphics::Recorder::Active(), htile, 0xf0u);
+    }
+    Require(!AgcDriver::Graphics::SettleClearedHtileUnlocked(device.graphicsContext(), target), "APS5_LOCKED_HTILE_SETTLE=1 did not keep the HTILE wait under the GPU mutex");
+    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    Require(AgcDriver::Graphics::Recorder::Active()->PendingWriteOverlaps(htile.Address(), HtileBytes), "the switched-off settle landed the recorded HTILE write");
+    Require(AgcDriver::Graphics::DepthSurfaceView(device.graphicsContext(), target) != VK_NULL_HANDLE, "the depth surface did not bind with the settle off");
+    AgcDriver::Graphics::Recorder::Active()->Sync();
+    Require(AllWords(WordsAt(htile, 0), 0xfffc000fu), "the bind with the settle off did not store back the cleared HTILE as expanded");
+}
+
 void DepthOnlyFillKeepsStencil(AgcDriver::VulkanDevice& device, const Shaders& shaders) {
     const auto& htile = NewBlock();
     const Surface surface{NewBlock().Address(), NewBlock().Address(), htile.Address(), true, VK_FORMAT_D32_SFLOAT_S8_UINT};
@@ -503,6 +638,26 @@ int main(int argc, char** argv) {
             MaskCleanupIsolation(*device, *otherDevice);
             LibcRunShutdown_nid_postfix();
             std::puts("HTILE mask recorder lifetime tests passed");
+            return 0;
+        }
+        if (argc == 2 && (std::string(argv[1]) == "--settle" || std::string(argv[1]) == "--settle-off")) {
+            if (!StoresFills(*device, NewBlock())) {
+                std::puts("skipped HTILE settle: the Vulkan device cannot fill imported guest memory");
+                return VulkanTestSkipped;
+            }
+            {
+                std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+                Require(AgcDriver::Graphics::Recorder::Active() != nullptr, "the HTILE settle tests require the device's recorder");
+            }
+            if (std::string(argv[1]) == "--settle-off") SettleSwitchOff(*device);
+            else {
+                SettledBindMatchesLockedBind(*device);
+                SettleLeavesFillsToTheGpu(*device);
+                SettleRefusedUnderMutex(*device);
+                WriteAfterSettleIsObserved(*device);
+            }
+            LibcRunShutdown_nid_postfix();
+            std::puts("HTILE settle tests passed");
             return 0;
         }
         const auto shaders = Compile(*device);

@@ -5688,6 +5688,11 @@ bool VulkanDevice::PrebuildGraphicsLibrariesOnFirstVisit(const Graphics::ShaderS
     return built;
 }
 
+bool VulkanDevice::SettleDrawTargetsUnlocked(const Graphics::State& graphics) {
+    if (!state->contextReady || !graphics.depth) return false;
+    return Graphics::SettleClearedHtileUnlocked(state->context, *graphics.depth);
+}
+
 std::vector<std::uint32_t> VulkanDevice::DrawContentKey(const Graphics::State& graphics, const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> shaders) const {
     if (!state->contextReady) return {};
     return Graphics::DrawResourceContentKey(state->context, graphics, draw, shaders);
