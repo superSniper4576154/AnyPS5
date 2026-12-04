@@ -3232,7 +3232,7 @@ std::uint64_t Recorder::SamplesTotal() {
 }
 
 void Recorder::NoteSampledDraw(VkCommandBuffer commands) {
-    if (open == nullptr) return;
+    if (open == nullptr || skipDrawSamples) return;
     if (segmentMode()) {
         if (countingSamples && commands == open->commands && !open->segmentActive) beginSegment(*open);
         return;

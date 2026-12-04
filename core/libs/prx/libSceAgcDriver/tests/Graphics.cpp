@@ -13130,6 +13130,12 @@ void unorm4_4_4_4TargetTests() {
             const auto partial = AgcDriver::Graphics::DecodeState(depthQueue);
             const auto merge = AgcDriver::Graphics::ExportTargetMerges(partial).at(0);
             Require(partial.depth.has_value() == ((control & 0xbu) != 0u) && partial.depthBoundsTest == ((control & 8u) != 0u) && merge.mask == 0xf000u && AgcDriver::Graphics::DepthStencilWrites(partial) == writes && merge.depthStencilWrites == writes && merge.depthStencilTests == ((control & 0xbu) != 0u), "a partial 4_4_4_4 write under " + what + (writes ? " did not report" : " reported") + " depth or stencil writes");
+            auto killingQueue = depthQueue;
+            killingQueue.context[0x203] = 0x40;
+            auto killing = AgcDriver::Graphics::DecodeState(killingQueue);
+            Require(killing.pixelKill && !killing.pixelEarlyZ && AgcDriver::Graphics::StagesMerge(killing) == writes && !AgcDriver::Graphics::ExportTargetMerges(killing).at(0).depthStencilWrites, "a killing partial 4_4_4_4 write under " + what + (writes ? " is not staged" : " is staged"));
+            killing.colors.at(0).mergeBlend = 1u;
+            Require(!AgcDriver::Graphics::StagesMerge(killing) && AgcDriver::Graphics::ExportTargetMerges(killing).at(0).depthStencilWrites == writes, "a killing 4_4_4_4 blend under " + what + " is staged or lost its depth or stencil writes");
         }
         auto truncated = depthQueue;
         truncated.context[0x200] = 0x00700712u;

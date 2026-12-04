@@ -2406,6 +2406,13 @@ bool RejectingDepthStencilTests(const State& state) {
     return (state.depthTest && state.depthCompare != VK_COMPARE_OP_ALWAYS) || (state.stencilTest && (rejects(state.stencilFront) || rejects(state.stencilBack))) || state.depthBoundsTest;
 }
 
+bool StagesMerge(const State& state) {
+    if (!state.pixelKill || state.pixelEarlyZ || state.samples != 1u || !state.depth || !(state.depthTest || state.stencilTest) || !DepthStencilWrites(state)) return false;
+    if (state.dualSourceBlend || state.reversedBlend != 0 || LogicOpFromRop(state.colorRop) != VK_LOGIC_OP_COPY) return false;
+    const auto merged = [](const ColorTarget& color) { return color.partialWriteMask != 0; };
+    return std::ranges::count_if(state.colors, merged) == 1 && std::ranges::all_of(state.colors, [&](const ColorTarget& color) { return !merged(color) || (color.samples == 1u && color.mergeBlend == 0u && !color.UnclampedBlend()); });
+}
+
 bool QuadMaskEarlyTests(const State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel) {
     const bool masked = pixel.quadPixelMask != 0xfu || std::ranges::any_of(pixel.quadSampleMask, [](std::uint16_t mask) { return mask != 0xffffu; });
     return masked && state.pixelEarlyZ && RejectingDepthStencilTests(state) && !DepthStencilWrites(state);
@@ -2429,7 +2436,7 @@ std::vector<ShaderRecompiler::TargetMerge> ExportTargetMerges(const State& state
         merge.firstSlice = merge.layered ? color.arraySlice : 0u;
         merge.lastSlice = merge.layered ? color.arraySlice + color.layers - 1u : 0u;
         merge.descriptor = EncodeTextureResource(TargetMergeSurface(color));
-        merge.depthStencilWrites = DepthStencilWrites(state);
+        merge.depthStencilWrites = DepthStencilWrites(state) && !StagesMerge(state);
         merge.depthStencilTests = DepthStencilTests(state);
         if (!color.UnclampedBlend()) continue;
         const auto& attachment = state.blends.at(color.exportIndex);

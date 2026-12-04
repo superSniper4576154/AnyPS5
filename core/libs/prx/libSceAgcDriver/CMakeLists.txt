@@ -207,6 +207,23 @@ add_custom_command(
         VERBATIM
 )
 
+set(agcPackedMergeSingleHeaders)
+foreach(agcPackedMergeFormat IN ITEMS r16ui r32ui)
+    string(TOUPPER "${agcPackedMergeFormat}" agcPackedMergeSymbol)
+    set(agcPackedMergeSpv ${agcTextureDetileGeneratedDir}/PackedMerge_${agcPackedMergeFormat}.spv)
+    set(agcPackedMergeHeader ${agcTextureDetileGeneratedDir}/PackedMerge_${agcPackedMergeFormat}_spv.h)
+    add_custom_command(
+            OUTPUT "${agcPackedMergeHeader}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${agcTextureDetileGeneratedDir}"
+            COMMAND "$<TARGET_FILE:glslang-standalone>" -V --target-env vulkan1.1 -DTARGET_FORMAT=${agcPackedMergeFormat} -o "${agcPackedMergeSpv}" "${CMAKE_CURRENT_SOURCE_DIR}/Graphics/shaders/PackedMergeSingle.comp"
+            COMMAND ${CMAKE_COMMAND} -DINPUT=${agcPackedMergeSpv} -DOUTPUT=${agcPackedMergeHeader}
+            -DSYMBOL=PACKED_MERGE_${agcPackedMergeSymbol}_SPV -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.cmake"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Graphics/shaders/PackedMergeSingle.comp" glslang-standalone
+            VERBATIM
+    )
+    list(APPEND agcPackedMergeSingleHeaders "${agcPackedMergeHeader}")
+endforeach()
+
 set(agcStagingCopyBackShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/shaders/StagingCopyBack.comp)
 set(agcStagingCopyBackShaderSpv ${agcTextureDetileGeneratedDir}/StagingCopyBack.spv)
 set(agcStagingCopyBackShaderHeader ${agcTextureDetileGeneratedDir}/StagingCopyBack_spv.h)
@@ -577,6 +594,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/RecordingPool.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/SampleOrder.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/StagedMerge.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/MergePass.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/BarrierBatch.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/UnitShadow.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/Sampler.cpp
@@ -587,6 +605,7 @@ set(agcDriverSources
         ${agcMultisampleUploadFragHeader}
         ${agcCmaskClearShaderHeader}
         ${agcPackedMergeShaderHeader}
+        ${agcPackedMergeSingleHeaders}
         ${agcMeshArgumentsShaderHeader}
         ${agcStagingCopyBackShaderHeader}
         ${agcTextureDetileImageShaderHeader}

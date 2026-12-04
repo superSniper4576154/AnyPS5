@@ -25,6 +25,8 @@ struct TessellationCapture {
     std::shared_ptr<Buffer> items;
 };
 
+enum class MergePass : std::uint8_t { Shader, Late, Count, Stage };
+
 enum class ShaderPath {
     Vertex,
     Geometry,
@@ -238,6 +240,7 @@ struct State {
     std::array<std::uint16_t, 4> quadSampleMask{0xffffu, 0xffffu, 0xffffu, 0xffffu};
     bool pixelEarlyZ = false;
     bool pixelKill = false;
+    MergePass mergePass = MergePass::Shader;
 };
 
 // PA_CL_VS_OUT_CNTL bits that place position exports (clip and cull distances, the misc and the two
@@ -286,6 +289,7 @@ ColorTarget StagedMergeTarget(const ColorTarget& staged);
 bool DepthStencilWrites(const State& state);
 bool DepthStencilTests(const State& state);
 bool RejectingDepthStencilTests(const State& state);
+bool StagesMerge(const State& state);
 bool QuadMaskEarlyTests(const State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel);
 std::vector<ShaderRecompiler::TargetMerge> ExportTargetMerges(const State& state);
 ShaderRecompiler::RasterPrimitive RasterPrimitiveOf(const State& state);

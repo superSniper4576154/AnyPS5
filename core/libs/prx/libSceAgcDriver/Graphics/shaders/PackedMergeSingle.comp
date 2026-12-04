@@ -1,0 +1,24 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0, rg32f) uniform restrict readonly image2DArray staged;
+layout(binding = 1, TARGET_FORMAT) uniform restrict uimage2DArray target;
+
+layout(push_constant) uniform Merge {
+    uvec2 origin;
+    uvec2 end;
+    uint mask;
+    uint samples;
+} merge;
+
+void main() {
+    const uvec2 pixel = merge.origin + gl_GlobalInvocationID.xy;
+    if (pixel.x >= merge.end.x || pixel.y >= merge.end.y) return;
+    const ivec3 at = ivec3(pixel, gl_GlobalInvocationID.z);
+    const vec2 halves = imageLoad(staged, at).xy;
+    if (halves.x < 0.0) return;
+    const uint word = uint(halves.x) | (uint(halves.y) << 16);
+    const uint kept = imageLoad(target, at).x & ~merge.mask;
+    imageStore(target, at, uvec4(kept | (word & merge.mask)));
+}

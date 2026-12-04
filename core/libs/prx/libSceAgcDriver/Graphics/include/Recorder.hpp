@@ -466,6 +466,8 @@ public:
     bool QueuesSampleDumps() const;
     void PrepareSampleSlot();
     void EndPassSamples();
+    bool CountsSamplesPerDraw() const { return sampleCounterState > 0; }
+    void SkipDrawSamples(bool skip) { skipDrawSamples = skip; }
     void RecordUncounted(const std::function<void(CommandState&)>& record);
     CommandState& GraphicsState();
     struct SampleDumpStatistics {
@@ -1056,6 +1058,7 @@ private:
     std::vector<SampleSegment> pendingSamples;
     std::uint64_t sampleBatches = 0;
     bool countingSamples = false;
+    bool skipDrawSamples = false;
     int meshArgumentState = 0;
     VkPipelineLayout meshArgumentLayout = VK_NULL_HANDLE;
     VkPipeline meshArgumentPipeline = VK_NULL_HANDLE;

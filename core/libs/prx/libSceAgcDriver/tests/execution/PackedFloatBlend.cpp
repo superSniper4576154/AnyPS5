@@ -55,6 +55,7 @@ constexpr std::uint32_t Float11_11_10Info = 0x4171cu;
 constexpr std::uint32_t TiledAttrib3 = 0x4dc6c000u;
 constexpr std::uint32_t Float32Export = 9;
 constexpr std::uint32_t DepthInput = 0x400u;
+constexpr std::uint32_t LateKill = 0x40u;
 constexpr std::uint32_t LayerExport = (1u << 18u) | (1u << 21u);
 
 alignas(256) constexpr std::array<std::uint32_t, 6> VertexCode{
@@ -274,6 +275,7 @@ struct DrawSetup {
     VkExtent2D extent{Width, Height};
     std::uint32_t scissorWidth = ScissorWidth;
     std::optional<VkPipelineColorBlendAttachmentState> hostBlend{};
+    std::uint64_t killingDepth = 0;
 };
 
 std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTarget color, std::uint32_t blendControl, std::uint32_t exportedMask, std::span<const std::uint32_t> pixelCode, const DrawSetup& setup = {}) {
@@ -322,9 +324,16 @@ std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTa
     state.blends = {blend};
     state.blend = blend;
     state.blendConstants = {};
+    if (setup.killingDepth != 0) {
+        state.pixelKill = true;
+        state.depth = AgcDriver::Graphics::DepthTarget{setup.killingDepth, 0, setup.extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0, 0, false};
+        state.depthTest = true;
+        state.depthWrite = true;
+        state.depthCompare = VK_COMPARE_OP_LESS;
+    }
 
     const auto codeAddress = reinterpret_cast<std::uintptr_t>(pixelCode.data());
-    const AgcDriver::Registers context{{0x1b6, 0x8000}, {0x1b3, setup.inputs}, {0x1b4, setup.inputs}, {0x203, 0}, {0x1c5, Float32Export}};
+    const AgcDriver::Registers context{{0x1b6, 0x8000}, {0x1b3, setup.inputs}, {0x1b4, setup.inputs}, {0x203, setup.killingDepth != 0 ? LateKill : 0u}, {0x1c5, Float32Export}};
     const std::array<ShaderRecompiler::MemoryRegion, 1> pixelMemory{{{codeAddress, std::as_bytes(pixelCode)}}};
     ShaderRecompiler::RecompileRequest fragment{
         {ShaderStage::Fragment, codeAddress, pixelCode, 0, {}},
@@ -441,6 +450,22 @@ void SameDrawOverdraw(AgcDriver::VulkanDevice& device, Block& block, const Color
     Draw(device, color, SourceOver, 0xfu, DepthAsRedProgram(constant), {DepthInput, vertices});
     char what[192];
     std::snprintf(what, sizeof(what), "one source-over draw of %u full-screen triangles alternating z %.2f and %.2f, z blended into red in primitive order", Layers, first, last);
+    ExpectWords(device, block, layout, expected, before, what);
+}
+
+void KilledDepthWrites(AgcDriver::VulkanDevice& device, Block& depth, Block& block, const ColorTargetLayout& layout, const AgcDriver::Graphics::ColorTarget& color, float first, float second, std::uint32_t seed) {
+    static std::map<std::pair<float, float>, std::vector<std::array<float, 4>>> pairs;
+    auto& vertices = pairs[{first, second}];
+    for (const auto z : {first, second}) vertices.insert(vertices.end(), TriangleAt(z).begin(), TriangleAt(z).end());
+    const std::vector<float> cleared(depth.bytes / 4u, 1.0f);
+    std::memcpy(depth.data, cleared.data(), depth.bytes);
+    const std::array<float, 4> constant{0.0f, 0.75f, 1.5f, 0.5f};
+    const auto before = Fill(block, seed);
+    auto expected = before;
+    const auto wordMask = Draw(device, color, 0u, 1u, DepthAsRedProgram(constant), {.inputs = DepthInput, .vertices = vertices, .killingDepth = depth.Address()});
+    ApplyInside(layout, expected, 0u, wordMask, {std::min(first, second), constant[1], constant[2], constant[3]});
+    char what[192];
+    std::snprintf(what, sizeof(what), "one red-only draw under late tests of triangles at z %.2f and %.2f that writes depth and may kill pixels", first, second);
     ExpectWords(device, block, layout, expected, before, what);
 }
 
@@ -587,7 +612,7 @@ AgcDriver::Graphics::ColorTarget DecodeArrayTarget(const Block& block, const Arr
     return color;
 }
 
-void ArrayBlend(AgcDriver::VulkanDevice& device, Block& block, const ArrayShape& shape, std::uint32_t mip, std::uint32_t first, std::uint32_t layers, bool exportsLayer, const Case& draw, std::uint32_t seed, const std::string& what) {
+void ArrayBlend(AgcDriver::VulkanDevice& device, Block& block, const ArrayShape& shape, std::uint32_t mip, std::uint32_t first, std::uint32_t layers, bool exportsLayer, const Case& draw, std::uint32_t seed, const std::string& what, bool killing = false) {
     const auto color = DecodeArrayTarget(block, shape, mip, first, layers);
     const auto surface = AgcDriver::Graphics::ArraySurfaceForTarget(color);
     const auto geometry = AgcDriver::Graphics::DescribeSurface(surface);
@@ -605,7 +630,13 @@ void ArrayBlend(AgcDriver::VulkanDevice& device, Block& block, const ArrayShape&
     }
     const auto before = Fill(block, seed);
     auto expected = before;
-    const auto wordMask = Draw(device, color, draw.control, draw.mask, Float32Program(draw.rgba), {0u, Triangle, vertices, {level.width, level.height}, level.width});
+    std::optional<Block> depth;
+    if (killing) {
+        depth.emplace(std::size_t{level.width} * level.height * 4u);
+        const std::vector<float> cleared(depth->bytes / 4u, 1.0f);
+        std::memcpy(depth->data, cleared.data(), depth->bytes);
+    }
+    const auto wordMask = Draw(device, color, draw.control, draw.mask, Float32Program(draw.rgba), {0u, Triangle, vertices, {level.width, level.height}, level.width, std::nullopt, killing ? depth->Address() : 0u});
     for (std::uint32_t slice = first; slice < first + layers; ++slice) {
         for (const auto& [begin, end] : covered) {
             for (auto offset = begin; offset < end; offset += 4u) {
@@ -672,6 +703,9 @@ int main(int argc, char** argv) {
         Sequence(*device, block, layout, color, chain, 60u, "a source-over blend, a plain write, an additive and a subtracting blend drawn back to back");
         SameDrawOverdraw(*device, block, layout, color, 0.25f, 0.75f, 70u);
         SameDrawOverdraw(*device, block, layout, color, 0.75f, 0.25f, 71u);
+        std::array<Block, 2> depths{Block(std::size_t{Width} * Height * 4u), Block(std::size_t{Width} * Height * 4u)};
+        KilledDepthWrites(*device, depths[0], block, layout, color, 0.25f, 0.75f, 72u);
+        KilledDepthWrites(*device, depths[1], block, layout, color, 0.75f, 0.25f, 73u);
         if (!TargetHasCapability(device->Target(), spv::CapabilityGeometry) && !TargetHasCapability(device->Target(), spv::CapabilityShaderViewportIndexLayerEXT)) {
             std::puts("layered 11_11_10 float blend tests skipped, the device cannot read gl_Layer in a pixel shader");
             return 0;
@@ -683,6 +717,7 @@ int main(int argc, char** argv) {
         ArrayBlend(*device, cubeBlock, cube, 0u, 0u, 6u, true, cases[0], 80u, Describe(cases[0]) + " into mip 0 of all 6 slices of a 128x128 11_11_10 float array of 8 mips, one layer per slice");
         ArrayBlend(*device, arrayBlock, array, 1u, 1u, 3u, true, cases[1], 81u, Describe(cases[1]) + " into mip 1 of slices 1 to 3 of a 256x256 11_11_10 float array of 2 mips and 4 slices, one layer per slice");
         ArrayBlend(*device, cubeBlock, cube, 0u, 2u, 1u, false, partials[1], 82u, Describe(partials[1]) + " into mip 0 of slice 2 alone of a 128x128 11_11_10 float array of 8 mips, no layer exported");
+        ArrayBlend(*device, cubeBlock, cube, 0u, 3u, 1u, false, partials[1], 83u, Describe(partials[1]) + " under late tests that writes depth and may kill pixels, into mip 0 of slice 3 alone of a 128x128 11_11_10 float array of 8 mips", true);
         std::printf("11_11_10 float blend tests passed: %zu single blends, %zu partial writes, a back-to-back chain and 2 same-draw overdraws of 16 layers into a %ux%u tiled target, the unscissored pixels kept, and 3 merges into mips and slices of 2D arrays\n", cases.size(), partials.size(), Width, Height);
         return 0;
     } catch (const std::exception& error) {

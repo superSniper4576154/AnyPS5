@@ -1997,10 +1997,6 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
     if (draw.indexed) GuestMemory::CheckRange(reinterpret_cast<const void*>(draw.indexAddress), static_cast<std::size_t>(indexBytes), draw.indexSize);
     APS5_LOG_CHARS_OUT_DEBUG("Index buffer range OK");
     if (draw.indexed) RequireNoMultisampleTarget(draw.indexAddress, static_cast<std::size_t>(indexBytes), "an index buffer read", DepthReadCause::Reuse);
-    if (state.pixelKill && !state.pixelEarlyZ && std::ranges::any_of(state.colors, [](const ColorTarget& color) { return color.partialWriteMask != 0; })) {
-        const auto* recorder = Recorder::Active();
-        Require(recorder == nullptr || !recorder->CountingSamples(), "a partial write of a packed color target merges inside the pixel shader after early depth and stencil tests, which a shader that kills pixels under late tests cannot use while occlusion queries count samples: the early tests would count the pixels it kills");
-    }
     if (state.pixelEarlyZ && PartialSampleMask(state)) {
         const auto* recorder = Recorder::Active();
         ValidateSampleMaskCounting(context, state, shaders, recorder != nullptr && recorder->CountingSamples());
@@ -3200,11 +3196,104 @@ std::uint64_t timingVariant(std::span<const CompiledShader> shaders) {
     return key;
 }
 
+struct MergeDraw {
+    State state;
+    std::shared_ptr<Pipeline> pipeline;
+    std::shared_ptr<Framebuffer> framebuffer;
+    std::shared_ptr<StagedTemporary> temporary;
+    std::shared_ptr<StagedMergeView> target;
+    std::uint32_t mask = 0;
+    VkRect2D area{};
+};
+
+MergePass mergePassOf(const State& state, const Recorder& recorder) {
+    if (state.rasterizerDiscard || !state.pixelKill || state.pixelEarlyZ || std::ranges::none_of(state.colors, [](const ColorTarget& color) { return color.partialWriteMask != 0; })) return MergePass::Shader;
+    if (DepthStencilWrites(state)) {
+        Require(StagesMerge(state), "a merged color target of a draw that kills pixels under late tests and writes depth or stencil is implemented for one unblended partial write only");
+        return MergePass::Stage;
+    }
+    if (!recorder.CountingSamples()) return MergePass::Shader;
+    if (!RejectingDepthStencilTests(state)) return MergePass::Late;
+    Require(recorder.CountsSamplesPerDraw(), "a merged color target of a draw that kills pixels under late depth or stencil tests while occlusion queries count samples needs bufferDeviceAddress, which lets the samples of one draw be counted apart");
+    return MergePass::Count;
+}
+
+void stageMergeDraw(const Context& context, const State& state, BorrowedDraw& record, MergeDraw& merge, std::vector<VkImageView>& views) {
+    const auto index = static_cast<std::size_t>(std::ranges::find_if(state.colors, [](const ColorTarget& color) { return color.partialWriteMask != 0; }) - state.colors.begin());
+    const auto& color = state.colors.at(index);
+    const auto layers = color.arrayLastSlice != 0u ? color.layers : 1u;
+    Require(record.targets[index] != nullptr, "a staged merge needs its target's resident image");
+    merge.temporary = AcquireStagedWords(context, color.extent, layers);
+    merge.target = std::make_shared<StagedMergeView>(context, record.targets[index]->Image(), color.format, color.mip, color.arraySlice, layers);
+    merge.mask = color.partialWriteMask;
+    merge.area = {{0, 0}, color.extent};
+    if (state.extraViewports.empty()) {
+        const auto left = std::clamp<std::int64_t>(state.scissor.offset.x, 0, color.extent.width);
+        const auto top = std::clamp<std::int64_t>(state.scissor.offset.y, 0, color.extent.height);
+        const auto right = std::clamp<std::int64_t>(static_cast<std::int64_t>(state.scissor.offset.x) + state.scissor.extent.width, left, color.extent.width);
+        const auto bottom = std::clamp<std::int64_t>(static_cast<std::int64_t>(state.scissor.offset.y) + state.scissor.extent.height, top, color.extent.height);
+        merge.area = {{static_cast<std::int32_t>(left), static_cast<std::int32_t>(top)}, {static_cast<std::uint32_t>(right - left), static_cast<std::uint32_t>(bottom - top)}};
+    }
+    auto& staged = merge.state.colors.at(index);
+    staged.format = VK_FORMAT_R32G32_SFLOAT;
+    staged.partialWriteMask = 0;
+    staged.staged = true;
+    merge.state.blends.at(staged.exportIndex) = {VK_TRUE, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD, VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT};
+    merge.state.color = merge.state.colors.front();
+    merge.state.blend = merge.state.blends.at(merge.state.color.exportIndex);
+    views.assign(record.targetViews.begin(), record.targetViews.end());
+    views.at(index) = merge.temporary->View();
+    record.multisampleImages.push_back(merge.temporary->Image());
+}
+
+std::unique_ptr<MergeDraw> prepareMergeDraw(const Context& context, const State& state, std::span<const CompiledShader> shaders, const DrawInputs& inputs, BorrowedDraw& record, MergePass pass) {
+    if (pass == MergePass::Shader) return nullptr;
+    auto prepared = std::make_unique<MergeDraw>();
+    auto& merge = *prepared;
+    merge.state = record.masked != nullptr ? *record.masked : state;
+    merge.state.mergePass = pass;
+    std::vector<VkImageView> views;
+    if (pass == MergePass::Count) {
+        Require(std::ranges::none_of(shaders, [](const CompiledShader& shader) { return shader.stage != ShaderRecompiler::ShaderStage::Fragment && ShadersWriteMemory(std::span(&shader, 1)); }), "a merged color target of a draw that kills pixels under late depth or stencil tests while occlusion queries count samples is drawn twice, which a draw whose vertex stages write guest memory cannot be");
+        for (auto& blend : merge.state.blends) {
+            blend.blendEnable = VK_FALSE;
+            blend.colorWriteMask = 0;
+        }
+        merge.state.blend = merge.state.blends.at(merge.state.color.exportIndex);
+    } else if (pass == MergePass::Stage) {
+        stageMergeDraw(context, state, record, merge, views);
+    }
+    merge.pipeline = CachedPipeline(context, merge.state, inputs.VertexLayout(), record.resources->SetLayouts(), shaders, VK_IMAGE_LAYOUT_GENERAL);
+    if (pass == MergePass::Stage) {
+        Require(!merge.pipeline->SplitsSecondChannel(), "a staged merge beside a target blended in two passes is not implemented");
+        const std::vector<std::shared_ptr<void>> owners(merge.state.colors.size());
+        merge.framebuffer = merge.pipeline->AcquireFramebuffer(views, owners, state.renderExtent, state.renderLayers);
+    }
+    return prepared;
+}
+
+class SkippedDrawSamples {
+public:
+    SkippedDrawSamples(Recorder& recorder, bool skip) : recorder(recorder) { recorder.SkipDrawSamples(skip); }
+    ~SkippedDrawSamples() { recorder.SkipDrawSamples(false); }
+    SkippedDrawSamples(const SkippedDrawSamples&) = delete;
+    SkippedDrawSamples& operator=(const SkippedDrawSamples&) = delete;
+
+private:
+    Recorder& recorder;
+};
+
 void recordDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, DrawInputs& inputs, BorrowedDraw& record, DrawOutcome& outcome, DrawTimer& timer, double& ownWaitedMs, const DrawTraceContext* trace = nullptr) {
     const GuestMemory::GpuWaitScope waitScope("record draw");
     std::uint32_t subdraw = 0;
     auto* recorder = record.recorder;
     auto& resources = *record.resources;
+    const auto mergePass = mergePassOf(state, *recorder);
+    const auto merge = prepareMergeDraw(context, state, shaders, inputs, record, mergePass);
+    const bool redrawn = mergePass == MergePass::Late || mergePass == MergePass::Stage;
+    const auto& pipeline = redrawn ? merge->pipeline : record.pipeline;
+    const auto& framebuffer = mergePass == MergePass::Stage ? merge->framebuffer : record.framebuffer;
+    const auto* masked = redrawn ? &merge->state : record.masked;
     const auto* args = record.indirect != nullptr ? record.indirect->args : nullptr;
     const bool gpuIndirect = args != nullptr && record.indirect->path == IndirectDrawPath::Gpu;
     using CommandClass = Recorder::CommandClass;
@@ -3304,8 +3393,8 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     const bool fenced = state.depth.has_value() || !record.proxies.empty();
     resources.RequireGuestBuffers();
     if (UsesMeshWindow(shaders)) PrepareMeshWindow(context);
-    const bool parallelThis = ParallelAtlasEnabled() && !DrawFaultTokens() && state.depth.has_value() && !state.hasColorTarget && state.samples == 1u && !state.rasterizerDiscard && record.pipeline->DynamicRendering() && !record.pipeline->BindsColor() && !recorder->CountingSamples() && !gpuIndirect && !meshIndirect && !captured;
-    const auto start = recorder->StartDrawPass(passKey, inputs.indexInputBehindGpuWrite || capture || readsTarget || gpuIndirect || meshIndirect || captured || heap || !record.staged.empty() || PixelFunctionLdsSubgroup(shaders) != 0u, fenced, passAccess, parallelThis);
+    const bool parallelThis = ParallelAtlasEnabled() && !DrawFaultTokens() && state.depth.has_value() && !state.hasColorTarget && state.samples == 1u && !state.rasterizerDiscard && pipeline->DynamicRendering() && !pipeline->BindsColor() && !recorder->CountingSamples() && !gpuIndirect && !meshIndirect && !captured;
+    const auto start = recorder->StartDrawPass(passKey, inputs.indexInputBehindGpuWrite || capture || readsTarget || gpuIndirect || meshIndirect || captured || heap || !record.staged.empty() || mergePass == MergePass::Stage || PixelFunctionLdsSubgroup(shaders) != 0u, fenced, passAccess, parallelThis);
     if (record.spaceKeep != nullptr) *record.spaceKeep = reserveSpaceKeep(*recorder, resources);
     for (const auto& target : record.multisampleTargets) KeepMultisampleTarget_nid_no_patch(target);
     const bool continued = start.continued;
@@ -3358,7 +3447,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     const auto recordPassOpen = [&](CommandState& rec, bool secondaryContents) {
     const auto cb = rec.Commands();
     if (continued) {
-        record.pipeline->Continue(rec, state, record.masked);
+        pipeline->Continue(rec, state, masked);
     } else {
         for (const auto& proxy : record.proxies) {
             proxy->RecordAttachmentProxyLoad(cb, VK_IMAGE_LAYOUT_GENERAL);
@@ -3395,8 +3484,9 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
             for (auto& object : kept) recorder->Keep(std::move(object));
         }
         for (const auto& write : record.staged) RecordStagedClear(context, cb, *write.temporary);
+        if (mergePass == MergePass::Stage) RecordStagedClear(context, cb, *merge->temporary);
         APS5_LOG_OUT_DEBUG("Beginning pipeline renderExtent=%ux%u", state.renderExtent.width, state.renderExtent.height);
-        record.pipeline->Begin(rec, *record.framebuffer, state.renderExtent, state, record.masked, secondaryContents);
+        pipeline->Begin(rec, *framebuffer, state.renderExtent, state, masked, secondaryContents);
     }
     };
     const auto recordBody = [&](CommandState& rec) {
@@ -3405,16 +3495,16 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     if (drawBindings != nullptr) {
         const auto set = drawBindings->allocation.set;
         const auto fragmentSet = drawBindings->fragmentAllocation.set;
-        if (set != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, record.pipeline->Layout(), 0, 1, &set, 0, nullptr);
-        if (fragmentSet != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, record.pipeline->Layout(), ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet, 1, &fragmentSet, 0, nullptr);
+        if (set != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->Layout(), 0, 1, &set, 0, nullptr);
+        if (fragmentSet != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->Layout(), ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet, 1, &fragmentSet, 0, nullptr);
     } else {
-        resources.BindDrawUse(cb, record.pipeline->Layout(), drawUse.get());
+        resources.BindDrawUse(cb, pipeline->Layout(), drawUse.get());
     }
-    if (record.pipeline->HeapStages() != 0u) context.bindlessTable->Heap().Bind(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, record.pipeline->Layout(), record.pipeline->HeapStages());
-    if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->functionLdsBuffer; })) BindPixelFunctionLds(context, cb, record.pipeline->Layout());
-    if (UsesMeshWindow(shaders)) BindMeshWindow(context, cb, record.pipeline->Layout());
+    if (pipeline->HeapStages() != 0u) context.bindlessTable->Heap().Bind(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->Layout(), pipeline->HeapStages());
+    if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->functionLdsBuffer; })) BindPixelFunctionLds(context, cb, pipeline->Layout());
+    if (UsesMeshWindow(shaders)) BindMeshWindow(context, cb, pipeline->Layout());
     APS5_LOG_CHARS_OUT_DEBUG("Resources bound");
-    pushDrawConstants(*record.pipeline, cb, state, draw, shaders, resources, pushBytes, pushStages, meshArguments != nullptr ? meshArguments->DeviceAddress() : 0, !inputs.restartTable.empty(), inputs.meshLayerStride);
+    pushDrawConstants(*pipeline, cb, state, draw, shaders, resources, pushBytes, pushStages, meshArguments != nullptr ? meshArguments->DeviceAddress() : 0, !inputs.restartTable.empty(), inputs.meshLayerStride);
     APS5_LOG_CHARS_OUT_DEBUG("Push constants recorded");
     if (timeEachDraw && Recorder::GpuTimingEnabled()) {
         if (Recorder::DrawStageTimingEnabled()) {
@@ -3429,31 +3519,43 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     }
     if (drawTiming != Recorder::NoTiming) recorder->TagGpuTiming(drawTiming, timingVariant(shaders));
     noteDrawFaultToken(context, *recorder, cb, shaders, draw, static_cast<std::uint32_t>(state.stages.mesh.has_value() ? AgcDriver::FaultStage::mesh : AgcDriver::FaultStage::graphics), record.indirect != nullptr ? record.indirect->args : nullptr);
+    if (mergePass == MergePass::Count) {
+        std::uint32_t counted = 0;
+        merge->pipeline->Continue(rec, state, &merge->state);
+        recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, nullptr, counted);
+        if (merge->pipeline->SplitsFaces()) {
+            merge->pipeline->ContinueBackFaces(rec, state, &merge->state);
+            recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, nullptr, counted);
+        }
+        recorder->EndPassSamples();
+        pipeline->Continue(rec, state, masked);
+    }
+    const SkippedDrawSamples skipped(*recorder, mergePass == MergePass::Count);
     if (record.stencilReplay.empty()) recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw);
     else {
-        recordStencilReplay(context, rec, state, record.masked, draw, inputs, record.stencilReplay, shaders, resources, pushBytes, pushStages);
+        recordStencilReplay(context, rec, state, masked, draw, inputs, record.stencilReplay, shaders, resources, pushBytes, pushStages);
         for (const auto& [reference, pipeline] : record.stencilReplay) recorder->Keep(pipeline);
     }
-    if (record.pipeline->SplitsFaces()) {
-        record.pipeline->ContinueBackFaces(rec, state, record.masked);
+    if (pipeline->SplitsFaces()) {
+        pipeline->ContinueBackFaces(rec, state, masked);
         recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw);
     }
-    if (record.pipeline->SplitsSecondChannel()) {
-        record.pipeline->ContinueSecondChannel(rec, state, record.masked);
+    if (pipeline->SplitsSecondChannel()) {
+        pipeline->ContinueSecondChannel(rec, state, masked);
         recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw);
     }
     };
     if (parallelThis) {
         if (!continued) recordPassOpen(recording, true);
         auto& pool = DeviceRecordingPool(context);
-        const auto depthFormat = record.pipeline->DepthFormat();
-        const RecordingPool::Inheritance inheritance{depthFormat, HasStencil(depthFormat) ? depthFormat : VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT, record.pipeline->ColorSlotCount()};
+        const auto depthFormat = pipeline->DepthFormat();
+        const RecordingPool::Inheritance inheritance{depthFormat, HasStencil(depthFormat) ? depthFormat : VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT, pipeline->ColorSlotCount()};
         OrderedAssembly<RecordingPool::Result> assembly;
         const auto sequence = assembly.Reserve();
         pool.Record(assembly, sequence, inheritance, [&](VkCommandBuffer cb) {
             CommandState pooled;
             pooled.Begin(cb);
-            record.pipeline->Continue(pooled, state, record.masked);
+            pipeline->Continue(pooled, state, masked);
             recordBody(pooled);
         });
         auto result = assembly.Take(sequence);
@@ -3496,8 +3598,14 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         };
     }
     recorder->LeaveRenderPassOpen(passKey, drawTiming, fenced, passAccess, std::move(storeProxies), parallelThis);
+    if (mergePass != MergePass::Shader) recorder->Keep(merge->pipeline);
+    if (mergePass == MergePass::Stage) {
+        RecordStagedMerge(context, recorder->Commands(), *merge->temporary, merge->target->View(), merge->mask, 1u, merge->area, merge->target->Format());
+        recorder->Keep(merge->temporary);
+        recorder->Keep(merge->target);
+    }
     timer.phase(PhaseRecord);
-    keepRecordedDraw(*recorder, record.resources, record.pipeline, record.framebuffer, inputs, record.targets, record.targetSlices, state.scissor, std::move(scratch), std::move(checkRecords), record.listed, record.completion, outcome, drawUse, record.spaceKeep != nullptr && *record.spaceKeep != nullptr ? record.spaceKeep->get() : nullptr);
+    keepRecordedDraw(*recorder, record.resources, pipeline, framebuffer, inputs, record.targets, record.targetSlices, state.scissor, std::move(scratch), std::move(checkRecords), record.listed, record.completion, outcome, drawUse, record.spaceKeep != nullptr && *record.spaceKeep != nullptr ? record.spaceKeep->get() : nullptr);
     timer.phase(PhaseKeep);
     if (!record.staged.empty()) {
         const auto merged = recorder->Commands();
