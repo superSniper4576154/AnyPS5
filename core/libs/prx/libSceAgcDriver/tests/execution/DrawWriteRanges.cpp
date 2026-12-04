@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
@@ -129,6 +130,70 @@ int main() {
         storingTable.bdaWrites = true;
         static_cast<void>(AgcDriver::DriverDetail::DispatchWriteRanges(storingTable, bounded));
         Require(!bounded, "a dispatch that stores through its address table is bounded");
+        auto tables = program;
+        auto& table = tables.bindings[0];
+        table.role = ShaderRecompiler::DescriptorRole::ImageTable;
+        table.kind = ShaderRecompiler::DescriptorKind::SampledImage;
+        table.guestDescriptor.clear();
+        for (const auto base : {written, readOnly}) {
+            const auto words = ImageWords(base, 256, 128);
+            table.guestDescriptor.insert(table.guestDescriptor.end(), words.begin(), words.end());
+        }
+        table.imageWritten = {true, false};
+        const std::array<AgcDriver::Graphics::CompiledShader, 1> tableStages{{{ShaderRecompiler::ShaderStage::Fragment, &tables, 0}}};
+        for (const auto& ranges : {AgcDriver::DriverDetail::DispatchWriteRanges(tables, bounded), DrawWriteRanges(state, tableStages, true)}) {
+            Require(Contains(ranges, written, written + surfaceBytes), "an image stored through a descriptor table is not a write range");
+            Require(!Touches(ranges, readOnly, readOnly + surfaceBytes), "an image a descriptor table only samples is a write range");
+        }
+        Require(bounded, "a dispatch that stores through a captured descriptor table is not bounded");
+        table.imageWritten.clear();
+        static_cast<void>(AgcDriver::DriverDetail::DispatchWriteRanges(tables, bounded));
+        Require(bounded, "a dispatch that only samples its descriptor table is not bounded");
+        table.imageWritten = {false, true};
+        table.guestDescriptor.clear();
+        static_cast<void>(AgcDriver::DriverDetail::DispatchWriteRanges(tables, bounded));
+        Require(!bounded, "a dispatch that stores through a descriptor table read at run time is bounded");
+        Require(Contains(DrawWriteRanges(state, tableStages, true), written, readOnly), "a draw that stores through a descriptor table read at run time has bounded write ranges");
+        auto keyed = program;
+        auto& keyedImage = keyed.bindings[0];
+        keyedImage.count = 1;
+        keyedImage.imageWritten = {true};
+        auto keyedWords = ImageWords(written, 1000, 600);
+        constexpr std::uint64_t keys = 0x700000000ull;
+        keyedWords[3] |= 27u << 20u;
+        keyedWords[6] |= (1u << 19u) | (1u << 21u) | (static_cast<std::uint32_t>((keys >> 8u) & 0xffu) << 24u);
+        keyedWords[7] = static_cast<std::uint32_t>(keys >> 16u);
+        keyedImage.guestDescriptor.assign(keyedWords.begin(), keyedWords.end());
+        const auto keyedResource = AgcDriver::Graphics::DecodeTextureResource(keyedWords);
+        const auto keyedBytes = AgcDriver::Graphics::SurfaceGuestBytes(keyedResource);
+        const auto keyCount = AgcDriver::Graphics::DccKeyCount(keyedResource, keyedBytes);
+        std::printf("draw write ranges: an image of %llu bytes has %zu keys at 0x%llx, pipe-aligned %d\n", static_cast<unsigned long long>(keyedBytes), keyCount, static_cast<unsigned long long>(keyedResource.dccAddress), keyedResource.dccPipeAligned ? 1 : 0);
+        Require(keyedResource.dccAddress == keys && keyCount > keyedBytes / 256 + 1, "the test's keys do not decode as meant");
+        Require(Contains(AgcDriver::DriverDetail::DispatchWriteRanges(keyed, bounded), keys, keys + keyCount), "the pipe-aligned keys of a stored image lie past its write range");
+        const auto buffers = [&](std::initializer_list<std::pair<Range, bool>> elements) {
+            ShaderRecompiler::RecompileResult result;
+            ShaderRecompiler::DescriptorBinding binding;
+            binding.kind = ShaderRecompiler::DescriptorKind::StorageBuffer;
+            binding.role = ShaderRecompiler::DescriptorRole::GuestBuffers;
+            binding.count = static_cast<std::uint32_t>(elements.size());
+            for (const auto& [range, stored] : elements) {
+                binding.guestDescriptor.insert(binding.guestDescriptor.end(), {static_cast<std::uint32_t>(range.first), static_cast<std::uint32_t>(range.first >> 32u), static_cast<std::uint32_t>(range.second - range.first), 0x31016facu});
+                binding.bufferWritten.push_back(stored);
+            }
+            result.bindings.push_back(binding);
+            return result;
+        };
+        constexpr std::uint64_t pool = 0x800000000ull;
+        const auto nested = buffers({{{pool, pool + 0x10000}, false}, {{pool + 0x1000, pool + 0x1100}, true}, {{pool + 0xf000, pool + 0x12000}, false}, {{pool + 0x12000, pool + 0x13000}, false}, {{pool + 0x20000, pool + 0x21000}, false}});
+        const std::array<AgcDriver::Graphics::CompiledShader, 1> nestedStages{{{ShaderRecompiler::ShaderStage::Fragment, &nested, 0}}};
+        for (const auto& ranges : {AgcDriver::DriverDetail::DispatchWriteRanges(nested, bounded), DrawWriteRanges(state, nestedStages, true)}) {
+            Require(Contains(ranges, pool, pool + 0x12000), "the read elements merged with a stored one are not a write range");
+            Require(!Touches(ranges, pool + 0x12000, pool + 0x21000), "a read element beside the merged ones is a write range");
+        }
+        const auto vertexRead = buffers({{{pool, pool + 0x4000}, false}});
+        const auto fragmentStore = buffers({{{pool + 0x3000, pool + 0x5000}, true}});
+        const std::array<AgcDriver::Graphics::CompiledShader, 2> mergedStages{{{ShaderRecompiler::ShaderStage::Vertex, &vertexRead, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragmentStore, 0}}};
+        Require(Contains(DrawWriteRanges(state, mergedStages, true), pool, pool + 0x5000), "elements of two stages are not merged as the draw binds them");
         auto gds = program;
         ShaderRecompiler::DescriptorBinding gdsBinding;
         gdsBinding.kind = ShaderRecompiler::DescriptorKind::StorageBuffer;

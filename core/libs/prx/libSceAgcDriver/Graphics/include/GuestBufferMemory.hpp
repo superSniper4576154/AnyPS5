@@ -347,6 +347,12 @@ std::uint64_t ImageMirrorSerial(const Context& context, std::uint64_t address, s
 bool SyncLeaseWork();
 void CountLeaseOutcome(bool synced, std::uint64_t batchSerial, bool writes);
 void FinishLeaseWork();
+struct BufferElementRange {
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    bool written = false;
+};
+std::vector<std::pair<std::uint64_t, std::uint64_t>> StoredBufferSpans(std::vector<BufferElementRange> elements);
 void FinishLeaseWrites();
 bool LeaseWorkPending();
 bool LeaseWritesMayBePending();
@@ -698,6 +704,7 @@ public:
     static std::uint64_t CarriedShadowReadDrops();
     static std::uint64_t CarriedShadowCopies();
     static void NoteGpuStore(std::uint64_t begin, std::uint64_t end, bool reach = false);
+    static void NoteHostWrite(std::uintptr_t address, std::size_t bytes);
     struct EpochUploadCounts {
         std::uint64_t shared = 0;
         std::uint64_t sharedBytes = 0;
@@ -712,6 +719,7 @@ public:
         std::uint64_t unpublished = 0;
         std::uint64_t verified = 0;
         std::uint64_t mismatched = 0;
+        std::uint64_t hostDropped = 0;
     };
     static EpochUploadCounts EpochUploadTotals();
     static void CheckPageCoherenceAtSubmit(Recorder& recorder, VkCommandBuffer commands);
