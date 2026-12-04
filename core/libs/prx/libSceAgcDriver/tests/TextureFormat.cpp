@@ -315,6 +315,7 @@ void htileDepthSampleKeysTests() {
     resource.width = extent.width;
     resource.height = extent.height;
     resource.format = 22;
+    resource.mipCount = 1;
     resource.dccAddress = address;
     const auto forget = [&] {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
