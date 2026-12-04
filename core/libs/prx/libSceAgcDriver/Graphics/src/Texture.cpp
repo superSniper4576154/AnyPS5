@@ -2097,6 +2097,7 @@ StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, 
         arrayLayers = geometry.layers;
         const auto elementBytes = BytesPerElement(descriptor.format);
         guestBytes = geometry.guestBytes;
+        NoteSurfaceKeys(descriptor.baseAddress, descriptor.dccAddress, DccKeyCount(descriptor, guestBytes));
         // Storage images in heaps the guest commits on demand only read and store committed pages.
         Require(!GuestMemory::CommittedRanges(descriptor.baseAddress, static_cast<std::size_t>(guestBytes), true).empty() || NonResident(descriptor.baseAddress, static_cast<std::size_t>(guestBytes)), "storage texture has no writable guest pages");
         // Write stamps are per 64 KiB block, so only 64 KiB-aligned layer slices can be told apart.

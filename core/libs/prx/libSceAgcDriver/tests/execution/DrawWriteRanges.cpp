@@ -170,6 +170,35 @@ int main() {
         std::printf("draw write ranges: an image of %llu bytes has %zu keys at 0x%llx, pipe-aligned %d\n", static_cast<unsigned long long>(keyedBytes), keyCount, static_cast<unsigned long long>(keyedResource.dccAddress), keyedResource.dccPipeAligned ? 1 : 0);
         Require(keyedResource.dccAddress == keys && keyCount > keyedBytes / 256 + 1, "the test's keys do not decode as meant");
         Require(Contains(AgcDriver::DriverDetail::DispatchWriteRanges(keyed, bounded), keys, keys + keyCount), "the pipe-aligned keys of a stored image lie past its write range");
+        auto keyless = keyed;
+        auto keylessWords = ImageWords(written, 1000, 600);
+        keylessWords[3] |= 27u << 20u;
+        keyless.bindings[0].guestDescriptor.assign(keylessWords.begin(), keylessWords.end());
+        Require(AgcDriver::Graphics::DecodeTextureResource(keylessWords).dccAddress == 0, "the test's keyless descriptor names keys");
+        Require(Contains(AgcDriver::DriverDetail::DispatchWriteRanges(keyless, bounded), keys, keys + keyCount) && bounded, "a store through a descriptor without keys misses the keys the surface's image may follow");
+        constexpr std::uint64_t laterKeys = 0x710000000ull;
+        AgcDriver::Graphics::NoteSurfaceKeys(written, laterKeys, 4096);
+        for (const auto& stored : {keyless, keyed}) {
+            const auto ranges = AgcDriver::DriverDetail::DispatchWriteRanges(stored, bounded);
+            Require(Contains(ranges, laterKeys, laterKeys + 4096) && Contains(ranges, keys, keys + keyCount), "a store misses one of the two key ranges its surface was used with");
+        }
+        auto elsewhere = keyless;
+        auto elsewhereWords = ImageWords(readOnly, 1000, 600);
+        elsewhereWords[3] |= 27u << 20u;
+        elsewhere.bindings[0].guestDescriptor.assign(elsewhereWords.begin(), elsewhereWords.end());
+        Require(!Touches(AgcDriver::DriverDetail::DispatchWriteRanges(elsewhere, bounded), keys, laterKeys + 4096), "a store to another surface declares this surface's keys");
+        AgcDriver::Graphics::State keyedTarget{};
+        keyedTarget.hasColorTarget = true;
+        keyedTarget.color.address = readOnly;
+        keyedTarget.color.surfaceAddress = readOnly;
+        keyedTarget.color.extent = {1000, 600};
+        keyedTarget.color.surfaceExtent = {1000, 600};
+        keyedTarget.color.tileMode = AgcDriver::Graphics::ColorTileMode::RenderTarget;
+        keyedTarget.color.elementBytes = 4;
+        constexpr std::uint64_t targetKeys = 0x720000000ull;
+        keyedTarget.color.dccAddress = targetKeys;
+        static_cast<void>(DrawWriteRanges(keyedTarget, {}, true));
+        Require(Contains(AgcDriver::DriverDetail::DispatchWriteRanges(elsewhere, bounded), targetKeys, targetKeys + keyCount), "a store to a surface drawn with keys misses them");
         const auto buffers = [&](std::initializer_list<std::pair<Range, bool>> elements) {
             ShaderRecompiler::RecompileResult result;
             ShaderRecompiler::DescriptorBinding binding;
@@ -243,6 +272,9 @@ int main() {
         Require(Contains(exact, depth.stencilAddress, depth.stencilAddress + stencilBytes) && !Touches(exact, depth.stencilAddress + stencilBytes, depth.stencilAddress + stencilBytes + 1), "the exact stencil range is not DepthSliceBytes");
         for (const auto& [begin, end] : exact) Require(Contains(estimated, begin, end), "an exact range is not inside the estimates");
         std::printf("draw write ranges: color %zu bytes (estimate %llu), depth %llu, stencil %llu\n", color.bytes, static_cast<unsigned long long>(2 * color.bytes + 65536), static_cast<unsigned long long>(depthBytes), static_cast<unsigned long long>(stencilBytes));
+        for (std::uint64_t surface = 0; surface <= AgcDriver::Graphics::MaxNotedSurfaceKeys; ++surface) AgcDriver::Graphics::NoteSurfaceKeys(0x900000000ull + surface * 65536, 0x4000000000ull + surface * 256, 256);
+        static_cast<void>(AgcDriver::DriverDetail::DispatchWriteRanges(keyless, bounded));
+        Require(!bounded, "a store is bounded although not every surface's keys could be noted");
         std::puts("draw write ranges tests passed");
         return 0;
     } catch (const std::exception& error) {

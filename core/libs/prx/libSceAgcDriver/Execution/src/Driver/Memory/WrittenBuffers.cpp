@@ -53,14 +53,15 @@ void appendBufferElements(const ShaderRecompiler::RecompileResult& compiled, std
     for (const auto& [base, bytes] : Graphics::BindlessReadableRanges(compiled)) elements.push_back({base, base + bytes, false});
 }
 
-void appendStoredImage(const Graphics::GuestTextureResource& resource, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
+[[nodiscard]] bool appendStoredImage(const Graphics::GuestTextureResource& resource, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
     constexpr std::uint64_t UnknownImageBytes = 64ull * 1024 * 1024;
-    if (resource.baseAddress == 0) return;
+    if (resource.baseAddress == 0) return true;
     const auto surfaceBytes = Graphics::SurfaceGuestBytes(resource);
     ranges.emplace_back(resource.baseAddress, resource.baseAddress + (surfaceBytes != 0 ? surfaceBytes : UnknownImageBytes));
-    if (resource.dccAddress == 0) return;
     const auto keys = surfaceBytes != 0 ? std::max<std::uint64_t>(surfaceBytes / 256 + 1, Graphics::DccKeyCount(resource, surfaceBytes)) : UnknownImageBytes;
-    ranges.emplace_back(resource.dccAddress, resource.dccAddress + keys);
+    Graphics::NoteSurfaceKeys(resource.baseAddress, resource.dccAddress, keys);
+    const auto bases = resource.baseArray != 0 ? std::max<std::uint64_t>(surfaceBytes, 1) : 1;
+    return Graphics::AppendNotedSurfaceKeys(resource.baseAddress, resource.baseAddress + bases, ranges);
 }
 
 bool appendStoredImages(const ShaderRecompiler::RecompileResult& compiled, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
@@ -78,19 +79,32 @@ bool appendStoredImages(const ShaderRecompiler::RecompileResult& compiled, std::
             const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8, 8);
             if (Graphics::IsNullTextureResource(words)) continue;
             if (!table) {
-                appendStoredImage(Graphics::DecodeTextureResource(words), ranges);
+                if (!appendStoredImage(Graphics::DecodeTextureResource(words), ranges)) bounded = false;
                 continue;
             }
             const auto decoded = Graphics::TryDecodeTextureResource(words);
             if (decoded.rejection) continue;
             try {
-                appendStoredImage(decoded.resource, ranges);
+                if (!appendStoredImage(decoded.resource, ranges)) bounded = false;
             } catch (const std::runtime_error&) {
                 bounded = false;
             }
         }
     }
     return bounded;
+}
+
+void noteTargetKeys(const Graphics::ColorTarget& color) {
+    const auto keys = color.chainDccAddress != 0 ? color.chainDccAddress : color.dccAddress;
+    if (keys == 0 || color.samples > 1) return;
+    constexpr std::uint64_t MetaBlockEdge = 512;
+    constexpr std::uint64_t DepthBlock = 32;
+    const auto aligned = [](std::uint64_t value, std::uint64_t alignment) { return (std::max<std::uint64_t>(value, 1) + alignment - 1) / alignment * alignment; };
+    const auto width = aligned(std::max(color.surfaceExtent.width, color.extent.width), MetaBlockEdge);
+    const auto height = aligned(std::max(color.surfaceExtent.height, color.extent.height), MetaBlockEdge);
+    const auto slices = color.volume ? aligned(color.depth, DepthBlock) : std::max<std::uint64_t>(color.depth, color.arrayLastSlice + 1ull);
+    const auto count = width * height * color.elementBytes * slices * (color.mipCount > 1 ? 2u : 1u) / 256;
+    Graphics::NoteSurfaceKeys(color.arrayLastSlice != 0 ? color.arrayAddress : color.mipCount > 1 ? color.surfaceAddress : color.address, keys, count);
 }
 
 void appendStoredBuffers(std::vector<Graphics::BufferElementRange> elements, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
@@ -180,6 +194,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> DrawWriteRanges(const Graph
     }
     appendStoredBuffers(std::move(elements), ranges);
     const auto addColor = [&](const Graphics::ColorTarget& color) {
+        noteTargetKeys(color);
         if (exact && color.bytes != 0) {
             const auto slices = static_cast<std::uint64_t>(std::max<std::uint32_t>(color.depth, 1));
             const auto bytes = static_cast<std::uint64_t>(color.bytes) * slices;
