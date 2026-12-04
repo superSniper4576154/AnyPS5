@@ -1,0 +1,1 @@
+target_link_libraries(agc_driver_staging_dirty_blocks_tests PRIVATE libkernel)
