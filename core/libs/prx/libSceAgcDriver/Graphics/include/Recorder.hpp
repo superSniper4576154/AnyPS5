@@ -321,6 +321,9 @@ public:
     void NoteStampedWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static constexpr std::int16_t ReachValue = -2;
     void NotePendingReach(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+    static bool CountsTableStores();
+    static std::array<std::uint64_t, 7> TableStoreCountsForTest(std::uint64_t program);
+    void NoteStoreTables(std::uint64_t program, std::vector<std::pair<std::uint64_t, std::uint64_t>> tables) const;
     static constexpr std::uint32_t UnknownWriter = 0xffffffffu;
     enum class NoteOrigin : std::uint8_t { Unnamed, Label, Copy, SampleDump, Image, UnitShadow, CmaskClear, HtileClear };
     struct WriterSource {

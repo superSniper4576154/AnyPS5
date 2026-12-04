@@ -1,4 +1,7 @@
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/SpirvStoreProof.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
@@ -132,6 +135,7 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, Guest
     };
     request.useCache = false;
     auto result = ShaderRecompiler::Recompile(request);
+    Require(!AgcDriver::Graphics::SpirvStoresOutsideGuestMemory(result.spirv.Words()), "runtime formatted store: a store through a descriptor loaded at run time was proven to miss guest memory");
     Require((FindFunction(result, "store_formatted_gpu_buffer_x" + std::to_string(components)) != 0u) == (format == 0u), "runtime formatted store: the runtime and constant-format shaders did not take distinct store paths");
     return result;
 }
@@ -175,10 +179,65 @@ void Run(AgcDriver::VulkanDevice& device, GuestBlock& guest, std::uint32_t compo
     }
 }
 
+void RunTable(AgcDriver::VulkanDevice& device, GuestBlock& guest) {
+    using Counts = std::array<std::uint64_t, 7>;
+    Require(AgcDriver::Graphics::Recorder::CountsTableStores(), "runtime formatted store: the table count needs APS5_PROFILE_DRAW");
+    const std::vector<std::uint32_t> code{
+        0x7e0c02ffu, 0x22222222u, 0xe0380000u, 0x80010200u, 0xbf8c3f70u, 0x7e100502u, 0x7e120503u, 0x7e140504u, 0x7e160505u, 0xe0700000u, 0x80020600u, 0xbf810000u,
+    };
+    const auto program = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(code.data()));
+    const auto named = Descriptor(guest.Output(false).data(), 64u);
+    std::copy(named.begin(), named.end(), guest.Descriptor());
+    auto table = Descriptor(guest.Descriptor(), 1u);
+    table[1] |= 16u << 16u;
+    table[3] &= ~(3u << 28u);
+    std::vector<std::uint32_t> userData(8, 0u);
+    std::copy(table.begin(), table.end(), userData.begin() + 4);
+    const std::span<const std::uint32_t> words(code);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(words)}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{Lanes, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderRecompiler::ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), words, 0u, {}},
+        {32u, 0u, userData, compute, std::nullopt, std::nullopt, memory},
+        device.Target(), {0u, 0u, 0u, 128u},
+    };
+    request.useCache = false;
+    const auto shader = ShaderRecompiler::Recompile(request);
+    Require(AgcDriver::Graphics::ShaderStoresThroughAddresses(shader.spirv), "runtime formatted store: the store through a table entry is not a store through an address");
+    const auto record = [&] { device.Dispatch(shader, 1u, 1u, 1u, {}, program); };
+    const auto counts = [&](const Counts& expected, const char* what) {
+        const auto found = AgcDriver::Graphics::Recorder::TableStoreCountsForTest(program);
+        std::string text;
+        for (const auto value : found) text += " " + std::to_string(value);
+        Require(found == expected, std::string("runtime formatted store: the table counts are wrong after ") + what + ":" + text);
+    };
+    guest.Output(false)[0] = Untouched;
+    record();
+    counts({0, 0, 0, 0, 1, 0, 0}, "one recorded use");
+    AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(guest.Input()), 64u);
+    counts({1, 0, 0, 0, 1, 0, 0}, "an access outside the named buffer");
+    Require(guest.Output(false)[0] == 0x22u, "runtime formatted store: the store through the table entry did not land");
+    record();
+    AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(guest.Output(false).data()) + 32u, 4u);
+    counts({1, 0, 1, 0, 2, 0, 0}, "an access inside the named buffer");
+    record();
+    record();
+    counts({1, 0, 1, 0, 4, 1, 0}, "a use recorded behind an unfinished reach over its table");
+    device.WaitIdle();
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--table") {
+            const auto device = OpenVulkanTestDevice();
+            if (!device) return VulkanTestSkipped;
+            GuestBlock guest;
+            RunTable(*device, guest);
+            std::puts("runtime formatted store: the waits for stores through a descriptor table are counted by the buffers it names");
+            return 0;
+        }
         std::uint32_t components = 4u;
         bool d16 = false;
         for (int index = 1; index < argc; ++index) {

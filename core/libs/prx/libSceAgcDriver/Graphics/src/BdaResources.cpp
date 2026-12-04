@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/SpirvStoreProof.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
@@ -712,6 +713,7 @@ void BdaResources::checkFault(const BdaResources& record) const {
     if (!reportOnly) markWrittenPages(record);
     ShaderRecompiler::BdaAbi::Fault report{};
     std::memcpy(&report, record.faultBytes().data(), sizeof(report));
+    checkStoreFault(report);
     if (report.state == ShaderRecompiler::BdaAbi::FaultState::Empty) {
         Require(static_cast<std::uint32_t>(report.reason) == 0 && report.address == 0 && report.bytes == 0 && report.stage == 0 && report.instruction == 0 && report.claim == 0, "BDA fault record has data without publication");
         if (record.pagesOverflowed) Require(false, "the GPU stored to more pages of resident heap mirrors in one use than the " + std::to_string(record.pageSlots) + " store pages hold (APS5_BDA_STORE_PAGES)");
@@ -852,6 +854,26 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> BdaResources::TakeWrittenPa
     return std::exchange(writtenPages, {});
 }
 
+void BdaResources::failStoreProof(std::uint64_t address, std::uint64_t bytes, const StoreFreeShader* shader, const char* outcome) const {
+    std::ostringstream message;
+    message << "[store-proof] program 0x" << std::hex << program;
+    for (const auto& candidate : storeFreeShaders) {
+        if (shader == nullptr || shader == &candidate) message << " variant 0x" << candidate.variant << " (stage " << std::dec << candidate.stage << std::hex << ')';
+    }
+    message << " stored to 0x" << address << "+0x" << bytes << " and " << outcome << ", but its stores are proven to miss guest memory (APS5_PROVE_STORES); CPU reads may have skipped waiting for it, so the run stops\n";
+    std::fputs(message.str().c_str(), stderr);
+    std::fflush(stderr);
+    std::abort();
+}
+
+void BdaResources::checkStoreFault(const ShaderRecompiler::BdaAbi::Fault& report) const {
+    namespace Abi = ShaderRecompiler::BdaAbi;
+    if (storeFreeShaders.empty() || report.state != Abi::FaultState::Ready || report.address >= Abi::WrittenAddressLimit || (report.reason != Abi::FaultReason::Unmapped && report.reason != Abi::FaultReason::Permission)) return;
+    for (const auto& shader : storeFreeShaders) {
+        if (shader.stage == report.stage && SpirvStoresAt(shader.spirv.Words(), report.instruction)) failStoreProof(report.address, report.bytes, &shader, "was refused by the address table");
+    }
+}
+
 void BdaResources::markWrittenPages(const BdaResources& record) const {
     namespace Abi = ShaderRecompiler::BdaAbi;
     auto* words = reinterpret_cast<std::uint32_t*>(record.faultBytes().data());
@@ -860,6 +882,7 @@ void BdaResources::markWrittenPages(const BdaResources& record) const {
     if (count == 0) return;
     Require(Abi::ForEachWrittenRange(words, [&](std::uint64_t begin, std::size_t bytes) {
         const auto end = begin + bytes;
+        if (!storeFreeShaders.empty()) failStoreProof(begin, bytes, nullptr, "changed guest memory");
         for (const auto& [base, size] : imageTableRanges) {
             if (size != 0 && begin < base + size && base < end) {
                 std::ostringstream message;

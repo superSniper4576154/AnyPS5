@@ -758,6 +758,7 @@ private:
     std::vector<std::pair<std::uint32_t, std::uint64_t>> runtimeImageShaders;
     bool usesBda = false;
     bool bdaReadOnly = true;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> descriptorTables;
     bool spaceReuse = false;
     bool faultReportOnly = true;
     std::vector<std::uint64_t> multisampleSources;
@@ -809,6 +810,7 @@ private:
     // notes (counted in MarkGpuWrites for the [buffers] line).
     std::size_t readOnlyBuffers = 0;
     std::uint64_t writerVariant = 0;
+    std::vector<BdaResources::StoreFreeShader> storeFreeShaders;
     std::chrono::steady_clock::time_point lastFullWalk = std::chrono::steady_clock::now();
     std::uint64_t walkImportGeneration = HostImportSetGeneration();
     std::vector<std::pair<std::uint64_t, std::uint64_t>> writeOnlyRanges;

@@ -12,6 +12,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/PlaceholderImages.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DescriptorValidation.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/SpirvStoreProof.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
@@ -3157,6 +3158,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                 if (flat != programBindings.end()) srtGuardFaults.push_back({IrStage(shader.stage), flat->guestDescriptor});
             }
             if (shader.program->runtimeImageShader != 0u) runtimeImageShaders.emplace_back(IrStage(shader.stage), shader.program->runtimeImageShader);
+            if (shader.program->bdaWrites && StoreProofEnabled()) storeFreeShaders.push_back({IrStage(shader.stage), shader.program->variantId, shader.program->spirv});
             const VkShaderStageFlags flags = VulkanStage(shader.stage);
             for (const auto& [base, bytes] : BindlessReadableRanges(*shader.program)) guestMemory.AddReadable(base, static_cast<std::size_t>(bytes));
             std::uint64_t stageStorageBuffers = 0;
@@ -3598,6 +3600,8 @@ void ShaderResources::buildComplete() {
         timing.uploadMs += phase(BuildPhase::Upload);
         if (usesBda) bda = std::make_unique<BdaResources>(context, guestMemory, faultReportOnly);
         else if (usesFaultBuffer) bda = std::make_unique<BdaResources>(context, faultReportOnly);
+        if (usesBda && bdaReadOnly) bda->ForbidStores(std::move(storeFreeShaders));
+        storeFreeShaders.clear();
         if (bda) bda->SetSrtGuards(std::move(srtGuardFaults));
         if (bda) bda->SetRuntimeImageShaders(std::move(runtimeImageShaders));
         runtimeImageShaders.clear();
@@ -6397,6 +6401,7 @@ std::size_t ShaderResources::addGuestBuffer(std::span<const std::uint32_t> words
         guestMemory.AddReadable(address, size);
         ++readOnlyBuffers;
     }
+    if (!declaredWritten && usesBda && !bdaReadOnly && descriptor.Stride() == 4u * sizeof(std::uint32_t) && Recorder::CountsTableStores()) descriptorTables.emplace_back(address, address + size);
     if (BuildProfiled()) {
         auto& counters = BufferWrites();
         counters.elements.fetch_add(1, std::memory_order_relaxed);
@@ -8539,6 +8544,7 @@ bool ShaderResources::StorePages() const {
 }
 
 void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
+    if (bda != nullptr && program != 0) bda->NameProgram(program);
     if (bda != nullptr && recorder.Device() == context.device) bda->NoteUse(recorder.OpenSerial());
     // The ranges this use reads in place through their host imports (read-only and written elements
     // alike, and an address-based build's whole leased heaps), before the writes: a CPU store into
@@ -8600,6 +8606,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
             }
             Recorder::LogShaderWrites(stored);
         }
+        if (usesBda && !bdaReadOnly && Recorder::CountsTableStores()) recorder.NoteStoreTables(program, descriptorTables);
         recorder.NotePendingWrites(guestMemory.Writes());
         if (usesBda && !bdaReadOnly) {
             std::vector<std::pair<std::uint64_t, std::uint64_t>> reachable;
