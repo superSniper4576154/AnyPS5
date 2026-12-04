@@ -329,7 +329,6 @@ private:
     Counts reported;
     std::uint64_t reportedOldPath = 0;
     std::unordered_map<DeviceImageKeys::Key, BindlessPrepared, KeyHash> early;
-    std::uint64_t earlyMapping = 0;
     bool stopping = false;
     bool takingMisses = false;
     std::thread worker;

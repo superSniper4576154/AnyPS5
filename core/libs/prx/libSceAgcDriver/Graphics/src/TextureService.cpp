@@ -523,7 +523,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     bool reused = false;
     if (early != nullptr) {
         prepared = *early;
-        reused = resolver->RefreshGeneration(prepared);
+        reused = resolver->RefreshGeneration(prepared) && prepared.mapping == early->mapping;
     }
     if (!reused) prepared = prepare(key);
     const auto prepareNanoseconds = Elapsed(started);
@@ -542,7 +542,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     lock.lock();
     totals.replacePrepareNanoseconds += prepareNanoseconds;
     totals.replaceCommitNanoseconds += commitNanoseconds;
-    if (reused) ++totals.earlyUsed;
+    if (early != nullptr) ++(reused ? totals.earlyUsed : totals.earlyDropped);
     auto found = entries.find(key);
     if (found == entries.end()) {
         discard(fresh, recorder);
@@ -1017,7 +1017,6 @@ void TextureService::PrepareRevalidation() {
         std::uint64_t generation = 0;
     };
     std::vector<Candidate> candidates;
-    const auto mapping = memory->MappingSerial();
     {
         Lock lock(mutex);
         early.clear();
@@ -1040,7 +1039,6 @@ void TextureService::PrepareRevalidation() {
         const auto key = item.key;
         early.insert_or_assign(key, std::move(item));
     }
-    earlyMapping = mapping;
     totals.earlyPrepared += early.size();
     totals.earlyNanoseconds += Elapsed(started);
 }
@@ -1049,10 +1047,6 @@ void TextureService::Revalidate(Recorder& recorder) {
     const auto started = std::chrono::steady_clock::now();
     Lock lock(mutex);
     auto prepared = std::exchange(early, {});
-    if (!prepared.empty() && memory->MappingSerial() != earlyMapping) {
-        totals.earlyDropped += prepared.size();
-        prepared.clear();
-    }
     checkMapping(recorder);
     const auto surfaces = surfaceRanges();
     lock.unlock();

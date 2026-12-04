@@ -472,6 +472,14 @@ public:
         std::lock_guard lock(mutex);
         return mapping;
     }
+    std::uint64_t MappingStamp(std::uint64_t address, std::size_t bytes) override {
+        std::lock_guard lock(mutex);
+        std::uint64_t newest = 0;
+        for (const auto& [range, stamp] : moved) {
+            if (address < range.second && range.first < address + bytes) newest = std::max(newest, stamp);
+        }
+        return newest;
+    }
     bool Mapped(std::uint64_t address, std::size_t bytes) override {
         std::lock_guard lock(mutex);
         return mappedLocked(address, bytes);
@@ -488,12 +496,17 @@ public:
     void Unmap(std::uint64_t address, std::size_t bytes) {
         std::lock_guard lock(mutex);
         holes.emplace_back(address, address + bytes);
-        ++mapping;
+        moved[{address, address + bytes}] = ++mapping;
     }
     void Remap() {
         std::lock_guard lock(mutex);
-        holes.clear();
         ++mapping;
+        for (const auto& hole : holes) moved[hole] = mapping;
+        holes.clear();
+    }
+    void Move(std::uint64_t address, std::size_t bytes) {
+        std::lock_guard lock(mutex);
+        moved[{address, address + bytes}] = ++mapping;
     }
     std::uint64_t Reads() {
         std::lock_guard lock(mutex);
@@ -508,6 +521,7 @@ private:
     std::mutex mutex;
     std::map<std::uint64_t, std::uint64_t> stamps;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> holes;
+    std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> moved;
     std::uint64_t generation = 1;
     std::uint64_t mapping = 1;
     std::uint64_t reads = 0;
@@ -527,6 +541,7 @@ public:
         BindlessPrepared prepared;
         prepared.address = Surface(image);
         prepared.bytes = TextureService::PageBytes;
+        prepared.mapping = memory.MappingStamp(prepared.address, static_cast<std::size_t>(prepared.bytes));
         if (!memory.Mapped(prepared.address, static_cast<std::size_t>(prepared.bytes))) throw std::runtime_error("AGC graphics: the test surface is not mapped");
         prepared.generation = memory.Collect(prepared.address, static_cast<std::size_t>(prepared.bytes));
         prepared.state = std::make_shared<std::uint32_t>(image);
@@ -543,6 +558,7 @@ public:
         resolution.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         resolution.address = prepared.address;
         resolution.bytes = prepared.bytes;
+        resolution.mapping = prepared.mapping;
         resolution.generation = prepared.generation;
         resolution.dcc = dcc.contains(image);
         resolution.perUse = resolution.dcc;
@@ -559,6 +575,7 @@ public:
         ++refreshes;
         if (prepared.settled.has_value()) return true;
         if (prepared.state == nullptr) return false;
+        prepared.mapping = memory.MappingStamp(prepared.address, static_cast<std::size_t>(prepared.bytes));
         prepared.generation = memory.Collect(prepared.address, static_cast<std::size_t>(prepared.bytes));
         return true;
     }
@@ -804,22 +821,25 @@ void serviceTests(const Device& device) {
         const auto before = service.Totals();
         fixture.memory->Touch(fixture.resolver->Surface(8u), TextureService::PageBytes);
         fixture.resolver->reused.insert(8u);
+        fixture.memory->Touch(fixture.resolver->Surface(9u), TextureService::PageBytes);
         gpu.unlock();
         service.PrepareRevalidation();
         gpu.lock();
-        fixture.memory->Remap();
+        fixture.memory->Move(fixture.resolver->Surface(8u), TextureService::PageBytes);
         const auto preparesBefore = fixture.resolver->prepares.load();
         service.Revalidate(recorder);
         const auto after = service.Totals();
         const auto expected = usingImage(8u);
-        Require(after.stale - before.stale == expected && after.earlyUsed == before.earlyUsed, "early preparations were used across a mapping change");
-        Require(fixture.resolver->prepares.load() - preparesBefore == expected && after.earlyDropped - before.earlyDropped == expected, "the stale entries were not prepared again under the lock after a mapping change");
+        const auto untouched = usingImage(9u);
+        Require(expected != 0u && untouched != 0u && after.stale - before.stale == expected + untouched, "the remapped and the written surface did not go stale exactly");
+        Require(after.earlyUsed - before.earlyUsed == untouched, "a mapping change of another surface dropped " + std::to_string(untouched - (after.earlyUsed - before.earlyUsed)) + " of " + std::to_string(untouched) + " early preparations");
+        Require(fixture.resolver->prepares.load() - preparesBefore == expected && after.earlyDropped - before.earlyDropped == expected, "the entries whose own surface was remapped were not prepared again under the lock");
         service.Serve(served, recorder);
         fixture.Dispatch(recorder, 0x402u);
         recorder.Submit();
         recorder.Sync();
         Require(fixture.Check("early revalidation after a mapping change", all) == 0u, "entries prepared again after a mapping change read wrong texels");
-        std::cout << "early revalidation: dropped across a mapping change, " << expected << " entries prepared again under the lock\n";
+        std::cout << "early revalidation: dropped across a mapping change, " << expected << " entries of the remapped surface prepared again under the lock, " << untouched << " of another surface kept\n";
     }
 
     const auto beforeUnmap = service.Totals();
