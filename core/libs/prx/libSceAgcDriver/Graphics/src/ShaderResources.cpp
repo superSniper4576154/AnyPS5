@@ -3121,6 +3121,7 @@ void ValidatePushedImageData(const CompiledShader& shader) {
 
 void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, const ColorTarget* target, std::uint32_t colorAttachments, std::uint64_t indexAddress, std::size_t indexBytes) {
     registeredImageViews.clear();
+    writerVariant = shaders.empty() ? 0 : shaders.back().program->variantId;
     for (const auto& shader : shaders) if (shader.registeredImageViews != nullptr) registeredImageViews.insert(registeredImageViews.end(), shader.registeredImageViews->begin(), shader.registeredImageViews->end());
     Require(registeredImageViewsCurrent(registeredImageViews), "AGC graphics: registered image range changed after resource capture");
     PerformanceTimer frameTiming("Resources.Prepare");
@@ -8537,7 +8538,7 @@ bool ShaderResources::StorePages() const {
     return bda != nullptr && bda->StorePages();
 }
 
-void ShaderResources::MarkGpuWrites(Recorder& recorder) {
+void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
     if (bda != nullptr && recorder.Device() == context.device) bda->NoteUse(recorder.OpenSerial());
     // The ranges this use reads in place through their host imports (read-only and written elements
     // alike, and an address-based build's whole leased heaps), before the writes: a CPU store into
@@ -8583,7 +8584,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder) {
     // nor marked as a direct write, so CPU reads of its memory never wait for this work.
     {
         const auto packet = GuestMemory::CurrentPacket();
-        const Recorder::WriterScope writer(packet.opcode == GuestMemory::NoPacket ? Recorder::UnknownWriter : packet.queue);
+        const Recorder::WriterScope writer(packet.opcode == GuestMemory::NoPacket ? Recorder::UnknownWriter : packet.queue, {true, program, writerVariant});
         Recorder::LogShaderWrites(guestMemory.Writes());
         recorder.NotePendingWrites(guestMemory.Writes());
         if (usesBda && !bdaReadOnly) {

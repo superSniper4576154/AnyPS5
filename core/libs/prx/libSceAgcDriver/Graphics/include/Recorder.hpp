@@ -314,15 +314,23 @@ public:
     static constexpr std::int16_t ReachValue = -2;
     void NotePendingReach(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static constexpr std::uint32_t UnknownWriter = 0xffffffffu;
+    struct WriterSource {
+        bool shader = false;
+        std::uint64_t program = 0;
+        std::uint64_t variant = 0;
+        auto operator<=>(const WriterSource&) const = default;
+    };
     class WriterScope {
     public:
         explicit WriterScope(std::uint32_t queue);
+        WriterScope(std::uint32_t queue, const WriterSource& source);
         ~WriterScope();
         WriterScope(const WriterScope&) = delete;
         WriterScope& operator=(const WriterScope&) = delete;
 
     private:
         std::uint32_t previous;
+        WriterSource previousSource;
     };
     struct ReadOrder {
         std::uint32_t queue = UnknownWriter;
@@ -335,6 +343,17 @@ public:
     static OrderedReads OrderedReadMode();
     static void SetOrderedReadModeForTest(std::optional<OrderedReads> mode);
     static bool PendingWritesUnordered(std::uint64_t address, std::size_t bytes);
+    static constexpr std::uint32_t ElementNote = 1;
+    static constexpr std::uint32_t ReachNote = 2;
+    static constexpr std::uint32_t FillNote = 4;
+    static constexpr std::uint32_t OtherNote = 8;
+    struct PendingNotes {
+        std::uint32_t waitedFor = 0;
+        std::uint32_t older = 0;
+        WriterSource source;
+        std::uint64_t sourceBytes = 0;
+    };
+    PendingNotes DescribePendingNotes(std::uint64_t address, std::size_t bytes) const;
     std::array<bool, 5> PendingWriterKinds(std::uint64_t address, std::size_t bytes, const ReadOrder& order) const;
     bool PendingWriteOverlaps(std::uint64_t address, std::size_t bytes) const;
     bool PendingStoreOverlaps(std::uint64_t address, std::size_t bytes) const;
@@ -889,6 +908,7 @@ private:
         std::vector<std::int16_t> writeValues;
         std::vector<std::uint32_t> writeQueues;
         std::vector<std::int64_t> writeWords;
+        std::vector<WriterSource> writeSources;
         // In-place reads (see NotePendingRead), dying with the batch: a finished batch's reads are done.
         struct Read {
             std::uint64_t begin;

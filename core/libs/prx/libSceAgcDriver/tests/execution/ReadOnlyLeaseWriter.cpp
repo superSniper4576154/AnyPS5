@@ -20,6 +20,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -120,6 +121,36 @@ Pending PendingAt(std::uint64_t address) {
     return {recorder->DescribePendingRead(address, 64u).has_value(), recorder->PendingWriterSerial(address, 64u), recorder->OpenSerial()};
 }
 
+void CheckNotes(std::uint64_t address, std::uint64_t program, std::uint64_t variant) {
+    using AgcDriver::Graphics::Recorder;
+    const bool profiled = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    auto* recorder = Recorder::Active();
+    Require(recorder != nullptr, "pending notes: no active recorder");
+    const auto expect = [&](std::uint32_t waitedFor, std::uint32_t older, const Recorder::WriterSource& source, std::uint64_t bytes, const std::string& what) {
+        const auto notes = recorder->DescribePendingNotes(address, 64u);
+        Require(notes.waitedFor == waitedFor && notes.older == older, "pending notes: " + what + " are described as " + std::to_string(notes.waitedFor) + " after " + std::to_string(notes.older));
+        Require(notes.source == (profiled ? source : Recorder::WriterSource{}), "pending notes: " + what + " name the wrong writer");
+        Require(bytes == 0 || notes.sourceBytes == bytes, "pending notes: " + what + " name a range of " + std::to_string(notes.sourceBytes) + " bytes");
+    };
+    expect(Recorder::ReachNote, 0, {true, program, variant}, 0, "a storing dispatch's reachable blocks");
+    const Recorder::WriterSource element{true, 0x1000u, 7u};
+    const std::array range{std::pair{address, address + 256u}};
+    {
+        const Recorder::WriterScope writer(Recorder::UnknownWriter, element);
+        recorder->NotePendingWrites(range);
+        recorder->NotePendingReach(range);
+    }
+    expect((profiled ? Recorder::ElementNote : Recorder::OtherNote) | Recorder::ReachNote, 0, element, 256u, "an element between two reaches");
+    recorder->Submit();
+    recorder->NotePendingWordFill(address, 128u, 0x12345678u);
+    const auto notes = recorder->DescribePendingNotes(address, 64u);
+    Require(notes.waitedFor == Recorder::FillNote && notes.source == Recorder::WriterSource{} && notes.sourceBytes == 128u, "pending notes: a fill in a later batch is not what a sync waits for");
+    recorder->NotePendingWrite(address, 64u);
+    Require(recorder->DescribePendingNotes(address, 64u).waitedFor == (Recorder::FillNote | Recorder::OtherNote), "pending notes: a copy is not told from a fill");
+    Require(recorder->DescribePendingNotes(address + BlockBytes, 64u).waitedFor == 0, "pending notes: memory outside every note has one");
+}
+
 }
 
 int main() {
@@ -146,6 +177,7 @@ int main() {
         device->Dispatch(storer, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(StoreGlobalCode.data()));
         const auto afterStore = PendingAt(query);
         Require(afterStore.writer == afterStore.open, "read-only lease writer: the lease of a build that stores through BDA does not count as a writer");
+        CheckNotes(query, reinterpret_cast<std::uintptr_t>(StoreGlobalCode.data()), storer.variantId);
         device->WaitIdle();
         Require(guest.Words()[(SourceOffset + 0x100u) / 4u] == Stored, "read-only lease writer: the storing build's word did not reach guest memory");
 
