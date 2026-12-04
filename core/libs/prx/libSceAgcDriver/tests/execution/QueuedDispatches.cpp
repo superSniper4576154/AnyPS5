@@ -54,6 +54,10 @@ alignas(256) constexpr std::array<std::uint32_t, 11> TableCode{0xf4080200u, 0xfa
 alignas(256) constexpr std::array<std::uint32_t, 9> WriterCode{0xf4080200u, 0xfa000000u, 0xbf8cc07fu, 0x7e000202u, 0x7e020203u, 0x7e040204u, 0xe07c0000u, 0x80020000u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 7> CounterCode{0xf4080200u, 0xfa000000u, 0xbf8cc07fu, 0x7e000281u, 0xe0c80000u, 0x80020000u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 5> ImageStoreCode{0x7e020280u, 0x7e040281u, 0xf0201108u, 0x00000200u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 16> TableStoreCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0x8f108202u, 0xf4200444u, 0x20000000u, 0x9312b011u,
+    0xf42c0802u, 0x24000000u, 0x360200bfu, 0x7e040280u, 0x7e080301u, 0xf0208f08u, 0x00090401u, 0xbf810000u,
+};
 alignas(256) constexpr std::array<std::uint32_t, 16> VertexCode{
     0x7e000d05u, 0x080200f4u, 0x10020300u, 0x100202f4u, 0x060202f3u, 0x060400f3u, 0x10040500u, 0x060404f3u,
     0x7e060280u, 0x7e0802f2u, 0xf80008cfu, 0x04030201u, 0xbf810000u,
@@ -65,7 +69,7 @@ struct Header {
     ShaderUserData userData{};
 };
 
-std::array<Header, 8> Headers;
+std::array<Header, 9> Headers;
 std::size_t HeadersUsed = 0;
 
 void Require(bool condition, const std::string& what) {
@@ -496,6 +500,45 @@ void StoredImage(bool direct, bool verify) {
     Require(std::count(block, block + BlockBytes / 4, 1u) == Lanes, "the image store left " + std::to_string(std::count(block, block + BlockBytes / 4, 1u)) + " texels");
 }
 
+void StoredThroughTable(bool direct, bool verify) {
+    constexpr std::uint32_t side = 64;
+    constexpr std::size_t RecordWords = 12;
+    auto* root = NewBlock();
+    auto* records = NewBlock();
+    auto* keys = NewBlock();
+    const std::array<std::uint32_t*, 2> blocks{NewBlock(), NewBlock()};
+    for (std::size_t index = 0; index < blocks.size(); ++index) {
+        std::memset(blocks[index], 0xff, BlockBytes);
+        const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(blocks[index]));
+        const std::array<std::uint32_t, 8> image{
+            static_cast<std::uint32_t>(address >> 8u),
+            static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (20u << 20u) | (((side - 1u) & 3u) << 30u),
+            ((side - 1u) >> 2u) | ((side - 1u) << 14u),
+            4u | (5u << 3u) | (6u << 6u) | (7u << 9u) | (9u << 28u),
+            0u, 0u, 0u, 0u,
+        };
+        std::copy_n(image.begin(), 4, records + index * RecordWords + 4);
+    }
+    keys[0] = 1;
+    const auto recordBuffer = Descriptor(records, static_cast<std::uint32_t>(blocks.size() * RecordWords * 4));
+    const auto keyBuffer = Descriptor(keys, 16);
+    std::copy(recordBuffer.begin(), recordBuffer.end(), root);
+    std::copy(keyBuffer.begin(), keyBuffer.end(), root + 4);
+    const std::array<std::uint32_t, 2> data{Low(root), High(root)};
+    Words words;
+    Program(words, TableStoreCode.data(), Lanes, data);
+    Append(words, 0x76, {0x213, (2u << 1u) | 0x80u});
+    Dispatch(words);
+    const auto outcome = Behind(words, 1, "a dispatch that stores to an image through a table", [&] {
+        const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(blocks[1]));
+        Require(!direct || verify || DrawPipeline::Queue0().Overlaps(address, side * 4), "the queued store to an image through a table is not declared");
+    });
+    Require(!direct || outcome.queued == 1, "a dispatch that stores to an image through a table was not queued");
+    Flush(blocks[1], BlockBytes);
+    for (std::uint32_t x = 0; x < Lanes; ++x) Require(blocks[1][x] == x, "the store through a table left " + std::to_string(blocks[1][x]) + " in texel " + std::to_string(x));
+    Require(blocks[0][0] == 0xffffffffu, "the store through a table reached the other image");
+}
+
 constexpr std::uint64_t UndeclaredAddress = 0x7000000000ull;
 
 void LogUndeclaredWrite(std::span<const AgcDriver::Graphics::GuestMemorySnapshot>) {
@@ -677,6 +720,7 @@ int main(int argc, char** argv) {
         Register(CounterCode.data(), sizeof(CounterCode), 0);
         Register(VertexCode.data(), sizeof(VertexCode), 2);
         Register(ImageStoreCode.data(), sizeof(ImageStoreCode), 0);
+        Register(TableStoreCode.data(), sizeof(TableStoreCode), 0);
         Register(PixelCode.data(), sizeof(PixelCode), 1);
         if (mode == "fail") {
             FailedCommit(direct);
@@ -702,6 +746,7 @@ int main(int argc, char** argv) {
         StoredInsideRead(direct);
         StoredImage(direct, verify);
         StoredImageWithFollowedKeys(direct);
+        StoredThroughTable(direct, verify);
         Indirect(indirect, verify);
         QueuedTable();
         DrawThenDispatch();

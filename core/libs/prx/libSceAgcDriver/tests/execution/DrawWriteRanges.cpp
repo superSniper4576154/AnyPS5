@@ -177,6 +177,36 @@ int main() {
         keyless.bindings[0].guestDescriptor.assign(keylessWords.begin(), keylessWords.end());
         Require(AgcDriver::Graphics::DecodeTextureResource(keylessWords).dccAddress == 0, "the test's keyless descriptor names keys");
         Require(Contains(AgcDriver::DriverDetail::DispatchWriteRanges(keyless, bounded), keys, keys + keyCount) && bounded, "a store through a descriptor without keys misses the keys the surface's image may follow");
+        {
+            using ShaderRecompiler::DescriptorRole;
+            const auto stores = [&](DescriptorRole role, bool writes) {
+                auto shader = keyed;
+                auto& binding = shader.bindings[0];
+                binding.role = role;
+                binding.kind = role == DescriptorRole::ImageTable ? ShaderRecompiler::DescriptorKind::SampledImage : ShaderRecompiler::DescriptorKind::StorageImage;
+                const auto other = ImageWords(readOnly, 1000, 600);
+                binding.guestDescriptor.assign(other.begin(), other.end());
+                binding.guestDescriptor.insert(binding.guestDescriptor.end(), keyedWords.begin(), keyedWords.end());
+                binding.count = 2;
+                binding.imageWritten.assign(2, false);
+                binding.imageWritten[1] = writes;
+                return shader;
+            };
+            for (const auto role : {DescriptorRole::ImageStorageTable, DescriptorRole::ImageTable}) {
+                const auto ranges = AgcDriver::DriverDetail::DispatchWriteRanges(stores(role, true), bounded);
+                Require(bounded && Contains(ranges, written, written + keyedBytes) && Contains(ranges, keys, keys + keyCount), "a store through an image table is not declared");
+                Require(!Touches(ranges, readOnly, readOnly + 1), "an image table declares an element the shader does not store to");
+                Require(AgcDriver::DriverDetail::DescribeStoredImages(stores(role, true)).find("1000x600") != std::string::npos, "an image stored through a table is not described");
+                Require(AgcDriver::DriverDetail::DispatchWriteRanges(stores(role, false), bounded).empty() && bounded, "an image table without stores declares a write");
+                Require(AgcDriver::DriverDetail::StoresToImages(stores(role, true).bindings[0]) && !AgcDriver::DriverDetail::StoresToImages(stores(role, false).bindings[0]), "the stores of an image table are not told from its reads");
+                const auto order = AgcDriver::DriverDetail::DispatchStoreOrderRanges(stores(role, false), 0);
+                Require(order.size() == 1 && order[0].first == 0 && order[0].second == std::numeric_limits<std::uint64_t>::max(), "a store packet may pass a dispatch that reads images through a table");
+            }
+            static_cast<void>(AgcDriver::DriverDetail::DispatchWriteRanges(stores(DescriptorRole::FlattenedSrt, true), bounded));
+            Require(!bounded, "a store through a binding the declaration does not read is bounded");
+            static_cast<void>(AgcDriver::DriverDetail::DispatchWriteRanges(stores(DescriptorRole::FlattenedSrt, false), bounded));
+            Require(bounded, "a binding without stores is unbounded");
+        }
         constexpr std::uint64_t laterKeys = 0x710000000ull;
         {
             using AgcDriver::Graphics::Recorder;
