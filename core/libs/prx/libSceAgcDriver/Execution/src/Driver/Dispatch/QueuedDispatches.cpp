@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/QueuedDispatches.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include <algorithm>
@@ -30,6 +31,16 @@ Totals& totals() {
 
 bool enabledByValue(const char* text) {
     return text != nullptr && text[0] != '\0' && text[0] != '0';
+}
+
+bool rangesCover(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uint64_t begin, std::uint64_t end) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> sorted(ranges.begin(), ranges.end());
+    std::sort(sorted.begin(), sorted.end());
+    for (const auto& range : sorted) {
+        if (range.first > begin) break;
+        begin = std::max(begin, range.second);
+    }
+    return begin >= end;
 }
 
 }
@@ -112,18 +123,43 @@ void VerifyQueuedCapture(std::uint64_t program, std::span<const ShaderRecompiler
     }
 }
 
-void VerifyQueuedWrites(std::uint64_t program, std::span<const std::pair<std::uint64_t, std::uint64_t>> declared, std::span<const std::pair<std::uint64_t, std::uint64_t>> written) {
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> merged(declared.begin(), declared.end());
-    std::sort(merged.begin(), merged.end());
-    for (const auto& [begin, end] : written) {
-        auto covered = begin;
-        for (const auto& range : merged) {
-            if (range.first > covered) break;
-            covered = std::max(covered, range.second);
-        }
-        if (covered >= end) continue;
+std::string DescribeUndeclaredWrite(const QueuedDispatchItem& item, const ShaderRecompiler::RecompileResult& compiled, std::span<const std::pair<std::uint64_t, std::uint64_t>> declared, const Graphics::Recorder::LoggedWrite& write) {
+    constexpr std::size_t NearestRanges = 3;
+    using Kind = Graphics::Recorder::LoggedKind;
+    std::string text;
+    const auto add = [&text](const char* format, auto... values) {
+        char part[256];
+        std::snprintf(part, sizeof(part), format, values...);
+        text += part;
+    };
+    const auto wide = [](std::uint64_t value) { return static_cast<unsigned long long>(value); };
+    const auto* kind = write.kind == Kind::Element ? "buffer element" : write.kind == Kind::StorageImage ? "storage image" : "DCC keys of a storage image";
+    add("compute shader 0x%llx: it recorded a write of 0x%llx..0x%llx, outside the ranges it was queued with; kind %s; behind it ", wide(item.program), wide(write.begin), wide(write.end), kind);
+    text += write.resource.empty() ? "no bound resource" : write.resource;
+    if (write.kind != Kind::Element) {
+        const auto after = std::chrono::duration<double, std::milli>(write.created - item.queuedAt).count();
+        add("; the image was created %.3f ms %s the item was queued", after < 0.0 ? -after : after, after < 0.0 ? "before" : "after");
+    }
+    add("; queue 0x%x opcode 0x%x submission %llu packet %lld", item.queue, item.opcode, wide(item.submission), static_cast<long long>(item.packet));
+    const auto gap = [&](const std::pair<std::uint64_t, std::uint64_t>& range) -> std::uint64_t {
+        if (range.second <= write.begin) return write.begin - range.second;
+        return range.first >= write.end ? range.first - write.end : 0;
+    };
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> nearest(declared.begin(), declared.end());
+    std::stable_sort(nearest.begin(), nearest.end(), [&](const auto& left, const auto& right) { return gap(left) < gap(right); });
+    add("; nearest of %zu queued ranges:", nearest.size());
+    for (std::size_t index = 0; index < std::min(nearest.size(), NearestRanges); ++index) add(" 0x%llx..0x%llx", wide(nearest[index].first), wide(nearest[index].second));
+    bool bounded = false;
+    const auto current = DispatchWriteRanges(compiled, bounded);
+    add("; declared now it would be %s; stored images:", rangesCover(current, write.begin, write.end) ? "covered" : "uncovered");
+    return text + DescribeStoredImages(compiled);
+}
+
+void VerifyQueuedWrites(const QueuedDispatchItem& item, const ShaderRecompiler::RecompileResult& compiled, std::span<const std::pair<std::uint64_t, std::uint64_t>> declared, std::span<const Graphics::Recorder::LoggedWrite> written) {
+    for (const auto& write : written) {
+        if (rangesCover(declared, write.begin, write.end)) continue;
         const auto seen = totals().writesUndeclared.fetch_add(1, std::memory_order_relaxed);
-        if (seen < MismatchReports) std::fprintf(stderr, "[queued-dispatch] MISMATCH compute shader 0x%llx: it recorded a write of 0x%llx..0x%llx, outside the ranges it was queued with\n", static_cast<unsigned long long>(program), static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end));
+        if (seen < MismatchReports) std::fprintf(stderr, "[queued-dispatch] MISMATCH %s\n", DescribeUndeclaredWrite(item, compiled, declared, write).c_str());
     }
 }
 

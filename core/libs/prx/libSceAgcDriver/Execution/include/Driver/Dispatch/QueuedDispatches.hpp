@@ -2,10 +2,13 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_DRIVER_DISPATCH_QUEUEDDISPATCHES_HPP
 
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -33,7 +36,18 @@ void NoteQueuedDispatchDrain(QueuedDispatchDrain reason);
 void ReportQueuedDispatches();
 
 void VerifyQueuedCapture(std::uint64_t program, std::span<const ShaderRecompiler::MemoryRegion> captured);
-void VerifyQueuedWrites(std::uint64_t program, std::span<const std::pair<std::uint64_t, std::uint64_t>> declared, std::span<const std::pair<std::uint64_t, std::uint64_t>> written);
+
+struct QueuedDispatchItem {
+    std::uint64_t program = 0;
+    std::uint32_t queue = 0;
+    std::uint32_t opcode = 0;
+    std::uint64_t submission = 0;
+    std::int64_t packet = -1;
+    std::chrono::steady_clock::time_point queuedAt{};
+};
+
+std::string DescribeUndeclaredWrite(const QueuedDispatchItem& item, const ShaderRecompiler::RecompileResult& compiled, std::span<const std::pair<std::uint64_t, std::uint64_t>> declared, const Graphics::Recorder::LoggedWrite& write);
+void VerifyQueuedWrites(const QueuedDispatchItem& item, const ShaderRecompiler::RecompileResult& compiled, std::span<const std::pair<std::uint64_t, std::uint64_t>> declared, std::span<const Graphics::Recorder::LoggedWrite> written);
 
 }
 

@@ -145,6 +145,23 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> DispatchWriteRanges(const S
     return ranges;
 }
 
+std::string DescribeStoredImages(const ShaderRecompiler::RecompileResult& compiled) {
+    std::string text;
+    for (const auto& binding : compiled.bindings) {
+        const bool table = binding.role == ShaderRecompiler::DescriptorRole::ImageTable;
+        if (!table && (binding.role != ShaderRecompiler::DescriptorRole::GuestImages || binding.kind != ShaderRecompiler::DescriptorKind::StorageImage)) continue;
+        const auto count = std::min<std::size_t>(table ? binding.imageWritten.size() : binding.count, binding.guestDescriptor.size() / 8);
+        for (std::size_t element = 0; element < count; ++element) {
+            if (element < binding.imageWritten.size() && !binding.imageWritten[element]) continue;
+            const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(element * 8, 8);
+            if (Graphics::IsNullTextureResource(words)) continue;
+            const auto decoded = Graphics::TryDecodeTextureResource(words);
+            if (!decoded.rejection) text += " [" + Graphics::DescribeSurface(decoded.resource, Graphics::SurfaceGuestBytes(decoded.resource)) + "]";
+        }
+    }
+    return text.empty() ? " none" : text;
+}
+
 std::vector<std::pair<std::uint64_t, std::uint64_t>> DispatchStoreOrderRanges(const ShaderRecompiler::RecompileResult& compiled, std::uint64_t indirectArguments) {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     const auto everything = [] { return std::vector<std::pair<std::uint64_t, std::uint64_t>>{{0, std::numeric_limits<std::uint64_t>::max()}}; };

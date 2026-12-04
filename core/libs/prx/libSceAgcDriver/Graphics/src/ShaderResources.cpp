@@ -8560,8 +8560,9 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
         if (Recorder::LogsShaderWrites()) {
             const auto& image = *storageTextures[index];
             const auto& surface = image.Descriptor();
-            std::vector<std::pair<std::uint64_t, std::uint64_t>> stored{{surface.baseAddress, surface.baseAddress + image.GuestBytes()}};
-            if (surface.dccAddress != 0) stored.emplace_back(surface.dccAddress, surface.dccAddress + DccKeyCount(surface, image.GuestBytes()));
+            const auto resource = DescribeSurface(surface, image.GuestBytes());
+            Recorder::WriteLog stored{{surface.baseAddress, surface.baseAddress + image.GuestBytes(), Recorder::LoggedKind::StorageImage, resource, image.CreatedAt()}};
+            if (surface.dccAddress != 0) stored.push_back({surface.dccAddress, surface.dccAddress + DccKeyCount(surface, image.GuestBytes()), Recorder::LoggedKind::Keys, resource, image.CreatedAt()});
             Recorder::LogShaderWrites(stored);
         }
         static_cast<void>(DepthSurfaceStoreBack(context, *storageTextures[index]));
@@ -8585,7 +8586,20 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
     {
         const auto packet = GuestMemory::CurrentPacket();
         const Recorder::WriterScope writer(packet.opcode == GuestMemory::NoPacket ? Recorder::UnknownWriter : packet.queue, {true, program, writerVariant});
-        Recorder::LogShaderWrites(guestMemory.Writes());
+        if (Recorder::LogsShaderWrites()) {
+            Recorder::WriteLog stored;
+            for (const auto& [begin, end] : guestMemory.Writes()) {
+                std::string resource;
+                for (const auto& item : allocations) {
+                    if (!item.guest || !item.written || item.address >= end || item.address + item.size <= begin) continue;
+                    char text[64];
+                    std::snprintf(text, sizeof(text), "%sbuffer 0x%llx+0x%zx", resource.empty() ? "" : ", ", static_cast<unsigned long long>(item.address), item.size);
+                    resource += text;
+                }
+                stored.push_back({begin, end, Recorder::LoggedKind::Element, std::move(resource), {}});
+            }
+            Recorder::LogShaderWrites(stored);
+        }
         recorder.NotePendingWrites(guestMemory.Writes());
         if (usesBda && !bdaReadOnly) {
             std::vector<std::pair<std::uint64_t, std::uint64_t>> reachable;

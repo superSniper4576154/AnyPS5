@@ -27,6 +27,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -594,6 +595,9 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
 
 void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::uint64_t indirectArguments) {
     PerformanceTimer timing("Driver.Dispatch");
+    const auto* const commandBegin = submission.commands.data();
+    const bool inCommands = std::greater_equal<>{}(packet.data(), commandBegin) && std::less<>{}(packet.data(), commandBegin + submission.commands.size());
+    const std::int64_t packetOffset = inCommands ? packet.data() - commandBegin : -1;
     const auto address = (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20c)) << 8u) | (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20d) & 0xffu) << 40u);
     if (SkippedShader(address) || RefusedDispatch(address)) return;
     auto registeredShader = RegisteredProgram(*submission.shaders, address, {0});
@@ -1416,14 +1420,15 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         const auto queueId = submission.queue;
         itemCommits.fetch_add(1, std::memory_order_relaxed);
         if (queuedDispatch) NoteQueuedDispatch(indirectArguments != 0, stampHit);
+        const QueuedDispatchItem item{address, queueId, dispatchOpcode, submission.serial, packetOffset, verifyQueued ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}};
         auto itemReads = DispatchStoreOrderRanges(compiled, indirectArguments);
         auto declared = verifyQueued ? itemWrites : std::vector<DrawPipeline::Range>{};
         auto itemOverwrite = recipe == nullptr ? overwriteDispatch : std::nullopt;
-        DrawPipeline::Queue0().EnqueueDispatch(indirectArguments != 0, [this, localDevice = std::move(localDevice), result = compiledResult, capture, registeredViews, borderColorTable, snapshots = std::move(snapshots), liveWords = std::move(liveWords), groups, address, queueId, recipe, keepVariant, attach, prepareThreads, dataHit, epoch, htileClearCompletion, htileMask, shaderMemory, registeredShader, linking, indirectArguments, threadGroup, dispatchOpcode, source = indirectSource(), overwrite = std::move(itemOverwrite), verifyQueued, declared = std::move(declared)] {
+        DrawPipeline::Queue0().EnqueueDispatch(indirectArguments != 0, [this, localDevice = std::move(localDevice), result = compiledResult, capture, registeredViews, borderColorTable, snapshots = std::move(snapshots), liveWords = std::move(liveWords), groups, address, queueId, recipe, keepVariant, attach, prepareThreads, dataHit, epoch, htileClearCompletion, htileMask, shaderMemory, registeredShader, linking, indirectArguments, threadGroup, dispatchOpcode, source = indirectSource(), overwrite = std::move(itemOverwrite), verifyQueued, item, declared = std::move(declared)] {
             DrawPipeline::FollowEpoch(epoch);
             GuestMemory::SetCurrentPacket(dispatchOpcode, queueId);
             const Graphics::OverwriteDispatchScope itemOverwriteScope(overwrite ? &*overwrite : nullptr);
-            std::vector<DrawPipeline::Range> written;
+            Graphics::Recorder::WriteLog written;
             const Graphics::Recorder::WriteLogScope writeLog(verifyQueued ? &written : nullptr);
             if (const auto hook = dispatchItemHook.load(std::memory_order_acquire)) hook(snapshots);
             const auto& compiledCommit = *result;
@@ -1471,7 +1476,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                     attach->recipe.store(std::move(builtRecipe), std::memory_order_release);
                     VulkanDevice::NoteRecipe(VulkanDevice::RecipeEvent::Attach, indirectArguments != 0);
                 }
-                if (verifyQueued) VerifyQueuedWrites(address, declared, written);
+                if (verifyQueued) VerifyQueuedWrites(item, compiledCommit, declared, written);
             } catch (const std::exception& error) {
                 char where[64];
                 std::snprintf(where, sizeof(where), "compute shader 0x%llx: ", static_cast<unsigned long long>(address));

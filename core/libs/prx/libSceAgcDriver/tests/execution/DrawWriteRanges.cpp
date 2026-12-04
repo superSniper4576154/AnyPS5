@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/QueuedDispatches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
@@ -177,6 +178,26 @@ int main() {
         Require(AgcDriver::Graphics::DecodeTextureResource(keylessWords).dccAddress == 0, "the test's keyless descriptor names keys");
         Require(Contains(AgcDriver::DriverDetail::DispatchWriteRanges(keyless, bounded), keys, keys + keyCount) && bounded, "a store through a descriptor without keys misses the keys the surface's image may follow");
         constexpr std::uint64_t laterKeys = 0x710000000ull;
+        {
+            using AgcDriver::Graphics::Recorder;
+            const std::vector<std::pair<std::uint64_t, std::uint64_t>> queuedWith{{0x100, 0x200}, {laterKeys - 0x300, laterKeys - 0x200}, {laterKeys + 0x1000, laterKeys + 0x2000}, {laterKeys + 0x90000, laterKeys + 0x90100}};
+            const auto queuedAt = std::chrono::steady_clock::now();
+            const AgcDriver::DriverDetail::QueuedDispatchItem item{0x123400, 0x2, 0x15, 77, 4096, queuedAt};
+            Recorder::LoggedWrite write{laterKeys, laterKeys + 4096, Recorder::LoggedKind::Keys, AgcDriver::Graphics::DescribeSurface(keyedResource, keyedBytes), queuedAt + std::chrono::milliseconds(5)};
+            const auto describe = [&] { return AgcDriver::DriverDetail::DescribeUndeclaredWrite(item, keyed, queuedWith, write); };
+            const auto has = [](const std::string& text, const std::string& part) { Require(text.find(part) != std::string::npos, "the description lacks '" + part + "': " + text); };
+            const auto text = describe();
+            std::printf("draw write ranges: %s\n", text.c_str());
+            for (const auto* part : {"compute shader 0x123400", "0x710000000..0x710001000", "kind DCC keys of a storage image", "1000x600", "DCC 0x", "created 5.000 ms after the item was queued", "queue 0x2 opcode 0x15 submission 77 packet 4096",
+                     "nearest of 4 queued ranges: 0x710001000..0x710002000 0x70ffffd00..0x70ffffe00 0x710090000..0x710090100;", "declared now it would be uncovered", "stored images: [image 0x"}) has(text, part);
+            AgcDriver::Graphics::NoteSurfaceKeys(written, laterKeys, 4096);
+            write.created = queuedAt - std::chrono::milliseconds(5);
+            has(describe(), "created 5.000 ms before the item was queued");
+            has(describe(), "declared now it would be covered");
+            write.kind = Recorder::LoggedKind::Element;
+            write.resource.clear();
+            has(describe(), "kind buffer element; behind it no bound resource; queue");
+        }
         AgcDriver::Graphics::NoteSurfaceKeys(written, laterKeys, 4096);
         for (const auto& stored : {keyless, keyed}) {
             const auto ranges = AgcDriver::DriverDetail::DispatchWriteRanges(stored, bounded);

@@ -292,7 +292,15 @@ public:
     void OnDiscard(std::function<void()> action);
     void ChangeUndoneOnDiscard(const std::function<void()>& change, std::function<void()> undo);
     void OnWriteComplete(std::uint64_t address, std::size_t bytes, std::function<void()> action);
-    using WriteLog = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+    enum class LoggedKind : std::uint8_t { Element, StorageImage, Keys };
+    struct LoggedWrite {
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+        LoggedKind kind = LoggedKind::Element;
+        std::string resource;
+        std::chrono::steady_clock::time_point created{};
+    };
+    using WriteLog = std::vector<LoggedWrite>;
     class WriteLogScope {
     public:
         explicit WriteLogScope(WriteLog* log);
@@ -308,7 +316,7 @@ public:
     // Notes several [begin, end) ranges and publishes the snapshot once (a dispatch writes many buffers).
     static bool LogsShaderWrites();
     static std::uint64_t LoggedShaderWrites();
-    static void LogShaderWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+    static void LogShaderWrites(std::span<const LoggedWrite> writes);
     void NotePendingWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     void NoteStampedWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static constexpr std::int16_t ReachValue = -2;

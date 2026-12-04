@@ -496,6 +496,29 @@ void StoredImage(bool direct, bool verify) {
     Require(std::count(block, block + BlockBytes / 4, 1u) == Lanes, "the image store left " + std::to_string(std::count(block, block + BlockBytes / 4, 1u)) + " texels");
 }
 
+constexpr std::uint64_t UndeclaredAddress = 0x7000000000ull;
+
+void LogUndeclaredWrite(std::span<const AgcDriver::Graphics::GuestMemorySnapshot>) {
+    using AgcDriver::Graphics::Recorder;
+    const Recorder::LoggedWrite write{UndeclaredAddress, UndeclaredAddress + 256, Recorder::LoggedKind::Keys, "the test's surface", std::chrono::steady_clock::now()};
+    Recorder::LogShaderWrites({&write, 1});
+}
+
+void UndeclaredWrite() {
+    auto* input = NewBlock();
+    auto* output = NewBlock();
+    Words seed;
+    Fill(seed, 0xb000u, input, BufferBytes);
+    Settle(seed);
+    const auto before = QueuedDispatchTotals().writesUndeclared;
+    AgcDriver::DriverDetail::Driver::SetDispatchItemHook(&LogUndeclaredWrite);
+    Words words;
+    Copy(words, CopyCode.data(), input, output);
+    Behind(words, 1, "a dispatch that records a write it was not queued with");
+    AgcDriver::DriverDetail::Driver::SetDispatchItemHook(nullptr);
+    Require(QueuedDispatchTotals().writesUndeclared == before + 1, "the verification did not count the one undeclared write");
+}
+
 void StoredImageWithFollowedKeys(bool direct) {
     auto* block = NewBlock();
     auto* keys = NewBlock();
@@ -686,6 +709,7 @@ int main(int argc, char** argv) {
         const auto totals = QueuedDispatchTotals();
         Require(totals.capturesChanged == 0 && totals.writesUndeclared == 0, "the verification counted " + std::to_string(totals.capturesChanged) + " changed captures and " + std::to_string(totals.writesUndeclared) + " undeclared writes");
         Require(!verify || !direct || totals.verified != 0, "nothing was verified");
+        if (verify && direct) UndeclaredWrite();
         AgcDriverShutdown_nid_postfix();
         std::printf("queued dispatches: passed (%llu direct, %llu indirect, %llu verified)\n", static_cast<unsigned long long>(totals.direct), static_cast<unsigned long long>(totals.indirect), static_cast<unsigned long long>(totals.verified));
         return 0;
