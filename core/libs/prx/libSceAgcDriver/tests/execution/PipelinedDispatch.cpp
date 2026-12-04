@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/QueuedDispatches.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
@@ -286,8 +287,9 @@ int main() {
             if (!probe) return VulkanTestSkipped;
         }
         const char* dispatchSwitch = std::getenv("APS5_PIPELINE_DISPATCH");
-        const bool pipelinedDispatch = dispatchSwitch != nullptr && dispatchSwitch[0] != '\0' && dispatchSwitch[0] != '0';
-        const bool dispatchMisses = pipelinedDispatch && std::getenv("APS5_PIPELINE_DISPATCH_MISSES") != nullptr;
+        const bool queuedDispatches = AgcDriver::DriverDetail::QueuedDispatches();
+        const bool pipelinedDispatch = queuedDispatches || (dispatchSwitch != nullptr && dispatchSwitch[0] != '\0' && dispatchSwitch[0] != '0');
+        const bool dispatchMisses = queuedDispatches || (pipelinedDispatch && std::getenv("APS5_PIPELINE_DISPATCH_MISSES") != nullptr);
 
         Shader shader{};
         shader.file_header = 0x34333231;

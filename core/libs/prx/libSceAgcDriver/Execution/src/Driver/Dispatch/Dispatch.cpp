@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/ComputeLookahead.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/PlanPins.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/QueuedDispatches.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/BufferCopy.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DwordPatternFill.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
@@ -111,12 +112,17 @@ bool RegionsQueued(std::span<const ShaderRecompiler::MemoryRegion> regions) {
     return std::any_of(regions.begin(), regions.end(), [](const ShaderRecompiler::MemoryRegion& region) { return DrawPipeline::Queue0().Overlaps(region.guestAddress, region.bytes.size()); });
 }
 
+void AppendRegionRanges(std::span<const ShaderRecompiler::MemoryRegion> regions, std::vector<DrawPipeline::Range>& ranges) {
+    ranges.reserve(ranges.size() + regions.size());
+    for (const auto& region : regions) ranges.emplace_back(region.guestAddress, region.guestAddress + region.bytes.size());
+}
+
 bool DispatchItemsEnabled() {
     static const bool enabled = [] {
         const char* text = std::getenv("APS5_PIPELINE_DISPATCH");
         return text != nullptr && text[0] != '\0' && text[0] != '0';
     }();
-    return enabled;
+    return enabled || QueuedDispatches();
 }
 
 enum class ItemFallback : std::size_t { Miss, Reads, NoRecipe, Writes, Verify, Count };
@@ -131,7 +137,15 @@ std::atomic<std::uint64_t> itemRecipeLess{0};
 std::atomic<std::uint64_t> itemNotPlain{0};
 
 bool DispatchMissItemsEnabled() {
-    return Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::PipelineDispatchMisses);
+    return QueuedDispatches() || Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::PipelineDispatchMisses);
+}
+
+bool ItemsEnabledFor(bool indirect) {
+    return indirect ? QueuedIndirectDispatches() : DispatchItemsEnabled();
+}
+
+bool MissItemsEnabledFor(bool indirect) {
+    return indirect ? QueuedIndirectDispatches() : DispatchMissItemsEnabled();
 }
 
 void NoteItemFallback(ItemFallback reason) {
@@ -361,7 +375,7 @@ void Driver::SetDispatchItemHook(void (*hook)(std::span<const Graphics::GuestMem
 }
 
 bool Driver::pipelineDispatch() {
-    return DispatchItemsEnabled();
+    return DispatchItemsEnabled() || QueuedIndirectDispatches();
 }
 
 void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::uint64_t indirectArguments, SplitTableCallParts& split, const ShaderRecompiler::RecompileRequest& request, std::span<const ShaderRecompiler::MemoryRegion> memory, std::uint64_t address, const ShaderRecompiler::ShaderComputeStageInfo& compute, const std::array<std::uint32_t, 3>& threadGroup, const std::shared_ptr<VulkanDevice>& localDevice) {
@@ -625,6 +639,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         indirectArguments = ahead.indirectArguments;
     } else if (indirectArguments != 0 && !resolving && matchesFillKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute)) {
         indirectSource().path = IndirectFillKernel;
+        if (DrawPipeline::Active()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x16, "indirect_fill");
         const auto readStart = std::chrono::steady_clock::now();
         resolved = readDispatchArguments(submission.queue, indirectArguments, packet[4]);
         countIndirect(IndirectFillKernel, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - readStart).count());
@@ -635,10 +650,21 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     if (indirectArguments == 0 && (packet[4] & 0x2u) != 0) {
         partialGroups = Pm4::PartialGroupThreads({packet[1], packet[2], packet[3]}, {readRegister(queue.shader, 0x207), readRegister(queue.shader, 0x208), readRegister(queue.shader, 0x209)});
     }
-    const bool pipelineCandidate = !resolving && !fromAhead && DispatchItemsEnabled() && DrawPipeline::Active() && indirectArguments == 0 && deferredLabels().labels.empty() && !matchesCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesStreamCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesTableCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesWideTableCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) &&!MatchesIndexedCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute);
+    const bool pipelineCandidate = !resolving && !fromAhead && ItemsEnabledFor(indirectArguments != 0) && DrawPipeline::Active() && deferredLabels().labels.empty() && !matchesCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesStreamCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesTableCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesWideTableCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) &&!MatchesIndexedCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute);
     const bool partialLastGroup = partialGroups != std::array<std::uint32_t, 3>{};
     bool deferDrain = false;
+    const bool queuedDispatch = pipelineCandidate && (indirectArguments != 0 || QueuedDispatches());
+    const std::uint32_t dispatchOpcode = indirectArguments != 0 ? 0x16u : 0x15u;
+    const auto drainQueuedBefore = [&](QueuedDispatchDrain reason, const char* site) {
+        if (!DrawPipeline::Queue0().Busy()) return;
+        if (queuedDispatch) NoteQueuedDispatchDrain(reason);
+        DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, dispatchOpcode, site);
+    };
     const auto settleHeadDrain = [&] {
+        if (pipelineCandidate) {
+            drainQueuedBefore(QueuedDispatchDrain::HeadMatch, "head_match");
+            notePrologue(PhasePrologueDrain);
+        }
         if (!deferDrain) return;
         deferDrain = false;
         const bool busy = DrawPipeline::Queue0().Busy();
@@ -681,8 +707,9 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         if (DrawPipeline::Active() && !pipelineCandidate) {
             const auto programCode = std::span(snapshot.code).subspan(codeOffset);
             deferDrain = FastDispatchPrologue() && submission.queue == 0 && indirectArguments == 0 && deferredLabels().labels.empty() && DrawPipeline::Queue0().Busy() && !matchesCopyKernel(programCode, userData, compute) && !MatchesStreamCopyKernel(programCode, userData, compute) && !MatchesTableCopyKernel(programCode, userData, compute) && !MatchesWideTableCopyKernel(programCode, userData, compute) && !MatchesIndexedCopyKernel(programCode, userData, compute);
+            if ((QueuedDispatches() || QueuedIndirectDispatches()) && DrawPipeline::Queue0().Busy()) NoteQueuedDispatchDrain(QueuedDispatchDrain::NotCandidate);
             if (deferDrain) NoteDeferredDrain({1, 0, 0, 0, 0});
-            else DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, "not_candidate");
+            else DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, dispatchOpcode, "not_candidate");
         }
         notePrologue(PhasePrologueDrain);
         if (indirectArguments == 0 && (packet[4] & 0x20u) == 0) {
@@ -918,7 +945,8 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     phaseTiming.Phase(PhaseKey);
     timing.Mark("decode_key_device_setup");
     bool readsClear = false;
-    const bool queueMisses = pipelineCandidate && DispatchMissItemsEnabled() && !noDispatchCache && !stampValidate() && !verifyDataHits();
+    const bool queueMisses = pipelineCandidate && MissItemsEnabledFor(indirectArguments != 0) && !noDispatchCache && (queuedDispatch || !stampValidate()) && !verifyDataHits();
+    std::optional<DrawPipeline::Watch> stampWatch;
     bool lateItem = false;
     bool recipeLess = false;
     const char* drainSite = "cache_miss";
@@ -934,6 +962,8 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         }
         if (!entryFound && queueMisses) {
             lateItem = true;
+        } else if (queueMisses && stampValidate()) {
+            stampWatch.emplace(DrawPipeline::Queue0().WatchWrites());
         } else if (!entryFound || noDispatchCache || stampValidate()) {
             NoteItemFallback(ItemFallback::Miss);
             if (entryFound) drainSite = "cache_unchecked";
@@ -945,7 +975,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             if (!readsClear) NoteItemFallback(ItemFallback::Reads);
             drainSite = "reads_queued";
         }
-        if (!readsClear && !lateItem && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, drainSite);
+        if (!readsClear && !lateItem && !stampWatch.has_value()) drainQueuedBefore(QueuedDispatchDrain::QueuedReads, drainSite);
     }
     if (fromAhead) {
         compiledResult = std::move(ahead.compiledResult);
@@ -977,6 +1007,26 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         restartDrained(false);
         return;
     }
+    bool stampHit = false;
+    if (stampWatch.has_value()) {
+        if (cached) {
+            std::vector<DrawPipeline::Range> reads;
+            AppendRegionRanges(memory, reads);
+            AppendRegionRanges(captured, reads);
+            if (DrawPipeline::Queue0().WrittenSince(*stampWatch, reads)) {
+                stampWatch.reset();
+                drainQueuedBefore(QueuedDispatchDrain::QueuedReads, "stamp_reads_queued");
+                notePrologue(PhasePrologueRetry);
+                dispatch(queue, packet, submission, indirectArguments);
+                return;
+            }
+            readsClear = true;
+            stampHit = true;
+        } else {
+            lateItem = true;
+        }
+        stampWatch.reset();
+    }
     timing.Mark("lookup_cache");
     const bool pushedUserWords = cached && keepVariant != nullptr && keepVariant->compiled != nullptr && compiledResult != nullptr && compiledResult->pushConstants != keepVariant->compiled->pushConstants;
     std::vector<DrawPipeline::Range> itemWrites;
@@ -996,7 +1046,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             NoteItemFallback(ItemFallback::NoRecipe);
             drainSite = "no_recipe";
         }
-        if (!pipelined && !recipeLess && !lateItem && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, drainSite);
+        if (!pipelined && !recipeLess && !lateItem) drainQueuedBefore(QueuedDispatchDrain::UnboundedWrites, drainSite);
     }
     std::uint64_t forgetAtCapture = 0;
     if (cached) {
@@ -1303,29 +1353,33 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     phaseTiming.Phase(PhaseSnapshots);
 
     bool plain = false;
-    if ((pipelined && DispatchMissItemsEnabled()) || lateItem || recipeLess) {
+    if ((pipelined && MissItemsEnabledFor(indirectArguments != 0)) || lateItem || recipeLess) {
         plain = compiledResult != nullptr && !htileClearCompletion.has_value() && htileMask.bytes == 0u;
-        if (plain && !partialLastGroup && MatchSgprPatternFill(packet, std::span(snapshot.code).subspan(codeOffset), userData, compute)) plain = false;
-        if (plain && !partialLastGroup) {
+        if (plain && indirectArguments == 0 && !partialLastGroup && MatchSgprPatternFill(packet, std::span(snapshot.code).subspan(codeOffset), userData, compute)) plain = false;
+        if (plain && indirectArguments == 0 && !partialLastGroup) {
             if (const auto clear = Graphics::MatchStorageImageClear(std::span(snapshot.code).subspan(codeOffset), userData, compute, groups)) {
                 const auto clearAddress = Graphics::StorageImageClearAddress(*clear);
-                if (clearAddress != 0 && Graphics::DepthSurfaceAt(clearAddress)) plain = false;
+                if (clearAddress != 0 && (DrawPipeline::Queue0().Overlaps(clearAddress, 1) || Graphics::DepthSurfaceAt(clearAddress))) plain = false;
             }
         }
     }
-    if (pipelined && DispatchMissItemsEnabled() && !plain) {
+    if (pipelined && MissItemsEnabledFor(indirectArguments != 0) && !plain) {
         pipelined = false;
         itemWrites.clear();
         itemNotPlain.fetch_add(1, std::memory_order_relaxed);
-        if (DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, "not_plain");
+        drainQueuedBefore(QueuedDispatchDrain::NotPlain, "not_plain");
     }
     if (lateItem || recipeLess) {
         bool queued = plain;
         drainSite = "item_not_plain";
+        auto drainReason = QueuedDispatchDrain::NotPlain;
         if (queued && lateItem) {
-            queued = std::none_of(captured.begin(), captured.end(), [](const auto& region) { return DrawPipeline::Queue0().Overlaps(region.guestAddress, region.bytes.size()); });
+            std::vector<DrawPipeline::Range> reads;
+            AppendRegionRanges(captured, reads);
+            queued = !DrawPipeline::Queue0().OverlapsAny(reads);
             if (!queued) NoteItemFallback(ItemFallback::Reads);
             if (!queued) drainSite = "item_reads_queued";
+            if (!queued) drainReason = QueuedDispatchDrain::QueuedReads;
         } else if (!plain) {
             NoteItemFallback(lateItem ? ItemFallback::Miss : ItemFallback::NoRecipe);
         }
@@ -1335,9 +1389,10 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             pipelined = bounded;
             if (!bounded) NoteItemFallback(ItemFallback::Writes);
             drainSite = "item_writes_unbounded";
+            drainReason = QueuedDispatchDrain::UnboundedWrites;
         }
         if (pipelined) (lateItem ? itemMisses : itemRecipeLess).fetch_add(1, std::memory_order_relaxed);
-        else if (DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, drainSite);
+        else drainQueuedBefore(drainReason, drainSite);
     }
     if (pipelined) {
         runCaptureCheckHook();
@@ -1346,26 +1401,39 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             dispatch(queue, packet, submission, indirectArguments);
             return;
         }
-        const auto recipe = keepVariant != nullptr && !pushedUserWords ? keepVariant->recipe.load(std::memory_order_acquire) : nullptr;
+        bool verifyQueued = false;
+        if (queuedDispatch && VerifyQueuedDispatchesEvery() != 0) {
+            static std::atomic<std::uint64_t> queuedSeen{0};
+            verifyQueued = queuedSeen.fetch_add(1, std::memory_order_relaxed) % VerifyQueuedDispatchesEvery() == 0;
+            if (verifyQueued) VerifyQueuedCapture(address, captured);
+        }
+        const auto recipe = keepVariant != nullptr && !pushedUserWords && !stampValidate() ? keepVariant->recipe.load(std::memory_order_acquire) : nullptr;
         const auto attach = stampValidate() || pushedUserWords ? nullptr : keepVariant != nullptr ? keepVariant : attachVariant;
         const std::uint64_t prepareThreads = lateItem || recipeLess ? dispatchThreads : 0;
         const auto epoch = DrawPipeline::EpochToken().load(std::memory_order_relaxed);
         const auto queueId = submission.queue;
         itemCommits.fetch_add(1, std::memory_order_relaxed);
-        DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Dispatch, [this, localDevice = std::move(localDevice), result = compiledResult, capture, registeredViews, borderColorTable, snapshots = std::move(snapshots), liveWords = std::move(liveWords), groups, address, queueId, recipe, keepVariant, attach, prepareThreads, dataHit, epoch, htileClearCompletion, htileMask, shaderMemory, registeredShader] {
+        if (queuedDispatch) NoteQueuedDispatch(indirectArguments != 0, stampHit);
+        auto itemReads = DispatchStoreOrderRanges(compiled, indirectArguments);
+        auto declared = verifyQueued ? itemWrites : std::vector<DrawPipeline::Range>{};
+        auto itemOverwrite = recipe == nullptr ? overwriteDispatch : std::nullopt;
+        DrawPipeline::Queue0().EnqueueDispatch(indirectArguments != 0, [this, localDevice = std::move(localDevice), result = compiledResult, capture, registeredViews, borderColorTable, snapshots = std::move(snapshots), liveWords = std::move(liveWords), groups, address, queueId, recipe, keepVariant, attach, prepareThreads, dataHit, epoch, htileClearCompletion, htileMask, shaderMemory, registeredShader, linking, indirectArguments, threadGroup, dispatchOpcode, source = indirectSource(), overwrite = std::move(itemOverwrite), verifyQueued, declared = std::move(declared)] {
             DrawPipeline::FollowEpoch(epoch);
-            GuestMemory::SetCurrentPacket(0x15, queueId);
+            GuestMemory::SetCurrentPacket(dispatchOpcode, queueId);
+            const Graphics::OverwriteDispatchScope itemOverwriteScope(overwrite ? &*overwrite : nullptr);
+            std::vector<DrawPipeline::Range> written;
+            const Graphics::Recorder::WriteLogScope writeLog(verifyQueued ? &written : nullptr);
             if (const auto hook = dispatchItemHook.load(std::memory_order_acquire)) hook(snapshots);
             const auto& compiledCommit = *result;
             const bool noteWrites = writeEvidenceEnabled() || traceCapSync();
             try {
-                std::shared_ptr<RecipeHit> recipeHit = htileClearCompletion.has_value() ? nullptr : localDevice->PrepareRecipe(recipe, false);
+                std::shared_ptr<RecipeHit> recipeHit = htileClearCompletion.has_value() ? nullptr : localDevice->PrepareRecipe(recipe, indirectArguments != 0);
                 std::shared_ptr<const Recipe> builtRecipe;
                 bool writersNoted = false;
                 for (;;) {
                     std::shared_ptr<PreparedDispatch> prepared;
                     if (recipeHit == nullptr || VulkanDevice::VerifyRecipes() || htileClearCompletion.has_value()) prepared = localDevice->PrepareDispatch(compiledCommit, snapshots, prepareThreads, address, htileClearCompletion, registeredViews, borderColorTable);
-                    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Dispatch);
+                    GuestMemory::TagGpuLockSite(indirectArguments != 0 ? GuestMemory::GpuLockSite::Indirect : GuestMemory::GpuLockSite::Dispatch);
                     std::lock_guard gpuLock(GuestMemory::GpuMutex());
                     recordLabelsForPacket(localDevice.get(), queueId);
                     if (noteWrites && writerKeyedEvidence() && !writersNoted) {
@@ -1374,13 +1442,17 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                     }
                     if (recipeHit != nullptr) {
                         VulkanDevice::IndirectOutcome outcome{0, 0};
-                        const auto recipeResult = localDevice->DispatchRecipe(compiledCommit, groups[0], groups[1], groups[2], 0, address, recipeHit, outcome, VulkanDevice::VerifyRecipes() ? prepared : nullptr, dataHit);
+                        const auto recipeResult = localDevice->DispatchRecipe(compiledCommit, groups[0], groups[1], groups[2], indirectArguments, address, recipeHit, outcome, VulkanDevice::VerifyRecipes() ? prepared : nullptr, dataHit, threadGroup);
                         if (recipeResult == RecipeOutcome::Rebuild) {
                             recipeHit = nullptr;
-                            VulkanDevice::NoteRecipe(VulkanDevice::RecipeEvent::Restart, false);
+                            VulkanDevice::NoteRecipe(VulkanDevice::RecipeEvent::Restart, indirectArguments != 0);
                             itemRebuilds.fetch_add(1, std::memory_order_relaxed);
                             continue;
                         }
+                        if (indirectArguments != 0) countIndirect(outcome.cpuReason, outcome.argumentReadMs);
+                    } else if (indirectArguments != 0) {
+                        const auto outcome = localDevice->DispatchIndirect(compiledCommit, indirectArguments, snapshots, address, std::move(prepared), attach == nullptr ? nullptr : &builtRecipe, threadGroup, registeredViews, borderColorTable);
+                        countIndirect(outcome.cpuReason, outcome.argumentReadMs);
                     } else {
                         localDevice->Dispatch(compiledCommit, groups[0], groups[1], groups[2], snapshots, address, std::move(prepared), htileClearCompletion.has_value() || attach == nullptr ? nullptr : &builtRecipe, htileClearCompletion, registeredViews, borderColorTable);
                     }
@@ -1395,15 +1467,33 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                         builtRecipe = std::move(own);
                     }
                     attach->recipe.store(std::move(builtRecipe), std::memory_order_release);
-                    VulkanDevice::NoteRecipe(VulkanDevice::RecipeEvent::Attach, false);
+                    VulkanDevice::NoteRecipe(VulkanDevice::RecipeEvent::Attach, indirectArguments != 0);
                 }
+                if (verifyQueued) VerifyQueuedWrites(address, declared, written);
             } catch (const std::exception& error) {
                 char where[64];
                 std::snprintf(where, sizeof(where), "compute shader 0x%llx: ", static_cast<unsigned long long>(address));
-                throw std::runtime_error(where + std::string(error.what()));
+                struct SourceScope {
+                    IndirectSource previous;
+                    explicit SourceScope(const IndirectSource& current) : previous(std::exchange(indirectSource(), current)) {}
+                    ~SourceScope() { indirectSource() = previous; }
+                } const sourceScope(source);
+                throw std::runtime_error(where + std::string(error.what()) + describeIndirectSource());
             }
-        }, std::move(itemWrites));
+        }, std::move(itemWrites), std::move(itemReads));
         ReportDispatchItems(profile);
+        if (queuedDispatch) ReportQueuedDispatches();
+        phaseTiming.Phase(PhaseTail);
+        if (profile && queuedDispatch) {
+            auto& pending = pendingDispatchPhases();
+            pending.outcome = DispatchOutcome::Real;
+            pending.phases = true;
+            pending.hit = cached;
+            pending.validated = validated;
+            pending.ms = phaseMs;
+            pending.capture = captureBreakdown;
+            pending.tailAt = phaseLap;
+        }
         return;
     }
 

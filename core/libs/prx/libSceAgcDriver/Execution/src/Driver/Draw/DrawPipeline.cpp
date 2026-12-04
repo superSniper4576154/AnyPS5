@@ -33,7 +33,7 @@ constexpr std::array<const char*, static_cast<std::size_t>(DrawPipeline::DrainRe
 
 constexpr std::array<const char*, static_cast<std::size_t>(DrawPipeline::DrainReason::Count)> DrainScopes{"DrawPipeline.Drain.packet", "DrawPipeline.Drain.flush", "DrawPipeline.Drain.labels", "DrawPipeline.Drain.capture", "DrawPipeline.Drain.indirect", "DrawPipeline.Drain.submission"};
 
-constexpr std::array<const char*, static_cast<std::size_t>(DrawPipeline::CommitKind::Count)> KindNames{"other", "draw", "indirect", "colormeta", "dispatch", "sampledump", "dmafill", "dmawrite", "dmacopy", "store", "endofpipe", "seal", "submitend", "completion", "bufferfill"};
+constexpr std::array<const char*, static_cast<std::size_t>(DrawPipeline::CommitKind::Count)> KindNames{"other", "draw", "indirect", "colormeta", "dispatch", "dispatchindirect", "sampledump", "dmafill", "dmawrite", "dmacopy", "store", "endofpipe", "seal", "submitend", "completion", "bufferfill"};
 
 std::atomic<unsigned> runningCommitters{0};
 ProfileCounter drawKeys;
@@ -478,6 +478,18 @@ void DrawPipeline::NoteDrawKey(std::uint64_t key, std::uint64_t shape) {
     previous = key;
     recentShapes[shapeSlot] = shape;
     previousShape = shape;
+}
+
+void DrawPipeline::EnqueueDispatch(bool indirect, Commit commit, std::vector<Range> writes, std::vector<Range> storeOrder) {
+    enqueue({std::move(commit), std::move(writes), 0, {}, {}, false, false, indirect ? CommitKind::IndirectDispatch : CommitKind::Dispatch, std::move(storeOrder)});
+}
+
+bool DrawPipeline::DispatchReadsOverlap(std::uint64_t address, std::size_t bytes) {
+    const auto end = address + bytes;
+    std::lock_guard lock(mutex);
+    return std::any_of(items.begin(), items.end(), [&](const Item& item) {
+        return std::any_of(item.storeOrder.begin(), item.storeOrder.end(), [&](const Range& range) { return address < range.second && range.first < end; });
+    });
 }
 
 void DrawPipeline::EnqueueStore(Commit commit, std::uint64_t address, std::vector<std::byte> bytes) {

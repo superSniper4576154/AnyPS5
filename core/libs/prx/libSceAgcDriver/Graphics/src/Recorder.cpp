@@ -4589,7 +4589,20 @@ void Recorder::NotePendingWordFill(std::uint64_t address, std::size_t bytes, std
     std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
+namespace {
+
+thread_local Recorder::WriteLog* activeWriteLog = nullptr;
+
+}
+
+Recorder::WriteLogScope::WriteLogScope(WriteLog* log) : previous(std::exchange(activeWriteLog, log)) {}
+
+Recorder::WriteLogScope::~WriteLogScope() {
+    activeWriteLog = previous;
+}
+
 void Recorder::NotePendingWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    if (activeWriteLog != nullptr) activeWriteLog->insert(activeWriteLog->end(), ranges.begin(), ranges.end());
     notePendingRanges(ranges, -1);
 }
 
