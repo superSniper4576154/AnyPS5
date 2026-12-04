@@ -322,11 +322,22 @@ public:
     static constexpr std::int16_t ReachValue = -2;
     void NotePendingReach(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static constexpr std::uint32_t UnknownWriter = 0xffffffffu;
+    enum class NoteOrigin : std::uint8_t { Unnamed, Label, Copy, SampleDump, Image, UnitShadow, CmaskClear, HtileClear };
     struct WriterSource {
         bool shader = false;
         std::uint64_t program = 0;
         std::uint64_t variant = 0;
+        NoteOrigin origin = NoteOrigin::Unnamed;
         auto operator<=>(const WriterSource&) const = default;
+    };
+    class NoteOriginScope {
+    public:
+        explicit NoteOriginScope(NoteOrigin origin, std::uint64_t copySource = 0);
+        ~NoteOriginScope();
+        NoteOriginScope(const NoteOriginScope&) = delete;
+        NoteOriginScope& operator=(const NoteOriginScope&) = delete;
+    private:
+        WriterSource previous;
     };
     class WriterScope {
     public:
@@ -360,6 +371,7 @@ public:
         std::uint32_t older = 0;
         WriterSource source;
         std::uint64_t sourceBytes = 0;
+        std::uint64_t copySource = 0;
     };
     PendingNotes DescribePendingNotes(std::uint64_t address, std::size_t bytes) const;
     std::array<bool, 5> PendingWriterKinds(std::uint64_t address, std::size_t bytes, const ReadOrder& order) const;

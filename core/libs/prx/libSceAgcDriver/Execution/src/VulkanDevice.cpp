@@ -3768,6 +3768,7 @@ bool VulkanDevice::DumpSamplesOnGpu(std::uint64_t address, std::uint32_t blocks)
     if (!recorder.QueuesSampleDumps()) recorder.FlushStoresOverlapping(address, bytes);
     recorder.FlushKeyStoresOverlapping(address, bytes);
     if (!recorder.DumpSamples(import->address + (address - import->base), address, blocks)) return false;
+    const Graphics::Recorder::NoteOriginScope origin(Graphics::Recorder::NoteOrigin::SampleDump);
     recorder.NotePendingWrite(address, bytes);
     GuestMemory::MarkWritten(address, bytes);
     return true;
@@ -4185,6 +4186,7 @@ VulkanDevice::CopyOutcome VulkanDevice::CopyBuffer(std::uint64_t destination, st
         }
         outcome.syncMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - syncStart).count();
     }
+    const Graphics::Recorder::NoteOriginScope origin(Graphics::Recorder::NoteOrigin::Copy, source);
     if (AliasCopy(context, destination, source, bytes)) {
         noteWriter({}, 0);
         recorder.NotePendingWrite(destination, bytes);
@@ -7130,6 +7132,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     if (UndeclaredWriteTrace()) TraceUndeclaredWrites(recorder, resources, record.programAddress, record.shader->program->variantId);
     if (record.htileClear.has_value()) {
         Graphics::QueueHtileDepthClear(*htileDispatch, record.htileClear->first, record.htileClear->second);
+        const Graphics::Recorder::NoteOriginScope origin(Graphics::Recorder::NoteOrigin::HtileClear);
         recorder.NotePendingWrite(record.htileClear->first, record.htileClear->second);
     }
     recordStep(PhaseRecordMarks);
