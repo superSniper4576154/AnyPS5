@@ -802,7 +802,7 @@ enum class HeldPollMode : std::uint8_t { Always, HeldOnly, Verify };
 HeldPollMode heldPollMode() {
     static const HeldPollMode mode = [] {
         const auto* requested = std::getenv("APS5_LABEL_POLL_HELD_ONLY");
-        if (requested == nullptr) return HeldPollMode::Always;
+        if (requested == nullptr || std::string_view(requested) == "0") return HeldPollMode::Always;
         return std::string_view(requested) == "verify" ? HeldPollMode::Verify : HeldPollMode::HeldOnly;
     }();
     return mode;

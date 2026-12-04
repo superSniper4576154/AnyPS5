@@ -1092,7 +1092,7 @@ enum class LeaseWaitMode : std::uint8_t { Locked, Unlocked, Verify };
 LeaseWaitMode leaseWaitMode() {
     static const LeaseWaitMode mode = [] {
         const auto* requested = std::getenv("APS5_UNLOCKED_LEASE_WAIT");
-        if (requested == nullptr) return LeaseWaitMode::Locked;
+        if (requested == nullptr || std::string_view(requested) == "0") return LeaseWaitMode::Locked;
         return std::string_view(requested) == "verify" ? LeaseWaitMode::Verify : LeaseWaitMode::Unlocked;
     }();
     return mode;
