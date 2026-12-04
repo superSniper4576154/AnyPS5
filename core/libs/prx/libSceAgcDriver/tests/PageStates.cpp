@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -233,6 +234,154 @@ void CheckRuns() {
     Require(!DescribeCommitted(edgeFirst, edgePages * page + Unit, true).whole && CommittedRanges(edgeFirst, edgePages * page + Unit, true) == edgeRun, "a run into an unallocated chunk was reported past its committed pages");
     std::puts("page-state block scans across 64-page, 512-page and sparse-chunk boundaries passed");
 }
+
+std::atomic<int> step{0};
+thread_local bool reading = false;
+
+bool WaitForStep(int wanted, std::chrono::milliseconds limit = std::chrono::seconds(10)) {
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    while (step.load(std::memory_order_acquire) < wanted) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+void CreatePageChunk(Range& range) {
+    GuestArena::GuestArenaCommit_nid_postfix(range.Data(), Unit, PAGE_READWRITE, Unit);
+    Require(Accessible(range.Data(), Unit, true), "the committed fixture is inaccessible");
+    GuestArena::GuestArenaReset_nid_postfix(range.Data(), Unit);
+    GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uintptr_t>(range.Data()), Unit);
+    Require(!Accessible(range.Data(), Unit), "the reset fixture stayed accessible");
+    GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uintptr_t>(range.Data()), Unit);
+}
+
+struct Hooks {
+    Hooks(void (*query)(PageQueryPoint), void (*remap)(std::uintptr_t, std::size_t)) {
+        step.store(0, std::memory_order_release);
+        SetPageQueryHookForTest(query);
+        GuestArena::GuestArenaSetRemapHookForTest_nid_no_patch(remap);
+    }
+    ~Hooks() {
+        SetPageQueryHookForTest(nullptr);
+        GuestArena::GuestArenaSetRemapHookForTest_nid_no_patch(nullptr);
+    }
+};
+
+struct Section {
+    explicit Section(std::size_t bytes) : handle(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, static_cast<DWORD>(bytes), nullptr)) {
+        Require(handle != nullptr, "cannot reserve the remap fixture backing");
+    }
+    ~Section() {
+        GuestArena::GuestArenaForgetSection_nid_postfix(handle);
+        CloseHandle(handle);
+    }
+    HANDLE handle;
+};
+
+template <class Remap>
+void CheckQueryDuringRemap(const std::byte* kept, const char* what, Remap&& remap) {
+    GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uintptr_t>(kept), Unit);
+    const Hooks hooks([](PageQueryPoint point) {
+        if (reading && point == PageQueryPoint::Queried && step.load(std::memory_order_acquire) == 1) step.store(2, std::memory_order_release);
+    }, [](std::uintptr_t, std::size_t) {
+        if (step.load(std::memory_order_acquire) != 0) return;
+        step.store(1, std::memory_order_release);
+        static_cast<void>(WaitForStep(2));
+    });
+    bool readable = false;
+    std::thread reader([&] {
+        reading = true;
+        if (WaitForStep(1)) readable = Accessible(kept, Unit);
+    });
+    remap();
+    reader.join();
+    std::printf("%s: %s during the remap, %s after it\n", what, readable ? "readable" : "unreadable", Accessible(kept, Unit) ? "readable" : "unreadable");
+    Require(step.load() == 2, "the reader did not query the pages while the host moved them");
+    Require(readable, "a query while the host moved mapped pages reported them unreadable");
+    Require(Accessible(kept, Unit), "mapped pages stayed recorded as unreadable after the host moved them");
+}
+
+void CheckRemaps() {
+    {
+        Range range(ChunkGuestBytes);
+        CreatePageChunk(range);
+        Section section(2 * Unit);
+        GuestArena::GuestArenaMapDirect_nid_postfix(range.Data(), 2 * Unit, section.handle, 0, PAGE_READWRITE);
+        std::memset(range.Data(), 0x5b, 2 * Unit);
+        void* alias = nullptr;
+        CheckQueryDuringRemap(range.Data(), "import alias of resident pages", [&] { alias = GuestArena::GuestArenaMapAlias_nid_postfix(reinterpret_cast<std::uintptr_t>(range.Data()), 2 * Unit); });
+        Require(alias != nullptr && static_cast<std::byte*>(alias)[Unit] == std::byte{0x5b}, "the alias does not show the resident bytes");
+        GuestArena::GuestArenaUnmapAlias_nid_postfix(alias);
+        GuestArena::GuestArenaReset_nid_postfix(range.Data(), 2 * Unit);
+    }
+    {
+        Range range(ChunkGuestBytes);
+        CreatePageChunk(range);
+        Section section(2 * Unit);
+        GuestArena::GuestArenaMap_nid_postfix(range.Data(), 2 * Unit, section.handle, 0, PAGE_READWRITE);
+        CheckQueryDuringRemap(range.Data(), "split of a shared view", [&] { GuestArena::GuestArenaReset_nid_postfix(range.Data() + Unit, Unit); });
+        GuestArena::GuestArenaReset_nid_postfix(range.Data(), Unit);
+    }
+}
+
+void CheckPublication() {
+    static std::byte* block = nullptr;
+    const auto map = [] {
+        GuestArena::GuestArenaCommit_nid_postfix(block, Unit, PAGE_READWRITE, Unit);
+        GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uintptr_t>(block), Unit);
+    };
+    {
+        Range range(ChunkGuestBytes);
+        CreatePageChunk(range);
+        block = range.Data();
+        const Hooks hooks([](PageQueryPoint point) {
+            if (!reading) return;
+            if (point == PageQueryPoint::Settled) {
+                step.store(1, std::memory_order_release);
+                static_cast<void>(WaitForStep(2));
+            } else if (point == PageQueryPoint::Stored) {
+                step.store(3, std::memory_order_release);
+                static_cast<void>(WaitForStep(4));
+            }
+        }, nullptr);
+        std::thread reader([] {
+            reading = true;
+            static_cast<void>(Accessible(block, Unit));
+            if (step.load(std::memory_order_acquire) < 3) step.store(3, std::memory_order_release);
+        });
+        const bool queried = WaitForStep(1);
+        map();
+        step.store(2, std::memory_order_release);
+        const bool finished = WaitForStep(3);
+        const bool readable = Accessible(block, Unit);
+        step.store(4, std::memory_order_release);
+        reader.join();
+        Require(queried && finished, "the reader did not query the pages before they were mapped");
+        Require(readable, "a query from before the mapping published its answer after the mapping");
+    }
+    {
+        Range range(ChunkGuestBytes);
+        CreatePageChunk(range);
+        block = range.Data();
+        const Hooks hooks([](PageQueryPoint point) {
+            if (!reading || point != PageQueryPoint::Checked) return;
+            step.store(1, std::memory_order_release);
+            static_cast<void>(WaitForStep(2, std::chrono::milliseconds(500)));
+        }, nullptr);
+        std::thread reader([] {
+            reading = true;
+            static_cast<void>(Accessible(block, Unit));
+        });
+        const bool checked = WaitForStep(1);
+        map();
+        step.store(2, std::memory_order_release);
+        reader.join();
+        Require(checked, "the reader did not reach the publication of its answer");
+        Require(Accessible(block, Unit), "an answer from before the mapping was stored over the mapping's invalidation");
+    }
+    std::puts("page-state answers from before a mapping are not published after it");
+}
 }
 
 int main(int argc, char** argv) {
@@ -240,6 +389,8 @@ int main(int argc, char** argv) {
         Require(GuestArena::GuestArenaAvailable_nid_postfix(), "page-state fixture needs the guest arena");
         if (argc == 2 && std::string_view(argv[1]) == "--metadata") CheckMetadata();
         else if (argc == 2 && std::string_view(argv[1]) == "--runs") CheckRuns();
+        else if (argc == 2 && std::string_view(argv[1]) == "--remaps") CheckRemaps();
+        else if (argc == 2 && std::string_view(argv[1]) == "--publication") CheckPublication();
         else CheckBoundaries();
         return 0;
     } catch (const std::exception& error) {

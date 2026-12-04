@@ -218,6 +218,8 @@ struct Observation {
 };
 Observation Observe(std::uint64_t address, std::size_t bytes);
 void SetObservationHookForTest(void (*hook)(int point));
+enum class PageQueryPoint { Queried, Settled, Checked, Stored };
+void SetPageQueryHookForTest(void (*hook)(PageQueryPoint point));
 // The tracker's current generation (every collect and MarkWritten bumps it): a stamp taken after
 // a set of driver stores, for UnchangedSinceCollected to compare against later. Read under the
 // tracker mutex, so every collect that bumped before it has finished its walk and every later
