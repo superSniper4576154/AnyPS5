@@ -515,6 +515,71 @@ PersistentStats& Persistent() {
     return stats;
 }
 
+std::uint64_t impliedInPlaceMinimum() {
+    static const std::uint64_t bytes = [] {
+        const char* value = std::getenv("APS5_IMPLIED_WRITES_IN_PLACE");
+        return (value != nullptr ? std::strtoull(value, nullptr, 10) : 0ull) << 10u;
+    }();
+    return bytes;
+}
+
+std::uint64_t impliedVerifyEvery() {
+    static const std::uint64_t every = [] {
+        const char* value = std::getenv("APS5_VERIFY_IMPLIED_WRITES_IN_PLACE");
+        return value != nullptr ? std::strtoull(value, nullptr, 10) : 0ull;
+    }();
+    return every;
+}
+
+struct ImpliedTally {
+    std::atomic<std::uint64_t> elements{0};
+    std::atomic<std::uint64_t> bytes{0};
+
+    void Add(std::uint64_t count, std::uint64_t amount) {
+        elements.fetch_add(count, std::memory_order_relaxed);
+        bytes.fetch_add(amount, std::memory_order_relaxed);
+    }
+
+    ImpliedWriteUses Read() const { return {elements.load(std::memory_order_relaxed), bytes.load(std::memory_order_relaxed)}; }
+};
+
+struct ImpliedWriteStats {
+    std::array<ImpliedTally, ImpliedWriteCount> implied;
+    ImpliedTally declaredStaged;
+    std::atomic<std::uint64_t> builds{0};
+    std::atomic<std::uint64_t> verified{0};
+};
+
+ImpliedWriteStats& ImpliedWriteTallies() {
+    static ImpliedWriteStats stats;
+    return stats;
+}
+
+void reportImpliedWrites() {
+    static ImpliedWriteCounters previous;
+    const auto current = ImpliedWriteTotals();
+    std::string text;
+    char piece[192];
+    const auto append = [&](const char* name, const ImpliedWriteUses& now, const ImpliedWriteUses& before) {
+        std::snprintf(piece, sizeof(piece), "%s %llu %.1f MiB", name, static_cast<unsigned long long>(now.elements - before.elements), static_cast<double>(now.bytes - before.bytes) / 1048576.0);
+        text += piece;
+    };
+    const auto implied = [&](const char* name, ImpliedWrite outcome) {
+        const auto index = static_cast<std::size_t>(outcome);
+        append(name, current.implied[index], previous.implied[index]);
+    };
+    implied("in place: by the switch", ImpliedWrite::InPlace);
+    implied(", not stageable", ImpliedWrite::NotStageable);
+    implied("; staged: joined with a declared write", ImpliedWrite::DeclaredWrite);
+    implied(", misaligned", ImpliedWrite::Misaligned);
+    implied(", in read-only memory", ImpliedWrite::ReadOnlyMemory);
+    implied(", below the minimum", ImpliedWrite::BelowMinimum);
+    implied(", switched off", ImpliedWrite::SwitchedOff);
+    append("; declared writes staged", current.declaredStaged, previous.declaredStaged);
+    AgcDriver::ProfilePrint_nid_no_patch("[implied-writes] (10 s, APS5_IMPLIED_WRITES_IN_PLACE=%llu): elements of address-based builds written only through computed addresses, per use: %s; verified builds %llu\n", static_cast<unsigned long long>(impliedInPlaceMinimum() >> 10u), text.c_str(), static_cast<unsigned long long>(current.verified - previous.verified));
+    previous = current;
+}
+
 void countStageReason(StageReason reason, std::uint64_t bytes) {
     Persistent().reasons[static_cast<std::size_t>(reason)].Add(bytes);
 }
@@ -8310,6 +8375,7 @@ void GuestBufferMemory::addDescriptorRegion(std::uint64_t address, std::size_t b
     region.swept = swept;
     region.lastView = begin;
     region.overlay = overlay;
+    region.implied = overlay && implied;
     auto committed = GuestMemory::DescribeCommitted(begin, static_cast<std::size_t>(end - begin));
     if (!committed.whole) {
         // A GPU heap bound whole while the guest commits its pages on demand, or a descriptor left
@@ -9025,6 +9091,57 @@ bool GuestBufferMemory::overlayCandidate(const Region& inside, bool readOnly) co
     return !readOnly && bdaStagingEnabled() && stagingAllowed && addressStaging && gpuCopiesEnabled() && writtenShadowEnabled() && inside.direct != nullptr && inside.mirror == nullptr && !inside.sparse && Recorder::Active() != nullptr;
 }
 
+ImpliedWrite GuestBufferMemory::impliedWrite(const Region& inside, const Region& cluster, bool declared, bool misaligned) {
+    const auto minimum = impliedInPlaceMinimum();
+    if (declared) return ImpliedWrite::DeclaredWrite;
+    if (minimum == 0) return ImpliedWrite::SwitchedOff;
+    if (misaligned) return ImpliedWrite::Misaligned;
+    if (!inside.writable) return ImpliedWrite::ReadOnlyMemory;
+    return cluster.end - cluster.begin < minimum ? ImpliedWrite::BelowMinimum : ImpliedWrite::InPlace;
+}
+
+ImpliedWriteCounters ImpliedWriteTotals() {
+    const auto& stats = ImpliedWriteTallies();
+    ImpliedWriteCounters totals;
+    for (std::size_t index = 0; index < ImpliedWriteCount; ++index) totals.implied[index] = stats.implied[index].Read();
+    totals.declaredStaged = stats.declaredStaged.Read();
+    totals.verified = stats.verified.load(std::memory_order_relaxed);
+    return totals;
+}
+
+void GuestBufferMemory::countImpliedInPlace() const {
+    for (const auto& element : impliedElements) ImpliedWriteTallies().implied[static_cast<std::size_t>(element.outcome)].Add(element.elements, element.end - element.begin);
+}
+
+void GuestBufferMemory::verifyImpliedInPlace() const {
+    const auto every = impliedVerifyEvery();
+    if (every == 0 || space == nullptr || std::none_of(impliedElements.begin(), impliedElements.end(), [](const auto& element) { return element.outcome == ImpliedWrite::InPlace; })) return;
+    auto& stats = ImpliedWriteTallies();
+    if ((stats.builds.fetch_add(1, std::memory_order_relaxed) + 1) % every != 0) return;
+    const auto ranges = AddressRanges();
+    for (const auto& element : impliedElements) {
+        if (element.outcome != ImpliedWrite::InPlace) continue;
+        const auto refuse = [&](const char* what, std::uint64_t at) {
+            char text[256];
+            std::snprintf(text, sizeof(text), "APS5_VERIFY_IMPLIED_WRITES_IN_PLACE: the element at 0x%llx+0x%llx written only through computed addresses %s at 0x%llx", static_cast<unsigned long long>(element.begin), static_cast<unsigned long long>(element.end - element.begin), what, static_cast<unsigned long long>(at));
+            throw std::runtime_error(text);
+        };
+        const auto* bound = owner(element.begin, element.end);
+        if (bound == nullptr || element.begin < bound->begin || element.end > bound->end || bound->direct == nullptr) refuse("is not served by a host import", element.begin);
+        if (!WritesOverlap(element.begin, static_cast<std::size_t>(element.end - element.begin))) refuse("has no write note", element.begin);
+        const auto device = bound->direct->address + (element.begin - bound->direct->base);
+        auto reached = element.begin;
+        for (auto range = std::partition_point(ranges.begin(), ranges.end(), [&](const auto& candidate) { return candidate.end <= element.begin; }); range != ranges.end() && range->begin < element.end; ++range) {
+            if (range->begin > reached) refuse("has a hole in the address table", reached);
+            if (range->deviceAddress + (reached - range->begin) != device + (reached - element.begin)) refuse("reaches other bytes through the address table than through its descriptor", reached);
+            if ((range->permissions & ShaderRecompiler::BdaAbi::Write) == 0u) refuse("is read-only in the address table", reached);
+            reached = range->end;
+        }
+        if (reached < element.end) refuse("has a hole in the address table", reached);
+    }
+    stats.verified.fetch_add(1, std::memory_order_relaxed);
+}
+
 void GuestBufferMemory::resolveOverlays() {
     std::vector<std::size_t> members;
     for (std::size_t index = 0; index < regions.size(); ++index) {
@@ -9040,7 +9157,11 @@ void GuestBufferMemory::resolveOverlays() {
         Region cluster{regions[members[first]].begin, regions[members[first]].end, true, {}, nullptr};
         cluster.overlay = true;
         auto last = first;
+        std::uint32_t impliedMembers = 0;
+        bool misaligned = false;
         for (; last < members.size() && (last == first || regions[members[last]].begin < cluster.end); ++last) {
+            impliedMembers += regions[members[last]].implied ? 1u : 0u;
+            misaligned = misaligned || regions[members[last]].begin % context.limits.minStorageBufferOffsetAlignment != 0;
             cluster.end = std::max(cluster.end, regions[members[last]].end);
             cluster.atomic = cluster.atomic || regions[members[last]].atomic;
             cluster.swept = cluster.swept || regions[members[last]].swept;
@@ -9050,6 +9171,12 @@ void GuestBufferMemory::resolveOverlays() {
         bool keep = baseOverlap(cluster.begin, cluster.end, &inside) == BaseOverlap::Inside && inside != nullptr && inside->direct != nullptr && inside->mirror == nullptr && stagingEligible(cluster, true);
         keep = keep && std::none_of(servedInsideBase.begin(), servedInsideBase.end(), [&](const auto& range) { return crosses(range.first, range.second); });
         keep = keep && std::none_of(regions.begin(), regions.end(), [&](const Region& region) { return !region.overlay && region.begin < cluster.end && cluster.begin < region.end; });
+        if (impliedMembers != 0) {
+            const auto outcome = keep ? impliedWrite(*inside, cluster, impliedMembers != last - first, misaligned) : ImpliedWrite::NotStageable;
+            keep = keep && outcome != ImpliedWrite::InPlace;
+            if (!keep) impliedElements.push_back({cluster.begin, cluster.end, impliedMembers, outcome});
+            for (auto member = first; member < last; ++member) regions[members[member]].impliedWrite = outcome;
+        }
         for (auto member = first; member < last; ++member) drop[members[member]] = !keep;
         first = last;
     }
@@ -9108,6 +9235,7 @@ void GuestBufferMemory::UploadPrepare(bool addressable) {
             previous.lastView = std::max({previous.lastView, region.lastView, region.begin});
             if (region.end > previous.end) previous.direct = nullptr;
             previous.atomic = previous.atomic || region.atomic;
+            previous.elements += region.elements;
             previous.swept = previous.swept || region.swept;
             previous.sparseHeap = previous.sparseHeap || region.sparseHeap;
             // A range starting before the mirror (only possible after the swap) keeps its prefix; the
@@ -9533,6 +9661,8 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     ResidentBuffer::FlushChanged(context);
     recordHeapReferences();
     if (addressable) prepareCoherentReads();
+    countImpliedInPlace();
+    verifyImpliedInPlace();
     reportPersistent();
     if (!profile) return;
     const auto loopUs = microsecondsSince(loopStart);
@@ -10102,6 +10232,7 @@ void reportPersistent() {
     std::snprintf(piece, sizeof(piece), "; refused for address stores %llu, for a deferred copy-back %llu; dirty refresh (APS5_STAGING_DIRTY_BLOCKS=%d): %llu uses %.1f MiB copied from imports, %llu CPU-written 64 KiB blocks, %llu GPU write notes marked", static_cast<unsigned long long>(refusedStores), static_cast<unsigned long long>(refusedDeferred), stagingDirtyBlocksEnabled() ? 1 : 0, refreshCount, refreshMiB, static_cast<unsigned long long>(refreshBlocks), static_cast<unsigned long long>(gpuDirty));
     text += piece;
     AgcDriver::ProfilePrint_nid_no_patch("%s\n", text.c_str());
+    reportImpliedWrites();
 }
 
 constexpr std::size_t MaxCoherentDirtyRanges = 256;
@@ -11511,6 +11642,10 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
         if (inputSnapshot == nullptr) recorder->NotePendingRead(region->begin, static_cast<std::size_t>(bytes), Recorder::ReadKind::GpuCopy);
         region->snapshot.clear();
         if (region->deviceLocal) traceStaged(region->begin, region->end, region->atomic);
+        if (region->deviceLocal && region->overlay) {
+            auto& tallies = ImpliedWriteTallies();
+            (region->impliedWrite == ImpliedWrite::Count ? tallies.declaredStaged : tallies.implied[static_cast<std::size_t>(region->impliedWrite)]).Add(region->elements, bytes);
+        }
         if (profile) {
             Copies().gpuCopies.fetch_add(1, std::memory_order_relaxed);
             Copies().gpuCopyBytes.fetch_add(bytes, std::memory_order_relaxed);
@@ -12603,6 +12738,7 @@ void GuestBufferMemory::RecordStagingCopies(Recorder& recorder) {
     ResidentBuffer::FlushChanged(context);
     publishIntoMirrors();
     if (!uploaded || committed) return;
+    countImpliedInPlace();
     if (!coherentReads.empty()) {
         const auto started = std::chrono::steady_clock::now();
         Coherence().reused.fetch_add(1, std::memory_order_relaxed);

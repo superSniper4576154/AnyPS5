@@ -528,6 +528,21 @@ private:
     std::atomic<std::uint64_t> largest{0};
 };
 
+enum class ImpliedWrite : std::uint8_t { InPlace, NotStageable, DeclaredWrite, Misaligned, ReadOnlyMemory, BelowMinimum, SwitchedOff, Count };
+inline constexpr std::size_t ImpliedWriteCount = static_cast<std::size_t>(ImpliedWrite::Count);
+
+struct ImpliedWriteUses {
+    std::uint64_t elements = 0;
+    std::uint64_t bytes = 0;
+};
+
+struct ImpliedWriteCounters {
+    std::array<ImpliedWriteUses, ImpliedWriteCount> implied{};
+    ImpliedWriteUses declaredStaged;
+    std::uint64_t verified = 0;
+};
+ImpliedWriteCounters ImpliedWriteTotals();
+
 class GuestBufferMemory {
 public:
     explicit GuestBufferMemory(const Context& context);
@@ -766,6 +781,9 @@ private:
         // path it would take without staging, in both upload stages.
         bool unstaged = false;
         bool overlay = false;
+        bool implied = false;
+        ImpliedWrite impliedWrite = ImpliedWrite::Count;
+        std::uint32_t elements = 1;
         bool adaptiveInPlace = false;
         bool sharedShadow = false;
         std::shared_ptr<void> passShadow;
@@ -827,6 +845,15 @@ private:
     bool adaptiveInPlace(const Region& region, bool use) const;
     bool overlayCandidate(const Region& inside, bool readOnly) const;
     void resolveOverlays();
+    struct ImpliedElement {
+        std::uint64_t begin;
+        std::uint64_t end;
+        std::uint32_t elements;
+        ImpliedWrite outcome;
+    };
+    static ImpliedWrite impliedWrite(const Region& inside, const Region& cluster, bool declared, bool misaligned);
+    void countImpliedInPlace() const;
+    void verifyImpliedInPlace() const;
     bool bindableInPlace(std::uint64_t offset, bool addressable) const;
     // Records the import-to-buffer copies of the given gpuCopy regions into the open batch, with
     // the barriers that order them after earlier recorded writes and before the shaders reading them.
@@ -900,6 +927,7 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> reads;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> readsOverBase;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> servedInsideBase;
+    std::vector<ImpliedElement> impliedElements;
     std::vector<std::pair<std::uint64_t, std::vector<std::byte>>> heapReferences;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> pendingReferenceCopies;
     std::vector<std::pair<std::uint64_t, std::shared_ptr<Buffer>>> heapReferenceCopies;
