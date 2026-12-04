@@ -824,6 +824,14 @@ bool GuestArenaProtection_nid_postfix(std::uintptr_t address, std::uint32_t* pro
     return WindowsMappings::Get().Protection(address, protection);
 }
 
+bool GuestArenaQuerySettled_nid_no_patch(std::uintptr_t address, _MEMORY_BASIC_INFORMATION* memory) {
+    return WindowsMappings::Get().QuerySettled(address, memory);
+}
+
+void GuestArenaSetRemapHookForTest_nid_no_patch(void (*hook)(std::uintptr_t, std::size_t)) {
+    WindowsMappings::Get().SetRemapHookForTest(hook);
+}
+
 bool GuestArenaCollectWrites_nid_postfix(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear) {
     return WindowsMappings::Get().Collect(address, bytes, pages, count, clear);
 }

@@ -787,8 +787,15 @@ struct PageSpan {
     }
 };
 
+std::atomic<void (*)(PageQueryPoint)> pageQueryHook{nullptr};
+
+void atPageQuery(PageQueryPoint point) {
+    if (const auto hook = pageQueryHook.load(std::memory_order_acquire)) hook(point);
+}
+
 struct PageStates {
     std::once_flag once;
+    std::mutex publishing;
     std::atomic<bool> ready{false};
     PageSpan arena;
     PageSpan image;
@@ -804,6 +811,7 @@ struct PageStates {
     }
 
     void forget(std::uintptr_t address, std::size_t bytes) {
+        std::lock_guard lock(publishing);
         arena.forget(address, bytes);
         image.forget(address, bytes);
         mapper.forget(address, bytes);
@@ -812,17 +820,21 @@ struct PageStates {
     std::atomic<std::uint64_t> accessSerial{0};
 
     void record(std::uintptr_t base, std::uintptr_t regionEnd, bool readable, bool writable, std::uint64_t generation, std::uint64_t access) {
+        std::lock_guard lock(publishing);
+        if (GuestAllocations::GuestAllocationsGeneration_nid_postfix() != generation || accessSerial.load(std::memory_order_acquire) != access) return;
+        atPageQuery(PageQueryPoint::Checked);
         for (PageSpan* span : {&arena, &image, &mapper}) {
             if (span->size == 0 || regionEnd <= span->base || base >= span->base + span->size) continue;
             const std::uint8_t value = readable ? static_cast<std::uint8_t>(PageReadable | (writable ? PageWritable : 0u)) : PageInaccessible;
             const auto first = std::max(base, span->base);
             const auto last = std::min(regionEnd, span->base + span->size);
             span->store(first, last, value);
-            if (GuestAllocations::GuestAllocationsGeneration_nid_postfix() != generation || accessSerial.load(std::memory_order_acquire) != access) span->forget(first, static_cast<std::size_t>(last - first));
         }
+        atPageQuery(PageQueryPoint::Stored);
     }
 
     void forgetInaccessible(std::uintptr_t address, std::size_t bytes) {
+        std::lock_guard lock(publishing);
         for (PageSpan* span : {&arena, &image, &mapper}) {
             if (span->size == 0 || bytes == 0 || address >= span->base + span->size || address + bytes <= span->base) continue;
             const auto last = std::min(address + bytes, span->base + span->size);
@@ -946,6 +958,14 @@ void PageStates::initialize() {
     ready.store(true, std::memory_order_release);
 }
 
+#ifdef _WIN32
+bool queryPages(std::uintptr_t address, MEMORY_BASIC_INFORMATION& memory) {
+    if (VirtualQuery(reinterpret_cast<const void*>(address), &memory, sizeof(memory)) != sizeof(memory)) return false;
+    atPageQuery(PageQueryPoint::Queried);
+    return memory.State == MEM_COMMIT || GuestArena::GuestArenaQuerySettled_nid_no_patch(address, &memory);
+}
+#endif
+
 struct PageRun {
     std::uintptr_t begin;
     std::uintptr_t end;
@@ -1046,16 +1066,14 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
         const TimedAccess timed(CounterQuery, 0);
         MEMORY_BASIC_INFORMATION memory{};
         const auto queryStart = std::chrono::steady_clock::now();
-        // A mutation that changes these pages while they are being queried bumps the generation
-        // before it invalidates, so a generation change across the query and the store below means
-        // the stored pages may describe the old state and are forgotten again.
         const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
         const auto access = pages.accessSerial.load(std::memory_order_acquire);
         if (cursor > userAddressLimit()) {
             static_cast<void>(emit(PageRun{cursor, end, false, false}));
             return true;
         }
-        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory)) return false;
+        if (!queryPages(cursor, memory)) return false;
+        atPageQuery(PageQueryPoint::Settled);
         // Debug aid: APS5_TRACE_QUERY prints every 16th page query with its cost.
         static const bool traceQuery = std::getenv("APS5_TRACE_QUERY") != nullptr;
         if (traceQuery) {
@@ -2511,6 +2529,10 @@ std::uint64_t CollectWrites(std::uint64_t address, std::size_t bytes) {
 std::uint64_t CollectWritesUncached(std::uint64_t address, std::size_t bytes) {
     const auto observation = observe(address, bytes, false);
     return observation.status == Observation::Status::Complete ? observation.generation : 0;
+}
+
+void SetPageQueryHookForTest(void (*hook)(PageQueryPoint)) {
+    pageQueryHook.store(hook, std::memory_order_release);
 }
 
 void SetObservationHookForTest(void (*hook)(int point)) {
@@ -4555,7 +4577,7 @@ void visitReadablePages(std::byte* destination, std::uint64_t source, std::size_
         const auto cursor = source + offset;
         const auto chunk = std::min<std::size_t>(bytes - offset, PageBytes - static_cast<std::size_t>(cursor % PageBytes));
         MEMORY_BASIC_INFORMATION memory{};
-        require(VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) == sizeof(memory), "cannot query guest memory after a failed committed read");
+        require(queryPages(static_cast<std::uintptr_t>(cursor), memory), "cannot query guest memory after a failed committed read");
         const bool readable = memory.State == MEM_COMMIT && (memory.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0 && readableProtection(memory.Protect & 0xffu);
         visit(offset, chunk, readable && readPages(destination + offset, cursor, chunk));
         offset += chunk;

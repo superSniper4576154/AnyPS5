@@ -361,6 +361,15 @@ public:
         return memory.State == MEM_COMMIT && (memory.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0;
     }
 
+    bool QuerySettled(std::uintptr_t address, MEMORY_BASIC_INFORMATION* memory) {
+        std::lock_guard lock(mutex);
+        return VirtualQuery(reinterpret_cast<const void*>(address), memory, sizeof(*memory)) == sizeof(*memory);
+    }
+
+    void SetRemapHookForTest(void (*hook)(std::uintptr_t, std::size_t)) {
+        remapHook.store(hook, std::memory_order_release);
+    }
+
     bool ResidentSpan(std::uintptr_t address, std::size_t bytes, std::uintptr_t* start, std::uintptr_t* end) {
         std::lock_guard lock(mutex);
         auto run = residentRuns.upper_bound(address);
@@ -1430,6 +1439,7 @@ private:
             }
         }
         if (!unmap(GetCurrentProcess(), reinterpret_cast<void*>(start), MEM_PRESERVE_PLACEHOLDER)) fail("unmap a run of shared guest pages to split it");
+        if (const auto hook = remapHook.load(std::memory_order_acquire)) hook(start, stop - start);
         split(start, at - start);
         mapRun(start, at - start, section->handle, offset);
         mapRun(at, stop - at, section->handle, offset + (at - start));
@@ -1504,6 +1514,7 @@ private:
         std::memcpy(window.bytes, reinterpret_cast<const void*>(start), stop - start);
         close(window);
         if (!VirtualFree(reinterpret_cast<void*>(start), stop - start, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("release resident guest pages");
+        if (const auto hook = remapHook.load(std::memory_order_acquire)) hook(start, stop - start);
         physical.merge(staged);
         for (auto& [key, slot] : staged) physical.find(key)->second = std::move(slot);
         for (auto page = start; page < stop; page += pageBytes) {
@@ -1868,6 +1879,7 @@ private:
 #ifdef APS5_COUNT_MAPPING_QUERIES
     static inline std::atomic<std::uint64_t> queries{0};
 #endif
+    std::atomic<void (*)(std::uintptr_t, std::size_t)> remapHook{nullptr};
     Lock mutex;
     HANDLE zeroSection = nullptr;
     AllocateFunction allocate = nullptr;

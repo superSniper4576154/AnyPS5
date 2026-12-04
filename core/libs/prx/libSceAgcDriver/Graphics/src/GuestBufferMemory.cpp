@@ -2532,7 +2532,9 @@ ImportPages importPages(std::uint64_t base, std::uint64_t bytes, bool opening = 
     ImportPages pages;
     for (std::uint64_t cursor = base; cursor < base + bytes;) {
         MEMORY_BASIC_INFORMATION info{};
-        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &info, sizeof(info)) == 0 || info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+        bool queried = VirtualQuery(reinterpret_cast<const void*>(cursor), &info, sizeof(info)) != 0;
+        if (queried && info.State != MEM_COMMIT) queried = GuestArena::GuestArenaQuerySettled_nid_no_patch(static_cast<std::uintptr_t>(cursor), &info);
+        if (!queried || info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
             pages.committed = false;
             return pages;
         }
