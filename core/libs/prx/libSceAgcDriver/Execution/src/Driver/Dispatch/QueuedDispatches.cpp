@@ -40,7 +40,8 @@ bool QueuedDispatches() {
 }
 
 bool QueuedIndirectDispatches() {
-    return false;
+    static const bool enabled = enabledByValue(std::getenv("APS5_QUEUED_INDIRECT_DISPATCHES"));
+    return enabled;
 }
 
 std::size_t VerifyQueuedDispatchesEvery() {

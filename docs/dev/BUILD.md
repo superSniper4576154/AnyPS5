@@ -473,6 +473,7 @@ Every drain of queue 0's pipelined draws that has to wait for queued items is a 
   - `writes_unbounded` and `no_recipe`.
   - `not_plain`, `item_not_plain`, `item_reads_queued` and `item_writes_unbounded`: a dispatch that `APS5_PIPELINE_DISPATCH_MISSES` or `APS5_QUEUED_DISPATCHES` would have queued.
   - `head_match` (a clear, fill or split table call matched a queueable dispatch), `stamp_reads_queued` (a queued item writes what a stamp hit captured) and `verify_queued` (`APS5_VERIFY_QUEUED_DISPATCHES`).
+  - `indirect_fill` and `indirect_cpu`: an indirect dispatch whose arguments the CPU reads while decoding.
 - `packet`, elsewhere: `group_ahead` (group capture ahead of the packet), `metadata_pass`, `depth_render_control`, `indirect_buffer_written` and `indirect_buffer_changed`.
 - `flush`: `record`, `capped` or `submit`. `labels`: `draw_capture`.
 - `capture`: `variant_runs`, `decode_reads`, `fill_inputs`, `known_value_verify`, `unknown_write` and `shader_code`.
