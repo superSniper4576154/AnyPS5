@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -481,6 +482,43 @@ std::size_t DccKeyCount(TextureTileMode tileMode, std::uint32_t elementBytes, st
     constexpr std::uint64_t MetaBlockBytes = 4096;
     const auto console = (width + MetaBlockEdge - 1) / MetaBlockEdge * ((height + MetaBlockEdge - 1) / MetaBlockEdge) * MetaBlockBytes;
     return std::max(keys, static_cast<std::size_t>(console));
+}
+
+namespace {
+
+struct NotedSurfaceKeys {
+    AgcDriver::Mutex mutex;
+    std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> counts;
+    bool full = false;
+};
+
+NotedSurfaceKeys& SurfaceKeyNotes() {
+    static NotedSurfaceKeys notes;
+    return notes;
+}
+
+}
+
+void NoteSurfaceKeys(std::uint64_t surfaceAddress, std::uint64_t metaAddress, std::uint64_t keyCount) {
+    if (surfaceAddress == 0 || metaAddress == 0 || keyCount == 0) return;
+    auto& notes = SurfaceKeyNotes();
+    std::lock_guard lock(notes.mutex);
+    if (const auto found = notes.counts.find({surfaceAddress, metaAddress}); found != notes.counts.end()) {
+        found->second = std::max(found->second, keyCount);
+        return;
+    }
+    if (notes.counts.size() >= MaxNotedSurfaceKeys) {
+        notes.full = true;
+        return;
+    }
+    notes.counts.emplace(std::pair{surfaceAddress, metaAddress}, keyCount);
+}
+
+bool AppendNotedSurfaceKeys(std::uint64_t begin, std::uint64_t end, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
+    auto& notes = SurfaceKeyNotes();
+    std::lock_guard lock(notes.mutex);
+    for (auto it = notes.counts.lower_bound({begin, 0}); it != notes.counts.end() && it->first.first < end; ++it) ranges.emplace_back(it->first.second, it->first.second + it->second);
+    return !notes.full;
 }
 
 std::size_t DccKeyCount(const GuestTextureResource& surface, std::uint64_t surfaceBytes) {

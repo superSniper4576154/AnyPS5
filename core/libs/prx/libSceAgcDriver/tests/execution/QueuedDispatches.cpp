@@ -496,6 +496,35 @@ void StoredImage(bool direct, bool verify) {
     Require(std::count(block, block + BlockBytes / 4, 1u) == Lanes, "the image store left " + std::to_string(std::count(block, block + BlockBytes / 4, 1u)) + " texels");
 }
 
+void StoredImageWithFollowedKeys(bool direct) {
+    auto* block = NewBlock();
+    auto* keys = NewBlock();
+    std::memset(keys, 0xff, BlockBytes);
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(block));
+    const auto keyAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(keys));
+    constexpr std::uint32_t side = 64;
+    const std::array<std::uint32_t, 8> keyless{
+        static_cast<std::uint32_t>(address >> 8u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (20u << 20u) | (((side - 1u) & 3u) << 30u),
+        ((side - 1u) >> 2u) | ((side - 1u) << 14u),
+        4u | (5u << 3u) | (6u << 6u) | (7u << 9u) | (27u << 20u) | (9u << 28u),
+        0u, 0u, 0u, 0u,
+    };
+    auto keyed = keyless;
+    keyed[6] = (1u << 19u) | (1u << 21u) | (static_cast<std::uint32_t>((keyAddress >> 8u) & 0xffu) << 24u);
+    keyed[7] = static_cast<std::uint32_t>(keyAddress >> 16u);
+    for (const auto& image : {keyed, keyless}) {
+        std::memset(block, 0, BlockBytes);
+        Words words;
+        Program(words, ImageStoreCode.data(), Lanes, image);
+        Dispatch(words);
+        const auto outcome = Behind(words, 1, image == keyed ? "a dispatch that stores to an image and names its keys" : "a dispatch that stores to an image without naming its keys");
+        Require(!direct || outcome.queued == 1, "a dispatch that stores to an image with keys was not queued");
+        Flush(block, BlockBytes);
+        Require(std::count(block, block + BlockBytes / 4, 1u) == Lanes, "the store to an image with keys left " + std::to_string(std::count(block, block + BlockBytes / 4, 1u)) + " texels");
+    }
+}
+
 void Indirect(bool indirect, bool verify) {
     auto* arguments = NewBlock();
     auto* counter = NewBlock();
@@ -649,6 +678,7 @@ int main(int argc, char** argv) {
         }
         StoredInsideRead(direct);
         StoredImage(direct, verify);
+        StoredImageWithFollowedKeys(direct);
         Indirect(indirect, verify);
         QueuedTable();
         DrawThenDispatch();
