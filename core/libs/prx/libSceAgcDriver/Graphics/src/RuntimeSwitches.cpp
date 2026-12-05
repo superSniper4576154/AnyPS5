@@ -57,6 +57,7 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_LAZY_READ_NOTES",
     "APS5_RETAIN_BDA_TABLES",
     "APS5_POOLED_BUFFER_KEEP_SIZE",
+    "APS5_SPACE_IN_PLACE_REGIONS",
 };
 
 struct SwitchValues {
@@ -98,6 +99,7 @@ struct SwitchValues {
             std::getenv("APS5_LAZY_READ_NOTES") != nullptr,
             std::getenv("APS5_RETAIN_BDA_TABLES") != nullptr,
             std::getenv("APS5_POOLED_BUFFER_KEEP_SIZE") != nullptr,
+            std::getenv("APS5_SPACE_IN_PLACE_REGIONS") != nullptr,
         };
         for (std::size_t index = 0; index < SwitchCount; ++index) set[index].store(environment[index], std::memory_order_relaxed);
     }

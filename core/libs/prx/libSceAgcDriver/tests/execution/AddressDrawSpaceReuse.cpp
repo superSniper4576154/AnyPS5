@@ -387,9 +387,9 @@ struct Scene {
         Fetch(vertices, offset);
     }
 
-    void Fetch(Pages& source, std::size_t offset) {
+    void Fetch(Pages& source, std::size_t offset, std::size_t records = 0) {
         const auto address = source.Address(offset);
-        const std::vector<std::uint32_t> userData{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | (16u << 16u), static_cast<std::uint32_t>((BlockBytes - offset) / 16u), 0x01016facu};
+        const std::vector<std::uint32_t> userData{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | (16u << 16u), static_cast<std::uint32_t>(records != 0 ? records : (BlockBytes - offset) / 16u), 0x01016facu};
         const std::array<ShaderRecompiler::MemoryRegion, 1> vertexMemory{{{code.Address(VertexCodeOffset), std::as_bytes(std::span(VertexCode))}}};
         ShaderRecompiler::RecompileRequest vertex{
             {ShaderStage::Vertex, code.Address(VertexCodeOffset), VertexCode, 0, {}},
@@ -824,6 +824,60 @@ void RingRefusals(Scene& scene) {
     scene.cachedVertex = false;
 }
 
+void StraddlingRead(Scene& scene) {
+    using AgcDriver::Graphics::AddressDrawReuse;
+    const bool inPlace = AgcDriver::Graphics::RuntimeSwitches::Set(AgcDriver::Graphics::RuntimeSwitch::SpaceInPlaceRegions);
+    constexpr std::size_t Offset = BlockBytes - 256;
+    constexpr std::size_t Records = 32;
+    Pages joined{2 * BlockBytes};
+    std::memcpy(joined.Data() + Offset, Triangle.data(), sizeof(Triangle));
+    joined.Register(false, BlockBytes);
+    GuestAllocations::Mutation().Add(joined.Data() + BlockBytes, BlockBytes, true, false, true);
+    bool second = true;
+    const auto finish = [&] {
+        scene.Fetch(0);
+        if (second) GuestAllocations::Mutation().Remove(joined.Data() + BlockBytes);
+        second = false;
+    };
+    try {
+        scene.Store(scene.constants, 0, 190);
+        scene.Fetch(joined, Offset, Records);
+        for (int warm = 0; warm < 3; ++warm) Require(scene.DrawnColor() == 190, "address draw space reuse: a draw whose vertex buffer spans two allocations did not read the guest constant");
+        {
+            const Outcomes outcomes;
+            const auto built = Builds();
+            for (int draw = 0; draw < 2; ++draw) {
+                const auto color = scene.DrawnColor();
+                Require(color == 190, "address draw space reuse: a repeated draw whose vertex buffer spans two allocations read " + std::to_string(color) + " instead of 190");
+            }
+            if (inPlace) {
+                Require(outcomes[AddressDrawReuse::Reused] == 2 && outcomes.Total() == 2 && Builds() == built, "address draw space reuse: with APS5_SPACE_IN_PLACE_REGIONS=1 repeated draws whose vertex buffer spans two allocations, read in place through their joined import, counted " + outcomes.Text() + " and " + std::to_string(Builds() - built) + " builds, expected both reused");
+            } else {
+                Require(outcomes[AddressDrawReuse::NotSpaceOnly] == 2 && outcomes.Total() == 2 && Builds() == built + 2, "address draw space reuse: repeated draws whose vertex buffer spans two allocations counted " + outcomes.Text() + " and " + std::to_string(Builds() - built) + " builds, expected both built for a region outside the space");
+            }
+        }
+        scene.Store(scene.constants, 0, 95);
+        {
+            const auto built = Builds();
+            const auto color = scene.DrawnColor();
+            Require(color == 95, "address draw space reuse: a draw whose vertex buffer spans two allocations read " + std::to_string(color) + " after a CPU write into its constant instead of 95");
+            Require(!inPlace || Builds() == built, "address draw space reuse: with APS5_SPACE_IN_PLACE_REGIONS=1 a CPU write into the constant made a draw whose vertex buffer spans two allocations build again");
+        }
+        GuestAllocations::Mutation().Remove(joined.Data() + BlockBytes);
+        second = false;
+        {
+            const Outcomes outcomes;
+            const auto color = scene.DrawnColor();
+            Require(color == 95, "address draw space reuse: a draw whose vertex buffer spanned two allocations read " + std::to_string(color) + " after the second was freed instead of 95");
+            Require(outcomes[AddressDrawReuse::Reused] == 0 && outcomes.Total() == 1, "address draw space reuse: a draw whose vertex buffer spanned two allocations counted " + outcomes.Text() + " after the second was freed, expected no reuse");
+        }
+    } catch (...) {
+        finish();
+        throw;
+    }
+    finish();
+}
+
 bool MultisampleTargetsAvailable(Scene& scene) {
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(scene.device);
     if (AgcDriver::GuestMemory::WriteWatched() && (context.limits.framebufferColorSampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0) return true;
@@ -1058,7 +1112,7 @@ struct NamedCase {
     Case run;
 };
 
-constexpr std::array<NamedCase, 15> DefaultCases{{
+constexpr std::array<NamedCase, 16> DefaultCases{{
     {"unchanged", UnchangedInputs},
     {"cpu-write", CpuWrite},
     {"idle-free", IdleFree},
@@ -1074,6 +1128,7 @@ constexpr std::array<NamedCase, 15> DefaultCases{{
     {"multisample-target-inside", MultisampleTargetInside},
     {"multisample-target-outside", MultisampleTargetOutside},
     {"sampled-texture", SampledTexture},
+    {"straddling-read", StraddlingRead},
 }};
 
 constexpr std::array<NamedCase, 2> HeldCases{{

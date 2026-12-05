@@ -9038,6 +9038,24 @@ bool GuestBufferMemory::SpaceOnly() const {
     return space != nullptr && lease.empty() && leaseSource == nullptr && regions.empty() && space->sparseMirrors.empty() && space->copied.empty();
 }
 
+GuestBufferMemory::SpaceOutside GuestBufferMemory::OutsideSpace() const {
+    if (space == nullptr) return SpaceOutside::NoSpace;
+    if (!lease.empty()) return SpaceOutside::Lease;
+    if (leaseSource != nullptr) return SpaceOutside::LeaseSource;
+    if (!space->sparseMirrors.empty()) return SpaceOutside::SparseMirrors;
+    if (!space->copied.empty()) return SpaceOutside::CopiedRanges;
+    if (regions.empty()) return SpaceOutside::None;
+    if (!writes.empty()) return SpaceOutside::Writes;
+    for (const auto& region : regions) {
+        if (region.direct != nullptr && !region.gpuCopy) continue;
+        if (region.mirror != nullptr && !region.mirror->writable && !region.mirror->heap) continue;
+        if (region.gpuCopy) return SpaceOutside::Staged;
+        if (region.mirror != nullptr) return SpaceOutside::Mirrors;
+        return region.writable || region.hostBacked ? SpaceOutside::LiveCopies : SpaceOutside::SnapshotCopies;
+    }
+    return SpaceOutside::InPlace;
+}
+
 bool GuestBufferMemory::SpaceHeld() const {
     GuestMemory::AssertGpuLockHeld("GuestBufferMemory::SpaceHeld");
     return space != nullptr;
@@ -13376,10 +13394,10 @@ void GuestBufferMemory::WriteBack() {
     storePageEntries.clear();
 }
 
-std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> GuestBufferMemory::DirectRegions() const {
+std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> GuestBufferMemory::DirectRegions(bool own) const {
     if (!uploaded || committed) return std::nullopt;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> result;
-    if (space != nullptr) {
+    if (space != nullptr && !own) {
         for (const auto& region : space->base) {
             if (region.direct == nullptr && (region.mirror == nullptr || region.mirror->writable || region.mirror->heap)) return std::nullopt;
             result.emplace_back(region.begin, region.end);

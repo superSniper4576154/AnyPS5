@@ -4068,16 +4068,31 @@ std::array<std::atomic<std::uint64_t>, SpaceRefusalNames.size()>& SpaceRefusals(
     return counts;
 }
 
+constexpr std::array<const char*, static_cast<std::size_t>(GuestBufferMemory::SpaceOutside::Count)> SpaceOutsideNames{"none", "no space", "own lease", "incremental lease", "sparse mirrors", "copied ranges", "descriptor writes", "snapshot copies", "live copies", "copied from imports", "heap or writable mirrors", "in place"};
+
+std::array<std::atomic<std::uint64_t>, SpaceOutsideNames.size()>& SpaceOutsideCounts() {
+    static std::array<std::atomic<std::uint64_t>, SpaceOutsideNames.size()> counts{};
+    return counts;
+}
+
 }
 
 void ShaderResources::noteReusable() {
+    const bool spaceOnly = guestMemory.SpaceOnly();
+    const auto outside = drawBuild && usesBda && !spaceOnly ? guestMemory.OutsideSpace() : GuestBufferMemory::SpaceOutside::None;
+    std::vector<DirectRegion> ownRegions;
+    bool ownReconcilable = false;
+    const bool inPlaceRegions = outside == GuestBufferMemory::SpaceOutside::InPlace && RuntimeSwitches::Set(RuntimeSwitch::SpaceInPlaceRegions) && collectDirectRegions(guestMemory.DirectRegions(true), ownRegions, ownReconcilable);
+    const bool spaceServed = spaceOnly || inPlaceRegions;
     if (drawBuild && usesBda && BuildProfiled()) {
         std::size_t reason = 0;
         if (!bdaReadOnly) reason = 1;
         else if (htileClear.has_value()) reason = 2;
         else if (SpaceReuseDisabled()) reason = 3;
-        else if (!guestMemory.SpaceOnly()) reason = 4;
-        else if (guestMemory.HasCopiedWrites()) reason = 5;
+        else if (!spaceServed) {
+            reason = 4;
+            SpaceOutsideCounts()[static_cast<std::size_t>(outside)].fetch_add(1, std::memory_order_relaxed);
+        } else if (guestMemory.HasCopiedWrites()) reason = 5;
         else if (!multisampleSources.empty()) reason = 6;
         else if (bda != nullptr && LoopGuardEnabled()) reason = 7;
         else if (readsBorderColorTable) reason = 8;
@@ -4085,7 +4100,7 @@ void ShaderResources::noteReusable() {
         else if (TemplateDataRefresh() && std::any_of(allocations.begin(), allocations.end(), [](const Allocation& allocation) { return allocation.buffer != nullptr && !allocation.guest && allocation.role != ShaderRecompiler::DescriptorRole::ImageTableMap && allocation.size > MaxRefreshBytes; })) reason = 10;
         SpaceRefusals()[reason].fetch_add(1, std::memory_order_relaxed);
     }
-    const bool spaceReusable = !htileClear.has_value() && drawBuild && usesBda && bdaReadOnly && !SpaceReuseDisabled() && guestMemory.SpaceOnly() && !guestMemory.HasCopiedWrites() && multisampleSources.empty() && !(bda != nullptr && LoopGuardEnabled());
+    const bool spaceReusable = !htileClear.has_value() && drawBuild && usesBda && bdaReadOnly && !SpaceReuseDisabled() && spaceServed && !guestMemory.HasCopiedWrites() && multisampleSources.empty() && !(bda != nullptr && LoopGuardEnabled());
     // Taken whether or not the object turns out reusable: the lookups' records are this build's.
     captureValidation(spaceReusable);
     reusable = false;
@@ -4103,10 +4118,20 @@ void ShaderResources::noteReusable() {
     if (spaceReusable) {
         spaceReuse = true;
         reusable = true;
+        directRegions = std::move(ownRegions);
         return;
     }
-    const auto regions = guestMemory.DirectRegions();
-    if (!regions.has_value()) return;
+    if (!collectDirectRegions(guestMemory.DirectRegions(), directRegions, importsReconcilable)) {
+        directRegions.clear();
+        return;
+    }
+    reusable = true;
+}
+
+bool ShaderResources::collectDirectRegions(const std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>>& regions, std::vector<DirectRegion>& out, bool& reconcilable) const {
+    out.clear();
+    reconcilable = false;
+    if (!regions.has_value()) return false;
     bool mirrored = false;
     for (const auto& [begin, end] : *regions) {
         // No reconcile here: the upload just took these imports, and the set is about to be recorded
@@ -4116,21 +4141,21 @@ void ShaderResources::noteReusable() {
         // bit set, so the two spaces never collide.
         const bool imported = serial != 0;
         if (serial == 0) serial = ImageMirrorSerial(context, begin, static_cast<std::size_t>(end - begin));
-        if (serial == 0) return;
-        directRegions.push_back({begin, end, serial});
+        if (serial == 0) return false;
+        out.push_back({begin, end, serial});
         mirrored = mirrored || !imported;
     }
     bool bounded = false;
     for (const auto& cut : guestMemory.CutRegions()) {
-        for (auto& region : directRegions) {
+        for (auto& region : out) {
             if (region.begin != cut.begin) continue;
             region.regionEnd = cut.end;
             region.committedEnd = cut.committedEnd;
             bounded = true;
         }
     }
-    importsReconcilable = !mirrored && !bounded;
-    reusable = true;
+    reconcilable = !mirrored && !bounded;
+    return true;
 }
 
 std::uint64_t ShaderResources::DepthGuardRefusals() {
@@ -4163,7 +4188,9 @@ void ShaderResources::reportDescriptorCaches() const {
     AgcDriver::ProfilePrint_nid_no_patch("[descriptors] layouts %llu hits / %llu created, sets %llu from %llu pools and %llu dedicated pools, samplers %llu hits / %llu created\n", static_cast<unsigned long long>(descriptors.layoutHits), static_cast<unsigned long long>(descriptors.layoutMisses), static_cast<unsigned long long>(descriptors.sets), static_cast<unsigned long long>(descriptors.pools), static_cast<unsigned long long>(descriptors.dedicatedPools), static_cast<unsigned long long>(samplerHits), static_cast<unsigned long long>(samplerMisses));
     std::string refusals;
     for (std::size_t reason = 0; reason < SpaceRefusalNames.size(); ++reason) refusals += std::string(reason == 0 ? " " : ", ") + SpaceRefusalNames[reason] + " " + std::to_string(SpaceRefusals()[reason].exchange(0, std::memory_order_relaxed));
-    AgcDriver::ProfilePrint_nid_no_patch("[space-reuse] address-based draw builds (10 s) by the first reason their space is not reused:%s\n", refusals.c_str());
+    std::string outsides;
+    for (std::size_t kind = 1; kind < SpaceOutsideNames.size(); ++kind) outsides += std::string(kind == 1 ? " " : ", ") + SpaceOutsideNames[kind] + " " + std::to_string(SpaceOutsideCounts()[kind].exchange(0, std::memory_order_relaxed));
+    AgcDriver::ProfilePrint_nid_no_patch("[space-reuse] address-based draw builds (10 s) by the first reason their space is not reused:%s; regions outside the space by the first kind:%s%s\n", refusals.c_str(), outsides.c_str(), RuntimeSwitches::Set(RuntimeSwitch::SpaceInPlaceRegions) ? " (APS5_SPACE_IN_PLACE_REGIONS reuses in place)" : "");
     auto& totals = BindSplits();
     const auto builds = totals.builds.exchange(0, std::memory_order_relaxed);
     std::string parts;
