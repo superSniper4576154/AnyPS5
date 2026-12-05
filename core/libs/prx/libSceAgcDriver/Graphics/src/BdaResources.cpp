@@ -46,6 +46,7 @@ struct TableMemoryTally {
     std::atomic<std::uint64_t> unavailable{0};
     std::atomic<std::uint64_t> refused{0};
     std::atomic<std::uint64_t> failed{0};
+    std::atomic<std::uint64_t> cpuCopyBytes{0};
     std::atomic<std::int64_t> retryAt{0};
     std::atomic<std::uint64_t> type{0};
     std::atomic<BdaResources::TableMemoryFault> fault{BdaResources::TableMemoryFault::None};
@@ -105,17 +106,20 @@ std::shared_ptr<Buffer> deviceTableBuffer(const Context& context, std::size_t by
 }
 
 struct BdaTable {
-    BdaTable(const Context& context, std::span<const ShaderRecompiler::BdaAbi::Range> ranges) : bytes(sizeof(ShaderRecompiler::BdaAbi::Header) + ranges.size_bytes()), buffer(deviceTableBuffer(context, bytes)), deviceLocal(buffer != nullptr) {
+    BdaTable(const Context& context, std::span<const ShaderRecompiler::BdaAbi::Range> ranges, std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>> kept = nullptr) : bytes(sizeof(ShaderRecompiler::BdaAbi::Header) + ranges.size_bytes()), buffer(deviceTableBuffer(context, bytes)), deviceLocal(buffer != nullptr) {
         const ShaderRecompiler::BdaAbi::Header header{ShaderRecompiler::BdaAbi::Version, static_cast<std::uint32_t>(ranges.size()), sizeof(ShaderRecompiler::BdaAbi::Range), 0};
-        if (deviceLocal) copy.resize(bytes);
-        else buffer = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        auto* words = deviceLocal ? copy.data() : buffer->Bytes().data();
+        const bool direct = deviceLocal && kept != nullptr && kept->data() == ranges.data() && kept->size() == ranges.size();
+        if (deviceLocal && !direct) copy.resize(bytes);
+        else if (!deviceLocal) buffer = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        auto* words = deviceLocal && !direct ? copy.data() : buffer->Bytes().data();
         std::memcpy(words, &header, sizeof(header));
         if (!ranges.empty()) std::memcpy(words + sizeof(header), ranges.data(), ranges.size_bytes());
         auto& tally = TableMemoryTallies();
         tally.madeBytes.fetch_add(bytes, std::memory_order_relaxed);
+        if (direct) source = std::move(kept);
+        else if (deviceLocal) tally.cpuCopyBytes.fetch_add(bytes, std::memory_order_relaxed);
         if (deviceLocal) {
-            std::memcpy(buffer->Bytes().data(), copy.data(), bytes);
+            if (!direct) std::memcpy(buffer->Bytes().data(), copy.data(), bytes);
             std::atomic_thread_fence(std::memory_order_seq_cst);
             tally.deviceMade.fetch_add(1, std::memory_order_relaxed);
             tally.deviceTables.fetch_add(1, std::memory_order_relaxed);
@@ -136,19 +140,33 @@ struct BdaTable {
     BdaTable(const BdaTable&) = delete;
     BdaTable& operator=(const BdaTable&) = delete;
 
-    std::span<const std::byte> Contents() const { return deviceLocal ? std::span<const std::byte>(copy) : std::span<const std::byte>(buffer->Bytes()); }
+    std::span<const std::byte> Contents() const {
+        if (!deviceLocal) return buffer->Bytes();
+        if (source != nullptr) {
+            std::call_once(copied, [this] {
+                const ShaderRecompiler::BdaAbi::Header header{ShaderRecompiler::BdaAbi::Version, static_cast<std::uint32_t>(source->size()), sizeof(ShaderRecompiler::BdaAbi::Range), 0};
+                copy.resize(bytes);
+                std::memcpy(copy.data(), &header, sizeof(header));
+                if (!source->empty()) std::memcpy(copy.data() + sizeof(header), source->data(), source->size() * sizeof(ShaderRecompiler::BdaAbi::Range));
+                TableMemoryTallies().cpuCopyBytes.fetch_add(bytes, std::memory_order_relaxed);
+            });
+        }
+        return copy;
+    }
 
     std::size_t bytes;
     std::shared_ptr<Buffer> buffer;
     bool deviceLocal;
-    std::vector<std::byte> copy;
+    std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>> source;
+    mutable std::once_flag copied;
+    mutable std::vector<std::byte> copy;
 };
 
 namespace {
 
 struct TableEntry {
     std::uint64_t hash;
-    std::vector<ShaderRecompiler::BdaAbi::Range> ranges;
+    std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>> ranges;
     std::weak_ptr<BdaTable> buffer;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> spaceKeys;
 };
@@ -175,17 +193,18 @@ void classifyFirstEntry(TableCache& cache, std::uint64_t hash, const std::vector
     const auto& first = cache.entries.front();
     if (first.hash == hash) {
         if (first.buffer.expired()) ++classes.firstExpired;
-        else if (!sameRanges(first.ranges, ranges)) ++classes.firstSameHash;
+        else if (!sameRanges(*first.ranges, ranges)) ++classes.firstSameHash;
         return;
     }
     if (first.buffer.expired()) {
         ++classes.firstExpired;
         return;
     }
-    const auto common = std::min(first.ranges.size(), ranges.size());
+    const auto& held = *first.ranges;
+    const auto common = std::min(held.size(), ranges.size());
     std::size_t at = 0;
-    while (at < common && std::memcmp(&first.ranges[at], &ranges[at], sizeof(ranges[at])) == 0) ++at;
-    const auto begin = at < ranges.size() ? ranges[at].begin : at < first.ranges.size() ? first.ranges[at].begin : 0;
+    while (at < common && std::memcmp(&held[at], &ranges[at], sizeof(ranges[at])) == 0) ++at;
+    const auto begin = at < ranges.size() ? ranges[at].begin : at < held.size() ? held[at].begin : 0;
     ++(begin < 0x10000000ull ? classes.firstDiffersLow : classes.firstDiffersHeap);
 }
 
@@ -225,6 +244,26 @@ std::uint64_t hashRanges(const std::vector<ShaderRecompiler::BdaAbi::Range>& ran
             hash *= 0xff51afd7ed558ccdull;
             hash ^= hash >> 33u;
         }
+    }
+    return hash;
+}
+
+std::uint64_t hashRangesWide(const std::vector<ShaderRecompiler::BdaAbi::Range>& ranges) {
+    constexpr std::size_t lanes = sizeof(ShaderRecompiler::BdaAbi::Range) / sizeof(std::uint64_t);
+    static_assert(lanes == 4);
+    constexpr std::array<std::uint64_t, lanes> odd{0xff51afd7ed558ccdull, 0xc4ceb9fe1a85ec53ull, 0x87c37b91114253d5ull, 0x4cf5ad432745937full};
+    std::array<std::uint64_t, lanes> sums{ranges.size(), 0, 0, 0};
+    std::uint64_t position = 0x9e3779b97f4a7c15ull;
+    for (const auto& range : ranges) {
+        std::uint64_t words[lanes];
+        std::memcpy(words, &range, sizeof(range));
+        for (std::size_t lane = 0; lane < lanes; ++lane) sums[lane] += (words[lane] ^ position) * odd[lane];
+        position += 0x9e3779b97f4a7c15ull;
+    }
+    std::uint64_t hash = 0;
+    for (const auto lane : sums) {
+        hash = (hash ^ lane) * 0xc4ceb9fe1a85ec53ull;
+        hash ^= hash >> 29u;
     }
     return hash;
 }
@@ -508,7 +547,8 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
     tableBytes = sizeof(ShaderRecompiler::BdaAbi::Header) + ranges.size() * sizeof(ShaderRecompiler::BdaAbi::Range);
     Require(tableBytes <= context.limits.maxStorageBufferRange && ShaderRecompiler::BdaAbi::FaultBufferBytes <= context.limits.maxStorageBufferRange, "BDA descriptors exceed storage buffer range limit");
     auto& cache = Tables();
-    std::uint64_t hash = 0;
+    const bool cheap = CheapComputePrepare();
+    std::uint64_t hash = cheap && tableCacheEnabled() ? hashRangesWide(ranges) : 0;
     if (tableCacheEnabled()) {
         std::lock_guard lock(cache.mutex);
         // Another device's tables are not this one's (their buffers are dead or foreign).
@@ -516,7 +556,7 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
             cache.entries.clear();
             cache.device = context.device;
         }
-        hash = hashRanges(ranges);
+        if (!cheap) hash = hashRanges(ranges);
         classifyFirstEntry(cache, hash, ranges);
         for (auto it = cache.entries.begin(); it != cache.entries.end();) {
             // Compare the hash before taking a strong reference: locking a non-matching entry's
@@ -536,7 +576,7 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
                 it = cache.entries.erase(it);
                 continue;
             }
-            if (sameRanges(it->ranges, ranges)) {
+            if (sameRanges(*it->ranges, ranges)) {
                 ++cache.hits;
                 if (serial != 0) {
                     const auto key = std::pair{serial, guardSerial};
@@ -554,7 +594,17 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
     }
     Require(ShaderRecompiler::BdaAbi::RangesOrdered(ranges.data(), ranges.size()), "BDA table ranges do not ascend by begin");
     for (const auto& range : ranges) Require((range.permissions & ShaderRecompiler::BdaAbi::Write) == 0 || range.end <= ShaderRecompiler::BdaAbi::WrittenAddressLimit, "a writable BDA range ends past the addresses the written-page record can hold");
-    table = std::make_shared<BdaTable>(context, ranges);
+    std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>> kept;
+    if (cheap) {
+        if (filtered.has_value()) kept = std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(std::move(*filtered));
+        else if (cached.has_value()) {
+            Require(cached->shared != nullptr && cached->shared.get() == cached->ranges, "a cached BDA table does not own its ranges");
+            kept = cached->shared;
+        } else kept = std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(std::move(built));
+        table = std::make_shared<BdaTable>(context, std::span<const ShaderRecompiler::BdaAbi::Range>(*kept), kept);
+    } else {
+        table = std::make_shared<BdaTable>(context, ranges);
+    }
     if (tableCacheEnabled()) {
         std::lock_guard lock(cache.mutex);
         ++cache.misses;
@@ -562,7 +612,11 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
             cache.entries.clear();
             cache.device = context.device;
         }
-        auto cachedRanges = filtered.has_value() ? std::move(*filtered) : cached.has_value() ? *cached->ranges : std::move(built);
+        auto cachedRanges = std::move(kept);
+        if (cachedRanges == nullptr) {
+            if (!filtered.has_value() && cached.has_value()) cache.classes.entryCopyBytes += cached->ranges->size() * sizeof(ShaderRecompiler::BdaAbi::Range);
+            cachedRanges = std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(filtered.has_value() ? std::move(*filtered) : cached.has_value() ? *cached->ranges : std::move(built));
+        }
         cache.entries.push_front({hash, std::move(cachedRanges), table, {}});
         if (serial != 0) cache.entries.front().spaceKeys.emplace_back(serial, guardSerial);
         while (cache.entries.size() > tableCacheEntries()) cache.entries.pop_back();
@@ -582,7 +636,7 @@ BdaResources::TableCacheStats BdaResources::TableCacheCounters() {
 BdaResources::TableMemoryStats BdaResources::TableMemoryCounters() {
     const auto& tally = TableMemoryTallies();
     const auto read = [](const std::atomic<std::uint64_t>& counter) { return counter.load(std::memory_order_relaxed); };
-    return {read(tally.deviceTables), read(tally.deviceBytes), read(tally.hostTables), read(tally.hostBytes), read(tally.deviceMade), read(tally.hostMade), read(tally.madeBytes), read(tally.unavailable), read(tally.refused), read(tally.failed)};
+    return {read(tally.deviceTables), read(tally.deviceBytes), read(tally.hostTables), read(tally.hostBytes), read(tally.deviceMade), read(tally.hostMade), read(tally.madeBytes), read(tally.unavailable), read(tally.refused), read(tally.failed), read(tally.cpuCopyBytes)};
 }
 
 void BdaResources::ReportTableMemory() {

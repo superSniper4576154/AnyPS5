@@ -251,6 +251,19 @@ bool PatchAddressSpace() {
     return patchAddressSpace.load(std::memory_order_relaxed);
 }
 
+std::atomic<bool> cheapComputePrepare{[] {
+    const char* value = std::getenv("APS5_CHEAP_COMPUTE_PREPARE");
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+}()};
+
+void SetCheapComputePrepare(bool enabled) {
+    cheapComputePrepare.store(enabled, std::memory_order_relaxed);
+}
+
+bool CheapComputePrepare() {
+    return cheapComputePrepare.load(std::memory_order_relaxed);
+}
+
 std::atomic<std::uint64_t> verifyPatchAddressSpace{[] {
     const char* value = std::getenv("APS5_VERIFY_PATCH_ADDRESS_SPACE");
     return value != nullptr ? std::strtoull(value, nullptr, 10) : 0ull;
@@ -12780,8 +12793,8 @@ std::optional<GuestBufferMemory::CachedTable> GuestBufferMemory::CachedAddressTa
     if (space == nullptr) return std::nullopt;
     Require(uploaded && !committed, "guest GPU address ranges are not available");
     const bool substituted = !coherentReads.empty();
-    if (writes.empty() && regions.empty() && !substituted) return CachedTable{space->serial, space->ranges.get()};
-    if (tableRanges != nullptr) return CachedTable{tableSerial, tableRanges.get()};
+    if (writes.empty() && regions.empty() && !substituted) return CachedTable{space->serial, space->ranges.get(), space->ranges};
+    if (tableRanges != nullptr) return CachedTable{tableSerial, tableRanges.get(), tableRanges};
     const auto& spaceRanges = *space->ranges;
     const bool inWritable = regions.empty() && std::all_of(writes.begin(), writes.end(), [&](const auto& written) {
         auto at = std::partition_point(spaceRanges.begin(), spaceRanges.end(), [&](const auto& range) { return range.end <= written.first; });
@@ -12790,7 +12803,7 @@ std::optional<GuestBufferMemory::CachedTable> GuestBufferMemory::CachedAddressTa
         }
         return true;
     });
-    if (inWritable && !substituted) return CachedTable{space->serial, space->ranges.get()};
+    if (inWritable && !substituted) return CachedTable{space->serial, space->ranges.get(), space->ranges};
     std::vector<ShaderRecompiler::BdaAbi::Range> own;
     own.reserve(regions.size());
     for (const auto& region : regions) own.push_back(addressRange(region));
@@ -12804,18 +12817,16 @@ std::optional<GuestBufferMemory::CachedTable> GuestBufferMemory::CachedAddressTa
         for (const auto& read : coherentReads) key.insert(key.end(), {read.begin, read.end, read.mirror, read.importDelta});
     }
     static const bool verify = std::getenv("APS5_VERIFY_BDA_TABLES") != nullptr;
-    std::lock_guard lock(space->tableMutex);
-    const auto found = space->tables.find(key);
-    if (found != space->tables.end()) {
+    const auto adopt = [&] {
+        const auto found = space->tables.find(key);
+        if (found == space->tables.end()) return false;
         space->tableRecency.splice(space->tableRecency.end(), space->tableRecency, found->second.recent);
         tableSerial = found->second.serial;
         tableRanges = found->second.ranges;
-        if (verify) {
-            const auto built = AddressRanges();
-            Require(built.size() == tableRanges->size() && (built.empty() || std::memcmp(built.data(), tableRanges->data(), built.size() * sizeof(built.front())) == 0), "a cached BDA table differs from the ranges of the build that found it");
-        }
-    } else {
-        tableRanges = std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(AddressRanges());
+        return true;
+    };
+    const auto insert = [&](std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>> built) {
+        tableRanges = std::move(built);
         tableSerial = Spaces().serials.fetch_add(1, std::memory_order_relaxed) + 1;
         if (space->tables.size() >= 64u) {
             space->tables.erase(*space->tableRecency.front());
@@ -12823,8 +12834,29 @@ std::optional<GuestBufferMemory::CachedTable> GuestBufferMemory::CachedAddressTa
         }
         const auto inserted = space->tables.emplace(std::move(key), AddressSpace::Table{tableSerial, tableRanges, {}}).first;
         inserted->second.recent = space->tableRecency.insert(space->tableRecency.end(), &inserted->first);
+    };
+    bool reused = false;
+    if (CheapComputePrepare()) {
+        {
+            std::lock_guard lock(space->tableMutex);
+            reused = adopt();
+        }
+        if (!reused) {
+            auto built = std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(AddressRanges());
+            std::lock_guard lock(space->tableMutex);
+            reused = adopt();
+            if (!reused) insert(std::move(built));
+        }
+    } else {
+        std::lock_guard lock(space->tableMutex);
+        reused = adopt();
+        if (!reused) insert(std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(AddressRanges()));
     }
-    return CachedTable{tableSerial, tableRanges.get()};
+    if (reused && verify) {
+        const auto built = AddressRanges();
+        Require(built.size() == tableRanges->size() && (built.empty() || std::memcmp(built.data(), tableRanges->data(), built.size() * sizeof(built.front())) == 0), "a cached BDA table differs from the ranges of the build that found it");
+    }
+    return CachedTable{tableSerial, tableRanges.get(), tableRanges};
 }
 
 bool GuestBufferMemory::HasCopiedWrites() const {

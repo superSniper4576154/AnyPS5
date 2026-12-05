@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Opt-in draw paths
+
+- [Cheap address table builds](../../../core/libs/prx/libSceAgcDriver/Graphics/src/BdaResources.cpp) (`APS5_CHEAP_COMPUTE_PREPARE`) - opt-in. An address-based build (dispatch or draw) whose BDA table is not reused builds its address ranges without holding its address space's table lock, hashes them with a four-lane hash before taking the table cache lock, keeps the cache entry on the address space's own range vector instead of a copy, and writes a device-local table straight from the ranges, making the CPU copy that table reads (fault reports, the multisample guard check, verification) need only on the first such read. Every reuse still compares the whole range vector, so the switch changes what a miss costs, not which table a build gets. The default stays off, because no title run has shown the change in the `Resources.Complete` time of the compute queues or in the frame time. Closes when: a run of PPSA38500 with the switch, compared with one without it on the same scene, shows less `Resources.Complete` time on queues 0x48 and 0x50 and no new `[bda-table]` misses or faults.
