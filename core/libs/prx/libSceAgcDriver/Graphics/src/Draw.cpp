@@ -3226,8 +3226,13 @@ bool ParallelAtlasEnabled() {
     return enabled;
 }
 
-bool serveBindlessTables(const Context& context, Recorder& recorder, std::span<const CompiledShader> shaders) {
-    if (BindlessHeapStages(shaders) == 0u) return false;
+struct ServedHeap {
+    bool heap = false;
+    std::optional<std::vector<VkImage>> images;
+};
+
+ServedHeap serveBindlessTables(const Context& context, Recorder& recorder, std::span<const CompiledShader> shaders) {
+    if (BindlessHeapStages(shaders) == 0u) return {};
     Require(context.bindlessTable != nullptr && context.textureService != nullptr, "a bindless image draw needs the device's descriptor heap and texture service");
     std::vector<BindlessTableRegistration> tables;
     for (const auto& shader : shaders) {
@@ -3235,8 +3240,7 @@ bool serveBindlessTables(const Context& context, Recorder& recorder, std::span<c
     }
     std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
     if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
-    const bool surfaces = ServeBindlessTables(context, recorder, tables);
-    return surfaces || !Recorder::KeepRenderPass();
+    return {true, ServeBindlessTables(context, recorder, tables)};
 }
 
 std::uint64_t timingVariant(std::span<const CompiledShader> shaders) {
@@ -3373,7 +3377,8 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         recorder->FlushStores();
         outcome.storesFlushed = true;
     }
-    const bool heap = serveBindlessTables(context, *recorder, shaders);
+    const auto served = serveBindlessTables(context, *recorder, shaders);
+    const bool keepHeapPass = served.heap && served.images.has_value() && Recorder::KeepRenderPass();
     const bool capture = CaptureInputsEnabled();
     const bool meshIndirect = state.stages.mesh && args != nullptr;
     const bool captured = state.stages.mesh && state.tessellationCapture != nullptr;
@@ -3410,6 +3415,14 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         }
     }
     for (const auto image : record.multisampleImages) passAttachments.EmplaceBack(PassAttachment{image, true, 0u, 0u, 0u});
+    bool heapReadsTarget = false;
+    if (keepHeapPass) {
+        for (const auto image : *served.images) {
+            passImages.emplace_back(image, false);
+            if (std::any_of(passAttachments.Span().begin(), passAttachments.Span().end(), [&](const PassAttachment& attachment) { return attachment.image == image; })) heapReadsTarget = true;
+        }
+    }
+    const bool heap = served.heap && (!keepHeapPass || heapReadsTarget);
     const bool unknownMemory = addressBased || resources.UsesAddressTable() || resources.HasCopiedWrites();
     static_cast<void>(StorageTexture::StoreDrawnLinearTouching("draw access", [&](std::uint64_t begin, std::uint64_t end) { return std::any_of(passReads.begin(), passReads.end(), [&](const auto& read) { return read.first < end && begin < read.second; }) || resources.WritesOverlap(begin, static_cast<std::size_t>(end - begin)); }, unknownMemory));
     const auto drawUse = resources.BeginDrawUse(*recorder);

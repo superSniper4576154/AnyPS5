@@ -1524,6 +1524,10 @@ Texture::Texture(const Context& context, VkImage depthImage, VkFormat depthForma
     firstLayerRange = {viewInfo.viewType, viewInfo.subresourceRange.levelCount, viewInfo.subresourceRange.layerCount};
 }
 
+VkImage Texture::ViewedStorageImage() const {
+    return image == VK_NULL_HANDLE && storageSource != nullptr ? storageSource->Image() : VK_NULL_HANDLE;
+}
+
 Texture::~Texture() {
     release();
 }

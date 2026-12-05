@@ -119,13 +119,13 @@ void PrimeBindlessTables(const Context& context, std::span<const BindlessTableRe
     for (const auto& registration : tables) static_cast<void>(context.textureService->Register(registration));
 }
 
-bool ServeBindlessTables(const Context& context, Recorder& recorder, std::span<const BindlessTableRegistration> tables) {
-    if (context.textureService == nullptr) return true;
+std::optional<std::vector<VkImage>> ServeBindlessTables(const Context& context, Recorder& recorder, std::span<const BindlessTableRegistration> tables) {
+    if (context.textureService == nullptr) return std::nullopt;
     std::vector<std::uint64_t> served;
     served.reserve(tables.size());
     for (const auto& registration : tables) served.push_back(context.textureService->Register(registration));
     context.textureService->Serve(served, recorder);
-    return context.textureService->ServesSurfaces(served);
+    return context.textureService->ServedImages(served);
 }
 
 bool BindlessStatsRequested() {
@@ -917,15 +917,23 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
     totals.serveNanoseconds += Elapsed(started);
 }
 
-bool TextureService::ServesSurfaces(std::span<const std::uint64_t> ids) {
+std::optional<std::vector<VkImage>> TextureService::ServedImages(std::span<const std::uint64_t> ids) {
     std::lock_guard lock(mutex);
+    std::vector<VkImage> images;
     for (const auto id : ids) {
         const auto found = tables.find(id);
-        if (found == tables.end()) return true;
+        if (found == tables.end()) return std::nullopt;
         const auto& tracked = found->second;
-        if (tracked.state != TableState::Done || tracked.surfaceEpoch != surfaceEpoch || !tracked.surfaceKeys.empty() || !tracked.perUse.empty() || tracked.unmapped) return true;
+        if (tracked.state != TableState::Done || tracked.surfaceEpoch != surfaceEpoch || !tracked.perUse.empty() || tracked.unmapped) return std::nullopt;
+        for (const auto& key : tracked.surfaceKeys) {
+            const auto entry = entries.find(key);
+            if (entry == entries.end()) continue;
+            const auto image = resolver->ViewedImage(entry->second.resolution);
+            if (!image.has_value()) return std::nullopt;
+            if (*image != VK_NULL_HANDLE && std::find(images.begin(), images.end(), *image) == images.end()) images.push_back(*image);
+        }
     }
-    return false;
+    return images;
 }
 
 std::uint64_t TextureService::PresentSerial(Recorder& recorder) {
