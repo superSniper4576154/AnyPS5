@@ -523,7 +523,8 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
             break;
         }
     }
-    const auto missStart = std::chrono::steady_clock::now();
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    const auto missStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto filtered = ExcludeMultisampleTargetRanges(context.device, addressRanges, guardSerial);
     tableGuardSerial = guardSerial;
     const auto& ranges = filtered.has_value() ? *filtered : addressRanges;
@@ -592,7 +593,7 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
             if (cache.entries.back().retained != nullptr) released.push_back(std::move(cache.entries.back().retained));
             cache.entries.pop_back();
         }
-        cache.classes.missNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - missStart).count());
+        if (profile) cache.classes.missNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - missStart).count());
     }
 }
 

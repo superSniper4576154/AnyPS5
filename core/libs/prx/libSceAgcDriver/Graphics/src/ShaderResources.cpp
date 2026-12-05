@@ -4079,10 +4079,11 @@ std::array<std::atomic<std::uint64_t>, SpaceOutsideNames.size()>& SpaceOutsideCo
 
 void ShaderResources::noteReusable() {
     const bool spaceOnly = guestMemory.SpaceOnly();
-    const auto outside = drawBuild && usesBda && !spaceOnly ? guestMemory.OutsideSpace() : GuestBufferMemory::SpaceOutside::None;
+    const bool inPlaceSwitch = RuntimeSwitches::Set(RuntimeSwitch::SpaceInPlaceRegions);
+    const auto outside = drawBuild && usesBda && !spaceOnly && (inPlaceSwitch || BuildProfiled()) ? guestMemory.OutsideSpace() : GuestBufferMemory::SpaceOutside::None;
     std::vector<DirectRegion> ownRegions;
     bool ownReconcilable = false;
-    const bool inPlaceRegions = outside == GuestBufferMemory::SpaceOutside::InPlace && RuntimeSwitches::Set(RuntimeSwitch::SpaceInPlaceRegions) && collectDirectRegions(guestMemory.DirectRegions(true), ownRegions, ownReconcilable);
+    const bool inPlaceRegions = inPlaceSwitch && outside == GuestBufferMemory::SpaceOutside::InPlace && collectDirectRegions(guestMemory.DirectRegions(true), ownRegions, ownReconcilable);
     const bool spaceServed = spaceOnly || inPlaceRegions;
     if (drawBuild && usesBda && BuildProfiled()) {
         std::size_t reason = 0;

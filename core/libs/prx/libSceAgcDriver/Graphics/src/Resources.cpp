@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/DeferredDestruction.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileCounter.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestWorkMark.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
@@ -66,17 +67,17 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
 
 namespace {
 
-std::atomic<std::uint64_t> exactRebinds{0};
-std::atomic<std::uint64_t> keptLarger{0};
+ProfileCounter exactRebinds;
+ProfileCounter keptLarger;
 
 }
 
 std::uint64_t Buffer::ExactRebinds() {
-    return exactRebinds.load(std::memory_order_relaxed);
+    return exactRebinds.Sum();
 }
 
 std::uint64_t Buffer::KeptLargerBuffers() {
-    return keptLarger.load(std::memory_order_relaxed);
+    return keptLarger.Sum();
 }
 
 std::shared_ptr<Buffer> Buffer::WithinDeviceLocalHeadroom(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties) {
@@ -103,10 +104,10 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
         ClearPooledTail(mapping, size, std::min<VkDeviceSize>(capacity, allocationBytes), properties);
 #endif
         if (keepLarger && allocation->bufferBytes > size) {
-            keptLarger.fetch_add(1, std::memory_order_relaxed);
+            keptLarger.Add();
             bufferBytes = static_cast<std::size_t>(allocation->bufferBytes);
         } else if (allocation->bufferBytes != size) {
-            exactRebinds.fetch_add(1, std::memory_order_relaxed);
+            exactRebinds.Add();
             context.Resolved(&DeviceFunctions::destroyBuffer, "vkDestroyBuffer")(context.device, buffer, nullptr);
             buffer = VK_NULL_HANDLE;
             deviceAddress = 0;
