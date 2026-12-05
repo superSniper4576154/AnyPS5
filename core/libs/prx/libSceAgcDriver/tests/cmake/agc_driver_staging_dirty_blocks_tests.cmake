@@ -1,1 +1,8 @@
 target_link_libraries(agc_driver_staging_dirty_blocks_tests PRIVATE libkernel)
+if(BUILD_TESTING)
+    add_test(NAME agc_driver_staging_dirty_pages COMMAND agc_driver_staging_dirty_blocks_tests)
+    set_tests_properties(agc_driver_staging_dirty_pages PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_STAGING_DIRTY_PAGES=1" SKIP_RETURN_CODE 77 TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_tests_properties(agc_driver_staging_dirty_pages PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
