@@ -44,7 +44,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
-
+#include <compare>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdio>
@@ -556,16 +556,38 @@ thread_local Recorder::WriterSource writerSource{};
 thread_local Recorder::ReadOrder readOrder{};
 std::atomic<std::uint64_t> publishGeneration{0};
 
-struct OrderedWrite {
+struct OrderedWriteKey {
     std::uint64_t begin = 0;
     std::uint64_t end = 0;
     std::uint32_t writer = Recorder::UnknownWriter;
-    std::vector<std::pair<const void*, std::uint64_t>> oldestByBatch;
+    auto operator<=>(const OrderedWriteKey&) const = default;
 };
+
+using OrderedWriteBatches = std::vector<std::pair<const void*, std::uint64_t>>;
+using OrderedWriteMap = std::map<OrderedWriteKey, OrderedWriteBatches>;
+
+constexpr std::uint64_t NarrowOrderedWriteBytes = std::uint64_t{1} << 20u;
 
 struct OrderedWrites {
     std::mutex mutex;
-    std::vector<OrderedWrite> entries;
+    OrderedWriteMap narrow;
+    OrderedWriteMap wide;
+    std::unordered_map<const void*, std::vector<OrderedWriteKey>> byBatch;
+
+    OrderedWriteMap& For(const OrderedWriteKey& key) { return key.end - key.begin <= NarrowOrderedWriteBytes ? narrow : wide; }
+
+    template<class Visit>
+    bool AnyOverlapping(std::uint64_t address, std::uint64_t end, Visit&& visit) const {
+        const OrderedWriteKey from{address >= NarrowOrderedWriteBytes ? address - NarrowOrderedWriteBytes : 0u, 0u, 0u};
+        for (auto entry = narrow.lower_bound(from); entry != narrow.end() && entry->first.begin < end; ++entry) {
+            if (entry->first.end > address && visit(entry->first, entry->second)) return true;
+        }
+        for (const auto& [key, batches] : wide) {
+            if (key.begin >= end) break;
+            if (key.end > address && visit(key, batches)) return true;
+        }
+        return false;
+    }
 };
 
 OrderedWrites& OrderedWriteIndex() {
@@ -576,24 +598,35 @@ OrderedWrites& OrderedWriteIndex() {
 void IndexOrderedWrite(const void* batch, std::uint64_t begin, std::uint64_t end, std::uint32_t writer, std::uint64_t note) {
     auto& index = OrderedWriteIndex();
     std::lock_guard lock(index.mutex);
-    auto found = std::find_if(index.entries.begin(), index.entries.end(), [&](const OrderedWrite& entry) { return entry.begin == begin && entry.end == end && entry.writer == writer; });
-    if (found == index.entries.end()) found = index.entries.insert(index.entries.end(), OrderedWrite{begin, end, writer, {}});
-    const bool noted = std::any_of(found->oldestByBatch.begin(), found->oldestByBatch.end(), [&](const auto& oldest) { return oldest.first == batch; });
-    if (!noted) found->oldestByBatch.emplace_back(batch, note);
+    const OrderedWriteKey key{begin, end, writer};
+    auto& batches = index.For(key)[key];
+    if (std::any_of(batches.begin(), batches.end(), [&](const auto& oldest) { return oldest.first == batch; })) return;
+    batches.emplace_back(batch, note);
+    index.byBatch[batch].push_back(key);
 }
 
 void DropOrderedWrites(const void* batch) noexcept {
     if (Recorder::OrderedReadMode() == Recorder::OrderedReads::Off) return;
     auto& index = OrderedWriteIndex();
     std::lock_guard lock(index.mutex);
-    for (auto& entry : index.entries) std::erase_if(entry.oldestByBatch, [&](const auto& oldest) { return oldest.first == batch; });
-    std::erase_if(index.entries, [](const OrderedWrite& entry) { return entry.oldestByBatch.empty(); });
+    const auto found = index.byBatch.find(batch);
+    if (found == index.byBatch.end()) return;
+    for (const auto& key : found->second) {
+        auto& map = index.For(key);
+        const auto entry = map.find(key);
+        if (entry == map.end()) continue;
+        std::erase_if(entry->second, [&](const auto& oldest) { return oldest.first == batch; });
+        if (entry->second.empty()) map.erase(entry);
+    }
+    index.byBatch.erase(found);
 }
 
 void ClearOrderedWrites() {
     auto& index = OrderedWriteIndex();
     std::lock_guard lock(index.mutex);
-    index.entries.clear();
+    index.narrow.clear();
+    index.wide.clear();
+    index.byBatch.clear();
 }
 
 std::atomic<std::uint64_t> completionLabels{0};
@@ -5177,15 +5210,16 @@ bool Recorder::PendingWritesUnordered(std::uint64_t address, std::size_t bytes) 
     {
         auto& index = OrderedWriteIndex();
         std::lock_guard lock(index.mutex);
-        for (const auto& entry : index.entries) {
-            if (address >= entry.end || entry.begin >= end) continue;
-            for (const auto& [batch, note] : entry.oldestByBatch) {
-                const auto kind = ClassifyWriter(entry.writer, note, order);
+        const bool waits = index.AnyOverlapping(address, end, [&](const OrderedWriteKey& key, const OrderedWriteBatches& batches) {
+            for (const auto& [batch, note] : batches) {
+                const auto kind = ClassifyWriter(key.writer, note, order);
                 if (kind == WriterKind::ForeignUnordered) continue;
                 count(kind == WriterKind::Unknown ? &OrderedReadCounters::unknown : kind == WriterKind::Own ? &OrderedReadCounters::own : &OrderedReadCounters::ordered);
-                return false;
+                return true;
             }
-        }
+            return false;
+        });
+        if (waits) return false;
     }
     count(&OrderedReadCounters::unordered);
     return true;
@@ -5358,8 +5392,11 @@ std::vector<Recorder::PendingWrite> Recorder::PendingWritesOver(std::uint64_t ad
     if (bytes == 0) return found;
     const auto end = address + bytes;
     const auto scan = [&](const Batch& batch) {
+        std::optional<bool> done;
         for (std::size_t i = 0; i < batch.writes.size(); ++i) {
-            if (address < batch.writes[i].second && batch.writes[i].first < end) found.push_back({batch.writes[i].first, batch.writes[i].second, batch.writeNotes[i], batch.writeValues[i], batch.writeWords[i]});
+            if (address >= batch.writes[i].second || batch.writes[i].first >= end) continue;
+            if (!done.has_value()) done = &batch != open.get() && gpuDone(batch);
+            found.push_back({batch.writes[i].first, batch.writes[i].second, batch.writeNotes[i], batch.writeValues[i], batch.writeWords[i], batch.writeQueues[i], i < batch.writeSources.size() ? batch.writeSources[i] : WriterSource{}, *done});
         }
     };
     if (open != nullptr) scan(*open);

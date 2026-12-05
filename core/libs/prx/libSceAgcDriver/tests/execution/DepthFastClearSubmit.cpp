@@ -589,6 +589,85 @@ void WriteAfterSettleIsObserved(AgcDriver::VulkanDevice& device) {
     Require(AllWords(WordsAt(htile, 0), 0x5u), "the bind stored back the settled HTILE over a write recorded after the settle");
 }
 
+struct UnorderedOutcome {
+    bool settled = false;
+    bool waitedUnderMutex = false;
+    AgcDriver::Graphics::HtileSettleStatistics before;
+    AgcDriver::Graphics::HtileSettleStatistics after;
+    bool uniform = false;
+    std::uint32_t first = 0;
+};
+
+UnorderedOutcome BindBehindQueueWrite(AgcDriver::VulkanDevice& device, std::uint32_t before, std::uint32_t written, std::uint32_t writer) {
+    using namespace AgcDriver::Graphics;
+    constexpr std::uint32_t Reader = 0x20u;
+    const auto context = device.graphicsContext();
+    auto& htile = NewBlock();
+    const auto target = SettleTarget(htile);
+    std::fill_n(WordsAt(htile, 0), HtileFillBytes / 4u, 0x5u);
+    AgcDriver::GuestMemory::MarkWritten(htile.Address(), HtileBytes);
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "the depth surface did not bind before the queue's HTILE write");
+    }
+    std::fill_n(WordsAt(htile, 0), HtileFillBytes / 4u, before);
+    AgcDriver::GuestMemory::MarkWritten(htile.Address(), HtileBytes);
+    UnorderedOutcome outcome;
+    const Recorder::ReadOrderScope order({Reader, Recorder::NotedWrites()});
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        const Recorder::WriterScope scope(writer);
+        RecordHtileWords(context, *Recorder::Active(), htile, written);
+    }
+    outcome.before = HtileSettleCounts();
+    outcome.settled = SettleClearedHtileUnlocked(context, target);
+    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    const auto waits = Recorder::ThreadHookWaits();
+    Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "the depth surface did not bind after the queue's HTILE write");
+    outcome.waitedUnderMutex = Recorder::ThreadHookWaits() != waits;
+    outcome.after = HtileSettleCounts();
+    Recorder::Active()->Sync();
+    const auto* words = WordsAt(htile, 0);
+    outcome.first = words[0];
+    outcome.uniform = AllWords(words, words[0]);
+    return outcome;
+}
+
+void UnorderedWritesSkipTheSettle(AgcDriver::VulkanDevice& device) {
+    using AgcDriver::Graphics::Recorder;
+    constexpr std::uint32_t Reader = 0x20u;
+    constexpr std::uint32_t Writer = 0x28u;
+    Recorder::SetOrderedReadModeForTest(Recorder::OrderedReads::On);
+    const auto other = BindBehindQueueWrite(device, 0x5u, 0x5u, Writer);
+    std::printf("HTILE behind another queue's unordered write: settled=%d waited=%d first=0x%08x\n", other.settled, other.waitedUnderMutex, other.first);
+    Require(!other.settled && other.after.settled == other.before.settled, "the settle waited for another queue's unordered HTILE write");
+    Require(other.after.unordered == other.before.unordered + 1u && other.after.unorderedTaken == other.before.unorderedTaken + 1u, "the store-back did not read the HTILE behind another queue's unordered write without a wait");
+    Require(!other.waitedUnderMutex, "the bind waited for another queue's unordered HTILE write under the GPU mutex");
+    Require(other.uniform && other.first == 0x5u, "the HTILE behind another queue's unordered write changed");
+
+    const auto cleared = BindBehindQueueWrite(device, 0xf0u, 0xf0u, Writer);
+    std::printf("cleared HTILE behind another queue's unordered write: settled=%d waited=%d first=0x%08x\n", cleared.settled, cleared.waitedUnderMutex, cleared.first);
+    Require(!cleared.settled && cleared.after.unorderedTaken == cleared.before.unorderedTaken + 1u, "the store-back of a cleared HTILE did not take the unordered settle");
+    Require(cleared.uniform && cleared.first == 0xfffc000fu, "the cleared HTILE behind another queue's unordered write was not stored back as expanded");
+
+    const auto own = BindBehindQueueWrite(device, 0x5u, 0xf0u, Reader);
+    std::printf("HTILE behind the queue's own write: settled=%d waited=%d first=0x%08x\n", own.settled, own.waitedUnderMutex, own.first);
+    Require(own.settled && own.after.unordered == own.before.unordered, "the settle skipped the queue's own HTILE write");
+    Require(own.uniform && own.first == 0xfffc000fu, "the HTILE cleared by the queue's own write was not stored back as expanded");
+
+    const auto unknown = BindBehindQueueWrite(device, 0x5u, 0xf0u, Recorder::UnknownWriter);
+    std::printf("HTILE behind a write without a queue: settled=%d waited=%d first=0x%08x\n", unknown.settled, unknown.waitedUnderMutex, unknown.first);
+    Require(unknown.settled && unknown.after.unordered == unknown.before.unordered, "the settle skipped an HTILE write without a known queue");
+    Require(unknown.uniform && unknown.first == 0xfffc000fu, "the HTILE cleared by a write without a queue was not stored back as expanded");
+
+    Recorder::SetOrderedReadModeForTest(Recorder::OrderedReads::Off);
+    const auto off = BindBehindQueueWrite(device, 0x5u, 0xf0u, Writer);
+    std::printf("HTILE behind another queue's write with ordered reads off: settled=%d waited=%d first=0x%08x\n", off.settled, off.waitedUnderMutex, off.first);
+    Require(off.settled && off.after.unordered == off.before.unordered, "the settle skipped another queue's HTILE write with ordered reads off");
+    Require(off.uniform && off.first == 0xfffc000fu, "the HTILE cleared by another queue's write was not stored back as expanded with ordered reads off");
+    Recorder::SetOrderedReadModeForTest(std::nullopt);
+}
+
 void SettleSwitchOff(AgcDriver::VulkanDevice& device) {
     auto& htile = NewBlock();
     const auto target = SettleTarget(htile);
@@ -655,6 +734,7 @@ int main(int argc, char** argv) {
                 SettleLeavesFillsToTheGpu(*device);
                 SettleRefusedUnderMutex(*device);
                 WriteAfterSettleIsObserved(*device);
+                UnorderedWritesSkipTheSettle(*device);
             }
             LibcRunShutdown_nid_postfix();
             std::puts("HTILE settle tests passed");

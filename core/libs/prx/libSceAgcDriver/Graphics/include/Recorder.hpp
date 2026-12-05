@@ -364,6 +364,15 @@ public:
     enum class OrderedReads : std::uint8_t { Off, On, Verify };
     static void SetReadOrder(const ReadOrder& order);
     static ReadOrder ThreadReadOrder();
+    class ReadOrderScope {
+    public:
+        explicit ReadOrderScope(const ReadOrder& order) : previous(ThreadReadOrder()) { SetReadOrder(order); }
+        ~ReadOrderScope() { SetReadOrder(previous); }
+        ReadOrderScope(const ReadOrderScope&) = delete;
+        ReadOrderScope& operator=(const ReadOrderScope&) = delete;
+    private:
+        ReadOrder previous;
+    };
     static std::uint64_t NotedWrites();
     static OrderedReads OrderedReadMode();
     static void SetOrderedReadModeForTest(std::optional<OrderedReads> mode);
@@ -399,6 +408,9 @@ public:
         std::uint64_t note;
         int value;
         std::int64_t word = -1;
+        std::uint32_t queue = UnknownWriter;
+        WriterSource source{};
+        bool done = false;
     };
     std::vector<PendingWrite> PendingWritesOver(std::uint64_t address, std::size_t bytes) const;
     void PendingWriteRanges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) const;

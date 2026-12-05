@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -26,8 +27,13 @@ struct HtileSettleStatistics {
     std::uint64_t settled = 0;
     std::uint64_t taken = 0;
     double waitedMs = 0;
+    std::uint64_t unordered = 0;
+    std::uint64_t unorderedTaken = 0;
+    std::uint64_t unorderedRefused = 0;
+    std::uint64_t unorderedVerified = 0;
 };
 HtileSettleStatistics HtileSettleCounts();
+std::string TakeHtileSettleWriters();
 bool DepthTargetOverlaps(const DepthTarget& target, std::uint64_t address, std::uint64_t bytes);
 const char* DepthPlanesObligation(VkDevice device, std::uint64_t address, std::uint64_t bytes);
 const char* DepthTargetObligation(const Context& context, const DepthTarget& target, bool depthWritten);

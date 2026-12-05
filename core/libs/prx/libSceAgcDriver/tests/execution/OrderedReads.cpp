@@ -171,6 +171,32 @@ void CheckOrdering(Recorder& recorder, std::uint64_t address) {
     note(Writer);
     Require(unordered(), "a finished batch's write still counted as ordered");
     finish();
+
+    const auto noteRange = [&](std::uint32_t queue, std::uint64_t begin, std::uint64_t end) {
+        const Recorder::WriterScope writer(queue);
+        const std::array ranges{std::pair{begin, end}};
+        recorder.NotePendingWrites(ranges);
+    };
+    constexpr std::uint64_t mebibyte = std::uint64_t{1} << 20u;
+    point(Reader);
+    noteRange(Reader, address + 64 - 2u * mebibyte, address + 64);
+    Require(!unordered(), "the queue's own write over more than a mebibyte that starts far below the read was skipped");
+    finish();
+
+    point(Reader);
+    noteRange(Reader, address + 20 - mebibyte, address + 20);
+    Require(!unordered(), "the queue's own write of one mebibyte that ends inside the read was skipped");
+    finish();
+
+    point(Reader);
+    noteRange(Reader, address + 16 - mebibyte, address + 16);
+    noteRange(Writer, address - 2u * mebibyte, address + 2u * mebibyte);
+    Require(unordered(), "another queue's later write over the read was not recognized next to the queue's own write that ends at the read");
+    noteRange(Reader, address + 4096, address + 4096 + 2u * mebibyte);
+    Require(unordered(), "the queue's own write above the read hid another queue's later write");
+    noteRange(Reader, address + 19, address + 4096);
+    Require(!unordered(), "the queue's own write that begins inside the read was skipped");
+    finish();
     Recorder::SetReadOrder(previous);
 }
 
