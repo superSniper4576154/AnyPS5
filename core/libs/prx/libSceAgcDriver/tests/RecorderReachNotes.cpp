@@ -365,6 +365,18 @@ void ListLivesWithItsBatch() {
     Expect(!recorder.PendingReachOverlaps(Base + 32, 4), "a finished batch's shared list is still pending");
 }
 
+void InactiveRecorderSeesItsList() {
+    mock = MockDevice{};
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Recorder recorder(mockContext());
+    recorder.Activate();
+    recorder.NotePendingWrite(Base, 64);
+    Recorder other(mockContext());
+    other.Activate();
+    NoteReach(recorder, {{Base + 0x1000, Base + 0x1040}}, true);
+    Expect(recorder.PendingReachOverlaps(Base + 0x1000, 4) && recorder.PendingWriteOverlaps(Base + 0x1000, 4), "a recorder that is no longer active missed the shared list noted after its last published pending writes");
+}
+
 }
 
 int main() {
@@ -377,6 +389,7 @@ int main() {
         SharedListsAnswerLikeEntries();
         ListIsPublishedBeforeItsSubmit();
         ListLivesWithItsBatch();
+        InactiveRecorderSeesItsList();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;
