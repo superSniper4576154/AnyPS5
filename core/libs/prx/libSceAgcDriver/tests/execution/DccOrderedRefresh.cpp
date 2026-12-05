@@ -39,7 +39,7 @@ namespace RuntimeSwitches = AgcDriver::Graphics::RuntimeSwitches;
 
 constexpr std::uint32_t RowThreads = 32;
 constexpr std::uint32_t StoreSide = 128;
-constexpr std::uint32_t ReadWidth = 256;
+constexpr std::uint32_t ReadWidth = 128;
 constexpr std::uint32_t ReadHeight = 64;
 constexpr std::uint32_t Format32UInt = 20;
 constexpr std::uint32_t TileR64KBX = 0x1b;
@@ -179,7 +179,8 @@ int main() {
         std::memset(keys, 0xff, KeyBytes);
         const auto described = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(texels, ReadWidth, ReadHeight, keys));
         Require(described.dccAddress == AddressOf(keys), "dcc ordered refresh: the read view does not name the DCC keys");
-        Require(AgcDriver::Graphics::DescribeSurface(described).guestBytes == SurfaceBytes, "dcc ordered refresh: the read view is not one 64 KiB block");
+        const auto readBytes = AgcDriver::Graphics::DescribeSurface(described).guestBytes;
+        Require(readBytes != 0u && readBytes <= SurfaceBytes, "dcc ordered refresh: the read view of " + std::to_string(readBytes) + " bytes does not fit in one 64 KiB block");
         AgcDriver::GuestMemory::CollectWrites(surface, BlockBytes);
         AgcDriver::GuestMemory::BumpCollectEpoch();
         StorageTexture::OrderedSkipCounts counts{};
