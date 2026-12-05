@@ -126,6 +126,8 @@ int main() {
     setVariable("APS5_VERIFY_PERSISTENT_GUEST_MEMORY", "1");
     const char* pagesValue = std::getenv("APS5_STAGING_DIRTY_PAGES");
     const bool pages = pagesValue != nullptr && pagesValue[0] != '\0' && pagesValue[0] != '0';
+    const char* adoptValue = std::getenv("APS5_ADOPT_RESIDENT_SHADOWS");
+    const bool adopt = adoptValue != nullptr && adoptValue[0] != '\0' && adoptValue[0] != '0';
     void* block = nullptr;
     try {
         {
@@ -149,10 +151,16 @@ int main() {
         Dispatch(IncrementCode.data(), data, RegionBytes);
         Expect(data, 1, "first use");
         const auto before = ResidentUses();
-        const auto quietBefore = AgcDriver::Graphics::ResidentShadowCountsForTests().refreshedBytes;
+        const auto beforeCounts = AgcDriver::Graphics::ResidentShadowCountsForTests();
+        const auto quietBefore = beforeCounts.refreshedBytes;
         Dispatch(IncrementCode.data(), data, RegionBytes);
         Expect(data, 2, "second use");
         const auto counts = AgcDriver::Graphics::ResidentShadowCountsForTests();
+        if (adopt) {
+            check(counts.adopted > beforeCounts.adopted, "with APS5_ADOPT_RESIDENT_SHADOWS a new build adopted no resident shadow (held elsewhere " + std::to_string(counts.adoptHeld - beforeCounts.adoptHeld) + ", copied from shadows " + std::to_string(counts.fromResident - beforeCounts.fromResident) + ")");
+            check(counts.fromResident == beforeCounts.fromResident, "with APS5_ADOPT_RESIDENT_SHADOWS a new build still copied " + std::to_string(counts.fromResident - beforeCounts.fromResident) + " resident shadows into its own buffer");
+            std::puts("staging dirty blocks: a new build bound the resident shadow without copying it");
+        }
         check(ResidentUses() > before, "the second use of an unchanged written region did not take its resident shadow (captures " + std::to_string(counts.captures) + ", refusals " + std::to_string(counts.captureRefusals) + ", absent " + std::to_string(counts.absentMisses) + ", import " + std::to_string(counts.importMisses) + ", tracker " + std::to_string(counts.trackerMisses) + ")");
         const auto quiet = AgcDriver::Graphics::ResidentShadowCountsForTests().refreshedBytes - quietBefore;
         check(quiet == 0, "the second use of an unchanged written region copied " + std::to_string(quiet) + " bytes from its import");
@@ -163,6 +171,7 @@ int main() {
         Dispatch(IncrementCode.data(), data, RegionBytes);
         Expect(data, 101, "a use after CPU stores into the first block");
         const auto refreshAfter = AgcDriver::Graphics::ResidentShadowCountsForTests();
+        if (adopt) check(refreshAfter.adopted > refreshBefore.adopted && refreshAfter.fromResident == refreshBefore.fromResident, "with APS5_ADOPT_RESIDENT_SHADOWS an adopted shadow refreshed after a CPU store was copied instead");
         check(refreshAfter.refreshed > refreshBefore.refreshed, "the use after a CPU store refreshed no resident shadow");
         const auto copied = refreshAfter.refreshedBytes - refreshBefore.refreshedBytes;
         check(copied != 0 && copied < RegionBytes, "the refresh after a CPU store into one block copied " + std::to_string(copied) + " bytes of a " + std::to_string(RegionBytes) + "-byte region");

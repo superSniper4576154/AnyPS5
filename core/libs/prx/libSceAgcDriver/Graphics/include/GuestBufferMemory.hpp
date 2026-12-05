@@ -275,6 +275,8 @@ struct ResidentShadowCounts {
     std::uint64_t refreshed = 0;
     std::uint64_t refreshedBytes = 0;
     std::uint64_t refreshedPages = 0;
+    std::uint64_t adopted = 0;
+    std::uint64_t adoptHeld = 0;
     std::uint64_t trackerMisses = 0;
     std::uint64_t absentMisses = 0;
     std::uint64_t importMisses = 0;
@@ -922,7 +924,7 @@ private:
     bool bindableInPlace(std::uint64_t offset, bool addressable) const;
     // Records the import-to-buffer copies of the given gpuCopy regions into the open batch, with
     // the barriers that order them after earlier recorded writes and before the shaders reading them.
-    void recordGpuCopies(std::span<Region* const> copies, bool addressable);
+    void recordGpuCopies(std::span<Region* const> copies, bool addressable, bool fresh = false);
     struct CoherentRead {
         std::uint64_t begin = 0;
         std::uint64_t end = 0;
