@@ -1365,6 +1365,7 @@ struct VulkanDevice::State {
             resourceCache.Clear();
             Graphics::ClearRetainedSpaces(device);
             Graphics::ClearCachedTextures(device);
+            Graphics::BdaResources::ClearTables(device);
             Graphics::ClearSnapshotCopies(device);
             Graphics::ClearUploadCopies(device);
             Graphics::ClearImageMirrors(device);
