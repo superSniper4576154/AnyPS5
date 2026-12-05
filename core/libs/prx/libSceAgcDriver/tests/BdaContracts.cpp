@@ -264,6 +264,7 @@ std::vector<std::size_t> CallDepths(const std::vector<std::uint32_t>& spirv, con
     std::uint32_t callerId = 0;
     std::uint32_t calleeId = 0;
     for (std::size_t at = 5; at < spirv.size() && (spirv[at] >> 16u) != 0u; at += spirv[at] >> 16u) {
+        if ((spirv[at] & 0xffffu) == spv::OpEntryPoint && std::strcmp(reinterpret_cast<const char*>(&spirv[at + 3u]), caller) == 0) callerId = spirv[at + 2u];
         if ((spirv[at] & 0xffffu) != spv::OpName) continue;
         const auto* name = reinterpret_cast<const char*>(&spirv[at + 2u]);
         if (std::strcmp(name, caller) == 0) callerId = spirv[at + 1u];
