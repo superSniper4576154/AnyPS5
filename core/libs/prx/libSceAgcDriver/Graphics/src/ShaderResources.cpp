@@ -6683,7 +6683,9 @@ bool ShaderResources::StoredThroughAddresses(std::uint64_t address, std::uint64_
     static const bool enabled = std::getenv("APS5_NO_ADDRESS_STORE_WRITTEN") == nullptr;
     if (!enabled || !usesBda || bdaReadOnly || address == 0 || bytes == 0) return false;
     if (target != nullptr && overlap(address, static_cast<std::size_t>(bytes), target->MemoryAddress(), target->bytes)) return false;
-    return !overlap(address, static_cast<std::size_t>(bytes), indexAddress, indexBytes);
+    if (overlap(address, static_cast<std::size_t>(bytes), indexAddress, indexBytes)) return false;
+    const auto owner = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(address), false);
+    return owner == nullptr || owner->address > address || address + bytes > owner->address + owner->bytes || owner->HostWritable();
 }
 
 std::size_t ShaderResources::addGuestBuffer(std::span<const std::uint32_t> words, const ColorTarget* target, std::uint64_t indexAddress, std::size_t indexBytes, bool written, bool atomic, bool read, std::uint32_t extent, std::uint32_t readBound) {
