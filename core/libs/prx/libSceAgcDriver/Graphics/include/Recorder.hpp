@@ -204,7 +204,12 @@ public:
     static constexpr VkAccessFlags PassStartAccess = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     static VkAccessFlags PassStartReads() { return KeepRenderPass() ? PassStartAccess | VK_ACCESS_INDIRECT_COMMAND_READ_BIT : PassStartAccess; }
     static VkAccessFlags ExactCovering(VkAccessFlags access) { return ExactBarriers() ? access | PassStartReads() : access; }
-    DrawPassStart StartDrawPass(std::uint64_t key, bool forced, bool fenced, const PassAccess& access, bool secondaryContents = false);
+    DrawPassStart StartDrawPass(std::uint64_t key, bool forced, bool fenced, const PassAccess& access, bool secondaryContents = false, bool slotBefore = false);
+    bool HasPassSlot() const { return open != nullptr && open->renderPass.open && open->passSlot < open->writerSplits.size(); }
+    VkCommandBuffer PassSlotCommands();
+    bool PassAllows(const PassAccess& access);
+    static std::uint64_t PassSlotSplits();
+    static std::uint64_t PassSlotUses();
     void LeaveRenderPassOpen(std::uint64_t key, std::uint32_t timing, bool fenced, const PassAccess& access, std::function<void(CommandState&)> afterPass = {}, bool secondaryContents = false);
     void AfterRenderPass(std::function<void(Recorder&)> work);
     void SealPassWriteOnly();
@@ -915,6 +920,12 @@ public:
     // (or APS5_NO_BARRIER_ELISION=1) records every leading barrier, as before.
     static bool MergeBarriers();
     static void CountMerged(CommandClass which);
+    static constexpr std::size_t PassCloseBindless = static_cast<std::size_t>(CommandClass::Count);
+    static constexpr std::size_t PassCloseUnclassified = PassCloseBindless + 1;
+    static constexpr std::size_t PassCloseKinds = PassCloseUnclassified + 1;
+    static void ClaimPassClose(std::size_t kind);
+    static std::array<std::uint64_t, PassCloseKinds> PassClosesByKind();
+    static const char* PassCloseKindName(std::size_t kind);
     static bool BarrierBatch();
     static bool ElideCovered(CommandClass which, const BarrierMask& wanted, VkAccessFlags covered);
     // Hazard tracker, counting mode (APS5_BARRIER_VALIDATE=1): every command tells the tracker
@@ -1006,6 +1017,7 @@ private:
             std::size_t reaches = 0;
         };
         std::vector<WriterSplit> writerSplits;
+        std::size_t passSlot = ~std::size_t{0};
         CommandState graphicsState;
         VkFence fence = VK_NULL_HANDLE;
         std::vector<std::shared_ptr<void>> kept;
@@ -1238,6 +1250,8 @@ private:
     // Commands() would close).
     std::uint32_t beginTiming(std::uint64_t key);
     VkCommandBuffer beginExtraCommands(const char* what);
+    void splitBeforePass();
+    bool startingPass = false;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> argumentRanges;
     static std::optional<std::uint32_t> timingIndex(const Batch& batch, std::uint32_t handle);
     // Vulkan entry points resolved once (constructor): the loader's vkGetDeviceProcAddr is a name

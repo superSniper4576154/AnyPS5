@@ -1098,6 +1098,25 @@ void reportDraw(const std::array<double, PhaseCount>& us, const ShaderResources:
     const std::array<std::uint64_t, 3> prologue{Recorder::PrologueUses(), Recorder::PrologueRefusals(), Recorder::WriterSplits()};
     if (prologue != reportedPrologue && room()) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "; indirect rewrites ahead of the pass %llu, refused %llu, writer splits %llu", static_cast<unsigned long long>(prologue[0] - reportedPrologue[0]), static_cast<unsigned long long>(prologue[1] - reportedPrologue[1]), static_cast<unsigned long long>(prologue[2] - reportedPrologue[2]));
     reportedPrologue = prologue;
+    static std::array<std::uint64_t, 2> reportedSlots{};
+    const std::array<std::uint64_t, 2> slots{Recorder::PassSlotSplits(), Recorder::PassSlotUses()};
+    if (slots != reportedSlots && room()) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "; pass slots %llu, bindless publications into them %llu", static_cast<unsigned long long>(slots[0] - reportedSlots[0]), static_cast<unsigned long long>(slots[1] - reportedSlots[1]));
+    reportedSlots = slots;
+    static std::array<std::uint64_t, Recorder::PassCloseKinds> reportedCloses{};
+    const auto closes = Recorder::PassClosesByKind();
+    if (closes != reportedCloses && room()) {
+        std::array<std::size_t, Recorder::PassCloseKinds> order{};
+        for (std::size_t kind = 0; kind < order.size(); ++kind) order[kind] = kind;
+        std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return closes[a] - reportedCloses[a] > closes[b] - reportedCloses[b]; });
+        n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "; passes ended by a command, by kind:");
+        for (std::size_t rank = 0; rank < 8u && room(); ++rank) {
+            const auto kind = order[rank];
+            const auto count = closes[kind] - reportedCloses[kind];
+            if (count == 0u) break;
+            n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), " %s %llu", Recorder::PassCloseKindName(kind), static_cast<unsigned long long>(count));
+        }
+    }
+    reportedCloses = closes;
     if (room()) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "%s, %llu draws continued one; waited or synchronous because:", listed ? ")" : "", static_cast<unsigned long long>(profile.passesContinued));
     for (std::size_t i = SyncNone + 1; i < SyncCount && room(); ++i) {
         if (profile.reasons[i] != 0) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), " %s %llu", SyncReasonNames[i], static_cast<unsigned long long>(profile.reasons[i]));
@@ -3664,7 +3683,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     const bool indirectForced = gpuIndirect && !(keptIndirect.has_value() && !keptIndirect->copy) && !hoistedMesh;
     const bool meshForced = meshIndirect && !keptMesh && !hoistedMesh;
     const std::array<bool, ForcedPassReasons> forcedBy{inputs.indexInputBehindGpuWrite, capture, readsTarget, indirectForced, meshForced, captured, heap, !record.staged.empty(), mergePass == MergePass::Stage, PixelFunctionLdsSubgroup(shaders) != 0u};
-    const auto start = recorder->StartDrawPass(passKey, std::ranges::any_of(forcedBy, [](bool forced) { return forced; }), fenced, passAccess, parallelThis);
+    const auto start = recorder->StartDrawPass(passKey, std::ranges::any_of(forcedBy, [](bool forced) { return forced; }), fenced, passAccess, parallelThis, keepHeapPass);
     if (start.reason == PassBreak::Forced) CountForcedPass(forcedBy);
     if (record.spaceKeep != nullptr) *record.spaceKeep = reserveSpaceKeep(*recorder, resources);
     for (const auto& target : record.multisampleTargets) KeepMultisampleTarget_nid_no_patch(target);

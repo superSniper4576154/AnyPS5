@@ -503,6 +503,7 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
     }
     const bool perUse = resolution.perUse;
     entries[key] = Entry{value, std::move(resolution), lastUsed};
+    if (Recorder::KeepRenderPass()) placedKeys.push_back(key);
     ++surfaceEpoch;
     if (perUse && perUseKeys.insert(key).second) ++perUseEpoch;
 }
@@ -884,6 +885,9 @@ void TextureService::checkMapping(Recorder& recorder) {
 void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& recorder) {
     Require(GuestMemory::GpuMutex().HeldByThisThread(), "the texture service publishes only under the GPU lock");
     const auto started = std::chrono::steady_clock::now();
+    bool trySlot = false;
+    std::vector<PassSampled> placedImages;
+    Ranges placedRanges;
     {
         Lock lock(mutex);
         if (check.state == CheckState::Open) {
@@ -911,8 +915,31 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
         refreshPerUse(served, recorder, lock);
         retireNow(recorder);
         ++totals.serves;
+        trySlot = Recorder::KeepRenderPass() && recorder.HasPassSlot() && !placedKeys.empty();
+        for (const auto& key : placedKeys) {
+            if (!trySlot) break;
+            const auto entry = entries.find(key);
+            if (entry == entries.end()) continue;
+            const auto image = resolver->ViewedImage(entry->second.resolution);
+            if (!image.has_value()) {
+                trySlot = false;
+                break;
+            }
+            if (image->image != VK_NULL_HANDLE) placedImages.push_back(*image);
+            if (entry->second.resolution.bytes != 0u) placedRanges.emplace_back(entry->second.resolution.address, entry->second.resolution.address + entry->second.resolution.bytes);
+        }
+        placedKeys.clear();
     }
-    table.Publish(recorder);
+    if (trySlot) {
+        table.Publish(recorder, [&] {
+            PassAccess access;
+            access.reads = placedRanges;
+            access.sampled = placedImages;
+            return recorder.PassAllows(access);
+        });
+    } else {
+        table.Publish(recorder);
+    }
     std::lock_guard lock(mutex);
     totals.serveNanoseconds += Elapsed(started);
 }
