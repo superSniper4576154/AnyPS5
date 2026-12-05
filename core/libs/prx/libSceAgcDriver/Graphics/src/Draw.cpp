@@ -2762,11 +2762,20 @@ void recordDrawCommands(const Context& context, VkCommandBuffer commands, const 
 // the record's dword as the first vertex / instance, and the constant is what the fixed-function
 // fetch must start at). The scratch is kept until the batch completed. Returns whether a copy was
 // rewritten; `argumentBuffer`/`argumentOffset` receive where the draw reads the records.
-bool recordIndirectArguments(const Context& context, VkCommandBuffer commands, Recorder* recorder, bool recorded, const IndirectRecord& indirect, std::unique_ptr<DeviceBuffer>& scratch, std::shared_ptr<Buffer>& snapshot, VkBuffer& argumentBuffer, VkDeviceSize& argumentOffset, const std::function<void(std::uint32_t)>& countBarrier) {
-    using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
-    const auto* args = indirect.args;
+struct IndirectArguments {
+    bool rewritten = false;
+    bool inPlace = false;
+    bool copy = false;
+};
+
+void recordIndirectBarrier(const Context& context, VkCommandBuffer commands, const std::function<void(std::uint32_t)>& countBarrier) {
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
     countBarrier(1);
+}
+
+IndirectArguments planIndirectArguments(const Context& context, Recorder* recorder, const IndirectRecord& indirect, std::shared_ptr<Buffer>& snapshot, VkBuffer& argumentBuffer, VkDeviceSize& argumentOffset) {
+    using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
+    const auto* args = indirect.args;
     const bool rewritten = args->vertexRule == Rule::Constant || args->instanceRule == Rule::Constant;
     const auto bytes = static_cast<std::size_t>(args->RangeBytes());
     const auto* source = reinterpret_cast<const std::byte*>(args->arguments);
@@ -2781,16 +2790,23 @@ bool recordIndirectArguments(const Context& context, VkCommandBuffer commands, R
         }
         argumentBuffer = snapshot->Handle();
         argumentOffset = 0;
-        return rewritten;
-    }
-    if (recorded) {
-        // Read in place from the import when the batch runs (a synchronous draw waits for its own).
-        recorder->NotePendingRead(args->arguments, static_cast<std::size_t>(args->RangeBytes()), Recorder::ReadKind::Indirect);
-        if (args->countIndirect) recorder->NotePendingRead(args->countAddress, 4, Recorder::ReadKind::Indirect);
+        return {rewritten, false, false};
     }
     argumentBuffer = indirect.argumentImport->buffer;
     argumentOffset = HostImportOffset(*indirect.argumentImport, args->arguments);
-    if (!rewritten) return false;
+    return {rewritten, true, rewritten};
+}
+
+void noteIndirectReads(Recorder& recorder, const IndirectRecord& indirect) {
+    const auto* args = indirect.args;
+    recorder.NotePendingRead(args->arguments, static_cast<std::size_t>(args->RangeBytes()), Recorder::ReadKind::Indirect);
+    if (args->countIndirect) recorder.NotePendingRead(args->countAddress, 4, Recorder::ReadKind::Indirect);
+}
+
+void recordIndirectCopy(const Context& context, VkCommandBuffer commands, const IndirectRecord& indirect, std::unique_ptr<DeviceBuffer>& scratch, VkBuffer& argumentBuffer, VkDeviceSize& argumentOffset, const std::function<void(std::uint32_t)>& countBarrier) {
+    using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
+    const auto* args = indirect.args;
+    const auto bytes = static_cast<std::size_t>(args->RangeBytes());
     scratch = std::make_unique<DeviceBuffer>(context, bytes, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     CopyBuffer(context, commands, argumentBuffer, argumentOffset, scratch->Handle(), 0, bytes);
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -2805,7 +2821,14 @@ bool recordIndirectArguments(const Context& context, VkCommandBuffer commands, R
     countBarrier(1);
     argumentBuffer = scratch->Handle();
     argumentOffset = 0;
-    return true;
+}
+
+bool recordIndirectArguments(const Context& context, VkCommandBuffer commands, Recorder* recorder, bool recorded, const IndirectRecord& indirect, std::unique_ptr<DeviceBuffer>& scratch, std::shared_ptr<Buffer>& snapshot, VkBuffer& argumentBuffer, VkDeviceSize& argumentOffset, const std::function<void(std::uint32_t)>& countBarrier) {
+    recordIndirectBarrier(context, commands, countBarrier);
+    const auto plan = planIndirectArguments(context, recorder, indirect, snapshot, argumentBuffer, argumentOffset);
+    if (plan.inPlace && recorded) noteIndirectReads(*recorder, indirect);
+    if (plan.copy) recordIndirectCopy(context, commands, indirect, scratch, argumentBuffer, argumentOffset, countBarrier);
+    return plan.rewritten;
 }
 
 void recordCaptureBarrier(const Context& context, VkCommandBuffer commands) {
@@ -3453,7 +3476,23 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     resources.RequireGuestBuffers();
     if (UsesMeshWindow(shaders)) PrepareMeshWindow(context);
     const bool parallelThis = ParallelAtlasEnabled() && !DrawFaultTokens() && state.depth.has_value() && !state.hasColorTarget && state.samples == 1u && !state.rasterizerDiscard && pipeline->DynamicRendering() && !pipeline->BindsColor() && !recorder->CountingSamples() && !gpuIndirect && !meshIndirect && !captured;
-    const std::array<bool, ForcedPassReasons> forcedBy{inputs.indexInputBehindGpuWrite, capture, readsTarget, gpuIndirect, meshIndirect, captured, heap, !record.staged.empty(), mergePass == MergePass::Stage, PixelFunctionLdsSubgroup(shaders) != 0u};
+    std::unique_ptr<DeviceBuffer> scratch;
+    std::shared_ptr<Buffer> argumentSnapshot;
+    std::shared_ptr<Buffer> meshArguments;
+    VkBuffer argumentBuffer = VK_NULL_HANDLE;
+    VkDeviceSize argumentOffset = 0;
+    bool rewritten = false;
+    const bool keepIndirect = Recorder::KeepRenderPass() && !captured && !capture;
+    std::optional<IndirectArguments> keptIndirect;
+    if (keepIndirect && gpuIndirect && !meshIndirect) {
+        keptIndirect = planIndirectArguments(context, recorder, *record.indirect, argumentSnapshot, argumentBuffer, argumentOffset);
+        rewritten = keptIndirect->rewritten;
+    }
+    const bool meshOnGpu = meshIndirect && record.indirect->path == IndirectDrawPath::Gpu && (record.indirect->argumentImport == nullptr || record.indirect->argumentImport->address != 0);
+    const bool keptMesh = keepIndirect && meshIndirect && !meshOnGpu;
+    const bool indirectForced = gpuIndirect && !(keptIndirect.has_value() && !keptIndirect->copy);
+    const bool meshForced = meshIndirect && !keptMesh;
+    const std::array<bool, ForcedPassReasons> forcedBy{inputs.indexInputBehindGpuWrite, capture, readsTarget, indirectForced, meshForced, captured, heap, !record.staged.empty(), mergePass == MergePass::Stage, PixelFunctionLdsSubgroup(shaders) != 0u};
     const auto start = recorder->StartDrawPass(passKey, std::ranges::any_of(forcedBy, [](bool forced) { return forced; }), fenced, passAccess, parallelThis);
     if (start.reason == PassBreak::Forced) CountForcedPass(forcedBy);
     if (record.spaceKeep != nullptr) *record.spaceKeep = reserveSpaceKeep(*recorder, resources);
@@ -3464,6 +3503,11 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     outcome.passBreak = start.reason;
     const auto commands = start.commands;
     auto& recording = recorder->GraphicsState();
+    if (keptIndirect.has_value() && keptIndirect->inPlace) noteIndirectReads(*recorder, *record.indirect);
+    if (keptMesh) {
+        meshArguments = recordMeshArguments(context, VK_NULL_HANDLE, recorder, true, state, draw, *record.indirect, countBarrier, inputs.restartTable);
+        argumentBuffer = meshArguments->Handle();
+    }
     if (!continued) {
         recorder->PrepareSampleSlot();
         PerformanceTrace::Amount(PerformanceTrace::RenderPassScope, 1);
@@ -3485,12 +3529,6 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         }
         recorder->NoteAccess(CommandClass::Draw, Recorder::Access{reads, resources.GpuWrites(), images, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | inputs.shaderStages, resources.HoldsLease()});
     }
-    std::unique_ptr<DeviceBuffer> scratch;
-    std::shared_ptr<Buffer> argumentSnapshot;
-    std::shared_ptr<Buffer> meshArguments;
-    VkBuffer argumentBuffer = VK_NULL_HANDLE;
-    VkDeviceSize argumentOffset = 0;
-    bool rewritten = false;
     if (!meshIndirect && !inputs.restartTable.empty()) meshArguments = directMeshArguments(context, draw, inputs.restartTable);
     static const bool timeEachDraw = std::getenv("APS5_PROFILE_GPU_DRAWS") != nullptr;
     auto eachDrawTiming = Recorder::NoTiming;
@@ -3517,7 +3555,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         if (start.barrier && start.covered && !capture && record.proxies.empty()) {
             Recorder::CountMerged(CommandClass::Draw);
         } else if (start.barrier) {
-            const VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+            const VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT};
             context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0, 1, &before, 0, nullptr, 0, nullptr);
             countBarrier(1);
         }
@@ -3533,9 +3571,12 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
             countBarrier(1);
             meshArguments = state.tessellationCapture->header;
             argumentBuffer = meshArguments->Handle();
-        } else if (meshIndirect) {
+        } else if (meshIndirect && !keptMesh) {
             meshArguments = recordMeshArguments(context, cb, recorder, true, state, draw, *record.indirect, countBarrier, inputs.restartTable);
             argumentBuffer = meshArguments->Handle();
+        } else if (gpuIndirect && keptIndirect.has_value()) {
+            recordIndirectBarrier(context, cb, countBarrier);
+            if (keptIndirect->copy) recordIndirectCopy(context, cb, *record.indirect, scratch, argumentBuffer, argumentOffset, countBarrier);
         } else if (gpuIndirect) {
             rewritten = recordIndirectArguments(context, cb, recorder, true, *record.indirect, scratch, argumentSnapshot, argumentBuffer, argumentOffset, countBarrier);
         }
