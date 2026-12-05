@@ -62,6 +62,7 @@ struct SpirvTargetOptions {
     bool bindlessImages = false;
     bool programValidated = false;
     bool instructionsIndexed = false;
+    std::uint32_t leanOverhead = 0;
     std::size_t wordLimit = std::numeric_limits<std::size_t>::max();
 };
 

@@ -414,6 +414,7 @@ private:
         append(key, value.spannedUnreachableVerify);
         append(key, value.bindlessImages);
         if (value.runtimeImageDescriptors) append(key, value.runtimeImageDescriptors);
+        if (value.leanOverhead != 0u) append(key, value.leanOverhead);
     }
 };
 

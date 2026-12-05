@@ -74,7 +74,23 @@ void DefineBdaFaultFunction(SpirvEmitterState& state) {
     state.module.AddFunction(spv::OpFunctionEnd);
 }
 
+bool LeanDropsFault(const SpirvEmitterState& state, BdaAbi::FaultReason reason) {
+    if ((state.leanOverhead & BdaAbi::LeanFaultRecords) == 0u) return false;
+    switch (reason) {
+    case BdaAbi::FaultReason::Unmapped:
+    case BdaAbi::FaultReason::Permission:
+    case BdaAbi::FaultReason::Overflow:
+    case BdaAbi::FaultReason::InvalidTable:
+    case BdaAbi::FaultReason::InvalidDescriptor:
+    case BdaAbi::FaultReason::UnlinkedCall:
+    case BdaAbi::FaultReason::WindowLaneSpill:
+    case BdaAbi::FaultReason::SplitState: return true;
+    default: return false;
+    }
+}
+
 void RecordBdaFault(SpirvEmitterState& state, std::uint32_t address, std::uint32_t bytes, std::uint32_t instruction, BdaAbi::FaultReason reason) {
+    if (LeanDropsFault(state, reason)) return;
     if (state.bdaFaultFunction == 0 || !state.program.Info().usesDma) throw std::runtime_error("BDA fault function is missing");
     state.module.AddFunction(spv::OpFunctionCall, TypeVoid(state), state.module.AllocateId(), state.bdaFaultFunction, ConstantU32(state, static_cast<std::uint32_t>(reason)), address, bytes, instruction);
 }
@@ -85,6 +101,7 @@ void RecordBdaFaultReason(SpirvEmitterState& state, std::uint32_t address, std::
 }
 
 void RecordBdaFaultWords(SpirvEmitterState& state, std::uint32_t addressLow, std::uint32_t addressHigh, std::uint32_t bytes, std::uint32_t instruction, BdaAbi::FaultReason reason) {
+    if (LeanDropsFault(state, reason)) return;
     if (state.program.Info().usesDma) {
         const auto u64 = TypeScalarU64(state);
         const auto high = Binary(state, spv::OpShiftLeftLogical, u64, Unary(state, spv::OpUConvert, u64, addressHigh), BdaConstant(state, 32u));

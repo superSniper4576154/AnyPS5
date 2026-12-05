@@ -37,6 +37,11 @@ inline bool RangesOrdered(const Range* ranges, std::size_t count) {
 }
 
 enum class FaultState : std::uint32_t { Empty, Writing, Ready };
+
+inline constexpr std::uint32_t LeanFaultRecords = 1u;
+inline constexpr std::uint32_t LeanHeaderChecks = 2u;
+inline constexpr std::uint32_t LeanLoopGuards = 4u;
+inline constexpr std::uint32_t LeanAll = LeanFaultRecords | LeanHeaderChecks | LeanLoopGuards;
 enum class FaultReason : std::uint32_t { Unmapped = 1, Permission, Overflow, InvalidTable, InvalidRectangle, LoopLimit, Unaligned, InvalidDescriptor, ImageTable, UnlinkedCall, WindowLaneSpill, SplitState, StorePages, BindlessMiss, BindlessRefused };
 
 struct Fault {

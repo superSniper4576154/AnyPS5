@@ -232,6 +232,7 @@ int main(int argc, char** argv) {
         deviceSelectionTests();
         if (argc == 2 && std::string_view(argv[1]) == "--device-selection-cpu") return 0;
         RunBdaContractTests();
+        RunLeanVariantStaticTests();
         const bool importFailures = argc == 2 && std::strcmp(argv[1], "--host-import-failures") == 0;
         if (argc == 2 && !importFailures) {
             const auto shader = MakeBdaTestShader(0x7fff12340000ULL, 32);
@@ -264,6 +265,8 @@ int main(int argc, char** argv) {
             std::cout << "CPU Vulkan device: BDA read and multi-dword write execution not tested\n";
         } else {
             RunBdaExecutionTests(device->GetContext());
+            RunBdaLeanVariantTests(device->GetContext());
+            std::cout << "lean BDA variant tests passed\n";
         }
         RunBdaStoreExecutionTests(device->GetContext());
         std::cout << "BDA store boundary tests passed\n";
