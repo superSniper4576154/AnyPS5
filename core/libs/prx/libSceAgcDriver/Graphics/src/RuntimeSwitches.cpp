@@ -55,6 +55,8 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_SUBMIT_WHEN_IDLE",
     "APS5_SUBMIT_UNLOCKED",
     "APS5_KEEP_RENDER_PASS",
+    "APS5_REACH_NOTE_DEDUP",
+    "APS5_LAZY_READ_NOTES",
 };
 
 struct SwitchValues {
@@ -94,6 +96,8 @@ struct SwitchValues {
             std::getenv("APS5_SUBMIT_WHEN_IDLE") != nullptr,
             std::getenv("APS5_SUBMIT_UNLOCKED") != nullptr,
             std::getenv("APS5_KEEP_RENDER_PASS") != nullptr,
+            std::getenv("APS5_REACH_NOTE_DEDUP") != nullptr,
+            std::getenv("APS5_LAZY_READ_NOTES") != nullptr,
         };
         for (std::size_t index = 0; index < SwitchCount; ++index) set[index].store(environment[index], std::memory_order_relaxed);
     }

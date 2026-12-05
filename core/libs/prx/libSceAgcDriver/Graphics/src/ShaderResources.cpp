@@ -8768,7 +8768,49 @@ void countReachNotes(std::size_t ranges, bool shared, std::chrono::steady_clock:
 
 }
 
+namespace {
+
+enum MarkSection : std::size_t { MarkReads, MarkImages, MarkCopyBacks, MarkWrites, MarkReach, MarkDirect, MarkSectionCount };
+
+struct MarkSectionTotals {
+    std::array<std::atomic<std::uint64_t>, MarkSectionCount> ns{};
+    std::atomic<std::uint64_t> uses{0};
+    std::atomic<std::int64_t> lastReport{0};
+};
+
+MarkSectionTotals& MarkTotals() {
+    static MarkSectionTotals totals;
+    return totals;
+}
+
+struct MarkSplit {
+    bool enabled;
+    std::chrono::steady_clock::time_point last;
+    explicit MarkSplit(bool profiled) : enabled(profiled), last(profiled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
+    MarkSplit(const MarkSplit&) = delete;
+    MarkSplit& operator=(const MarkSplit&) = delete;
+    void Section(MarkSection which) {
+        if (!enabled) return;
+        const auto now = std::chrono::steady_clock::now();
+        MarkTotals().ns[which].fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - last).count()), std::memory_order_relaxed);
+        last = now;
+    }
+    ~MarkSplit() {
+        if (!enabled) return;
+        auto& totals = MarkTotals();
+        const auto uses = totals.uses.fetch_add(1, std::memory_order_relaxed) + 1;
+        const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        auto previous = totals.lastReport.load(std::memory_order_relaxed);
+        if (nowMs - previous < 10000 || !totals.lastReport.compare_exchange_strong(previous, nowMs)) return;
+        const auto us = [&](MarkSection which) { return static_cast<double>(totals.ns[which].load(std::memory_order_relaxed)) / 1e3 / static_cast<double>(uses); };
+        AgcDriver::ProfilePrint_nid_no_patch("[marks] (cumulative) %llu MarkGpuWrites calls, us per call: in-place read notes %.2f, storage images %.2f, copy-backs %.2f, write notes %.2f, reach notes %.2f, direct writes and shadows %.2f\n", static_cast<unsigned long long>(uses), us(MarkReads), us(MarkImages), us(MarkCopyBacks), us(MarkWrites), us(MarkReach), us(MarkDirect));
+    }
+};
+
+}
+
 void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
+    MarkSplit sections(BuildProfiled());
     if (bda != nullptr && program != 0) bda->NameProgram(program);
     if (bda != nullptr && recorder.Device() == context.device) bda->NoteUse(recorder.OpenSerial());
     // The ranges this use reads in place through their host imports (read-only and written elements
@@ -8778,11 +8820,12 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
     const auto kind = !guestMemory.HoldsLease() ? Recorder::ReadKind::DispatchElement : readOnlyLeaseSkip && usesBda && bdaReadOnly ? Recorder::ReadKind::AddressBasedReadOnly : Recorder::ReadKind::AddressBased;
     if (auto split = guestMemory.SplitInPlaceReads()) {
         recorder.NotePendingReadList(std::move(split->space), kind);
-        recorder.NotePendingReads(split->own, kind);
+        recorder.NotePendingReadsOwned(std::move(split->own), kind);
     } else {
-        recorder.NotePendingReads(guestMemory.InPlaceReads(), kind);
+        recorder.NotePendingReadsOwned(guestMemory.InPlaceReads(), kind);
     }
     GuestBufferMemory::DropCarriedShadowsOver(guestMemory.DescriptorReads());
+    sections.Section(MarkReads);
     const auto inRun = std::exchange(afterRunSelf, nullptr);
     if (SkipWriteBack()) return;
     for (std::size_t index = 0; index < storageTextures.size(); ++index) {
@@ -8798,6 +8841,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
         }
         static_cast<void>(DepthSurfaceStoreBack(context, *storageTextures[index]));
     }
+    sections.Section(MarkImages);
     // Written sub-ranges of buffers the GPU copied out of a host import go back into it by the GPU,
     // recorded here after the work: those regions then need no CPU write-back (HasCopiedWrites),
     // and the note and mark below cover them like direct writes.
@@ -8812,6 +8856,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
         guestMemory.RecordCopyBacks(recorder);
     }
     if (bda) bda->RecordStorePageGather(recorder);
+    sections.Section(MarkCopyBacks);
     // Only the written elements' ranges (AddWritable): a read-only element is neither noted here
     // nor marked as a direct write, so CPU reads of its memory never wait for this work.
     {
@@ -8833,6 +8878,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
         }
         if (usesBda && !bdaReadOnly && Recorder::CountsTableStores()) recorder.NoteStoreTables(program, descriptorTables);
         recorder.NotePendingWrites(guestMemory.Writes());
+        sections.Section(MarkWrites);
         if (usesBda && !bdaReadOnly) {
             const auto started = BuildProfiled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             std::size_t noted = 0;
@@ -8860,9 +8906,11 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
             if (BuildProfiled()) countReachNotes(noted, split.has_value(), started);
         }
     }
+    sections.Section(MarkReach);
     guestMemory.MarkDirectWrites();
     guestMemory.NoteCarriedShadows(recorder);
     guestMemory.NotePassShadows(recorder);
+    sections.Section(MarkDirect);
     if (!BuildProfiled()) return;
     auto& counters = BufferWrites();
     // Recorded uses only (dispatches and recorded draws): a synchronous draw writes back in

@@ -44,6 +44,8 @@ enum class RuntimeSwitch : std::size_t {
     SubmitWhenIdle,
     SubmitUnlocked,
     KeepRenderPass,
+    ReachNoteDedup,
+    LazyReadNotes,
     Count,
 };
 
