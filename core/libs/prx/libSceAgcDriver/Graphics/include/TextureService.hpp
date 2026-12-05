@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DeviceImageKeys.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PresentCompares.hpp"
 #include "BindlessImageAbi.hpp"
 #include "DeviceImageTableAbi.hpp"
 #include <array>
@@ -124,6 +125,7 @@ public:
         bool asyncRevalidation = false;
         std::uint64_t verifyEvery = 0;
         unsigned compareThreads = 0;
+        PresentCompareMode presentCompares = PresentCompareMode::Locked;
     };
 
     struct Counts {
@@ -187,6 +189,13 @@ public:
         std::uint64_t verifyPasses = 0;
         std::uint64_t verifyChecked = 0;
         std::uint64_t verifyNanoseconds = 0;
+        std::uint64_t checks = 0;
+        std::uint64_t checksReleased = 0;
+        std::uint64_t checksFinishedByUse = 0;
+        std::uint64_t checkUseNanoseconds = 0;
+        std::uint64_t unlockedCompareNanoseconds = 0;
+        std::uint64_t compareWaitNanoseconds = 0;
+        PresentCompares::Counts compares;
     };
 
     TextureService(BindlessTable& table, std::shared_ptr<BindlessResolver> resolver, std::shared_ptr<BindlessMemory> memory, Options options);
@@ -207,6 +216,8 @@ public:
     std::uint64_t PresentSerial(Recorder& recorder);
     void AfterPresentWait(Recorder& recorder, std::uint64_t waitedNanoseconds);
     void PrepareRevalidation();
+    bool BeginPresentCheck(Recorder& recorder);
+    void RunPresentCompares();
     void Revalidate(Recorder& recorder);
     std::optional<DeviceImageValue> Find(const DeviceImageKeys::Key& key) const;
     std::shared_ptr<void> Owner(const DeviceImageKeys::Key& key) const;
@@ -255,6 +266,15 @@ private:
         std::size_t operator()(const DeviceImageKeys::Key& key) const noexcept;
     };
     using Lock = std::unique_lock<std::mutex>;
+    enum class CheckState { None, Open, Finished };
+    struct Check {
+        CheckState state = CheckState::None;
+        bool verify = false;
+        std::vector<std::pair<DeviceImageKeys::Key, BindlessStaleReason>> stale;
+        std::vector<DeviceImageKeys::Key> lockedStale;
+        std::unordered_map<DeviceImageKeys::Key, BindlessPrepared, KeyHash> prepared;
+        std::shared_ptr<PresentCompares::Job> job;
+    };
 
     void workerLoop();
     void readTable(Tracked& table);
@@ -283,6 +303,8 @@ private:
     Ranges collectSurfaces(const Ranges& surfaces);
     std::optional<BindlessStaleReason> staleness(const BindlessResolution& resolution, const Ranges& uncollected);
     std::optional<BindlessStaleReason> unproven(Entry& entry, const Ranges& uncollected);
+    void openCheck(std::uint64_t checkedFrame, Recorder& recorder, Lock& lock);
+    void finishCheck(Recorder& recorder, Lock& lock);
     void verifyRevalidation(std::span<const DeviceImageKeys::Key> keys, Recorder& recorder, Lock& lock);
     Ranges surfaceRanges() const;
     void resolveMisses(Recorder& recorder, Lock& lock);
@@ -331,6 +353,8 @@ private:
     Counts reported;
     std::uint64_t reportedOldPath = 0;
     std::unordered_map<DeviceImageKeys::Key, BindlessPrepared, KeyHash> early;
+    PresentCompares compares;
+    Check check;
     bool stopping = false;
     bool takingMisses = false;
     std::thread worker;

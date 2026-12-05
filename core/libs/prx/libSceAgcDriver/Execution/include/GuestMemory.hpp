@@ -53,6 +53,21 @@ public:
 private:
     ChunkRunner previous;
 };
+class DigestCompareSource {
+public:
+    virtual ~DigestCompareSource() = default;
+    virtual bool Equal(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> digests) = 0;
+};
+class DigestCompareScope {
+public:
+    explicit DigestCompareScope(DigestCompareSource* source);
+    ~DigestCompareScope();
+    DigestCompareScope(const DigestCompareScope&) = delete;
+    DigestCompareScope& operator=(const DigestCompareScope&) = delete;
+
+private:
+    DigestCompareSource* previous;
+};
 bool EqualsCommittedDigests(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> digests);
 bool EqualsCommittedDigestsUnsynced(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> digests);
 // EqualsCommittedUnsynced for a caller that treats an unmapped page as a miss (the dispatch-cache
@@ -186,6 +201,16 @@ bool StoredAllSince_nid_no_patch(std::uint64_t address, std::size_t bytes, std::
 void BumpCollectEpoch();
 void BumpCollectEpochSince(std::uint64_t since);
 void RaiseCollectSince(std::uint64_t since);
+class CollectEpochSuspension {
+public:
+    CollectEpochSuspension();
+    ~CollectEpochSuspension();
+    CollectEpochSuspension(const CollectEpochSuspension&) = delete;
+    CollectEpochSuspension& operator=(const CollectEpochSuspension&) = delete;
+
+private:
+    std::uint64_t epoch;
+};
 void ShareCollectWalks(bool share);
 bool CollectWalksShared();
 std::uint64_t CollectSince();
