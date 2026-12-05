@@ -1325,6 +1325,7 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
     bool ldsWritten = true;
     bool ldsRead = false;
     for (const IrValue* inst : blockInstructions) {
+        if (emittedNonPhi) EmitBdaSplitBases(ctx);
         if (defers && selected.deferred.contains(inst)) continue;
         if (!selected.outputs.empty() && inst == selected.outputs.front()) EmitUniformSelectRegion(ctx, selected);
         if (std::ranges::find(selected.outputs, inst) != selected.outputs.end()) continue;
@@ -1386,6 +1387,7 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
         state.laneHalf = 0;
         state.laneValueShared = false;
     }
+    EmitBdaSplitBases(ctx);
     EmitBindlessEntryProbes(ctx);
 }
 

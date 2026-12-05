@@ -322,6 +322,20 @@ struct SpirvEmitterState {
         std::uint32_t offset = 0;
     };
     std::vector<BdaAnchor> bdaAnchors;
+    struct BdaSplitBase {
+        const IrValue* low = nullptr;
+        const IrValue* high = nullptr;
+        BdaAnchor anchor;
+        bool emitted = false;
+    };
+    struct BdaSplitRead {
+        std::size_t base = 0;
+        const IrValue* offsetLow = nullptr;
+        const IrValue* offsetHigh = nullptr;
+    };
+    std::vector<BdaSplitBase> bdaSplitBases;
+    std::unordered_map<const IrValue*, BdaSplitRead> bdaSplitReads;
+    std::size_t bdaSplitPending = 0;
     std::uint32_t bdaAnchorFunction = 0;
     std::uint32_t bdaRangeCacheEntries = 0;
     std::uint32_t bdaRangeCacheFunction = 0;

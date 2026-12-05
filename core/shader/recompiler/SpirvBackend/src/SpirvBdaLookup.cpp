@@ -413,7 +413,7 @@ void DefineGetBdaPointer(SpirvEmitterState& state) {
     DefineBdaDwordReadFunctions(state);
     DefineBdaSpanReadFunctions(state);
     CollectBdaAnchors(state);
-    if (!state.bdaAnchors.empty()) DefineBdaAnchorFunction(state);
+    if (!state.bdaAnchors.empty() || !state.bdaSplitBases.empty()) DefineBdaAnchorFunction(state);
     if (state.bdaRangeCacheEntries != 0u && state.bdaProbeFunction != 0u) DefineBdaRangeCache(state);
     if (state.program.Info().bdaWrites) {
         state.bdaWritePointerFunction = DefineBdaLookup(state, "get_bda_write_pointer", true, BdaAbi::Write);

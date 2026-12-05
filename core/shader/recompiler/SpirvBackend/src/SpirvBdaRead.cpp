@@ -434,16 +434,24 @@ constexpr std::size_t MaxBdaAnchors = 4;
 constexpr std::uint64_t BdaAnchorAddressLimit = ~std::uint64_t{0} << 32u;
 constexpr std::uint64_t BdaAnchorSpanLimit = std::uint64_t{1} << 62u;
 
-std::optional<std::pair<std::uint32_t, std::uint32_t>> UserDataBase(const SpirvEmitterState& state, const IrValue& inst) {
-    if (AddressOpcodeInfoOf(inst.Opcode()).access != AddressAccess::Read || inst.ArgumentCount() < 2u) return std::nullopt;
+constexpr std::size_t MaxBdaSplitBases = 16;
+
+const IrValue* BdaReadHandle(const SpirvEmitterState& state, const IrValue& inst) {
+    if (AddressOpcodeInfoOf(inst.Opcode()).access != AddressAccess::Read || inst.ArgumentCount() < 2u) return nullptr;
     const auto index = inst.Flags<MemoryFlags>().index;
     const auto& memory = state.program.Resources().memoryInfo;
-    if (index >= memory.size()) return std::nullopt;
+    if (index >= memory.size()) return nullptr;
     const auto& info = memory[index];
-    if (info.kind != ResourceKind::ScalarAddress && info.kind != ResourceKind::Flat && info.kind != ResourceKind::Global) return std::nullopt;
-    if (info.planningOnly || info.addressIsFull || RoutesApertures(state, info)) return std::nullopt;
+    if (info.kind != ResourceKind::ScalarAddress && info.kind != ResourceKind::Flat && info.kind != ResourceKind::Global) return nullptr;
+    if (info.planningOnly || info.addressIsFull || RoutesApertures(state, info)) return nullptr;
     const IrValue* handle = inst.Argument(0) != nullptr ? inst.Argument(0)->Resolve() : nullptr;
-    if (handle == nullptr || handle->Opcode() != IrOpcode::GetAddressResource || handle->ArgumentCount() != 2u) return std::nullopt;
+    if (handle == nullptr || handle->Opcode() != IrOpcode::GetAddressResource || handle->ArgumentCount() != 2u || handle->Argument(0) == nullptr || handle->Argument(1) == nullptr) return nullptr;
+    return handle;
+}
+
+std::optional<std::pair<std::uint32_t, std::uint32_t>> UserDataBase(const SpirvEmitterState& state, const IrValue& inst) {
+    const IrValue* handle = BdaReadHandle(state, inst);
+    if (handle == nullptr) return std::nullopt;
     const auto userData = [](const IrValue* value) -> std::optional<std::uint32_t> {
         value = value != nullptr ? value->Resolve() : nullptr;
         if (value == nullptr || value->Opcode() != IrOpcode::GetUserData || value->ArgumentCount() == 0u || value->Argument(0) == nullptr) return std::nullopt;
@@ -453,6 +461,111 @@ std::optional<std::pair<std::uint32_t, std::uint32_t>> UserDataBase(const SpirvE
     const auto high = userData(handle->Argument(1));
     if (!low || !high) return std::nullopt;
     return std::pair{*low, *high};
+}
+
+bool ImmediateIs(const IrValue* value, std::uint32_t expected) {
+    value = value != nullptr ? value->Resolve() : nullptr;
+    return value != nullptr && value->HasImmediate() && value->Type() == IrType::U32 && value->ImmediateU32() == expected;
+}
+
+const IrValue* AddCarryOf(const IrValue* value, std::uint32_t component) {
+    value = value != nullptr ? value->Resolve() : nullptr;
+    if (value == nullptr || value->Opcode() != IrOpcode::CompositeExtractU32x2 || value->ArgumentCount() != 2u || value->Argument(0) == nullptr || !ImmediateIs(value->Argument(1), component)) return nullptr;
+    const IrValue* pair = value->Argument(0)->Resolve();
+    if (pair == nullptr || pair->Opcode() != IrOpcode::IAddCarry32 || pair->ArgumentCount() != 2u || pair->Argument(0) == nullptr || pair->Argument(1) == nullptr) return nullptr;
+    return pair;
+}
+
+bool IsCarryOf(const IrValue* term, const IrValue* add) {
+    term = term->Resolve();
+    if (AddCarryOf(term, 1u) == add) return true;
+    if (term->Opcode() != IrOpcode::SelectU32 || term->ArgumentCount() != 3u || term->Argument(0) == nullptr || !ImmediateIs(term->Argument(1), 1u) || !ImmediateIs(term->Argument(2), 0u)) return false;
+    const IrValue* condition = term->Argument(0)->Resolve();
+    if (condition == nullptr || condition->Opcode() != IrOpcode::INotEqual32 || condition->ArgumentCount() != 2u) return false;
+    return (AddCarryOf(condition->Argument(0), 1u) == add && ImmediateIs(condition->Argument(1), 0u)) || (AddCarryOf(condition->Argument(1), 1u) == add && ImmediateIs(condition->Argument(0), 0u));
+}
+
+std::optional<std::array<const IrValue*, 2>> AddendsOf(const IrValue* value) {
+    if (const IrValue* pair = AddCarryOf(value, 0u)) return std::array<const IrValue*, 2>{pair->Argument(0)->Resolve(), pair->Argument(1)->Resolve()};
+    value = value->Resolve();
+    if (value->Opcode() == IrOpcode::IAdd32 && value->ArgumentCount() == 2u && value->Argument(0) != nullptr && value->Argument(1) != nullptr) return std::array<const IrValue*, 2>{value->Argument(0)->Resolve(), value->Argument(1)->Resolve()};
+    return std::nullopt;
+}
+
+bool AddressHalves(const IrValue* low, const IrValue* high) {
+    if (low->Opcode() != high->Opcode() || low->ArgumentCount() == 0u || high->ArgumentCount() == 0u || low->Argument(0) == nullptr || high->Argument(0) == nullptr) return false;
+    const auto opcode = low->Opcode();
+    if (opcode == IrOpcode::GetUserData) return low->Argument(0)->Register().index + 1u == high->Argument(0)->Register().index;
+    if (low->ArgumentCount() != 2u || high->ArgumentCount() != 2u) return false;
+    if (opcode != IrOpcode::CompositeExtractU32x2 && opcode != IrOpcode::CompositeExtractU32x3 && opcode != IrOpcode::CompositeExtractU32x4) return false;
+    if (low->Argument(0)->Resolve() != high->Argument(0)->Resolve()) return false;
+    const IrValue* first = low->Argument(1) != nullptr ? low->Argument(1)->Resolve() : nullptr;
+    const IrValue* second = high->Argument(1) != nullptr ? high->Argument(1)->Resolve() : nullptr;
+    return first != nullptr && second != nullptr && first->HasImmediate() && second->HasImmediate() && first->ImmediateU32() + 1u == second->ImmediateU32();
+}
+
+struct BdaSplitAddress {
+    const IrValue* baseLow = nullptr;
+    const IrValue* baseHigh = nullptr;
+    const IrValue* offsetLow = nullptr;
+    const IrValue* offsetHigh = nullptr;
+};
+
+std::optional<BdaSplitAddress> MatchBdaSplitAddress(const IrValue* low, const IrValue* high) {
+    const IrValue* add = AddCarryOf(low, 0u);
+    if (add == nullptr) return std::nullopt;
+    const auto outer = AddendsOf(high);
+    if (!outer) return std::nullopt;
+    const IrValue* rest = IsCarryOf((*outer)[1], add) ? (*outer)[0] : IsCarryOf((*outer)[0], add) ? (*outer)[1] : nullptr;
+    if (rest == nullptr || ImmediateIs(rest, 0u)) return std::nullopt;
+    const std::array<const IrValue*, 2> lows{add->Argument(0)->Resolve(), add->Argument(1)->Resolve()};
+    std::vector<const IrValue*> highs;
+    if (const auto inner = AddendsOf(rest)) {
+        for (const auto* addend : *inner) {
+            if (!ImmediateIs(addend, 0u)) highs.push_back(addend);
+        }
+    }
+    if (highs.empty()) highs.push_back(rest);
+    for (std::size_t lowIndex = 0; lowIndex < lows.size(); ++lowIndex) {
+        for (std::size_t highIndex = 0; highIndex < highs.size(); ++highIndex) {
+            if (!AddressHalves(lows[lowIndex], highs[highIndex])) continue;
+            return BdaSplitAddress{lows[lowIndex], highs[highIndex], lows[1u - lowIndex], highs.size() == 2u ? highs[1u - highIndex] : nullptr};
+        }
+    }
+    const std::size_t base = lows[0]->Opcode() == IrOpcode::Phi && lows[1]->Opcode() != IrOpcode::Phi ? 1u : 0u;
+    return BdaSplitAddress{lows[base], highs.size() == 1u ? highs[0] : rest, lows[1u - base], nullptr};
+}
+
+void CollectBdaSplitBases(SpirvEmitterState& state) {
+    state.bdaSplitBases.clear();
+    state.bdaSplitReads.clear();
+    state.bdaSplitPending = 0;
+    if (!BdaSplitBasesEnabled() || state.laneCount != 1u) return;
+    struct Candidate {
+        const IrValue* low = nullptr;
+        const IrValue* high = nullptr;
+        std::vector<std::pair<const IrValue*, BdaSplitAddress>> reads;
+    };
+    std::vector<Candidate> candidates;
+    for (const IrValue* inst : BdaReadSites(state)) {
+        const IrValue* handle = BdaReadHandle(state, *inst);
+        if (handle == nullptr) continue;
+        const auto split = MatchBdaSplitAddress(handle->Argument(0), handle->Argument(1));
+        if (!split) continue;
+        auto found = std::find_if(candidates.begin(), candidates.end(), [&](const Candidate& candidate) { return candidate.low == split->baseLow && candidate.high == split->baseHigh; });
+        if (found == candidates.end()) found = candidates.insert(candidates.end(), Candidate{split->baseLow, split->baseHigh, {}});
+        found->reads.emplace_back(inst, *split);
+    }
+    std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate& left, const Candidate& right) { return left.reads.size() > right.reads.size(); });
+    for (const auto& candidate : candidates) {
+        if (state.bdaSplitBases.size() == MaxBdaSplitBases) break;
+        const bool elsewhere = std::ranges::any_of(candidate.reads, [&](const auto& read) { return read.first->Parent() != candidate.low->Parent() && read.first->Parent() != candidate.high->Parent(); });
+        if (candidate.reads.size() < 2u && !elsewhere) continue;
+        const auto index = state.bdaSplitBases.size();
+        state.bdaSplitBases.push_back({candidate.low, candidate.high, {}, false});
+        for (const auto& [read, split] : candidate.reads) state.bdaSplitReads[read] = {index, split.offsetLow, split.offsetHigh};
+    }
+    state.bdaSplitPending = state.bdaSplitBases.size();
 }
 
 std::uint32_t EmitElectedBdaRange(SpirvEmitterState& state, std::uint32_t type, std::uint32_t zero, const std::function<std::uint32_t()>& search) {
@@ -515,9 +628,45 @@ void CollectBdaAnchors(SpirvEmitterState& state) {
         if (reads < 2u || state.bdaAnchors.size() == MaxBdaAnchors) break;
         state.bdaAnchors.push_back({base.first, base.second});
     }
+    CollectBdaSplitBases(state);
 }
 
-void EmitBdaAnchorRange(SpirvEmitterState& state, SpirvEmitterState::BdaAnchor& anchor, std::uint32_t base) {
+bool BdaSplitBasesEnabled() {
+    const char* text = std::getenv("APS5_BDA_SPLIT_BASE");
+    return text != nullptr && std::strtoul(text, nullptr, 0) != 0u;
+}
+
+void EmitBdaSplitBases(SpirvValueEmitContext& ctx) {
+    auto& state = ctx.state;
+    if (state.bdaSplitPending == 0u) return;
+    const auto available = [&](const IrValue* value) { return value->HasImmediate() || ctx.definitions.Contains(value); };
+    const auto u64 = TypeScalarU64(state);
+    for (auto& split : state.bdaSplitBases) {
+        if (split.emitted || !available(split.low) || !available(split.high)) continue;
+        split.emitted = true;
+        --state.bdaSplitPending;
+        const auto low = Unary(state, spv::OpUConvert, u64, ctx.Def(split.low));
+        const auto high = Unary(state, spv::OpUConvert, u64, ctx.Def(split.high));
+        EmitBdaAnchorRange(state, split.anchor, Binary(state, spv::OpBitwiseOr, u64, low, Binary(state, spv::OpShiftLeftLogical, u64, high, BdaConstant(state, 32u))), false);
+    }
+}
+
+std::optional<SpirvEmitterState::BdaAnchor> FindBdaSplitAnchor(SpirvValueEmitContext& ctx, const IrValue& inst) {
+    auto& state = ctx.state;
+    if (state.bdaSplitBases.empty()) return std::nullopt;
+    const auto found = state.bdaSplitReads.find(&inst);
+    if (found == state.bdaSplitReads.end()) return std::nullopt;
+    const auto& split = state.bdaSplitBases[found->second.base];
+    if (!split.emitted) return std::nullopt;
+    const auto u64 = TypeScalarU64(state);
+    auto offset = Unary(state, spv::OpUConvert, u64, ctx.Def(found->second.offsetLow));
+    if (found->second.offsetHigh != nullptr) offset = Binary(state, spv::OpBitwiseOr, u64, offset, Binary(state, spv::OpShiftLeftLogical, u64, Unary(state, spv::OpUConvert, u64, ctx.Def(found->second.offsetHigh)), BdaConstant(state, 32u)));
+    auto anchor = split.anchor;
+    anchor.offset = Binary(state, spv::OpIAdd, u64, split.anchor.offset, offset);
+    return anchor;
+}
+
+void EmitBdaAnchorRange(SpirvEmitterState& state, SpirvEmitterState::BdaAnchor& anchor, std::uint32_t base, bool elect) {
     if (state.bdaAnchorFunction == 0) throw std::runtime_error("the BDA anchor search function is missing");
     const auto u64 = TypeScalarU64(state);
     const auto boolean = TypeBool(state);
@@ -528,7 +677,7 @@ void EmitBdaAnchorRange(SpirvEmitterState& state, SpirvEmitterState::BdaAnchor& 
         return range;
     };
     const auto zero = state.module.Constant(spv::OpConstantComposite, rangeType, BdaConstant(state, 0u), BdaConstant(state, 0u), BdaConstant(state, 0u));
-    const auto range = state.requirements.subgroupBallot ? EmitElectedBdaRange(state, rangeType, zero, search) : search();
+    const auto range = elect && state.requirements.subgroupBallot ? EmitElectedBdaRange(state, rangeType, zero, search) : search();
     const auto extract = [&](std::uint32_t component) {
         const auto value = state.module.AllocateId();
         state.module.AddFunction(spv::OpCompositeExtract, u64, value, range, component);
