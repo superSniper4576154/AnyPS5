@@ -8,6 +8,7 @@
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PublishRanges.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DrawStageTimingKeys.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GpuProfile.hpp"
@@ -1405,7 +1406,7 @@ void FlushForAccess(std::uint64_t address, std::size_t bytes) {
     // rest of this one's, and this queue's queued label follows every batch of its own in flight
     // anyway, so the write-back landing first is the order the hardware gives.
     static_cast<void>(Recorder::RecordQueuedLabelsOver(address, bytes));
-    if (HookClearAccess() && HookSnapshotEnabled() && !HookFlushCpuBlocks() && ClearAccess(address, bytes) && !(GuestMemory::CurrentReadSite() == GuestMemory::ReadSite::HostWrite && AnyPublishInProgress())) {
+    if (HookClearAccess() && HookSnapshotEnabled() && !HookFlushCpuBlocks() && ClearAccess(address, bytes) && !(GuestMemory::CurrentReadSite() == GuestMemory::ReadSite::HostWrite && HostWriteWaitsForPublish(address, bytes, HostWritePublishOverlapOnly()))) {
         ClearAccesses::Set(ClearAccesses::Get() + 1);
         return;
     }
@@ -1449,7 +1450,7 @@ void FlushForAccess(std::uint64_t address, std::size_t bytes) {
         AccessStores::Set(AccessStores::Get() + 1);
         AccessStoreSerial::Set(heldSerial);
     }
-    const bool publishInProgress = site == GuestMemory::ReadSite::HostWrite && AnyPublishInProgress();
+    const bool publishInProgress = site == GuestMemory::ReadSite::HostWrite && HostWriteWaitsForPublish(address, bytes, HostWritePublishOverlapOnly());
     if (stored || published || publishInProgress || (completionDepth() == 0 && SnapshotOverlaps(address, bytes))) {
         // Stores into imported memory were only recorded; the CPU is about to read them. The wait
         // targets the batch holding them (the open one: SyncThrough submits it) and runs with the
