@@ -73,8 +73,9 @@ bool LogicOpFormat(VkFormat format) {
 
 }
 
-void LogPipelineStatistics_nid_no_patch(const Context& context, VkPipeline pipeline, std::span<const CompiledShader> shaders) {
-    if (!context.pipelineExecutableInfo) return;
+std::vector<PipelineExecutableStatistics> PipelineStatistics_nid_no_patch(const Context& context, VkPipeline pipeline) {
+    std::vector<PipelineExecutableStatistics> result;
+    if (!context.pipelineExecutableInfo) return result;
     const auto getProperties = context.Function<PFN_vkGetPipelineExecutablePropertiesKHR>("vkGetPipelineExecutablePropertiesKHR");
     const auto getStatistics = context.Function<PFN_vkGetPipelineExecutableStatisticsKHR>("vkGetPipelineExecutableStatisticsKHR");
     VkPipelineInfoKHR pipelineInfo{VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR};
@@ -84,6 +85,37 @@ void LogPipelineStatistics_nid_no_patch(const Context& context, VkPipeline pipel
     std::vector<VkPipelineExecutablePropertiesKHR> properties(count, {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR});
     Check(getProperties(context.device, &pipelineInfo, &count, properties.data()), "vkGetPipelineExecutablePropertiesKHR");
     properties.resize(count);
+    for (std::uint32_t index = 0; index < properties.size(); ++index) {
+        VkPipelineExecutableInfoKHR executable{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR};
+        executable.pipeline = pipeline;
+        executable.executableIndex = index;
+        count = 0;
+        Check(getStatistics(context.device, &executable, &count, nullptr), "vkGetPipelineExecutableStatisticsKHR count");
+        std::vector<VkPipelineExecutableStatisticKHR> statistics(count, {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR});
+        Check(getStatistics(context.device, &executable, &count, statistics.data()), "vkGetPipelineExecutableStatisticsKHR");
+        statistics.resize(count);
+        auto& entry = result.emplace_back();
+        entry.stages = properties[index].stages;
+        entry.subgroupSize = properties[index].subgroupSize;
+        entry.name = properties[index].name;
+        for (const auto& statistic : statistics) {
+            std::array<char, 64> value{};
+            switch (statistic.format) {
+            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR: std::snprintf(value.data(), value.size(), "%s", statistic.value.b32 ? "true" : "false"); break;
+            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR: std::snprintf(value.data(), value.size(), "%lld", static_cast<long long>(statistic.value.i64)); break;
+            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR: std::snprintf(value.data(), value.size(), "%llu", static_cast<unsigned long long>(statistic.value.u64)); break;
+            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR: std::snprintf(value.data(), value.size(), "%.17g", statistic.value.f64); break;
+            default: throw std::runtime_error("unsupported pipeline statistic format");
+            }
+            entry.statistics.push_back({statistic.name, value.data(), statistic.description});
+        }
+    }
+    return result;
+}
+
+void LogPipelineStatistics_nid_no_patch(const Context& context, VkPipeline pipeline, std::span<const CompiledShader> shaders) {
+    if (!context.pipelineExecutableInfo) return;
+    const auto executables = PipelineStatistics_nid_no_patch(context, pipeline);
     std::string report;
     const auto append = [&report](const char* format, auto... values) {
         std::array<char, 1024> line{};
@@ -95,35 +127,10 @@ void LogPipelineStatistics_nid_no_patch(const Context& context, VkPipeline pipel
         const auto identity = shader.program->Identity();
         append("[pipeline-source] stage=0x%x variant=0x%llx pipelineVariant=0x%llx identity=%016llx%016llx\n", VulkanStage(shader.stage), static_cast<unsigned long long>(shader.program->variantId), static_cast<unsigned long long>(shader.program->PipelineVariantId()), static_cast<unsigned long long>(identity.high), static_cast<unsigned long long>(identity.low));
     }
-    for (std::uint32_t index = 0; index < properties.size(); ++index) {
-        VkPipelineExecutableInfoKHR executable{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR};
-        executable.pipeline = pipeline;
-        executable.executableIndex = index;
-        count = 0;
-        Check(getStatistics(context.device, &executable, &count, nullptr), "vkGetPipelineExecutableStatisticsKHR count");
-        std::vector<VkPipelineExecutableStatisticKHR> statistics(count, {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR});
-        Check(getStatistics(context.device, &executable, &count, statistics.data()), "vkGetPipelineExecutableStatisticsKHR");
-        statistics.resize(count);
-        const auto& property = properties[index];
-        append("[pipeline-stats] executable=%u stages=0x%x subgroup=%u name=%s\n", index, property.stages, property.subgroupSize, property.name);
-        for (const auto& statistic : statistics) {
-            switch (statistic.format) {
-            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR:
-                append("[pipeline-stats] executable=%u %s=%s (%s)\n", index, statistic.name, statistic.value.b32 ? "true" : "false", statistic.description);
-                break;
-            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR:
-                append("[pipeline-stats] executable=%u %s=%lld (%s)\n", index, statistic.name, static_cast<long long>(statistic.value.i64), statistic.description);
-                break;
-            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR:
-                append("[pipeline-stats] executable=%u %s=%llu (%s)\n", index, statistic.name, static_cast<unsigned long long>(statistic.value.u64), statistic.description);
-                break;
-            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR:
-                append("[pipeline-stats] executable=%u %s=%.17g (%s)\n", index, statistic.name, statistic.value.f64, statistic.description);
-                break;
-            default:
-                throw std::runtime_error("unsupported pipeline statistic format");
-            }
-        }
+    for (std::uint32_t index = 0; index < executables.size(); ++index) {
+        const auto& executable = executables[index];
+        append("[pipeline-stats] executable=%u stages=0x%x subgroup=%u name=%s\n", index, executable.stages, executable.subgroupSize, executable.name.c_str());
+        for (const auto& statistic : executable.statistics) append("[pipeline-stats] executable=%u %s=%s (%s)\n", index, statistic.name.c_str(), statistic.value.c_str(), statistic.description.c_str());
     }
     std::fputs(report.c_str(), stderr);
 }

@@ -184,6 +184,7 @@ std::vector<std::uint32_t> MakeBdaAnchoredReadTestShader(const BdaAnchoredReadPr
     std::vector<std::uint32_t> interfaceVariables{state.module.DefineGlobalVariable(TypePointer(state, spv::StorageClassInput, TypeU32(state)), spv::StorageClassInput)};
     state.module.AddAnnotation(spv::OpDecorate, interfaceVariables[0], spv::DecorationBuiltIn, spv::BuiltInLocalInvocationIndex);
     state.bdaStopsInvocations = reads.stops;
+    state.bdaRangeCacheEntries = anchored ? 0u : reads.cacheEntries;
     DefineGetBdaPointer(state);
     if (anchored) DefineBdaAnchorFunction(state);
     const auto main = state.module.AllocateId();
@@ -192,6 +193,18 @@ std::vector<std::uint32_t> MakeBdaAnchoredReadTestShader(const BdaAnchoredReadPr
     SpirvValueEmitContext ctx(state);
     const auto u32 = TypeU32(state);
     const auto u64 = TypeScalarU64(state);
+    const bool looped = reads.repeats > 1u;
+    std::uint32_t counter = 0;
+    std::array<std::uint32_t, 4> sums{};
+    if (looped) {
+        const auto functionU32 = TypePointer(state, spv::StorageClassFunction, u32);
+        counter = state.module.AllocateId();
+        state.module.AddFunction(spv::OpVariable, functionU32, counter, spv::StorageClassFunction, ConstantU32(state, 0u));
+        for (auto& sum : sums) {
+            sum = state.module.AllocateId();
+            state.module.AddFunction(spv::OpVariable, functionU32, sum, spv::StorageClassFunction, ConstantU32(state, 0u));
+        }
+    }
     const auto input = [&](std::uint32_t word) {
         const auto value = state.module.AllocateId();
         state.module.AddFunction(spv::OpLoad, u32, value, BdaWord(state, output, word));
@@ -203,8 +216,33 @@ std::vector<std::uint32_t> MakeBdaAnchoredReadTestShader(const BdaAnchoredReadPr
     const auto selector = input(ConstantU32(state, BdaAnchoredReadInputWord + 2u));
     const auto laneIndex = state.module.AllocateId();
     state.module.AddFunction(spv::OpLoad, u32, laneIndex, interfaceVariables[0]);
-    const auto low = input(Binary(state, spv::OpIAdd, u32, laneIndex, ConstantU32(state, BdaAnchoredReadInputWord + 3u)));
-    const auto slot = Binary(state, spv::OpIMul, u32, laneIndex, ConstantU32(state, 4u));
+    std::uint32_t low = 0;
+    std::uint32_t slot = 0;
+    std::uint32_t loopHeader = 0;
+    std::uint32_t loopMerge = 0;
+    std::uint32_t loopContinue = 0;
+    std::uint32_t repeat = 0;
+    if (!looped) {
+        low = input(Binary(state, spv::OpIAdd, u32, laneIndex, ConstantU32(state, BdaAnchoredReadInputWord + 3u)));
+        slot = Binary(state, spv::OpIMul, u32, laneIndex, ConstantU32(state, 4u));
+    } else {
+        slot = Binary(state, spv::OpIMul, u32, laneIndex, ConstantU32(state, 4u));
+        loopHeader = state.module.AllocateId();
+        loopMerge = state.module.AllocateId();
+        loopContinue = state.module.AllocateId();
+        const auto header = loopHeader;
+        const auto body = state.module.AllocateId();
+        state.module.AddFunction(spv::OpBranch, header);
+        EmitLabel(state, header);
+        repeat = state.module.AllocateId();
+        state.module.AddFunction(spv::OpLoad, u32, repeat, counter);
+        const auto more = Binary(state, spv::OpULessThan, TypeBool(state), repeat, ConstantU32(state, reads.repeats));
+        state.module.AddFunction(spv::OpLoopMerge, loopMerge, loopContinue, spv::LoopControlDontUnrollMask);
+        state.module.AddFunction(spv::OpBranchConditional, more, body, loopMerge);
+        EmitLabel(state, body);
+        const auto lowWord = Binary(state, spv::OpIAdd, u32, laneIndex, Binary(state, spv::OpIMul, u32, repeat, ConstantU32(state, reads.lanes)));
+        low = input(Binary(state, spv::OpIAdd, u32, lowWord, ConstantU32(state, BdaAnchoredReadInputWord + 3u)));
+    }
     IrBuilder ir(program);
     for (std::uint32_t index = 0; index < reads.reads.size(); ++index) {
         const auto& read = reads.reads[index];
@@ -233,11 +271,40 @@ std::vector<std::uint32_t> MakeBdaAnchoredReadTestShader(const BdaAnchoredReadPr
                 if (read.bits == 32u) return EmitBdaDwordReads(ctx, instruction, address, static_cast<std::uint32_t>(read.immediate), read.dwords);
                 return std::array<std::uint32_t, 4>{EmitBdaRead(ctx, instruction, AddBdaImmediate(ctx, instruction, address, read.immediate), read.bits)};
             };
-            const auto values = anchored ? EmitAnchoredBdaRead(state, instruction, anchor, low, read.immediate, read.bits, read.dwords, 0u, lookup) : lookup();
+            const auto cached = [&] {
+                const auto address = AddBdaAddress(ctx, instruction, base, Unary(state, spv::OpUConvert, u64, low), false);
+                return EmitCachedBdaRead(state, instruction, address, read.immediate, read.bits, read.dwords, 0u, [&] {
+                    if (reads.sentinel) {
+                        const auto sentinel = ConstantU32(state, BdaAnchoredReadSentinel);
+                        return std::array<std::uint32_t, 4>{sentinel, sentinel, sentinel, sentinel};
+                    }
+                    if (read.bits == 32u) return EmitBdaDwordReads(ctx, instruction, address, static_cast<std::uint32_t>(read.immediate), read.dwords);
+                    return std::array<std::uint32_t, 4>{EmitBdaRead(ctx, instruction, AddBdaImmediate(ctx, instruction, address, read.immediate), read.bits)};
+                });
+            };
+            const auto values = anchored ? EmitAnchoredBdaRead(state, instruction, anchor, low, read.immediate, read.bits, read.dwords, 0u, lookup) : state.bdaRangeCacheFunction != 0u ? cached() : lookup();
             for (std::uint32_t dword = 0; dword < (read.bits == 32u ? read.dwords : 1u); ++dword) {
+                if (looped) {
+                    const auto previous = state.module.AllocateId();
+                    state.module.AddFunction(spv::OpLoad, u32, previous, sums[dword]);
+                    state.module.AddFunction(spv::OpStore, sums[dword], Binary(state, spv::OpIAdd, u32, Binary(state, spv::OpIMul, u32, previous, ConstantU32(state, 31u)), values[dword]));
+                    continue;
+                }
                 state.module.AddFunction(spv::OpStore, BdaWord(state, output, Binary(state, spv::OpIAdd, u32, slot, ConstantU32(state, dword))), values[dword]);
             }
         });
+    }
+    if (looped) {
+        state.module.AddFunction(spv::OpBranch, loopContinue);
+        EmitLabel(state, loopContinue);
+        state.module.AddFunction(spv::OpStore, counter, Binary(state, spv::OpIAdd, u32, repeat, ConstantU32(state, 1u)));
+        state.module.AddFunction(spv::OpBranch, loopHeader);
+        EmitLabel(state, loopMerge);
+        for (std::uint32_t dword = 0; dword < sums.size(); ++dword) {
+            const auto sum = state.module.AllocateId();
+            state.module.AddFunction(spv::OpLoad, u32, sum, sums[dword]);
+            state.module.AddFunction(spv::OpStore, BdaWord(state, output, Binary(state, spv::OpIAdd, u32, slot, ConstantU32(state, dword))), sum);
+        }
     }
     state.module.AddFunction(spv::OpReturn);
     state.module.AddFunction(spv::OpFunctionEnd);

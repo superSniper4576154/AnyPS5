@@ -268,7 +268,7 @@ static void RunBdaAnchorTests(const Context& context) {
     Require(Abi::RangesOrdered(ranges.data(), ranges.size()), "the BDA anchor test table does not ascend by begin");
     Buffer table(context, sizeof(Abi::Header) + ranges.size() * sizeof(Abi::Range), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     Buffer fault(context, sizeof(Abi::Fault), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-    Buffer output(context, (BdaAnchoredReadInputWord + 3u + lanes) * sizeof(std::uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    Buffer output(context, (BdaAnchoredReadInputWord + 3u + 4u * lanes) * sizeof(std::uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     struct Outcome {
         Abi::Fault fault{};
         std::array<std::uint32_t, BdaAnchoredReadInputWord> values{};
@@ -292,13 +292,18 @@ static void RunBdaAnchorTests(const Context& context) {
         std::memcpy(outcome.values.data(), output.Bytes().data(), sizeof(outcome.values));
         return outcome;
     };
+    const auto withCache = [](BdaAnchoredReadProgram program, std::uint32_t entries) {
+        program.cacheEntries = entries;
+        return program;
+    };
     struct Programs {
-        Programs(const Context& context, const BdaAnchoredReadProgram& reads, const std::array<Buffer*, 3>& buffers) : reads(reads), plain(context, MakeBdaAnchoredReadTestShader(reads, false), buffers), anchored(context, MakeBdaAnchoredReadTestShader(reads, true), buffers) {}
+        Programs(const Context& context, const BdaAnchoredReadProgram& reads, const BdaAnchoredReadProgram& cachedReads, const std::array<Buffer*, 3>& buffers) : reads(reads), plain(context, MakeBdaAnchoredReadTestShader(reads, false), buffers), anchored(context, MakeBdaAnchoredReadTestShader(reads, true), buffers), cached(context, MakeBdaAnchoredReadTestShader(cachedReads, false), buffers) {}
         BdaAnchoredReadProgram reads;
         Pipeline plain;
         Pipeline anchored;
+        Pipeline cached;
     };
-    const auto build = [&](const BdaAnchoredReadProgram& reads) { return std::make_unique<Programs>(context, reads, std::array<Buffer*, 3>{&table, &fault, &output}); };
+    const auto build = [&](const BdaAnchoredReadProgram& reads) { return std::make_unique<Programs>(context, reads, withCache(reads, 2u), std::array<Buffer*, 3>{&table, &fault, &output}); };
     const auto compare = [&](Programs& programs, std::initializer_list<std::uint64_t> anchors, const std::vector<std::uint32_t>& lows) {
         std::vector<std::vector<std::uint32_t>> batches;
         if (programs.reads.lanes == 1u) {
@@ -313,8 +318,10 @@ static void RunBdaAnchorTests(const Context& context) {
                 for (const auto& batch : batches) {
                     const auto expected = run(programs.plain, index, anchor, batch);
                     const auto actual = run(programs.anchored, index, anchor, batch);
-                    const bool faultsMatch = programs.reads.lanes == 1u ? std::memcmp(&expected.fault, &actual.fault, sizeof(expected.fault)) == 0 : expected.fault.state == actual.fault.state;
-                    Require(faultsMatch && expected.values == actual.values, "an anchored BDA read differs from the same read through the lookups at anchor " + Hex(anchor) + " + " + std::to_string(batch[0]) + " + (" + std::to_string(read.immediate) + "), " + std::to_string(read.bits) + " bits, " + std::to_string(read.dwords) + " dwords");
+                    const auto faultsMatch = [&](const Outcome& outcome) { return programs.reads.lanes == 1u ? std::memcmp(&expected.fault, &outcome.fault, sizeof(expected.fault)) == 0 : expected.fault.state == outcome.fault.state; };
+                    Require(faultsMatch(actual) && expected.values == actual.values, "an anchored BDA read differs from the same read through the lookups at anchor " + Hex(anchor) + " + " + std::to_string(batch[0]) + " + (" + std::to_string(read.immediate) + "), " + std::to_string(read.bits) + " bits, " + std::to_string(read.dwords) + " dwords");
+                    const auto cached = run(programs.cached, index, anchor, batch);
+                    Require(faultsMatch(cached) && expected.values == cached.values, "a BDA read through the range cache differs from the same read through the lookups at " + Hex(anchor) + " + " + std::to_string(batch[0]) + " + (" + std::to_string(read.immediate) + "), " + std::to_string(read.bits) + " bits, " + std::to_string(read.dwords) + " dwords");
                 }
             }
         }
@@ -375,6 +382,38 @@ static void RunBdaAnchorTests(const Context& context) {
     misses(2, limit - 0x10, 0xd);
     misses(2, highest, 0);
     misses(2, guest - 1, 1);
+    auto cachedDirect = std::make_unique<Pipeline>(context, MakeBdaAnchoredReadTestShader({reads, true, false, false, 1, true, 2, 1}, false), std::array<Buffer*, 3>{&table, &fault, &output});
+    const auto cachedLoads = [&](std::uint32_t read, std::uint64_t address, std::uint32_t low, std::initializer_list<std::uint32_t> values) {
+        const auto outcome = run(*cachedDirect, read, address, {low});
+        Require(outcome.fault.state == Abi::FaultState::Empty && std::equal(values.begin(), values.end(), outcome.values.begin()), "a read inside one address range did not load through the range cache at " + Hex(address) + " + " + std::to_string(low) + ", read " + std::to_string(read));
+    };
+    const auto cachedMisses = [&](std::uint32_t read, std::uint64_t address, std::uint32_t low) {
+        const auto outcome = run(*cachedDirect, read, address, {low});
+        Require(outcome.fault.state == Abi::FaultState::Empty && outcome.values[0] == BdaAnchoredReadSentinel, "a read no single address range holds did not fall back to the lookup at " + Hex(address) + " + " + std::to_string(low) + ", read " + std::to_string(read));
+    };
+    cachedLoads(2, guest + 0x100, 0, {dword(words, 0)});
+    cachedLoads(2, guest + 0x100, 0xc, {dword(words, 0xc)});
+    cachedLoads(3, guest + 0x100, 0, {dword(words, 0), dword(words, 4), dword(words, 8), dword(words, 0xc)});
+    cachedLoads(0, guest + 0x200, 0xd, {0xceu});
+    cachedLoads(0, guest + 3, 1, {static_cast<std::uint32_t>(second.Bytes()[1])});
+    cachedLoads(1, guest, 1, {static_cast<std::uint32_t>(first.Bytes()[1]) | static_cast<std::uint32_t>(first.Bytes()[2]) << 8u});
+    cachedLoads(2, guest + 0x400, 0x2fc, {dword(large, 0x2fc)});
+    cachedLoads(2, guest + 0x400, 0x300, {dword(overlap, 0)});
+    cachedLoads(2, guest + 0x700, 0x1fc, {dword(overlap, 0x1fc)});
+    cachedLoads(2, limit - 0x10, 0xc, {dword(top, 0xc)});
+    cachedLoads(2, highest, 0, {dword(above, 0)});
+    cachedLoads(8, guest + 0x108, 0, {dword(words, 0xc)});
+    cachedLoads(20, guest + 0x108, 0, {dword(words, 0)});
+    cachedLoads(20, guest + 0x108, 4, {dword(words, 4)});
+    cachedMisses(2, guest + 0x100, 0xd);
+    cachedMisses(3, guest + 0x100, 4);
+    cachedMisses(2, guest + 0x200, 0);
+    cachedMisses(1, guest + 2, 0);
+    cachedMisses(0, guest + 3, 2);
+    cachedMisses(2, guest + 0x400, 0x2fd);
+    cachedMisses(2, limit - 0x10, 0xd);
+    cachedMisses(2, guest - 1, 1);
+    cachedMisses(2, guest + 0x1000, 0);
     const auto wide = check(3, guest + 0x100, 0);
     Require(wide.fault.state == Abi::FaultState::Empty && wide.values[0] == 0xa3a2a1a0u && wide.values[1] == 0xa7a6a5a4u && wide.values[2] == 0xabaaa9a8u && wide.values[3] == 0xafaeadacu, "an anchored span read returned wrong data");
     const auto some = check(4, guest + 0x100, 0);
@@ -389,14 +428,41 @@ static void RunBdaAnchorTests(const Context& context) {
     Require(unmapped.fault.state == Abi::FaultState::Ready && unmapped.fault.reason == Abi::FaultReason::Unmapped && unmapped.fault.address == guest + 0x110 && unmapped.fault.instruction == 0x1234 && unmapped.values[0] == 0xa5a5a5a5u, "an anchored read past its range did not fault");
     permissions = 0;
     misses(2, guest + 0x100, 0);
+    cachedMisses(2, guest + 0x100, 0);
     compare(*stopping, {guest + 0x100}, {0u, 4u});
     compare(*elected, {guest + 0x100}, lows);
     permissions = Abi::Read;
     count = 3;
     misses(2, guest + 0x100, 0);
     misses(0, guest, 0);
+    cachedMisses(2, guest + 0x100, 0);
+    cachedMisses(0, guest, 0);
     compare(*stopping, {guest + 0x100, guest}, {0u, 4u});
     compare(*elected, {guest + 0x100, guest}, lows);
+    count = static_cast<std::uint32_t>(ranges.size());
+    const auto loopCompare = [&](std::uint32_t lanesPerRun, bool stops, std::uint32_t entries, const std::vector<std::vector<std::uint32_t>>& sequences) {
+        const BdaAnchoredReadProgram looped{reads, stops, false, false, lanesPerRun, false, 0, 3};
+        Pipeline plainLoop(context, MakeBdaAnchoredReadTestShader(looped, false), std::array<Buffer*, 3>{&table, &fault, &output});
+        Pipeline cachedLoop(context, MakeBdaAnchoredReadTestShader(withCache(looped, entries), false), std::array<Buffer*, 3>{&table, &fault, &output});
+        for (std::uint32_t index = 0; index < reads.size(); ++index) {
+            for (const auto& sequence : sequences) {
+                std::vector<std::uint32_t> inputs;
+                for (const auto low : sequence) {
+                    for (std::uint32_t lane = 0; lane < lanesPerRun; ++lane) inputs.push_back(low + (lane % 4u) * 4u);
+                }
+                const auto expected = run(plainLoop, index, guest, inputs);
+                const auto actual = run(cachedLoop, index, guest, inputs);
+                const bool faultsMatch = lanesPerRun == 1u ? std::memcmp(&expected.fault, &actual.fault, sizeof(expected.fault)) == 0 : expected.fault.state == actual.fault.state;
+                Require(faultsMatch && expected.values == actual.values, "a loop of three BDA reads through a " + std::to_string(entries) + "-entry range cache differs from the same loop through the lookups, read " + std::to_string(index) + ", first offset " + Hex(sequence[0]));
+            }
+        }
+    };
+    const std::vector<std::vector<std::uint32_t>> sequences{{0x100u, 0x104u, 0x108u}, {0x100u, 0x400u, 0x104u}, {0x400u, 0x100u, 0x700u}, {0x10du, 0x100u, 0x2000u}, {0x2000u, 0x100u, 0x100u}, {0x6fcu, 0x700u, 0x6f8u}, {0x200u, 0x204u, 0x100u}, {0u, 3u, 0x100u}};
+    for (const std::uint32_t entries : {1u, 2u, 4u}) {
+        loopCompare(1u, true, entries, sequences);
+        loopCompare(1u, false, entries, sequences);
+    }
+    loopCompare(lanes, false, 2u, sequences);
     ranges = {{0, limit, large.DeviceAddress(), Abi::Read, 0}};
     count = 1;
     compare(*stopping, {limit - 1}, {0xffffffffu});

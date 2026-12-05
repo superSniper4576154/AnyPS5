@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ComputePipelineCapture.hpp"
 #include <set>
 
 namespace AgcDriver::Graphics {
@@ -10,6 +11,7 @@ namespace AgcDriver::Graphics {
 struct VertexInputLayout;
 class CommandState;
 
+std::vector<PipelineExecutableStatistics> PipelineStatistics_nid_no_patch(const Context& context, VkPipeline pipeline);
 void LogPipelineStatistics_nid_no_patch(const Context& context, VkPipeline pipeline, std::span<const CompiledShader> shaders = {});
 
 // The attachments of one render pass instance. Work recorded with it references the handle until

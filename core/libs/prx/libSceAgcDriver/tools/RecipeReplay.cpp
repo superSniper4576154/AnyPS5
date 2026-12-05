@@ -33,6 +33,7 @@ struct Options {
     std::vector<std::filesystem::path> sources;
     std::filesystem::path output;
     std::filesystem::path spirvDirectory;
+    std::set<std::uint64_t> programs;
     unsigned threads = 0;
     unsigned seed = 0;
     bool pipelines = true;
@@ -60,6 +61,13 @@ Options Parse(int argc, char** argv) {
         else if (argument == "--seed") result.seed = count(0);
         else if (argument == "--output") result.output = std::string(value());
         else if (argument == "--write-spirv") result.spirvDirectory = std::string(value());
+        else if (argument == "--program") {
+            const auto text = std::string(value());
+            char* end = nullptr;
+            const auto parsed = std::strtoull(text.c_str(), &end, 0);
+            if (end == text.c_str() || *end != '\0' || parsed == 0) throw std::runtime_error("invalid program address: " + text);
+            result.programs.insert(parsed);
+        }
         else if (argument == "--no-pipeline") result.pipelines = false;
         else if (argument == "--no-validate") result.validate = false;
         else if (argument == "--compile-only-target") result.probedTarget = false;
@@ -97,6 +105,19 @@ std::vector<std::byte> ReadFile(const std::filesystem::path& path) {
     file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     if (!file) throw std::runtime_error("cannot read " + path.string());
     return bytes;
+}
+
+std::vector<std::filesystem::path> SelectPrograms(const std::vector<std::filesystem::path>& recipes, const std::set<std::uint64_t>& programs, std::set<std::uint64_t>& missing) {
+    missing = programs;
+    if (programs.empty()) return recipes;
+    std::vector<std::filesystem::path> result;
+    for (const auto& path : recipes) {
+        AgcDriver::ComputeAhead::RecipeHeader header;
+        if (!AgcDriver::ComputeAhead::DecodeRecipeHeader(ReadFile(path), header) || !programs.contains(header.address)) continue;
+        missing.erase(header.address);
+        result.push_back(path);
+    }
+    return result;
 }
 
 std::string Quote(std::string_view text) {
@@ -223,6 +244,27 @@ void MakeUnique(std::vector<std::uint32_t>& spirv, std::uint32_t tag) {
     spirv.insert(spirv.begin() + static_cast<std::ptrdiff_t>(cursor), instruction.begin(), instruction.end());
 }
 
+std::string JsonValue(const std::string& value) {
+    if (value == "true" || value == "false") return value;
+    char* end = nullptr;
+    static_cast<void>(std::strtod(value.c_str(), &end));
+    const bool finite = !value.empty() && end != value.c_str() && *end == '\0' && value.find_first_of("nN") == std::string::npos;
+    return finite ? value : Quote(value);
+}
+
+std::string StatisticsJson(const std::vector<AgcDriver::PipelineExecutableStatistics>& executables) {
+    std::ostringstream text;
+    text << '[';
+    for (std::size_t index = 0; index < executables.size(); ++index) {
+        const auto& executable = executables[index];
+        text << (index != 0 ? "," : "") << "{\"name\":" << Quote(executable.name) << ",\"stages\":" << executable.stages << ",\"subgroup\":" << executable.subgroupSize << ",\"values\":{";
+        for (std::size_t value = 0; value < executable.statistics.size(); ++value) text << (value != 0 ? "," : "") << Quote(executable.statistics[value].name) << ':' << JsonValue(executable.statistics[value].value);
+        text << "}}";
+    }
+    text << ']';
+    return text.str();
+}
+
 struct Row {
     std::string text;
     bool failed = false;
@@ -286,6 +328,7 @@ Row ReplayOne(const AgcDriver::VulkanDevice& targetDevice, AgcDriver::VulkanDevi
             MakeUnique(capture.spirv, tag);
             const auto replay = device.ReplayComputePipeline(capture, {}, false);
             row << ",\"module_ms\":" << replay.moduleMilliseconds << ",\"pipeline_ms\":" << replay.pipelineMilliseconds;
+            if (!replay.statistics.empty()) row << ",\"pipeline_stats\":" << StatisticsJson(replay.statistics);
         }
     } catch (const std::exception& error) {
         failed = true;
@@ -299,21 +342,27 @@ Row ReplayOne(const AgcDriver::VulkanDevice& targetDevice, AgcDriver::VulkanDevi
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
-        std::cout << "agc_recipe_replay [--threads N] [--seed S] [--output FILE.jsonl] [--write-spirv DIR] [--no-pipeline] [--no-validate] [--compile-only-target] RECIPE.ahead|DIRECTORY...\n"
+        std::cout << "agc_recipe_replay [--threads N] [--seed S] [--output FILE.jsonl] [--write-spirv DIR] [--program ADDRESS]... [--no-pipeline] [--no-validate] [--compile-only-target] RECIPE.ahead|DIRECTORY...\n"
                      "Recompiles compute-ahead recipes with this build's recompiler (no game), measures the SPIR-V\n"
                      "(words, functions, blocks of the entry point, DontInline BDA helpers), validates it with spirv-val\n"
                      "when the tool was built with SPIRV-Tools, and times vkCreateComputePipelines on a module made\n"
                      "unique per run so no driver cache serves it. Prints one JSON object per recipe, then a summary.\n"
                      "The recompile targets a headless device that ran the float-control probes, as the game's device\n"
                      "does; --compile-only-target uses the unprobed compile-only device instead.\n"
-                     "Set ANYPS5_NO_SHADER_CACHE=1 so the recompiler's disk cache does not serve the recompile.\n";
+                     "Set ANYPS5_NO_SHADER_CACHE=1 so the recompiler's disk cache does not serve the recompile.\n"
+                     "--program keeps only the recipes recorded for that program address (0x prefix for hex; repeatable);\n"
+                     "the summary lists requested programs that have no recipe. With APS5_PIPELINE_STATS=1 each row\n"
+                     "carries the driver's pipeline executable statistics (VK_KHR_pipeline_executable_properties), such\n"
+                     "as register counts, spills and occupancy, as pipeline_stats. The summary echoes APS5_DIRECT_BDA,\n"
+                     "which the recompiler reads once per process, so compare its settings in separate runs.\n";
         return 0;
     }
     try {
         const auto options = Parse(argc, argv);
-        const auto recipes = Recipes(options.sources);
-        if (recipes.empty()) throw std::runtime_error("no .ahead recipes found");
-        const unsigned threads = options.threads != 0 ? options.threads : std::min<unsigned>(static_cast<unsigned>(recipes.size()), std::max(1u, std::thread::hardware_concurrency() / 2u));
+        std::set<std::uint64_t> missing;
+        const auto recipes = SelectPrograms(Recipes(options.sources), options.programs, missing);
+        if (recipes.empty() && missing.empty()) throw std::runtime_error("no .ahead recipes found");
+        const unsigned threads = options.threads != 0 ? options.threads : std::max(1u, std::min<unsigned>(static_cast<unsigned>(recipes.size()), std::max(1u, std::thread::hardware_concurrency() / 2u)));
         if (!options.spirvDirectory.empty()) std::filesystem::create_directories(options.spirvDirectory);
         std::ofstream output;
         if (!options.output.empty()) {
@@ -346,10 +395,19 @@ int main(int argc, char** argv) {
         const auto wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         std::ostringstream summary;
         summary << std::fixed << std::setprecision(1) << "{\"summary\":true,\"recipes\":" << recipes.size() << ",\"failed\":" << failures.load() << ",\"threads\":" << threads << ",\"wall_s\":" << wall
-                << ",\"target\":" << (options.probedTarget ? "\"probed\"" : "\"compile-only\"") << ",\"validator\":" << (ANYPS5_RECIPE_REPLAY_VALIDATOR ? "true" : "false") << ",\"source_version\":" << ShaderRecompiler::ShaderDiskCache::SourceVersion() << "}";
+                << ",\"target\":" << (options.probedTarget ? "\"probed\"" : "\"compile-only\"") << ",\"validator\":" << (ANYPS5_RECIPE_REPLAY_VALIDATOR ? "true" : "false") << ",\"source_version\":" << ShaderRecompiler::ShaderDiskCache::SourceVersion();
+        const char* directBda = std::getenv("APS5_DIRECT_BDA");
+        summary << ",\"direct_bda\":" << (directBda != nullptr ? Quote(directBda) : std::string("null")) << ",\"missing_programs\":[";
+        std::size_t listed = 0;
+        for (const auto program : missing) {
+            char text[24];
+            std::snprintf(text, sizeof(text), "\"0x%llx\"", static_cast<unsigned long long>(program));
+            summary << (listed++ != 0 ? "," : "") << text;
+        }
+        summary << "]}";
         std::cout << summary.str() << '\n';
         if (output) output << summary.str() << '\n';
-        return failures.load() == 0 ? 0 : 2;
+        return failures.load() == 0 && missing.empty() ? 0 : 2;
     } catch (const std::exception& error) {
         std::cerr << "recipe replay: " << error.what() << '\n';
         return 1;

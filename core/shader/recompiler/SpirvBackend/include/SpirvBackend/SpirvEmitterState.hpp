@@ -323,6 +323,9 @@ struct SpirvEmitterState {
     };
     std::vector<BdaAnchor> bdaAnchors;
     std::uint32_t bdaAnchorFunction = 0;
+    std::uint32_t bdaRangeCacheEntries = 0;
+    std::uint32_t bdaRangeCacheFunction = 0;
+    std::vector<std::uint32_t> bdaRangeCacheVariables;
     std::uint32_t bdaStopValue = 0;
     std::uint32_t bdaPcOverride = 0;
     // False for programs with workgroup barriers: faulting BDA accesses then continue (see BdaInvocationsMayStop).

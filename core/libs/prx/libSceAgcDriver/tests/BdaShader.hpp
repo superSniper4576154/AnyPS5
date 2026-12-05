@@ -29,6 +29,8 @@ struct BdaAnchoredReadProgram {
     bool coherent = false;
     std::uint32_t lanes = 1;
     bool sentinel = false;
+    std::uint32_t cacheEntries = 0;
+    std::uint32_t repeats = 1;
 };
 inline constexpr std::uint32_t BdaAnchoredReadSentinel = 0xdeadbeefu;
 std::vector<std::uint32_t> MakeBdaAnchoredReadTestShader(const BdaAnchoredReadProgram& reads, bool anchored);

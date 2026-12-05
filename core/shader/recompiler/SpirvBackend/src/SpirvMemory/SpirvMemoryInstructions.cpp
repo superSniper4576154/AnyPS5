@@ -216,6 +216,10 @@ std::uint32_t GuestAddressLow(SpirvValueEmitContext& ctx, const IrValue& inst, c
 std::array<std::uint32_t, 4> ReadBdaDwords(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& mem, std::uint32_t dwords, std::uint32_t used) {
     const auto lookup = [&] { return EmitBdaDwordReads(ctx, inst, GuestAddressBase(ctx, inst, mem), mem.offset, dwords, false, used); };
     const auto* anchor = FindBdaAnchor(ctx.state, inst);
+    if (anchor == nullptr && ctx.state.bdaRangeCacheFunction != 0u) {
+        const auto base = GuestAddressBase(ctx, inst, mem);
+        return EmitCachedBdaRead(ctx.state, inst, base, static_cast<std::int32_t>(mem.offset), 32u, dwords, used, [&] { return EmitBdaDwordReads(ctx, inst, base, mem.offset, dwords, false, used); });
+    }
     if (anchor == nullptr) return lookup();
     return EmitAnchoredBdaRead(ctx.state, inst, *anchor, GuestAddressLow(ctx, inst, mem), static_cast<std::int32_t>(mem.offset), 32u, dwords, used, lookup);
 }
@@ -223,6 +227,10 @@ std::array<std::uint32_t, 4> ReadBdaDwords(SpirvValueEmitContext& ctx, const IrV
 std::uint32_t ReadBda(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& mem, std::uint32_t bits) {
     const auto lookup = [&] { return std::array<std::uint32_t, 4>{EmitBdaRead(ctx, inst, GuestAddress(ctx, inst, mem), bits)}; };
     const auto* anchor = FindBdaAnchor(ctx.state, inst);
+    if (anchor == nullptr && ctx.state.bdaRangeCacheFunction != 0u) {
+        const auto address = GuestAddress(ctx, inst, mem);
+        return EmitCachedBdaRead(ctx.state, inst, address, 0, bits, 1u, 1u, [&] { return std::array<std::uint32_t, 4>{EmitBdaRead(ctx, inst, address, bits)}; })[0];
+    }
     if (anchor == nullptr) return lookup()[0];
     auto immediate = mem.offset;
     if (mem.kind == ResourceKind::ScalarAddress) immediate &= ~3u;
@@ -614,7 +622,11 @@ void LoadAddress(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t 
     if (RoutesApertures(ctx.state, mem)) {
         ctx.Define(inst, EmitValueOrZeroIfCondition(ctx.state, ActiveArgument(ctx, inst), [&] {
             const auto address = GuestAddress(ctx, inst, mem);
-            return RouteFlatAccess(ctx.state, address, TypeU32(ctx.state), [&](ResourceKind kind, std::uint32_t low) { return LoadApertureElement(ctx, kind, low, bits); }, [&] { return EmitBdaRead(ctx, inst, address, bits); });
+            const auto global = [&] {
+                if (ctx.state.bdaRangeCacheFunction == 0u) return EmitBdaRead(ctx, inst, address, bits);
+                return EmitCachedBdaRead(ctx.state, inst, address, 0, bits, 1u, 1u, [&] { return std::array<std::uint32_t, 4>{EmitBdaRead(ctx, inst, address, bits)}; })[0];
+            };
+            return RouteFlatAccess(ctx.state, address, TypeU32(ctx.state), [&](ResourceKind kind, std::uint32_t low) { return LoadApertureElement(ctx, kind, low, bits); }, global);
         }));
         return;
     }
@@ -656,7 +668,10 @@ void LoadAddressWide(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint3
                     values[component] = LoadApertureElement(ctx, kind, Binary(state, spv::OpIAdd, TypeU32(state), low, ConstantU32(state, component * 4u)), 32u);
                 }
                 return ConstructU32Composite(state, components, values);
-            }, [&] { return ConstructU32Composite(state, components, EmitBdaDwordReads(ctx, inst, base, mem.offset, components)); });
+            }, [&] {
+                if (state.bdaRangeCacheFunction == 0u) return ConstructU32Composite(state, components, EmitBdaDwordReads(ctx, inst, base, mem.offset, components));
+                return ConstructU32Composite(state, components, EmitCachedBdaRead(state, inst, base, static_cast<std::int32_t>(mem.offset), 32u, components, 0u, [&] { return EmitBdaDwordReads(ctx, inst, base, mem.offset, components); }));
+            });
         }));
         return;
     }
