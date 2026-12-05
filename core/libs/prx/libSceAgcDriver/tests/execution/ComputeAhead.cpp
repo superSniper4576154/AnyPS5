@@ -141,6 +141,74 @@ void CheckOrderAndPruning(const std::filesystem::path& base) {
     Require(Ahead::ExcessRecipes(files, 0, std::uint64_t{1} << 40u).size() == files.size(), "a count cap of 0 left recipes");
 }
 
+void CheckCarryover(const std::filesystem::path& base) {
+    const auto directory = base / "carryover";
+    std::filesystem::create_directories(directory);
+    const auto header = [](std::uint64_t version, std::uint64_t runId, std::uint64_t sequence, std::uint64_t words) {
+        auto made = Header(runId, sequence, words);
+        made.sourceVersion = version;
+        return made;
+    };
+    WriteRecipe(directory, "a", header(5, 10, 0, 900000), "a");
+    WriteRecipe(directory, "b", header(6, 20, 2, 120000), "b");
+    WriteRecipe(directory, "c", header(6, 20, 0, 150000), "c");
+    WriteRecipe(directory, "d", header(6, 15, 0, 800000), "d");
+    WriteRecipe(directory, "e", header(6, 20, 1, 400000), "e");
+    WriteRecipe(directory, "f", header(4, 30, 0, 130000), "f");
+    const auto files = Ahead::ListRecipes(directory);
+    Require(files.size() == 6, "the carryover listing found " + std::to_string(files.size()) + " recipes, not 6");
+    const auto names = [&](const Ahead::ReplayPlan& plan) {
+        std::string text;
+        for (const auto index : plan.order) text += files[index].path.stem().string();
+        return text;
+    };
+    Ahead::Settings settings;
+    settings.carryoverRecipes = 3;
+    auto plan = Ahead::PlanReplay(files, 99, settings);
+    Require(plan.fromVersion == 4 && plan.carryover == 1 && names(plan) == "fadecb", "a new version did not put the newest run's version first: from " + std::to_string(plan.fromVersion) + ", order " + names(plan));
+    WriteRecipe(directory, "f", header(4, 3, 0, 130000), "f");
+    const auto again = Ahead::ListRecipes(directory);
+    Require(again.size() == 6, "rewriting a recipe changed the listing");
+    const auto namesOf = [&](const Ahead::ReplayPlan& made) {
+        std::string text;
+        for (const auto index : made.order) text += again[index].path.stem().string();
+        return text;
+    };
+    plan = Ahead::PlanReplay(again, 99, settings);
+    Require(plan.fromVersion == 6 && plan.carryover == 3 && namesOf(plan) == "cebadf", "the previous version's recipes did not go first, newest run first and in recorded order, within the cap: from " + std::to_string(plan.fromVersion) + ", order " + namesOf(plan));
+    plan = Ahead::PlanReplay(again, 6, settings);
+    Require(plan.carryover == 0 && namesOf(plan) == "adecbf", "a version that already recorded recipes was planned as a new one: " + namesOf(plan));
+    auto off = settings;
+    off.carryover = false;
+    plan = Ahead::PlanReplay(again, 99, off);
+    Require(plan.carryover == 0 && namesOf(plan) == "adecbf", "APS5_COMPUTE_AHEAD_CARRYOVER=0 still put the previous version first: " + namesOf(plan));
+    auto none = settings;
+    none.carryoverRecipes = 0;
+    Require(Ahead::PlanReplay(again, 99, none).carryover == 0, "a carryover cap of 0 still carried recipes over");
+    Require(Ahead::PlanReplay({}, 99, settings).order.empty(), "an empty directory planned recipes");
+    unsetenv("APS5_COMPUTE_AHEAD_CARRYOVER");
+    unsetenv("APS5_COMPUTE_AHEAD_CARRYOVER_MAX");
+    unsetenv("APS5_COMPUTE_AHEAD_CARRYOVER_THREADS");
+    auto read = Ahead::ReadSettings();
+    Require(read.carryover && read.carryoverRecipes == 512 && read.carryoverThreads >= read.threads, "the carryover defaults changed");
+    setenv("APS5_COMPUTE_AHEAD_CARRYOVER", "0", 1);
+    setenv("APS5_COMPUTE_AHEAD_CARRYOVER_MAX", "17", 1);
+    setenv("APS5_COMPUTE_AHEAD_CARRYOVER_THREADS", "9", 1);
+    read = Ahead::ReadSettings();
+    Require(!read.carryover && read.carryoverRecipes == 17 && read.carryoverThreads == 9, "the carryover settings were not read from the environment");
+    setenv("APS5_COMPUTE_AHEAD_CARRYOVER", "2", 1);
+    bool threw = false;
+    try {
+        static_cast<void>(Ahead::ReadSettings());
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    Require(threw, "APS5_COMPUTE_AHEAD_CARRYOVER=2 was accepted");
+    unsetenv("APS5_COMPUTE_AHEAD_CARRYOVER");
+    unsetenv("APS5_COMPUTE_AHEAD_CARRYOVER_MAX");
+    unsetenv("APS5_COMPUTE_AHEAD_CARRYOVER_THREADS");
+}
+
 void CheckSettings() {
     const auto set = [](const char* name, const char* value) { setenv(name, value, 1); };
     set("APS5_COMPUTE_AHEAD_THREADS", "3");
@@ -275,6 +343,7 @@ int main() {
         setenv("ANYPS5_SHADER_CACHE_DIR", (base / "cache").string().c_str(), 1);
         CheckCodec();
         CheckOrderAndPruning(base);
+        CheckCarryover(base);
         CheckSettings();
         {
             const auto device = OpenVulkanTestDevice();
