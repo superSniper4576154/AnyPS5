@@ -602,6 +602,8 @@ void SetBdaSplitBase(bool enabled) {
 
 std::vector<std::uint32_t> SplitBaseModule(bool split, std::uint32_t wave) {
     static constexpr std::array<std::uint32_t, 2> userData{0x10000000u, 0x00000002u};
+    static constexpr std::array<std::uint32_t, 2> pointer{0x10000000u + BdaSplitBasePointer, 0x00000002u};
+    static const std::array<ShaderRecompiler::MemoryRegion, 1> regions{{{0x210000000ull, std::as_bytes(std::span(pointer))}}};
     static constexpr std::array<std::uint32_t, 8> capabilities{spv::CapabilityShader, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformVote, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle};
     static constexpr std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
     ShaderRecompiler::RecompileRequest request{};
@@ -609,6 +611,7 @@ std::vector<std::uint32_t> SplitBaseModule(bool split, std::uint32_t wave) {
     request.context.waveSize = wave;
     request.context.userData = userData;
     request.context.compute = ShaderRecompiler::ShaderComputeStageInfo{{64u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+    request.context.memory = regions;
     request.target.vulkanVersion = 0x00403000u;
     request.target.spirvVersion = 0x00010600u;
     request.target.subgroupSize = wave;

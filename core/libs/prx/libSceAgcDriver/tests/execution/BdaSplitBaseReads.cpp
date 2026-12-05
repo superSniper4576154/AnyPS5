@@ -100,9 +100,9 @@ void SetSplit(bool enabled) {
 #endif
 }
 
-ShaderRecompiler::RecompileResult Recompile(std::uint32_t waveSize, std::span<const std::uint32_t> userData, const ShaderRecompiler::SpirvTarget& target, bool split) {
+ShaderRecompiler::RecompileResult Recompile(std::uint32_t waveSize, std::span<const std::uint32_t> userData, std::span<const std::uint32_t> pointer, const ShaderRecompiler::SpirvTarget& target, bool split) {
     const std::span<const std::uint32_t> code(Code);
-    const std::array<ShaderRecompiler::MemoryRegion, 1> regions{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
+    const std::array<ShaderRecompiler::MemoryRegion, 2> regions{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}, {reinterpret_cast<std::uintptr_t>(pointer.data()), std::as_bytes(pointer)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
         {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
@@ -133,7 +133,7 @@ void Run(AgcDriver::VulkanDevice& device, GuestBlock& guest, std::uint32_t waveS
     auto memory = initial;
     std::memcpy(guest.Data(), memory.data(), BlockBytes);
     const std::vector<std::uint32_t> userData{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u)};
-    const auto result = Recompile(waveSize, userData, target, split);
+    const auto result = Recompile(waveSize, userData, std::span<const std::uint32_t>(reinterpret_cast<const std::uint32_t*>(guest.Data()), 2u), target, split);
     Require(!knownLanes || SearchesBaseRange(result.spirv) == split, "BDA split base reads: " + name + (split ? " does not search the shared base range" : " searches a base range without APS5_BDA_SPLIT_BASE"));
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(Code.data()));
     device.WaitIdle();
