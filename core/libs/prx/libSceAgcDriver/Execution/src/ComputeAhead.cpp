@@ -211,11 +211,11 @@ private:
 
 class ReplayImpl final : public Replay {
 public:
-    ReplayImpl(VulkanDevice& device, Settings settings, std::filesystem::path directory, bool journalCovers) : device(device), settings(settings), directory(std::move(directory)), journalCovers(journalCovers), budget(settings.budgetBytes), active(settings.threads) {
+    ReplayImpl(VulkanDevice& device, Settings settings, std::filesystem::path directory, bool journalCovers) : device(device), settings(settings), directory(std::move(directory)), journalCovers(journalCovers), budget(settings.budgetBytes), workerCount(settings.carryover ? std::max(settings.threads, settings.carryoverThreads) : settings.threads), active(workerCount) {
         start();
     }
 
-    ReplayImpl(VulkanDevice& device, Work given) : device(device), journalCovers(false), budget(settings.budgetBytes), active(given.threads), work(std::move(given)) {
+    ReplayImpl(VulkanDevice& device, Work given) : device(device), journalCovers(false), budget(settings.budgetBytes), workerCount(given.threads), active(given.threads), work(std::move(given)) {
         settings.threads = work->threads;
         start();
     }
@@ -255,8 +255,8 @@ public:
 private:
     void start() {
         started = std::chrono::steady_clock::now();
-        workers.reserve(settings.threads);
-        for (unsigned index = 0; index < settings.threads; ++index) workers.push_back(Libc::StartHostThread([this, index] { run(index); }));
+        workers.reserve(workerCount);
+        for (unsigned index = 0; index < workerCount; ++index) workers.push_back(Libc::StartHostThread([this, index] { run(index); }));
     }
 
     void lowerPriority() {
@@ -282,7 +282,9 @@ private:
             for (std::size_t index = 0; index < listed.size(); ++index) {
                 if (!removed.contains(index)) kept.push_back(std::move(listed[index]));
             }
-            for (const auto index : ReplayOrder(kept, settings.slowWords)) order.push_back(kept[index]);
+            const auto plan = PlanReplay(kept, ShaderRecompiler::ShaderDiskCache::SourceVersion(), settings);
+            for (const auto index : plan.order) order.push_back(kept[index]);
+            carryover = plan.carryover;
             recipes.store(order.size(), std::memory_order_relaxed);
             std::uint64_t bytes = 0;
             std::uint64_t slow = 0;
@@ -291,6 +293,7 @@ private:
                 if (file.header.words >= settings.slowWords) ++slow;
             }
             if (!order.empty()) std::fprintf(stderr, "[compute-ahead] %zu recipes (%.1f MiB, %llu of at least %llu SPIR-V words, %llu pruned) from %s; building them ahead on %u threads, at most %.0f MiB of SPIR-V at once\n", order.size(), static_cast<double>(bytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(slow), static_cast<unsigned long long>(settings.slowWords), static_cast<unsigned long long>(excess.size()), directory.string().c_str(), settings.threads, static_cast<double>(settings.budgetBytes) / (1024.0 * 1024.0));
+            if (carryover != 0) std::fprintf(stderr, "[compute-ahead] this recompiler recorded no recipe yet: the %zu newest recipes of source version %016llx go first, on %u threads at normal priority (APS5_COMPUTE_AHEAD_CARRYOVER=0 turns this off)\n", carryover, static_cast<unsigned long long>(plan.fromVersion), workerCount);
         } catch (const std::exception& error) {
             std::fprintf(stderr, "[compute-ahead] cannot list %s: %s\n", directory.string().c_str(), error.what());
         }
@@ -307,14 +310,28 @@ private:
             if (active.fetch_sub(1, std::memory_order_acq_rel) == 1) finish();
             return;
         }
-        lowerPriority();
         std::call_once(prepared, [&] { prepare(); });
+        const bool extra = index >= settings.threads;
+        bool lowered = false;
+        if (carryover == 0) {
+            if (extra) {
+                if (active.fetch_sub(1, std::memory_order_acq_rel) == 1) finish();
+                return;
+            }
+            lowerPriority();
+            lowered = true;
+        }
         const auto version = ShaderRecompiler::ShaderDiskCache::SourceVersion();
         for (;;) {
+            if (extra && cursor.load(std::memory_order_relaxed) >= carryover) break;
             while (!cancelled.load(std::memory_order_relaxed) && (overCommit() || yieldsToRegistration(index))) std::this_thread::sleep_for(std::chrono::milliseconds(100));
             if (cancelled.load(std::memory_order_relaxed)) break;
             const auto next = cursor.fetch_add(1, std::memory_order_relaxed);
             if (next >= order.size()) break;
+            if (!lowered && next >= carryover) {
+                lowerPriority();
+                lowered = true;
+            }
             try {
                 replay(order[next], version);
             } catch (const std::exception& error) {
@@ -428,6 +445,8 @@ private:
     std::filesystem::path directory;
     bool journalCovers;
     CompileBudget budget;
+    unsigned workerCount;
+    std::size_t carryover = 0;
     std::vector<std::thread> workers;
     std::once_flag prepared;
     std::vector<RecipeFile> order;
@@ -454,6 +473,9 @@ Settings ReadSettings() {
     settings.maxRecipes = Number("APS5_COMPUTE_AHEAD_MAX_RECIPES", settings.maxRecipes);
     settings.maxBytes = Number("APS5_COMPUTE_AHEAD_MAX_MIB", settings.maxBytes >> 20u, std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
     settings.sameVersion = Present("APS5_COMPUTE_AHEAD_SAME_VERSION");
+    settings.carryover = Number("APS5_COMPUTE_AHEAD_CARRYOVER", 1, 1) != 0;
+    settings.carryoverRecipes = Number("APS5_COMPUTE_AHEAD_CARRYOVER_MAX", settings.carryoverRecipes);
+    settings.carryoverThreads = static_cast<unsigned>(Number("APS5_COMPUTE_AHEAD_CARRYOVER_THREADS", std::max(settings.threads, std::thread::hardware_concurrency() * 3u / 4u), std::numeric_limits<unsigned>::max()));
     const auto physical = ReadPhysicalMemoryBytes();
     settings.commitBytes = Number("APS5_COMPUTE_AHEAD_COMMIT_GB", physical ? *physical / 2 >> 30u : std::numeric_limits<std::uint64_t>::max() >> 30u, std::numeric_limits<std::uint64_t>::max() >> 30u) << 30u;
     return settings;
@@ -539,6 +561,39 @@ std::vector<std::size_t> ReplayOrder(std::span<const RecipeFile> files, std::uin
     std::ranges::sort(rest, newest);
     slow.insert(slow.end(), rest.begin(), rest.end());
     return slow;
+}
+
+ReplayPlan PlanReplay(std::span<const RecipeFile> files, std::uint64_t version, const Settings& settings) {
+    ReplayPlan plan;
+    const auto newer = [&](std::size_t left, std::size_t right) {
+        const auto& a = files[left].header;
+        const auto& b = files[right].header;
+        if (a.runId != b.runId) return a.runId > b.runId;
+        if (a.sequence != b.sequence) return a.sequence < b.sequence;
+        return files[left].path < files[right].path;
+    };
+    std::vector<bool> first(files.size(), false);
+    const bool recorded = std::ranges::any_of(files, [&](const RecipeFile& file) { return file.header.sourceVersion == version; });
+    if (settings.carryover && settings.carryoverRecipes != 0 && !recorded && !files.empty()) {
+        std::size_t newest = 0;
+        for (std::size_t index = 1; index < files.size(); ++index) {
+            if (newer(index, newest)) newest = index;
+        }
+        plan.fromVersion = files[newest].header.sourceVersion;
+        std::vector<std::size_t> previous;
+        for (std::size_t index = 0; index < files.size(); ++index) {
+            if (files[index].header.sourceVersion == plan.fromVersion) previous.push_back(index);
+        }
+        std::ranges::sort(previous, newer);
+        if (previous.size() > settings.carryoverRecipes) previous.resize(static_cast<std::size_t>(settings.carryoverRecipes));
+        for (const auto index : previous) first[index] = true;
+        plan.order = std::move(previous);
+        plan.carryover = plan.order.size();
+    }
+    for (const auto index : ReplayOrder(files, settings.slowWords)) {
+        if (!first[index]) plan.order.push_back(index);
+    }
+    return plan;
 }
 
 std::vector<std::size_t> ExcessRecipes(std::span<const RecipeFile> files, std::uint64_t maxRecipes, std::uint64_t maxBytes) {

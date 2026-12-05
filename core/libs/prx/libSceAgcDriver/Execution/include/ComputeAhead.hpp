@@ -34,6 +34,9 @@ struct Settings {
     std::uint64_t maxBytes = 2048ull << 20u;
     bool sameVersion = false;
     std::uint64_t commitBytes = 0;
+    bool carryover = true;
+    std::uint64_t carryoverRecipes = 512;
+    unsigned carryoverThreads = 1;
 };
 
 [[nodiscard]] Settings ReadSettings();
@@ -72,6 +75,14 @@ struct RecipeFile {
 [[nodiscard]] std::vector<RecipeFile> ListRecipes(const std::filesystem::path& directory);
 [[nodiscard]] std::vector<std::size_t> ReplayOrder(std::span<const RecipeFile> files, std::uint64_t slowWords);
 [[nodiscard]] std::vector<std::size_t> ExcessRecipes(std::span<const RecipeFile> files, std::uint64_t maxRecipes, std::uint64_t maxBytes);
+
+struct ReplayPlan {
+    std::vector<std::size_t> order;
+    std::size_t carryover = 0;
+    std::uint64_t fromVersion = 0;
+};
+
+[[nodiscard]] ReplayPlan PlanReplay(std::span<const RecipeFile> files, std::uint64_t version, const Settings& settings);
 
 [[nodiscard]] std::filesystem::path Directory();
 
