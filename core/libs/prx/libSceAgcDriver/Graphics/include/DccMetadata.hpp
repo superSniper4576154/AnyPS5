@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -170,6 +171,16 @@ struct DccKeyWaitCounts {
     std::uint64_t synced;
 };
 DccKeyWaitCounts KeyWaitCounts();
+enum class DccKeyWaitCause : std::uint8_t { UnknownWriter, Shadowed, Unreadable };
+struct DccKeyWaitWriter {
+    DccKeyWaitCause cause = DccKeyWaitCause::UnknownWriter;
+    bool shader = false;
+    std::uint64_t program = 0;
+    std::uint8_t origin = 0;
+    std::uint64_t count = 0;
+};
+std::vector<DccKeyWaitWriter> KeyWaitWriters();
+std::string KeyWaitWritersText(std::size_t limit);
 
 }
 
