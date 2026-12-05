@@ -3071,6 +3071,20 @@ constexpr std::uint64_t LabelImportWindow = 64ull << 10u;
 constexpr std::uint64_t LabelImportLimit = 16ull << 20u;
 std::atomic<std::uint64_t> rangeImportWindow{64ull << 20u};
 std::atomic<std::uint64_t> importMaxBytes{0};
+std::atomic<std::uint64_t> wholeRangeImportOverride{0};
+
+std::uint64_t wholeRangeImportBytes(const Context& context) {
+    static const std::uint64_t configured = []() -> std::uint64_t {
+        const char* value = std::getenv("APS5_WHOLE_RANGE_IMPORT_MIB");
+        return value != nullptr ? std::strtoull(value, nullptr, 10) << 20u : 0u;
+    }();
+    const auto set = wholeRangeImportOverride.load(std::memory_order_relaxed);
+    auto bytes = set != 0 ? set : configured;
+    if (bytes == 0) return 0;
+    bytes = std::min(bytes, importBudget(context) / 2);
+    if (const auto limit = importMaxBytes.load(std::memory_order_relaxed); limit != 0) bytes = std::min(bytes, limit);
+    return bytes;
+}
 
 // The import of an access to a registered range larger than the range window: the cells the access touches, grown to
 // the union of the range's imports it overlaps, so accesses across neighbouring cell edges share one import instead of
@@ -3231,13 +3245,23 @@ struct ImportConstruction {
 
 void ensurePinWaiter();
 
-const HostImport* importAllocation(const Context& context, HostImports& state, std::uint64_t address, const GuestAllocations::Lease& lease, ImportRequester requester, std::uint64_t end = 0, bool evict = true, std::uint64_t largest = std::numeric_limits<std::uint64_t>::max()) {
+const HostImport* importAllocation(const Context& context, HostImports& state, std::uint64_t address, const GuestAllocations::Lease& lease, ImportRequester requester, std::uint64_t end = 0, bool evict = true, std::uint64_t largest = std::numeric_limits<std::uint64_t>::max(), bool whole = false) {
+    if (!whole && requester != ImportRequester::Label && end != 0 && largest == std::numeric_limits<std::uint64_t>::max()) {
+        const auto index = leasedIndexContaining(lease, address);
+        const auto window = rangeImportWindow.load(std::memory_order_relaxed);
+        if (index != lease.size() && window != 0 && lease[index]->bytes > window && end <= lease[index]->address + lease[index]->bytes && lease[index]->bytes <= wholeRangeImportBytes(context)) {
+            if (const auto* entry = importAllocation(context, state, address, lease, requester, end, evict, largest, true)) return entry;
+        }
+    }
     ensurePinWaiter();
 #ifdef _WIN32
     settleUnwatchedImports(context, state);
 #endif
     const bool fresh = !importsStale(context, state);
-    if (fresh && end != 0) {
+    const auto wholeIndex = whole ? leasedIndexContaining(lease, address) : lease.size();
+    if (fresh && end != 0 && wholeIndex != lease.size()) {
+        if (const auto* current = findImport(state, lease[wholeIndex]->address, lease[wholeIndex]->address + lease[wholeIndex]->bytes)) return current;
+    } else if (fresh && end != 0) {
         if (const auto* current = findImport(state, address, end)) return current;
     } else if (!fresh) {
         if (const auto* current = peekImport(state, address, address + 1); current != nullptr && current->joined && sameRange(*current, lease)) {
@@ -3247,7 +3271,7 @@ const HostImport* importAllocation(const Context& context, HostImports& state, s
     }
     const auto budget = evict ? 0 : effectiveBudget(context, state);
     const auto index = leasedIndexContaining(lease, address);
-    const auto window = requester == ImportRequester::Label ? std::max<std::uint64_t>(LabelImportWindow, context.hostImportAlignment) : rangeImportWindow.load(std::memory_order_relaxed);
+    const auto window = requester == ImportRequester::Label ? std::max<std::uint64_t>(LabelImportWindow, context.hostImportAlignment) : whole ? 0 : rangeImportWindow.load(std::memory_order_relaxed);
     const auto windowBounds = index != lease.size() && end != 0 ? importWindowBounds(*lease[index], address, end, context.hostImportAlignment, window) : std::nullopt;
     if (requester == ImportRequester::Label && !windowBounds) return nullptr;
     const bool complete = !windowBounds || (windowBounds->first == lease[index]->address && windowBounds->second == lease[index]->address + lease[index]->bytes);
@@ -6696,6 +6720,10 @@ void SetHostImportWindow(std::uint64_t bytes) {
 
 void SetHostImportRangeWindow(std::uint64_t bytes) {
     rangeImportWindow.store(bytes, std::memory_order_relaxed);
+}
+
+void SetHostImportWholeRangeBytes(std::uint64_t bytes) {
+    wholeRangeImportOverride.store(bytes, std::memory_order_relaxed);
 }
 
 void SetHostImportMaxBytes(std::uint64_t bytes) {

@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Opt-in draw paths
+
+- [Whole-range host imports](../../../core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp) (`APS5_WHOLE_RANGE_IMPORT_MIB`) - opt-in. An access to an allocation larger than the import window imports the whole allocation, capped by the switch, half the pinned import budget and `maxMemoryAllocationSize`, so one import pins up to half the budget and can evict other imports to make room; when the whole import is refused, every later access to the allocation tries it again before taking a window, unless the budget refusal is remembered. Allocations above the cap keep 64 MiB windows, so a title whose heaps are larger than half the budget gains nothing; reserving the guest arena as one host import is not attempted. No game run measured the change yet. Closes when: a run of PPSA38500 with `APS5_BDA_ARENA=1` and the switch shows, in its `[bda-arena]` line and frame times, that the largest direct range covers most reads without more host-import copies, and the switch becomes the default or is removed.

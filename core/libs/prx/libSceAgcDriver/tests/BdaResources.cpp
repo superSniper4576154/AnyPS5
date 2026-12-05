@@ -1476,6 +1476,28 @@ void importWholeRangeOverWindowTests(const Context& context) {
     leased.WriteBack();
 }
 
+void importWholeRangeSwitchTests(const Context& context) {
+    {
+        WindowedRange range(context, 2 * WindowedRange::piece, 3);
+        const auto first = range.First();
+        SetHostImportWholeRangeBytes(range.bytes);
+        const auto* whole = HostImportFor(range.importing, first + range.bytes - WindowedRange::piece + 16, 32);
+        const bool wholeImported = whole != nullptr && whole->base == first && whole->bytes == range.bytes;
+        const auto* again = HostImportFor(range.importing, first + 16, 32);
+        SetHostImportWholeRangeBytes(0);
+        Require(wholeImported, "with APS5_WHOLE_RANGE_IMPORT_MIB covering a large range, an access to its last window was not imported as the whole range");
+        Require(again == whole, "with APS5_WHOLE_RANGE_IMPORT_MIB, an access to the first window of a range imported whole was not served by that import");
+    }
+    {
+        WindowedRange range(context, 2 * WindowedRange::piece, 3);
+        const auto first = range.First();
+        SetHostImportWholeRangeBytes(range.bytes - WindowedRange::piece);
+        const auto* windowed = HostImportFor(range.importing, first + 16, 32);
+        SetHostImportWholeRangeBytes(0);
+        Require(windowed != nullptr && windowed->base == first && windowed->bytes == range.window, "a range larger than APS5_WHOLE_RANGE_IMPORT_MIB was not imported one window at a time");
+    }
+}
+
 struct ObservedHostImport {
     const void* pointer;
     VkDeviceSize bytes;
@@ -6441,6 +6463,7 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     failedJoinWrittenViewTests(context, access);
     failedJoinDissolvedOverlayTests(context, access);
     importWholeRangeOverWindowTests(context);
+    importWholeRangeSwitchTests(context);
     importMappedFailureGenerationTests(context);
     importStaleProbeTests(context, access);
     importRefusedWholeRangeTests(context);
