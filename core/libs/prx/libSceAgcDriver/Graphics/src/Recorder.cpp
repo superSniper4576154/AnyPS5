@@ -2317,7 +2317,7 @@ struct DispatchOrder {
 };
 
 thread_local DispatchOrder nextDispatchOrder;
-std::atomic<std::uint64_t> overlapDeferred{0}, overlapJoined{0}, overlapFlushed{0};
+std::atomic<std::uint64_t> overlapDeferred{0}, overlapJoined{0}, overlapFlushed{0}, overlapHazards{0};
 
 }
 
@@ -2330,18 +2330,26 @@ void Recorder::SetDispatchOrder(std::uint32_t queueKey, bool unordered) {
     nextDispatchOrder = {queueKey, unordered};
 }
 
+bool Recorder::ExactBarriers() {
+    return RuntimeSwitches::Set(RuntimeSwitch::ExactBarriers);
+}
+
 std::uint32_t Recorder::PeekUnorderedDispatch() {
-    return nextDispatchOrder.unordered ? nextDispatchOrder.queueKey : 0u;
+    return nextDispatchOrder.unordered || ExactBarriers() ? nextDispatchOrder.queueKey : 0u;
 }
 
 std::uint32_t Recorder::TakeDispatchOrder(bool& unordered) {
     const auto order = std::exchange(nextDispatchOrder, DispatchOrder{});
+    if (ExactBarriers()) {
+        unordered = true;
+        return order.queueKey != 0 ? order.queueKey : ExactQueueKey;
+    }
     unordered = order.unordered;
     return order.queueKey;
 }
 
 Recorder::OverlapStatistics Recorder::OverlapCounts() {
-    return OverlapStatistics{overlapDeferred.load(std::memory_order_relaxed), overlapJoined.load(std::memory_order_relaxed), overlapFlushed.load(std::memory_order_relaxed)};
+    return OverlapStatistics{overlapDeferred.load(std::memory_order_relaxed), overlapJoined.load(std::memory_order_relaxed), overlapFlushed.load(std::memory_order_relaxed), overlapHazards.load(std::memory_order_relaxed)};
 }
 
 void Recorder::flushDeferredDispatch() {
@@ -2378,15 +2386,19 @@ bool Recorder::runConflict(std::span<const RunAccess> accesses) const {
     return false;
 }
 
-bool Recorder::joinsRun(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses) const {
-    if (queueKey == 0 || open == nullptr || open->deferredDispatchQueue != queueKey || open->renderPass.open || open->run.open) return false;
+Recorder::RunJoin Recorder::joinsRun(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, bool hazardBarrier) const {
+    if (queueKey == 0 || open == nullptr || open->deferredDispatchQueue == 0 || open->renderPass.open || open->run.open) return RunJoin::Refused;
+    const bool exact = ExactBarriers();
+    if (!exact && open->deferredDispatchQueue != queueKey) return RunJoin::Refused;
     const auto taken = [&](const void* owner) { return std::find(open->deferredRun.begin(), open->deferredRun.end(), owner) != open->deferredRun.end(); };
-    return std::none_of(owners.begin(), owners.end(), taken) && !runConflict(accesses);
+    if (std::any_of(owners.begin(), owners.end(), taken)) return RunJoin::Refused;
+    if (!runConflict(accesses)) return RunJoin::Joins;
+    return exact && hazardBarrier && open->afterRun.empty() ? RunJoin::AfterHazardBarrier : RunJoin::Refused;
 }
 
 VkCommandBuffer Recorder::RunCommands(std::uint32_t queueKey, const void* owner, std::span<const RunAccess> accesses, bool& inRun, VkAccessFlags* coveredAccess) {
     GuestMemory::AssertGpuLockHeld("Recorder::RunCommands");
-    inRun = joinsRun(queueKey, std::span(&owner, 1), accesses);
+    inRun = joinsRun(queueKey, std::span(&owner, 1), accesses, false) == RunJoin::Joins;
     if (!inRun) return Commands(coveredAccess);
     if (coveredAccess != nullptr) *coveredAccess = 0;
     return open->commands;
@@ -2406,8 +2418,15 @@ bool Recorder::CloseRunOwing(const void* owner) {
 
 VkCommandBuffer Recorder::OverlapCommands(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, VkAccessFlags* coveredAccess, bool& overlapped) {
     GuestMemory::AssertGpuLockHeld("Recorder::OverlapCommands");
-    overlapped = joinsRun(queueKey, owners, accesses);
+    const auto join = joinsRun(queueKey, owners, accesses, true);
+    overlapped = join != RunJoin::Refused;
     if (!overlapped) return Commands(coveredAccess);
+    if (join == RunJoin::AfterHazardBarrier) {
+        recordBarrier(open->commands, ExactHazardBarrier.srcStage, ExactHazardBarrier.dstStage, ExactHazardBarrier.srcAccess, ExactHazardBarrier.dstAccess);
+        CountBarriers(CommandClass::DispatchHazard);
+        overlapHazards.fetch_add(1, std::memory_order_relaxed);
+        open->runAccess.clear();
+    }
     if (coveredAccess != nullptr) *coveredAccess = 0;
     return open->commands;
 }
@@ -2999,13 +3018,64 @@ std::uint64_t TimestampMask(std::uint32_t validBits) {
     return validBits >= 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << validBits) - 1u;
 }
 constexpr std::size_t CommandClasses = static_cast<std::size_t>(Recorder::CommandClass::Count);
-constexpr const char* CommandClassNames[CommandClasses] = {"dispatch-lead", "dispatch-trail", "indirect-args", "label-run", "fill", "fill-clear", "copy", "staging-in", "staging-out", "draw", "storage-upload", "storage-writeback", "dcc-clear", "dcc-keys", "present-blit", "shadow-publish", "template-refresh", "input-mirror", "mirror-publish", "page-gather", "page-coherence"};
-constexpr const char* BarrierScopes[CommandClasses] = {"Graphics.Barrier.dispatch-lead", "Graphics.Barrier.dispatch-trail", "Graphics.Barrier.indirect-args", "Graphics.Barrier.label-run", "Graphics.Barrier.fill", "Graphics.Barrier.fill-clear", "Graphics.Barrier.copy", "Graphics.Barrier.staging-in", "Graphics.Barrier.staging-out", "Graphics.Barrier.draw", "Graphics.Barrier.storage-upload", "Graphics.Barrier.storage-writeback", "Graphics.Barrier.dcc-clear", "Graphics.Barrier.dcc-keys", "Graphics.Barrier.present-blit", "Graphics.Barrier.shadow-publish", "Graphics.Barrier.template-refresh", "Graphics.Barrier.input-mirror", "Graphics.Barrier.mirror-publish", "Graphics.Barrier.page-gather", "Graphics.Barrier.page-coherence"};
-constexpr const char* BarrierMergedScopes[CommandClasses] = {"Graphics.BarrierMerged.dispatch-lead", "Graphics.BarrierMerged.dispatch-trail", "Graphics.BarrierMerged.indirect-args", "Graphics.BarrierMerged.label-run", "Graphics.BarrierMerged.fill", "Graphics.BarrierMerged.fill-clear", "Graphics.BarrierMerged.copy", "Graphics.BarrierMerged.staging-in", "Graphics.BarrierMerged.staging-out", "Graphics.BarrierMerged.draw", "Graphics.BarrierMerged.storage-upload", "Graphics.BarrierMerged.storage-writeback", "Graphics.BarrierMerged.dcc-clear", "Graphics.BarrierMerged.dcc-keys", "Graphics.BarrierMerged.present-blit", "Graphics.BarrierMerged.shadow-publish", "Graphics.BarrierMerged.template-refresh", "Graphics.BarrierMerged.input-mirror", "Graphics.BarrierMerged.mirror-publish", "Graphics.BarrierMerged.page-gather", "Graphics.BarrierMerged.page-coherence"};
+constexpr const char* CommandClassNames[CommandClasses] = {"dispatch-lead", "dispatch-trail", "indirect-args", "label-run", "fill", "fill-clear", "copy", "staging-in", "staging-out", "draw", "storage-upload", "storage-writeback", "dcc-clear", "dcc-keys", "present-blit", "shadow-publish", "template-refresh", "input-mirror", "mirror-publish", "page-gather", "page-coherence", "dispatch-hazard"};
+constexpr const char* BarrierScopes[CommandClasses] = {"Graphics.Barrier.dispatch-lead", "Graphics.Barrier.dispatch-trail", "Graphics.Barrier.indirect-args", "Graphics.Barrier.label-run", "Graphics.Barrier.fill", "Graphics.Barrier.fill-clear", "Graphics.Barrier.copy", "Graphics.Barrier.staging-in", "Graphics.Barrier.staging-out", "Graphics.Barrier.draw", "Graphics.Barrier.storage-upload", "Graphics.Barrier.storage-writeback", "Graphics.Barrier.dcc-clear", "Graphics.Barrier.dcc-keys", "Graphics.Barrier.present-blit", "Graphics.Barrier.shadow-publish", "Graphics.Barrier.template-refresh", "Graphics.Barrier.input-mirror", "Graphics.Barrier.mirror-publish", "Graphics.Barrier.page-gather", "Graphics.Barrier.page-coherence", "Graphics.Barrier.dispatch-hazard"};
+constexpr const char* BarrierMergedScopes[CommandClasses] = {"Graphics.BarrierMerged.dispatch-lead", "Graphics.BarrierMerged.dispatch-trail", "Graphics.BarrierMerged.indirect-args", "Graphics.BarrierMerged.label-run", "Graphics.BarrierMerged.fill", "Graphics.BarrierMerged.fill-clear", "Graphics.BarrierMerged.copy", "Graphics.BarrierMerged.staging-in", "Graphics.BarrierMerged.staging-out", "Graphics.BarrierMerged.draw", "Graphics.BarrierMerged.storage-upload", "Graphics.BarrierMerged.storage-writeback", "Graphics.BarrierMerged.dcc-clear", "Graphics.BarrierMerged.dcc-keys", "Graphics.BarrierMerged.present-blit", "Graphics.BarrierMerged.shadow-publish", "Graphics.BarrierMerged.template-refresh", "Graphics.BarrierMerged.input-mirror", "Graphics.BarrierMerged.mirror-publish", "Graphics.BarrierMerged.page-gather", "Graphics.BarrierMerged.page-coherence", "Graphics.BarrierMerged.dispatch-hazard"};
 // [barriers] counters by class (relaxed: only reported) and the [gputime] totals, which the
 // presenter's thread adds to without the GPU mutex (AddGpuTiming).
 std::atomic<std::uint64_t> classBarriers[CommandClasses]{};
 std::atomic<std::uint64_t> classMerged[CommandClasses]{};
+struct BarrierSite {
+    std::atomic<std::uint64_t> key{0};
+    std::atomic<std::uint64_t> count{0};
+};
+constexpr std::size_t BarrierSiteSlots = 256;
+constexpr std::size_t BarrierSiteProbes = 16;
+BarrierSite barrierSites[BarrierSiteSlots];
+std::atomic<std::uint64_t> barrierSitesDropped{0};
+std::atomic<std::uint64_t> barrierSitePresents{0};
+
+constexpr std::uint64_t BarrierSiteAddressMask = (std::uint64_t{1} << 56u) - 1u;
+
+void countBarrierSite(const void* site, std::size_t which, std::uint32_t count) {
+    const auto key = (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(site)) & BarrierSiteAddressMask) | (static_cast<std::uint64_t>(which + 1u) << 56u);
+    const auto hash = (key >> 2u) * 0x9e3779b97f4a7c15ull;
+    for (std::size_t probe = 0; probe < BarrierSiteProbes; ++probe) {
+        auto& slot = barrierSites[(hash + probe) % BarrierSiteSlots];
+        auto current = slot.key.load(std::memory_order_acquire);
+        if (current == 0 && slot.key.compare_exchange_strong(current, key, std::memory_order_acq_rel)) current = key;
+        if (current != key) continue;
+        slot.count.fetch_add(count, std::memory_order_relaxed);
+        return;
+    }
+    barrierSitesDropped.fetch_add(count, std::memory_order_relaxed);
+}
+
+std::string barrierSiteReport(std::uint64_t presents, std::uint64_t& total) {
+    struct Entry {
+        std::uint64_t key;
+        std::uint64_t count;
+    };
+    std::vector<Entry> entries;
+    total = 0;
+    for (auto& slot : barrierSites) {
+        const auto count = slot.count.exchange(0, std::memory_order_relaxed);
+        if (count == 0) continue;
+        total += count;
+        entries.push_back({slot.key.load(std::memory_order_relaxed), count});
+    }
+    std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.count > b.count; });
+    std::string report;
+    const double frames = presents != 0 ? static_cast<double>(presents) : 1.0;
+    for (std::size_t i = 0; i < entries.size() && i < 24; ++i) {
+        char text[128];
+        const auto which = static_cast<std::size_t>(entries[i].key >> 56u) - 1u;
+        const auto* site = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(entries[i].key & BarrierSiteAddressMask));
+        std::snprintf(text, sizeof(text), " %s@+0x%llx %.0f", which < CommandClasses ? CommandClassNames[which] : "?", GuestMemory::CodeOffset(site), static_cast<double>(entries[i].count) / frames);
+        report += text;
+    }
+    return report;
+}
 // The hazard tracker's counts (APS5_BARRIER_VALIDATE=1): simulated barriers by class and by
 // hazard kind, leading barriers it would have skipped by class, batch-end barriers, and the
 // APS5_TRACE_BARRIERS budget left.
@@ -3076,6 +3146,15 @@ void reportBarriers() {
         AgcDriver::ProfilePrint_nid_no_patch("; validate: would emit %llu (%s) + %llu batch ends, would skip %llu; emitted/skipped by class:%s", static_cast<unsigned long long>(emitted), kinds.c_str() + 1, static_cast<unsigned long long>(validateBatchEnds.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(skipped), classes.c_str());
     }
     AgcDriver::ProfilePrint_nid_no_patch("\n");
+    {
+        const auto presentsNow = presentSerial.load(std::memory_order_relaxed);
+        const auto presents = presentsNow - barrierSitePresents.exchange(presentsNow, std::memory_order_relaxed);
+        std::uint64_t sited = 0;
+        const auto sites = barrierSiteReport(presents, sited);
+        const auto dropped = barrierSitesDropped.exchange(0, std::memory_order_relaxed);
+        const double frames = presents != 0 ? static_cast<double>(presents) : 1.0;
+        AgcDriver::ProfilePrint_nid_no_patch("[barrier-sites] %llu presents (10 s): %.0f barriers per present, %.0f in sites beyond the table; dispatch runs (cumulative): %llu joined, %llu flushed, %llu hazard barriers; by class@site, per present:%s\n", static_cast<unsigned long long>(presents), static_cast<double>(sited + dropped) / frames, static_cast<double>(dropped) / frames, static_cast<unsigned long long>(overlapJoined.load(std::memory_order_relaxed)), static_cast<unsigned long long>(overlapFlushed.load(std::memory_order_relaxed)), static_cast<unsigned long long>(overlapHazards.load(std::memory_order_relaxed)), sites.c_str());
+    }
     AgcDriver::ProfilePrint_nid_no_patch("[samples] occlusion dumps (cumulative): %llu queued (%llu inside an open pass), %llu recorded at once; %llu segments closed; %llu folds of queued dumps, %llu at capacity\n", static_cast<unsigned long long>(dumpsQueued.load(std::memory_order_relaxed)), static_cast<unsigned long long>(dumpsQueuedInPass.load(std::memory_order_relaxed)), static_cast<unsigned long long>(dumpsAtOnce.load(std::memory_order_relaxed)), static_cast<unsigned long long>(segmentsClosed.load(std::memory_order_relaxed)), static_cast<unsigned long long>(dumpFolds.load(std::memory_order_relaxed)), static_cast<unsigned long long>(capacityFolds.load(std::memory_order_relaxed)));
 }
 
@@ -3111,11 +3190,12 @@ bool Recorder::BatchStampsEnabled() {
     return GpuTimingEnabled() || DrawProfiled() || PerformanceTrace::Configured() || batchStampsRequested.load(std::memory_order_relaxed);
 }
 
-void Recorder::CountBarriers(CommandClass which, std::uint32_t count) {
+[[gnu::noinline]] void Recorder::CountBarriers(CommandClass which, std::uint32_t count) {
     const auto index = static_cast<std::size_t>(which);
     PerformanceTrace::Amount(BarrierScopes[index], count);
     if (!DrawOrGpuProfiled()) return;
     classBarriers[index].fetch_add(count, std::memory_order_relaxed);
+    countBarrierSite(__builtin_return_address(0), index, count);
 }
 
 bool Recorder::MergeBarriers() {
