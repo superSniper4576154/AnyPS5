@@ -119,7 +119,8 @@ void BindlessTable::Publish(Recorder& recorder) {
     std::lock_guard lock(mutex);
     heap.Collect(recorder.CompletedThrough());
     if (recorder.HasQueuedKeyStores()) recorder.FlushKeyStores();
-    VkCommandBuffer commands = recorder.Commands();
+    const bool keepPass = Recorder::KeepRenderPass();
+    VkCommandBuffer commands = keepPass ? VK_NULL_HANDLE : recorder.Commands();
     const auto batch = recorder.OpenSerial();
     const bool assign = ring == nullptr || ringBatch != batch;
     const bool grown = table == nullptr || keys.Buckets() != tableBuckets;
@@ -132,6 +133,7 @@ void BindlessTable::Publish(Recorder& recorder) {
     }
     ++totals.publications;
     if (!assign && !rebuilt && changed.empty() && !clear) return;
+    if (keepPass) commands = recorder.Commands();
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
     if (clear) {
         context.Resolved(&DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, seen->Handle(), 0, VK_WHOLE_SIZE, 0u);

@@ -43,6 +43,7 @@ enum class RuntimeSwitch : std::size_t {
     ExactBarriers,
     SubmitWhenIdle,
     SubmitUnlocked,
+    KeepRenderPass,
     Count,
 };
 
