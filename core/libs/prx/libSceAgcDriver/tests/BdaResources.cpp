@@ -6154,6 +6154,32 @@ void pooledKeepSizeTests(const Context& shared) {
         { const Buffer exact(context, 92, usage); }
         Require(Buffer::KeptLargerBuffers() == plainKept && Buffer::ExactRebinds() == plainRebinds + 1, mode + "a pooled buffer without explicit-range consumers kept a larger VkBuffer");
     }
+    for (const bool keep : {false, true}) {
+        const std::string mode = keep ? "with APS5_POOLED_BUFFER_KEEP_SIZE: " : "without APS5_POOLED_BUFFER_KEEP_SIZE: ";
+        RuntimeSwitches::Assign(RuntimeSwitch::PooledBufferKeepSize, keep);
+        auto fresh = shared;
+        fresh.bufferPool = std::make_shared<BufferPool>(fresh);
+        auto larger = std::make_unique<Buffer>(fresh, 236, usage, Buffer::RangedUse{});
+        auto smaller = std::make_unique<Buffer>(fresh, 140, usage, Buffer::RangedUse{});
+        larger.reset();
+        smaller.reset();
+        const auto rebinds = Buffer::ExactRebinds();
+        const auto kept = Buffer::KeptLargerBuffers();
+        const auto fits = BufferPool::LargerFits();
+        const auto misses = BufferPool::LargerFitMisses();
+        Buffer taken(fresh, 148, usage, Buffer::RangedUse{});
+        Require(taken.Bytes().size() == 148, mode + "a buffer taken over a larger free pooled buffer does not show its requested size");
+        std::memset(taken.Bytes().data(), 0x6d, taken.Bytes().size());
+        Require(std::all_of(taken.Bytes().begin(), taken.Bytes().end(), [](std::byte value) { return value == std::byte{0x6d}; }), mode + "a buffer taken over a larger free pooled buffer did not hold its bytes");
+        if (keep) {
+            Require(BufferPool::LargerFits() == fits + 1 && Buffer::KeptLargerBuffers() == kept + 1 && Buffer::ExactRebinds() == rebinds, mode + "a ranged buffer whose newest free pooled buffer is smaller did not take the larger free one (larger fits " + std::to_string(BufferPool::LargerFits() - fits) + ", kept " + std::to_string(Buffer::KeptLargerBuffers() - kept) + ", rebinds " + std::to_string(Buffer::ExactRebinds() - rebinds) + ")");
+        } else {
+            Require(BufferPool::LargerFits() == fits && Buffer::ExactRebinds() == rebinds + 1, mode + "a ranged buffer took a larger free pooled buffer over the newest one");
+        }
+        Buffer wider(fresh, 200, usage, Buffer::RangedUse{});
+        Require(wider.Bytes().size() == 200, mode + "a buffer with no larger free pooled buffer does not show its requested size");
+        Require(BufferPool::LargerFitMisses() == misses + (keep ? 1u : 0u) && BufferPool::LargerFits() == fits + (keep ? 1u : 0u) && Buffer::ExactRebinds() == rebinds + (keep ? 1u : 2u), mode + "a ranged buffer with no larger free pooled buffer was not rebound and counted as a miss (misses " + std::to_string(BufferPool::LargerFitMisses() - misses) + ", rebinds " + std::to_string(Buffer::ExactRebinds() - rebinds) + ")");
+    }
     RuntimeSwitches::Assign(RuntimeSwitch::PooledBufferKeepSize, initial);
 }
 

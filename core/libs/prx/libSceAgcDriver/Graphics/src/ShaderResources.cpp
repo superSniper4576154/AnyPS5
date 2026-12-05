@@ -4201,10 +4201,10 @@ void ShaderResources::reportDescriptorCaches() const {
         std::snprintf(text, sizeof(text), "%s%s %.1f ms in %llu calls", part == 0 ? " " : ", ", BindSplitNames[part], static_cast<double>(ns) / 1e6, static_cast<unsigned long long>(calls));
         parts += text;
     }
-    const auto rebinds = Buffer::ExactRebinds();
-    static std::uint64_t rebindsSeen = 0;
-    AgcDriver::ProfilePrint_nid_no_patch("[bindings-split] draw builds (10 s): %llu, bindings %.1f ms, upload %.1f ms; by part:%s; pooled buffers rebound to their exact size %llu\n", static_cast<unsigned long long>(builds), static_cast<double>(totals.bindingsNs.exchange(0, std::memory_order_relaxed)) / 1e6, static_cast<double>(totals.uploadNs.exchange(0, std::memory_order_relaxed)) / 1e6, parts.c_str(), static_cast<unsigned long long>(rebinds - rebindsSeen));
-    rebindsSeen = rebinds;
+    const std::array<std::uint64_t, 4> pooled{Buffer::ExactRebinds(), Buffer::KeptLargerBuffers(), BufferPool::LargerFits(), BufferPool::LargerFitMisses()};
+    static std::array<std::uint64_t, 4> pooledSeen{};
+    AgcDriver::ProfilePrint_nid_no_patch("[bindings-split] draw builds (10 s): %llu, bindings %.1f ms, upload %.1f ms; by part:%s; pooled buffers rebound to their exact size %llu, kept larger %llu, larger free buffers taken %llu, none larger free %llu\n", static_cast<unsigned long long>(builds), static_cast<double>(totals.bindingsNs.exchange(0, std::memory_order_relaxed)) / 1e6, static_cast<double>(totals.uploadNs.exchange(0, std::memory_order_relaxed)) / 1e6, parts.c_str(), static_cast<unsigned long long>(pooled[0] - pooledSeen[0]), static_cast<unsigned long long>(pooled[1] - pooledSeen[1]), static_cast<unsigned long long>(pooled[2] - pooledSeen[2]), static_cast<unsigned long long>(pooled[3] - pooledSeen[3]));
+    pooledSeen = pooled;
 }
 
 constexpr std::size_t CompactTableKeyWords = 8192;

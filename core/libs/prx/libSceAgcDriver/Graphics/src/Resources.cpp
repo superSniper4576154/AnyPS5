@@ -89,7 +89,8 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
     const bool addressable = (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0;
     Require(!addressable || context.bufferDeviceAddress, "buffer device address is not enabled");
     cache = GetBufferPool(context);
-    if (const auto allocation = cache->Take(size, this->usage, properties, "vkAllocateMemory buffer")) {
+    const bool keepLarger = ranged && !addressable && RuntimeSwitches::Set(RuntimeSwitch::PooledBufferKeepSize);
+    if (const auto allocation = cache->Take(size, this->usage, properties, "vkAllocateMemory buffer", false, keepLarger)) {
         buffer = allocation->buffer;
         memory = allocation->memory;
         mapping = allocation->mapping;
@@ -101,7 +102,7 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
 #ifdef __APPLE__
         ClearPooledTail(mapping, size, std::min<VkDeviceSize>(capacity, allocationBytes), properties);
 #endif
-        if (ranged && !addressable && allocation->bufferBytes > size && RuntimeSwitches::Set(RuntimeSwitch::PooledBufferKeepSize)) {
+        if (keepLarger && allocation->bufferBytes > size) {
             keptLarger.fetch_add(1, std::memory_order_relaxed);
             bufferBytes = static_cast<std::size_t>(allocation->bufferBytes);
         } else if (allocation->bufferBytes != size) {
