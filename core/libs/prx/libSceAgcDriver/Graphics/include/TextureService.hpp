@@ -347,6 +347,7 @@ private:
     std::uint64_t evictionEpoch = 0;
     std::uint64_t perUseEpoch = 0;
     std::uint64_t mappingSerial = 0;
+    std::vector<DeviceImageKeys::Key> placedKeys;
     std::uint64_t surfaceEpoch = 0;
     std::uint64_t pinnedBytes = 0;
     std::uint64_t budgetBytes = 0;

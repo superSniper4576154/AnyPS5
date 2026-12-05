@@ -6,6 +6,7 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver::Graphics {
@@ -38,6 +39,7 @@ public:
     std::span<const std::uint32_t> Words() const { return words; }
     bool Rebuilt() const { return rebuilt; }
     std::vector<std::uint32_t> TakeChanged();
+    bool TakeUpdated() { return std::exchange(updated, false); }
 
     template <typename TVisit>
     void ForEach(TVisit&& visit) const {
@@ -59,6 +61,7 @@ private:
     std::uint32_t maxBuckets;
     std::uint32_t entries = 0;
     bool rebuilt = true;
+    bool updated = false;
     std::vector<std::uint32_t> changed;
 };
 

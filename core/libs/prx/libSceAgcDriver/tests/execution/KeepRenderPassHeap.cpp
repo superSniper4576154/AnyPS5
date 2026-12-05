@@ -280,8 +280,57 @@ int main() {
                 Expect(!target.continued && target.forced, "with the switch on a heap draw whose slots view the mip the pass renders continued the pass or broke it for another reason than forced" + at);
             }
         }
+        std::uint64_t nextInterface = 1000u;
+        const auto fresh = [&](Sample sample) {
+            auto registration = Registration(sample);
+            registration.uses = {BindlessUse{nextInterface++, ShaderRecompiler::BindlessImageAbi::NoSamplerClass, {}}};
+            return HeapPixel(shaders, registration);
+        };
+        const auto heapDraw = [&](const ShaderRecompiler::RecompileResult& pixel) {
+            const auto before = DrawPassTotals()[0];
+            const auto breaksBefore = DrawPassBreaks();
+            const auto slotsBefore = base.bindlessTable->Totals().slotPublications;
+            Draw(context, *device, shaders, pixel, Target.Address());
+            const auto after = DrawPassTotals()[0];
+            const auto breaksAfter = DrawPassBreaks();
+            struct Published {
+                bool continued;
+                bool forced;
+                bool command;
+                std::uint64_t slots;
+            };
+            return Published{after.passesContinued == before.passesContinued + 1 && after.passesBegun == before.passesBegun, breaksAfter[static_cast<std::size_t>(PassBreak::Forced)] != breaksBefore[static_cast<std::size_t>(PassBreak::Forced)], breaksAfter[static_cast<std::size_t>(PassBreak::Command)] != breaksBefore[static_cast<std::size_t>(PassBreak::Command)], base.bindlessTable->Totals().slotPublications - slotsBefore};
+        };
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            const auto at = ", publication round " + std::to_string(repeat + 1);
+            for (const bool keep : {false, true}) {
+                RuntimeSwitches::Assign(RuntimeSwitch::KeepRenderPass, keep);
+                const auto newOther = fresh(Sample::Other);
+                const auto newTarget = fresh(Sample::Target);
+                const auto newLate = fresh(Sample::Other);
+                fixture.BeginBatch();
+                const auto opened = heapDraw(sampleOther);
+                Expect(!opened.continued, "the first heap draw of a batch continued a pass" + at);
+                const auto inserted = heapDraw(newOther);
+                const auto refused = heapDraw(newTarget);
+                fixture.EndBatch();
+                fixture.BeginBatch();
+                Draw(context, *device, shaders, shaders.pixel, Target.Address());
+                const auto unslotted = heapDraw(newLate);
+                fixture.EndBatch();
+                if (!keep) {
+                    Expect(!inserted.continued && inserted.command && inserted.slots == 0u, "with the switch off a heap draw whose publication inserted an entry continued the open pass or broke it for another reason than the command" + at);
+                    Expect(refused.slots == 0u && unslotted.slots == 0u && !unslotted.continued, "with the switch off a publication went into a slot ahead of the pass" + at);
+                    continue;
+                }
+                Expect(inserted.continued && inserted.slots == 1u, "with the switch on a publication that only inserts an entry viewing a surface outside the pass was not recorded ahead of the pass begun by a heap draw, or the draw did not continue it" + at);
+                Expect(!refused.continued && refused.command && !refused.forced && refused.slots == 0u, "with the switch on a publication inserting an entry that views the mip the pass renders was recorded ahead of the pass or did not end it" + at);
+                Expect(!unslotted.continued && unslotted.command && unslotted.slots == 0u, "with the switch on a publication during a pass begun by a draw that samples no heap went into a slot or kept the pass" + at);
+            }
+        }
         RuntimeSwitches::Assign(RuntimeSwitch::KeepRenderPass, false);
         std::puts("keep render pass heap: under APS5_KEEP_RENDER_PASS a heap draw sampling a surface or mip outside the pass continues it; sampling the rendered mip breaks it");
+        std::puts("keep render pass heap: under APS5_KEEP_RENDER_PASS a publication that only inserts entries viewing surfaces outside the pass goes into the slot ahead of a pass begun by a heap draw and keeps it");
         std::puts("keep render pass heap tests passed");
         return 0;
     } catch (const std::exception& error) {

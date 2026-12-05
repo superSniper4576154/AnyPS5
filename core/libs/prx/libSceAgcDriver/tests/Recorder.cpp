@@ -14378,6 +14378,19 @@ public:
         return continued;
     }
 
+    bool DrawWithSlot(Recorder& recorder, const PassAccess& access) const {
+        const auto start = recorder.StartDrawPass(PassKey, false, false, access, false, true);
+        if (!start.continued) {
+            recorder.PrepareSampleSlot();
+            begin(start.commands);
+        }
+        recorder.GraphicsState().BindPipeline(context, pipeline, 0);
+        recorder.NoteSampledDraw(start.commands);
+        context.Function<PFN_vkCmdDraw>("vkCmdDraw")(start.commands, 3, 1, 0, 0);
+        recorder.LeaveRenderPassOpen(PassKey, Recorder::NoTiming, false, access);
+        return start.continued;
+    }
+
     auto DrawSecondary(Recorder& recorder) const {
         const auto start = recorder.StartDrawPass(PassKey, false, false, PassAccess{}, true);
         if (!start.continued) begin(start.commands, true);
@@ -15292,6 +15305,105 @@ void graphicsStateTests(const Device& device) {
     statePipelines.clear();
     stateLog.clear();
     std::cout << "graphics state through the recorder passed (" << (suppressing ? "suppressing" : "unsuppressed") << ")\n";
+}
+
+void passCloseKindTests(const Device& device) {
+    auto context = device.GetContext();
+    Recorder recorder(context);
+    CoverPass cover(context);
+    const bool profiled = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    const auto counted = [&](std::size_t kind, std::uint64_t expected, const std::array<std::uint64_t, Recorder::PassCloseKinds>& before, const char* what) {
+        const auto after = Recorder::PassClosesByKind();
+        for (std::size_t other = 0; other < Recorder::PassCloseKinds; ++other) {
+            const auto wanted = other == kind && profiled ? expected : 0u;
+            Require(after[other] - before[other] == wanted, what);
+        }
+    };
+    static_cast<void>(cover.Draw(recorder));
+    auto before = Recorder::PassClosesByKind();
+    static_cast<void>(recorder.Commands());
+    Recorder::CountBarriers(Recorder::CommandClass::Fill);
+    counted(static_cast<std::size_t>(Recorder::CommandClass::Fill), 1u, before, "a fill that ended the open pass was not counted as a fill (or was counted without APS5_PROFILE_DRAW)");
+    static_cast<void>(cover.Draw(recorder));
+    before = Recorder::PassClosesByKind();
+    static_cast<void>(recorder.Commands());
+    Recorder::ClaimPassClose(Recorder::PassCloseBindless);
+    counted(Recorder::PassCloseBindless, 1u, before, "a bindless publication that ended the open pass was not counted as one");
+    static_cast<void>(cover.Draw(recorder));
+    before = Recorder::PassClosesByKind();
+    static_cast<void>(recorder.Commands());
+    static_cast<void>(cover.Draw(recorder));
+    counted(Recorder::PassCloseUnclassified, 1u, before, "a command of no class that ended the open pass was not counted as unclassified at the next pass");
+    before = Recorder::PassClosesByKind();
+    static_cast<void>(recorder.Commands());
+    static_cast<void>(recorder.Commands());
+    Recorder::CountBarriers(Recorder::CommandClass::Copy);
+    counted(Recorder::PassCloseUnclassified, 1u, before, "a later command took the count of the unclassified command that ended the pass");
+    before = Recorder::PassClosesByKind();
+    static_cast<void>(cover.Draw(recorder));
+    static_cast<void>(cover.DrawSecondary(recorder));
+    Recorder::CountBarriers(Recorder::CommandClass::Copy);
+    counted(Recorder::PassCloseUnclassified, 0u, before, "a forced pass break was counted as a command that ended the pass");
+    recorder.Submit();
+    recorder.Sync();
+}
+
+void passSlotTests(const Device& device) {
+    auto context = device.GetContext();
+    Recorder recorder(context);
+    CoverPass cover(context);
+    struct Restore {
+        ~Restore() { RuntimeSwitches::Assign(RuntimeSwitch::KeepRenderPass, false); }
+    } restore;
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> written{{{0x10000, 0x11000}}};
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> overlapping{{{0x10800, 0x10900}}};
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> apart{{{0x20000, 0x20100}}};
+    PassAccess writes;
+    writes.writes = written;
+    RuntimeSwitches::Assign(RuntimeSwitch::KeepRenderPass, false);
+    const auto splitsOff = Recorder::PassSlotSplits();
+    static_cast<void>(cover.DrawWithSlot(recorder, writes));
+    Require(!recorder.HasPassSlot() && Recorder::PassSlotSplits() == splitsOff, "with the switch off a pass took a slot ahead of it");
+    static_cast<void>(recorder.Commands());
+    recorder.Submit();
+    recorder.Sync();
+    RuntimeSwitches::Assign(RuntimeSwitch::KeepRenderPass, true);
+    Buffer values(context, 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    std::memset(values.Bytes().data(), 0, 16);
+    const auto update = [&](VkCommandBuffer commands, VkDeviceSize offset, std::uint32_t value) {
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        context.Function<PFN_vkCmdUpdateBuffer>("vkCmdUpdateBuffer")(commands, values.Handle(), offset, 4, &value);
+    };
+    update(recorder.Commands(), 0, 0xb0d1u);
+    const auto splits = Recorder::PassSlotSplits();
+    Require(!cover.DrawWithSlot(recorder, writes), "the first draw after a command continued a pass");
+    Require(recorder.HasPassSlot() && Recorder::PassSlotSplits() == splits + 1u, "with the switch on a pass begun for a heap draw took no slot ahead of it");
+    PassAccess overlappingReads;
+    overlappingReads.reads = overlapping;
+    Require(!recorder.PassAllows(overlappingReads), "a read of bytes the open pass writes was allowed ahead of the pass");
+    PassAccess apartReads;
+    apartReads.reads = apart;
+    Require(recorder.PassAllows(apartReads), "a read of bytes the open pass does not touch was refused ahead of the pass");
+    const auto uses = Recorder::PassSlotUses();
+    const auto slot = recorder.PassSlotCommands();
+    Require(slot != VK_NULL_HANDLE && Recorder::PassSlotUses() == uses + 1u, "the open pass handed out no slot");
+    update(slot, 0, 0x5107u);
+    update(slot, 4, 0x5107u);
+    Require(recorder.RenderPassOpen() && cover.Draw(recorder), "recording into the slot ahead of the pass ended the pass");
+    PassAccess laterWrites;
+    laterWrites.writes = apart;
+    Require(!cover.DrawWithSlot(recorder, laterWrites), "a draw writing bytes read ahead of the pass continued it");
+    static_cast<void>(recorder.Commands());
+    Require(!recorder.HasPassSlot(), "a closed pass kept its slot");
+    const auto commands = recorder.Commands();
+    update(commands, 4, 0xa17eu);
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+    recorder.Submit();
+    recorder.Sync();
+    std::uint32_t landed[2]{};
+    std::memcpy(landed, values.Bytes().data(), sizeof(landed));
+    Require(landed[0] == 0x5107u, "the slot ahead of the pass did not run after the commands recorded before the pass");
+    Require(landed[1] == 0xa17eu, "the slot ahead of the pass ran after the commands recorded after the pass");
 }
 
 void passContentsTests(const Device& device) {
@@ -21486,6 +21598,24 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--snapshot-read-into-staging-only") {
             if (!snapshotReadIntoStagingTests(device, recorder)) return 77;
             std::cout << "Snapshot read into staging tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pass-close-kinds-only") {
+            if (!device.Graphics()) {
+                std::cout << "skipped, the test queue has no graphics\n";
+                return 77;
+            }
+            passCloseKindTests(device);
+            std::cout << "Pass close kind tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pass-slot-only") {
+            if (!device.Graphics()) {
+                std::cout << "skipped, the test queue has no graphics\n";
+                return 77;
+            }
+            passSlotTests(device);
+            std::cout << "Pass slot tests passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--pass-contents-only") {

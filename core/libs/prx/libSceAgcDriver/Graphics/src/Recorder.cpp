@@ -2554,17 +2554,22 @@ std::uint64_t Recorder::ReapsWithWork() {
 
 namespace {
 void notePassClose(const void* site);
+void notePassCommand();
+void settlePassClose(std::size_t kind);
 }
 
 [[gnu::noinline]] VkCommandBuffer Recorder::Commands(VkAccessFlags* coveredAccess) {
     ensureOpen();
-    if (open->renderPass.open) notePassClose(__builtin_return_address(0));
+    const bool closing = open->renderPass.open;
+    if (closing) notePassClose(__builtin_return_address(0));
+    else settlePassClose(PassCloseUnclassified);
     flushDeferredDispatch();
     // Work recorded after a draw's render pass or an inline store run must see their writes: the
     // pass's end and the run's trailing barrier go in first (a per-batch run waits for Submit, or
     // for a caller whose ranges overlap a queued store: FlushStores).
     if (open->renderPass.open) endOpenRenderPass(PassBreak::Command);
     if (open->run.open && !LabelRunsPerBatch()) closeStoreRun();
+    if (closing && !startingPass) notePassCommand();
     if (coveredAccess != nullptr) *coveredAccess = open->coveredAccess;
     open->coveredAccess = 0;
     return open->commands;
@@ -2574,8 +2579,9 @@ void Recorder::MarkCovered(VkAccessFlags access) {
     if (open != nullptr) open->coveredAccess = access;
 }
 
-Recorder::DrawPassStart Recorder::StartDrawPass(std::uint64_t key, bool forced, bool fenced, const PassAccess& access, bool secondaryContents) {
+Recorder::DrawPassStart Recorder::StartDrawPass(std::uint64_t key, bool forced, bool fenced, const PassAccess& access, bool secondaryContents, bool slotBefore) {
     ensureOpen();
+    settlePassClose(PassCloseUnclassified);
     flushDeferredDispatch();
     auto& pass = open->renderPass;
     const bool contentsDiffer = pass.open && pass.secondaryContents != secondaryContents;
@@ -2584,10 +2590,18 @@ Recorder::DrawPassStart Recorder::StartDrawPass(std::uint64_t key, bool forced, 
         const auto reason = !pass.open ? pass.closedBy : forced || contentsDiffer ? PassBreak::Forced : PassBreak::Segment;
         const bool storeRunOpen = open->run.open;
         VkAccessFlags covered = 0;
-        const auto commands = Commands(&covered);
+        startingPass = true;
+        try {
+            static_cast<void>(Commands(&covered));
+        } catch (...) {
+            startingPass = false;
+            throw;
+        }
+        startingPass = false;
         open->passHazards.Clear();
         open->passHazards.BeginPass();
-        return {commands, false, true, reason, coversPassStart(covered, storeRunOpen)};
+        if (slotBefore && KeepRenderPass()) splitBeforePass();
+        return {open->commands, false, true, reason, coversPassStart(covered, storeRunOpen)};
     }
     const auto hazard = open->passHazards.Check(access, pass.key == key);
     if (hazard == PassHazard::None && pass.key == key) {
@@ -2600,10 +2614,11 @@ Recorder::DrawPassStart Recorder::StartDrawPass(std::uint64_t key, bool forced, 
     endOpenRenderPass(reason, !merge);
     const bool storeRunOpen = open->run.open;
     VkAccessFlags covered = 0;
-    const auto commands = Commands(&covered);
+    static_cast<void>(Commands(&covered));
     if (!elide) open->passHazards.Clear();
     open->passHazards.BeginPass();
-    return {commands, false, !elide, reason, coversPassStart(covered, storeRunOpen)};
+    if (slotBefore && KeepRenderPass()) splitBeforePass();
+    return {open->commands, false, !elide, reason, coversPassStart(covered, storeRunOpen)};
 }
 
 void Recorder::LeaveRenderPassOpen(std::uint64_t key, std::uint32_t timing, bool fenced, const PassAccess& access, std::function<void(CommandState&)> afterPass, bool secondaryContents) {
@@ -2635,6 +2650,7 @@ bool Recorder::RenderPassOpen() const {
 
 void Recorder::endOpenRenderPass(PassBreak by, bool barrier) {
     ++passGeneration;
+    open->passSlot = ~std::size_t{0};
     auto& pass = open->renderPass;
     if (open->segmentActive) endSegment(*open);
     EndRenderPass(context, open->commands);
@@ -3149,6 +3165,21 @@ void notePassClose(const void* site) {
     if (DrawOrGpuProfiled()) countBarrierSite(site, PassCloseSite, 1);
 }
 
+std::array<std::atomic<std::uint64_t>, Recorder::PassCloseKinds> passCloseKinds{};
+thread_local bool passClosePending = false;
+
+void settlePassClose(std::size_t kind) {
+    if (!DrawOrGpuProfiled() || !passClosePending) return;
+    passClosePending = false;
+    passCloseKinds[kind].fetch_add(1, std::memory_order_relaxed);
+}
+
+void notePassCommand() {
+    if (!DrawOrGpuProfiled()) return;
+    settlePassClose(Recorder::PassCloseUnclassified);
+    passClosePending = true;
+}
+
 }
 
 PFN_vkGetDeviceProcAddr Recorder::CountingDeviceProc(PFN_vkGetDeviceProcAddr real) {
@@ -3265,6 +3296,7 @@ bool Recorder::BatchStampsEnabled() {
     const auto index = static_cast<std::size_t>(which);
     PerformanceTrace::Amount(BarrierScopes[index], count);
     if (!DrawOrGpuProfiled()) return;
+    settlePassClose(index);
     classBarriers[index].fetch_add(count, std::memory_order_relaxed);
     countBarrierSite(__builtin_return_address(0), index, count);
 }
@@ -3287,7 +3319,26 @@ bool Recorder::ElideCovered(CommandClass which, const BarrierMask& wanted, VkAcc
 void Recorder::CountMerged(CommandClass which) {
     PerformanceTrace::Amount(BarrierMergedScopes[static_cast<std::size_t>(which)], 1);
     if (!DrawOrGpuProfiled()) return;
+    settlePassClose(static_cast<std::size_t>(which));
     classMerged[static_cast<std::size_t>(which)].fetch_add(1, std::memory_order_relaxed);
+}
+
+void Recorder::ClaimPassClose(std::size_t kind) {
+    Require(kind < PassCloseKinds, "unknown kind of command that ended a render pass");
+    if (DrawOrGpuProfiled()) settlePassClose(kind);
+}
+
+std::array<std::uint64_t, Recorder::PassCloseKinds> Recorder::PassClosesByKind() {
+    std::array<std::uint64_t, PassCloseKinds> counts{};
+    for (std::size_t kind = 0; kind < PassCloseKinds; ++kind) counts[kind] = passCloseKinds[kind].load(std::memory_order_relaxed);
+    return counts;
+}
+
+const char* Recorder::PassCloseKindName(std::size_t kind) {
+    if (kind < CommandClasses) return CommandClassNames[kind];
+    if (kind == PassCloseBindless) return "bindless-publish";
+    if (kind == PassCloseUnclassified) return "unclassified";
+    return "?";
 }
 
 bool Recorder::BarrierValidate() {
@@ -4053,6 +4104,8 @@ namespace {
 std::atomic<std::uint64_t> prologueUses{0};
 std::atomic<std::uint64_t> prologueRefusals{0};
 std::atomic<std::uint64_t> writerSplits{0};
+std::atomic<std::uint64_t> passSlotSplits{0};
+std::atomic<std::uint64_t> passSlotUses{0};
 constexpr std::size_t ArgumentRangeLimit = 64;
 
 bool rangesOverlap(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uint64_t begin, std::uint64_t end) {
@@ -4070,6 +4123,44 @@ std::uint64_t Recorder::PrologueRefusals() {
 
 std::uint64_t Recorder::WriterSplits() {
     return writerSplits.load(std::memory_order_relaxed);
+}
+
+std::uint64_t Recorder::PassSlotSplits() {
+    return passSlotSplits.load(std::memory_order_relaxed);
+}
+
+std::uint64_t Recorder::PassSlotUses() {
+    return passSlotUses.load(std::memory_order_relaxed);
+}
+
+void Recorder::splitBeforePass() {
+    if (countingSamples || open->segmentActive || open->run.open || HasQueuedStores() || HasQueuedKeyStores()) return;
+    const auto next = beginExtraCommands("vkAllocateCommandBuffers recorder pass slot split");
+    const auto ended = function(endCommandBuffer, "vkEndCommandBuffer")(open->commands);
+    if (ended != VK_SUCCESS) {
+        context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, 1, &next);
+        Check(ended, "vkEndCommandBuffer recorder pass slot split");
+    }
+    open->writerSplits.push_back({open->commands, VK_NULL_HANDLE, open->writes.size(), open->reachLists.size()});
+    open->commands = next;
+    static const bool suppress = std::getenv("APS5_NO_STATE_SUPPRESSION") == nullptr;
+    open->graphicsState.Begin(next, suppress);
+    open->passSlot = open->writerSplits.size() - 1u;
+    passSlotSplits.fetch_add(1, std::memory_order_relaxed);
+}
+
+VkCommandBuffer Recorder::PassSlotCommands() {
+    if (open == nullptr || !open->renderPass.open || open->passSlot >= open->writerSplits.size()) return VK_NULL_HANDLE;
+    auto& slot = open->writerSplits[open->passSlot].slot;
+    if (slot == VK_NULL_HANDLE) slot = beginExtraCommands("vkAllocateCommandBuffers recorder pass slot");
+    passSlotUses.fetch_add(1, std::memory_order_relaxed);
+    return slot;
+}
+
+bool Recorder::PassAllows(const PassAccess& access) {
+    if (open == nullptr || !open->renderPass.open || open->passHazards.Check(access, true) != PassHazard::None) return false;
+    open->passHazards.Add(access);
+    return true;
 }
 
 VkCommandBuffer Recorder::beginExtraCommands(const char* what) {
@@ -7178,6 +7269,7 @@ void Recorder::release(Batch& batch) noexcept {
         if (split.slot != VK_NULL_HANDLE) context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, 1, &split.slot);
     }
     batch.writerSplits.clear();
+    batch.passSlot = ~std::size_t{0};
     if (batch.fence != VK_NULL_HANDLE && spare.size() < 64 && function(resetFences, "vkResetFences")(context.device, 1, &batch.fence) == VK_SUCCESS) {
         try {
             spare.push_back(batch.fence);
