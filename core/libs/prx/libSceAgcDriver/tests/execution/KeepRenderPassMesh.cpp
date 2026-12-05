@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -66,8 +67,6 @@ alignas(256) constexpr std::array<Vertex, VertexCount> RightTriangle{{
     {{0.9f, -0.9f, 0.5f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f}}, {{0.9f, 0.9f, 0.5f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f}}, {{0.1f, 0.9f, 0.5f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f}}
 }};
 
-alignas(256) std::array<std::array<std::array<std::byte, ColorBytes>, 2>, Rounds> Colors{};
-
 void Expect(bool condition, const std::string& what) {
     if (!condition) throw std::runtime_error("keep render pass mesh: " + what);
 }
@@ -80,11 +79,12 @@ public:
 #else
         memory = std::aligned_alloc(65536, BlockBytes);
 #endif
-        Expect(memory != nullptr, "cannot allocate the argument block");
+        Expect(memory != nullptr, "cannot allocate a guest block");
         std::memset(memory, 0, BlockBytes);
         GuestAllocations::Mutation().Add(memory, BlockBytes, true, true, true);
     }
     ~Block() {
+        StorageTexture::FlushPending(Address(), BlockBytes, nullptr, "keep render pass mesh release");
         GuestAllocations::Mutation().Remove(memory);
         HostImportFor(context, Address(), BlockBytes);
 #ifdef _WIN32
@@ -98,6 +98,7 @@ public:
 
     std::uint64_t Address() const { return reinterpret_cast<std::uintptr_t>(memory); }
     std::uint32_t* Words() const { return static_cast<std::uint32_t*>(memory); }
+    std::span<std::byte> Color() const { return {static_cast<std::byte*>(memory), ColorBytes}; }
 
 private:
     const Context& context;
@@ -190,7 +191,7 @@ struct Fixture {
 
 Outcome Measure(const Fixture& fixture, std::span<std::byte> color) {
     Draw(fixture.context, fixture.target, fixture.left, color, std::nullopt);
-    Expect(fixture.recorder.RenderPassOpen(), "a direct mesh draw left no render pass open");
+    Expect(fixture.recorder.RenderPassOpen(), std::string("a direct mesh draw left no render pass open (recorder ") + (fixture.recorder.Idle() ? "idle" : "busy") + ")");
     const auto before = DrawPassTotals()[0];
     const auto breaksBefore = DrawPassBreaks();
     const auto pathsBefore = IndirectDrawCounts();
@@ -264,9 +265,17 @@ int main(int argc, char** argv) {
             return VulkanTestSkipped;
         }
         Block block(context);
+        std::vector<std::unique_ptr<Block>> colors;
+        for (int index = 0; index < Rounds * 2; ++index) colors.push_back(std::make_unique<Block>(context));
         if (HostImportFor(context, block.Address(), BlockBytes) == nullptr) {
             std::puts("skipped, the argument block could not be imported");
             return VulkanTestSkipped;
+        }
+        for (const auto& color : colors) {
+            if (HostImportFor(context, color->Address(), BlockBytes) == nullptr) {
+                std::puts("skipped, a linear color target could not be imported, so it would not stay resident across draws");
+                return VulkanTestSkipped;
+            }
         }
         auto* words = block.Words();
         words[0] = VertexCount;
@@ -292,7 +301,7 @@ int main(int argc, char** argv) {
             for (const bool keep : {false, true}) {
                 const auto at = std::string(", switch ") + (keep ? "on" : "off") + ", round " + std::to_string(round + 1);
                 RuntimeSwitches::Assign(RuntimeSwitch::KeepRenderPass, keep);
-                auto& color = Colors[static_cast<std::size_t>(round)][keep ? 1u : 0u];
+                const auto color = colors[static_cast<std::size_t>(round * 2 + (keep ? 1 : 0))]->Color();
                 const auto prologuesBefore = Recorder::PrologueUses();
                 const auto first = Measure(fixture, color);
                 const auto hoisted = Recorder::PrologueUses() - prologuesBefore;
