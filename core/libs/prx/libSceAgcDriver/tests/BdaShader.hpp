@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "BdaAbi.hpp"
+#include <array>
 #include <cstdint>
 #include <initializer_list>
 #include <vector>
@@ -33,6 +34,13 @@ struct BdaAnchoredReadProgram {
     std::uint32_t repeats = 1;
 };
 inline constexpr std::uint32_t BdaAnchoredReadSentinel = 0xdeadbeefu;
+inline constexpr std::uint32_t BdaSplitBasePointer = 0x100u;
+inline constexpr std::uint32_t BdaSplitBaseOutput = 0x8000u;
+inline constexpr std::array<std::uint32_t, 28> BdaSplitBaseCode{
+    0x34040082u, 0x34060082u, 0x4a0606ffu, BdaSplitBaseOutput, 0xf4040100u, 0xfa000000u, 0xbe880380u, 0x7e020280u, 0xbf8cc07fu,
+    0x80060804u, 0x82078005u, 0xdc308000u, 0x04060002u, 0xdc308100u, 0x05060002u, 0xf4000243u, 0xfa000008u, 0xbf8c0070u,
+    0x4a020901u, 0x4a020305u, 0x4a020209u, 0x8008c008u, 0xbf0aff08u, 0x00000100u, 0xbf85fff0u,
+    0xdc708000u, 0x00000103u, 0xbf810000u};
 std::vector<std::uint32_t> MakeBdaAnchoredReadTestShader(const BdaAnchoredReadProgram& reads, bool anchored);
 void RunBdaStoreExecutionTests(const AgcDriver::Graphics::Context& context);
 void RunBdaFaultSlotExecutionTests(const AgcDriver::Graphics::Context& context);

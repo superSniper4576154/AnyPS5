@@ -216,6 +216,8 @@ std::uint32_t GuestAddressLow(SpirvValueEmitContext& ctx, const IrValue& inst, c
 std::array<std::uint32_t, 4> ReadBdaDwords(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& mem, std::uint32_t dwords, std::uint32_t used) {
     const auto lookup = [&] { return EmitBdaDwordReads(ctx, inst, GuestAddressBase(ctx, inst, mem), mem.offset, dwords, false, used); };
     const auto* anchor = FindBdaAnchor(ctx.state, inst);
+    std::optional<SpirvEmitterState::BdaAnchor> split;
+    if (anchor == nullptr && (split = FindBdaSplitAnchor(ctx, inst))) anchor = &*split;
     if (anchor == nullptr && ctx.state.bdaRangeCacheFunction != 0u) {
         const auto base = GuestAddressBase(ctx, inst, mem);
         return EmitCachedBdaRead(ctx.state, inst, base, static_cast<std::int32_t>(mem.offset), 32u, dwords, used, [&] { return EmitBdaDwordReads(ctx, inst, base, mem.offset, dwords, false, used); });
@@ -227,6 +229,8 @@ std::array<std::uint32_t, 4> ReadBdaDwords(SpirvValueEmitContext& ctx, const IrV
 std::uint32_t ReadBda(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& mem, std::uint32_t bits) {
     const auto lookup = [&] { return std::array<std::uint32_t, 4>{EmitBdaRead(ctx, inst, GuestAddress(ctx, inst, mem), bits)}; };
     const auto* anchor = FindBdaAnchor(ctx.state, inst);
+    std::optional<SpirvEmitterState::BdaAnchor> split;
+    if (anchor == nullptr && (split = FindBdaSplitAnchor(ctx, inst))) anchor = &*split;
     if (anchor == nullptr && ctx.state.bdaRangeCacheFunction != 0u) {
         const auto address = GuestAddress(ctx, inst, mem);
         return EmitCachedBdaRead(ctx.state, inst, address, 0, bits, 1u, 1u, [&] { return std::array<std::uint32_t, 4>{EmitBdaRead(ctx, inst, address, bits)}; })[0];

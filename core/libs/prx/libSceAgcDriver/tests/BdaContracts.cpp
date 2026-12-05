@@ -4,6 +4,9 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "SpirvBackend/SpirvBda.hpp"
+#include "Recompiler.hpp"
+#include <cstdlib>
+#include <string_view>
 #include <spirv/unified1/GLSL.std.450.h>
 #include <algorithm>
 #include <chrono>
@@ -13,6 +16,7 @@
 #include <stdexcept>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <initializer_list>
 #include <optional>
 #include <string>
@@ -544,6 +548,114 @@ void RunDirectBdaOffIdentityTests() {
     AgcDriver::Graphics::Require(same, "BDA read modules built without APS5_DIRECT_BDA differ from the modules before the range cache existed: " + actual);
 }
 
+struct EntryCall {
+    std::string callee;
+    bool loop = false;
+    std::size_t selections = 0;
+};
+
+std::vector<EntryCall> EntryCalls(const std::vector<std::uint32_t>& spirv) {
+    std::map<std::uint32_t, std::string> names;
+    std::map<std::uint32_t, std::uint32_t> loops;
+    std::uint32_t entry = 0;
+    std::uint32_t label = 0;
+    for (std::size_t at = 5; at < spirv.size() && (spirv[at] >> 16u) != 0u; at += spirv[at] >> 16u) {
+        const auto opcode = spirv[at] & 0xffffu;
+        if (opcode == spv::OpName) names[spirv[at + 1u]] = reinterpret_cast<const char*>(&spirv[at + 2u]);
+        else if (opcode == spv::OpEntryPoint && entry == 0u) entry = spirv[at + 2u];
+        else if (opcode == spv::OpLabel) label = spirv[at + 1u];
+        else if (opcode == spv::OpLoopMerge) loops[label] = spirv[at + 1u];
+    }
+    std::vector<EntryCall> calls;
+    std::vector<std::pair<std::uint32_t, bool>> merges;
+    bool inside = false;
+    for (std::size_t at = 5; at < spirv.size() && (spirv[at] >> 16u) != 0u; at += spirv[at] >> 16u) {
+        const auto opcode = spirv[at] & 0xffffu;
+        if (opcode == spv::OpFunction) {
+            inside = spirv[at + 2u] == entry;
+            merges.clear();
+        }
+        if (!inside) continue;
+        if (opcode == spv::OpLabel) {
+            const auto current = spirv[at + 1u];
+            std::erase_if(merges, [&](const auto& merge) { return merge.first == current; });
+            if (const auto found = loops.find(current); found != loops.end()) merges.emplace_back(found->second, true);
+        } else if (opcode == spv::OpSelectionMerge) {
+            merges.emplace_back(spirv[at + 1u], false);
+        } else if (opcode == spv::OpFunctionCall) {
+            const auto found = names.find(spirv[at + 3u]);
+            const bool loop = std::ranges::any_of(merges, [](const auto& merge) { return merge.second; });
+            const auto selections = static_cast<std::size_t>(std::ranges::count_if(merges, [](const auto& merge) { return !merge.second; }));
+            calls.push_back({found != names.end() ? found->second : std::string(), loop, selections});
+        }
+    }
+    return calls;
+}
+
+void SetBdaSplitBase(bool enabled) {
+#ifdef _WIN32
+    AgcDriver::Graphics::Require(_putenv_s("APS5_BDA_SPLIT_BASE", enabled ? "1" : "0") == 0, "cannot set APS5_BDA_SPLIT_BASE");
+#else
+    AgcDriver::Graphics::Require(setenv("APS5_BDA_SPLIT_BASE", enabled ? "1" : "0", 1) == 0, "cannot set APS5_BDA_SPLIT_BASE");
+#endif
+}
+
+std::vector<std::uint32_t> SplitBaseModule(bool split, std::uint32_t wave) {
+    static constexpr std::array<std::uint32_t, 2> userData{0x10000000u, 0x00000002u};
+    static constexpr std::array<std::uint32_t, 8> capabilities{spv::CapabilityShader, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformVote, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle};
+    static constexpr std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
+    ShaderRecompiler::RecompileRequest request{};
+    request.shader = {ShaderRecompiler::ShaderStage::Compute, 0x20000u, BdaSplitBaseCode, 0, {}};
+    request.context.waveSize = wave;
+    request.context.userData = userData;
+    request.context.compute = ShaderRecompiler::ShaderComputeStageInfo{{64u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+    request.target.vulkanVersion = 0x00403000u;
+    request.target.spirvVersion = 0x00010600u;
+    request.target.subgroupSize = wave;
+    request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
+    request.target.supportedCapabilities = capabilities;
+    request.target.supportedExtensions = extensions;
+    request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
+    request.target.maxWorkgroupInvocations = 1024u;
+    request.target.maxWorkgroupSharedMemoryBytes = 49152u;
+    request.layout = {0, 0, 0, 128};
+    request.useCache = false;
+    SetBdaSplitBase(split);
+    std::vector<std::uint32_t> words;
+    try {
+        const auto result = ShaderRecompiler::Recompile(request);
+        const auto spirv = result.spirv.Words();
+        words.assign(spirv.begin(), spirv.end());
+    } catch (...) {
+        SetBdaSplitBase(false);
+        throw;
+    }
+    SetBdaSplitBase(false);
+    return words;
+}
+
+void RunBdaSplitBaseStaticTests() {
+    using AgcDriver::Graphics::Require;
+    const auto lookup = [](const EntryCall& call) { return call.callee.starts_with("read_bda_") || call.callee == "get_bda_pointer" || call.callee == "probe_bda_pointer"; };
+    for (const std::uint32_t wave : {32u, 64u}) {
+        const auto label = "a wave" + std::to_string(wave) + " loop of carried-add BDA reads";
+        const auto off = EntryCalls(SplitBaseModule(false, wave));
+        const auto on = EntryCalls(SplitBaseModule(true, wave));
+        std::vector<EntryCall> offLoop;
+        std::vector<EntryCall> onLoop;
+        std::ranges::copy_if(off, std::back_inserter(offLoop), [&](const EntryCall& call) { return call.loop && lookup(call); });
+        std::ranges::copy_if(on, std::back_inserter(onLoop), [&](const EntryCall& call) { return call.loop && lookup(call); });
+        const auto searches = [](const std::vector<EntryCall>& calls, bool loop) { return std::ranges::count_if(calls, [&](const EntryCall& call) { return call.callee == "bda_anchor_range" && call.loop == loop; }); };
+        Require(offLoop.size() == 3u, label + " without APS5_BDA_SPLIT_BASE does not look up each of its three reads in the loop: " + std::to_string(offLoop.size()));
+        Require(searches(off, false) == 0 && searches(off, true) == 0, label + " without APS5_BDA_SPLIT_BASE searches a base range");
+        Require(searches(on, true) == 0, label + " with APS5_BDA_SPLIT_BASE searches the base range inside the loop");
+        Require(searches(on, false) == 1, label + " with APS5_BDA_SPLIT_BASE does not search the shared base range once before the loop: " + std::to_string(searches(on, false)));
+        Require(onLoop.size() == offLoop.size(), label + " with APS5_BDA_SPLIT_BASE changed the number of lookups in the loop");
+        const auto shallowest = [](const std::vector<EntryCall>& calls) { return std::ranges::min_element(calls, {}, &EntryCall::selections)->selections; };
+        Require(shallowest(onLoop) == shallowest(offLoop) + 1u, label + " with APS5_BDA_SPLIT_BASE still looks up a read in the loop outside the base range check");
+    }
+}
+
 void RunDirectBdaCacheStaticTests() {
     using AgcDriver::Graphics::Require;
     const auto reads = DirectBdaTestReads();
@@ -607,6 +719,7 @@ void RunLeanVariantStaticTests() {
     RunLeanOffIdentityTests();
     RunDirectBdaOffIdentityTests();
     RunDirectBdaCacheStaticTests();
+    RunBdaSplitBaseStaticTests();
     const auto normal = CensusOf(MakeBdaTestShader(0x1000, 32));
     const auto lean = CensusOf(MakeBdaTestShader(0x1000, 32, 0, Abi::LeanAll));
     const auto records = CensusOf(MakeBdaTestShader(0x1000, 32, 0, Abi::LeanHeaderChecks));
