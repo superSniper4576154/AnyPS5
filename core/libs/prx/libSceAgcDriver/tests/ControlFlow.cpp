@@ -560,14 +560,17 @@ void verifyLeanOffCachesHit() {
     ShaderDiskCache::BuildKey(second, 32u, secondDisk);
     ShaderDiskCache::BuildKey(lean, 32u, leanDisk);
     require(firstDisk == secondDisk && firstDisk != leanDisk, "the disk cache key of a lean-off request is unstable or ignores the lean mask");
+    setLoopGuard("0x100");
     const auto compiled = Recompile(first);
     const auto served = Recompile(second);
+    const auto leanCompiled = Recompile(lean);
+    const auto servedAgain = Recompile(second);
+    setLoopGuard("");
     require(!compiled.cacheHit && served.cacheHit, "a second identical lean-off compile missed the variant memo");
     require(compiled.leanOverhead == 0u && served.leanOverhead == 0u, "a lean-off compile returned a lean mask");
     require(compiled.Identity() == served.Identity() && compiled.spirv.ContentHash() == served.spirv.ContentHash(), "two identical lean-off compiles have different pipeline identities");
-    const auto leanCompiled = Recompile(lean);
-    require(!leanCompiled.cacheHit && leanCompiled.leanOverhead == ShaderRecompiler::BdaAbi::LeanAll && !(leanCompiled.Identity() == compiled.Identity()), "a lean request was served the lean-off variant");
-    const auto servedAgain = Recompile(second);
+    require(!leanCompiled.cacheHit && leanCompiled.leanOverhead == ShaderRecompiler::BdaAbi::LeanAll, "a lean request was served the lean-off variant from the memo");
+    require(!(leanCompiled.Identity() == compiled.Identity()), "a lean build of a guarded loop has the lean-off pipeline identity");
     require(servedAgain.cacheHit && servedAgain.leanOverhead == 0u && servedAgain.Identity() == compiled.Identity(), "a lean compile displaced the lean-off variant from the memo");
 }
 
