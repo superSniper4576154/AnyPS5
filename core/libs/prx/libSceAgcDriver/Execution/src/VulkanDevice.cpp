@@ -6810,6 +6810,47 @@ std::span<const std::uint32_t> VulkanDevice::SplitTargets() {
     return {reinterpret_cast<const std::uint32_t*>(bytes.data()), bytes.size() / sizeof(std::uint32_t)};
 }
 
+namespace {
+
+enum CommandSection : std::size_t { CommandStoreFlushes, CommandBindless, CommandGuestChecks, CommandScratchOrder, CommandRunAccesses, CommandBuffer, CommandSectionCount };
+
+struct CommandSectionTotals {
+    std::array<std::atomic<std::uint64_t>, CommandSectionCount> ns{};
+    std::atomic<std::uint64_t> dispatches{0};
+    std::atomic<std::int64_t> lastReport{0};
+};
+
+CommandSectionTotals& CommandTotals() {
+    static CommandSectionTotals totals;
+    return totals;
+}
+
+struct CommandSplit {
+    bool enabled;
+    std::chrono::steady_clock::time_point last;
+    explicit CommandSplit(bool profiled) : enabled(profiled), last(profiled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
+    CommandSplit(const CommandSplit&) = delete;
+    CommandSplit& operator=(const CommandSplit&) = delete;
+    void Section(CommandSection which) {
+        if (!enabled) return;
+        const auto now = std::chrono::steady_clock::now();
+        CommandTotals().ns[which].fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - last).count()), std::memory_order_relaxed);
+        last = now;
+    }
+    void Report() {
+        if (!enabled) return;
+        auto& totals = CommandTotals();
+        const auto dispatches = totals.dispatches.fetch_add(1, std::memory_order_relaxed) + 1;
+        const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        auto previous = totals.lastReport.load(std::memory_order_relaxed);
+        if (nowMs - previous < 10000 || !totals.lastReport.compare_exchange_strong(previous, nowMs)) return;
+        const auto us = [&](CommandSection which) { return static_cast<double>(totals.ns[which].load(std::memory_order_relaxed)) / 1e3 / static_cast<double>(dispatches); };
+        AgcDriver::ProfilePrint_nid_no_patch("[record-commands] (cumulative) %llu dispatches, us per dispatch of the 'record: commands' phase: queued store flushes %.2f, bindless tables %.2f, drawn-linear stores and guest buffer checks %.2f, scratch pool and dispatch order %.2f, run accesses %.2f, command buffer %.2f\n", static_cast<unsigned long long>(dispatches), us(CommandStoreFlushes), us(CommandBindless), us(CommandGuestChecks), us(CommandScratchOrder), us(CommandRunAccesses), us(CommandBuffer));
+    }
+};
+
+}
+
 void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     auto& d = Dispatches();
     auto& recorder = *state->recorder;
@@ -6843,6 +6884,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         timer.add(which, std::chrono::duration<double, std::milli>(now - recordFrom).count());
         recordFrom = now;
     };
+    CommandSplit commandSections(timer.profile);
     // Whether the last command recorded into the batch left every earlier write visible to this
     // dispatch's reads and writes (a closed label-store run, the previous dispatch's own trailing
     // barrier, a fill's or copy's): the pre-dispatch barrier below then adds nothing and is
@@ -6859,15 +6901,18 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     };
     if (recorder.HasQueuedKeyStores() && (resources.HoldsLease() || recorder.AnyQueuedKeyStore(touches))) recorder.FlushKeyStores();
     if (recorder.HasQueuedStores() && (resources.HoldsLease() || recorder.AnyQueuedStore(touches))) recorder.FlushStores();
+    commandSections.Section(CommandStoreFlushes);
     if (record.shader->program->bindlessHeap) {
         require(context.bindlessTable != nullptr && context.textureService != nullptr, "a bindless image dispatch needs the device's descriptor heap and texture service");
         std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
         if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
         Graphics::ServeBindlessTables(context, recorder, record.shader->program->bindlessTables);
     }
+    commandSections.Section(CommandBindless);
     static_cast<void>(Graphics::StorageTexture::StoreDrawnLinearTouching("dispatch access", touches, resources.HoldsLease()));
     resources.RequireGuestBuffers();
     static_cast<void>(resources.RefreshStorageChangedOutsideWatch());
+    commandSections.Section(CommandGuestChecks);
     std::shared_ptr<ScratchPool> pool;
     if (const auto slotDwords = record.shader->program->scratchPoolSlotDwords; slotDwords != 0) {
         const std::uint64_t groups = argumentsOnGpu ? std::numeric_limits<std::uint64_t>::max() : static_cast<std::uint64_t>(record.x) * record.y * record.z;
@@ -6877,8 +6922,10 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     const auto overlapQueue = Graphics::Recorder::TakeDispatchOrder(unordered);
     const auto* groupLimit = state->properties.limits.maxComputeWorkGroupCount;
     const bool overlapCapable = !split && overlapQueue != 0 && Graphics::Recorder::DispatchOverlapEnabled() && arguments == 0 && argumentImport == nullptr && record.threadGroup == std::array<std::uint32_t, 3>{} && record.shader->program->workgroupMemoryDwords == 0 && state->checkpointMarker == nullptr && state->bufferMarker == nullptr && record.x <= groupLimit[0] && record.y <= groupLimit[1] && record.z <= groupLimit[2] && !resources.HasHostGpuCopies();
+    commandSections.Section(CommandScratchOrder);
     std::vector<Graphics::Recorder::RunAccess> runAccesses;
     if (overlapCapable) resources.RunAccesses(runAccesses, record.dataRefresh != RecordedDispatch::DataRefresh::None);
+    commandSections.Section(CommandRunAccesses);
     VkAccessFlags covered = 0;
     bool overlapped = false;
     const std::array<const void*, 2> runOwners{record.resources.get(), resources.MemoryOwner()};
@@ -6886,6 +6933,8 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     constexpr VkAccessFlags runLeadingCovered = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     if (overlapCapable && !overlapped && (covered & runLeadingCovered) != runLeadingCovered) covered = 0;
     if (record.shader->program->bindlessHeap) covered = 0;
+    commandSections.Section(CommandBuffer);
+    commandSections.Report();
     recordStep(PhaseRecordCommands);
     recorder.Keep(record.objects);
     if (record.resources != nullptr) record.resources->KeepStorageImageBytes(recorder);
