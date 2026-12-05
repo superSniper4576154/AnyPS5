@@ -549,7 +549,10 @@ void verifyLeanOffCachesHit() {
     RecompileCacheKey::Build(second, secondKey);
     RecompileCacheKey::Build(lean, leanKey);
     require(firstKey == secondKey, "two identical lean-off requests have different recompiler cache keys");
-    require(firstKey.size() < leanKey.size() && std::equal(firstKey.begin(), firstKey.end(), leanKey.begin()), "a lean-off request does not keep the recompiler cache key layout it had before the lean mask");
+    const auto split = std::ranges::mismatch(firstKey, leanKey).in2;
+    auto withoutMask = leanKey;
+    if (split != leanKey.end()) withoutMask.erase(withoutMask.begin() + (split - leanKey.begin()));
+    require(leanKey.size() == firstKey.size() + 1u && split != leanKey.end() && *split == ShaderRecompiler::BdaAbi::LeanAll && withoutMask == firstKey, "a lean-off request does not keep the recompiler cache key layout it had before the lean mask");
     std::vector<std::byte> firstDisk;
     std::vector<std::byte> secondDisk;
     std::vector<std::byte> leanDisk;
