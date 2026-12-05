@@ -548,8 +548,8 @@ bool AnyWorthResolving(const Submission& submission, const QueueState& live, std
             const auto first = commands[cursor + 1] & ~0x70000000u;
             for (std::size_t index = 2; index < count; ++index) note(first + static_cast<std::uint32_t>(index - 2), commands[cursor + index]);
         } else if (opcode == 0x63) {
-            if (const auto found = submission.registerLists.find(cursor); found != submission.registerLists.end()) {
-                for (std::size_t index = 0; index + 1 < found->second.size(); index += 2) note(found->second[index] & ~0x70000000u, found->second[index + 1]);
+            if (const auto* found = submission.registerLists.find(cursor); found != nullptr) {
+                for (std::size_t index = 0; index + 1 < found->size(); index += 2) note((*found)[index] & ~0x70000000u, (*found)[index + 1]);
             }
         } else if ((opcode == 0x15 || opcode == 0x16) && low && high && !state.attempted.contains(cursor)) {
             const auto address = (static_cast<std::uint64_t>(*low) << 8u) | (static_cast<std::uint64_t>(*high & 0xffu) << 40u);
@@ -846,7 +846,7 @@ Driver::ScanOutcome Driver::speculateScan(const Submission& submission, const Qu
             Pm4::NoteDispatchRegisters(packet, scratch);
         } else if (Pm4::IndirectRegisterOpcode(opcode)) {
             const auto found = submission.registerLists.find(cursor);
-            if (count == 5 && found != submission.registerLists.end() && found->second.size() == static_cast<std::size_t>(packet[4]) * 2 && Pm4::IndirectRegistersValid(found->second)) Pm4::ExecuteIndirectRegisters(packet, found->second, scratch);
+            if (count == 5 && found != nullptr && found->size() == static_cast<std::size_t>(packet[4]) * 2 && Pm4::IndirectRegistersValid(*found)) Pm4::ExecuteIndirectRegisters(packet, *found, scratch);
         } else if (header != FlipPacketHeader && header != RenderingWaitPacketHeader && opcode != 0x22 && opcode != 0x3f && opcode != 0x42 && opcode != 0x46 && opcode != 0x58 && !Pm4::AccessesMemory(header) && !(Pm4::Predicated(header) && scratch.predication.operation != 0)) {
             try {
                 Pm4::Execute(packet, scratch);
