@@ -1101,7 +1101,7 @@ std::shared_ptr<SourceEntry> getSource(const RecompileRequest& request, ShaderPr
                 try {
                     ResourceProgram resource(request, preparation, reclaim);
                     source->plan = std::move(resource.plan);
-                    if (!hasPreparedArtifact && std::ranges::none_of(source->variants, [&](const auto& variant) { return sameLayout(variant->layout, request.layout); })) {
+                    if (!hasPreparedArtifact && std::ranges::none_of(source->variants, [&](const auto& variant) { return sameLayout(variant->layout, request.layout) && variant->artifact.leanOverhead == request.target.leanOverhead; })) {
                         if (reclaim) resource.program->ReleaseUseArena();
                         source->program = std::move(resource.program);
                     }
@@ -1197,12 +1197,12 @@ bool sameBindings(const CompiledBindingLayout& left, const CompiledBindingLayout
     return left.pushConstantOffsetBytes == right.pushConstantOffsetBytes && left.pushConstantSizeBytes == right.pushConstantSizeBytes && left.layout == right.layout;
 }
 
-const CompiledVariant* emittedVariant(const SourceEntry& source, const IrProgram& program, const CompiledBindingLayout& bindings, bool registration, std::optional<bool> discardedTwoLanes = std::nullopt) {
+const CompiledVariant* emittedVariant(const SourceEntry& source, const IrProgram& program, const CompiledBindingLayout& bindings, bool registration, std::uint32_t leanOverhead, std::optional<bool> discardedTwoLanes = std::nullopt) {
     for (const auto& emitted : source.emitted) {
         const auto twoLanes = emitted.discardedWords != 0u ? std::optional<bool>(emitted.twoLanes) : std::nullopt;
         if (emitted.program != &program || twoLanes != discardedTwoLanes || !sameBindings(emitted.bindings, bindings)) continue;
         for (const auto& variant : source.variants) {
-            if (variant->artifact.variantId == emitted.variantId && variant->artifact.registrationModule == registration) return variant.get();
+            if (variant->artifact.variantId == emitted.variantId && variant->artifact.registrationModule == registration && variant->artifact.leanOverhead == leanOverhead) return variant.get();
         }
     }
     return nullptr;
@@ -1229,7 +1229,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
     auto bindings = bindingAllocator.Allocate(program, request.layout, registration, stencilReplay);
     std::optional<EmittedLayout> record;
     if (source != nullptr) {
-        if (const auto* emitted = emittedVariant(*source, program, bindings, registration)) return reusedVariant(request, *emitted, nextVariantId());
+        if (const auto* emitted = emittedVariant(*source, program, bindings, registration, request.target.leanOverhead)) return reusedVariant(request, *emitted, nextVariantId());
         record.emplace();
         record->program = &program;
     }
@@ -1346,7 +1346,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
         program.Metadata().bindingLayoutComplete = false;
         clock.Next(TranslationStage::Bindings);
         bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay);
-        if (const auto* full = source != nullptr ? emittedVariant(*source, program, bindings, false, twoLanes) : nullptr) {
+        if (const auto* full = source != nullptr ? emittedVariant(*source, program, bindings, false, request.target.leanOverhead, twoLanes) : nullptr) {
             recordEmitted();
             return reusedVariant(request, *full, result.variantId);
         }
@@ -2535,7 +2535,7 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
     const HeldProgramArena held(source);
     if (source.nanSpeculated) MarkNanSpeculationApplied(request.shader.codeAddress);
     for (const auto& candidate : source.variants) {
-        if (sameLayout(candidate->layout, request.layout)) {
+        if (sameLayout(candidate->layout, request.layout) && candidate->artifact.leanOverhead == request.target.leanOverhead) {
             cacheHit = true;
             NoteShader(2);
             return candidate;
