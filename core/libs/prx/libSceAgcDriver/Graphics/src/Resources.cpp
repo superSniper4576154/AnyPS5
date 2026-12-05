@@ -61,6 +61,16 @@ VkBuffer BindExactBuffer(const Context& context, std::size_t size, VkBufferUsage
 
 Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties) : Buffer(context, size, usage, properties, false) {}
 
+namespace {
+
+std::atomic<std::uint64_t> exactRebinds{0};
+
+}
+
+std::uint64_t Buffer::ExactRebinds() {
+    return exactRebinds.load(std::memory_order_relaxed);
+}
+
 std::shared_ptr<Buffer> Buffer::WithinDeviceLocalHeadroom(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties) {
     std::shared_ptr<Buffer> buffer(new Buffer(context, size, usage, properties, true));
     return buffer->ready ? buffer : nullptr;
@@ -84,6 +94,7 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
         ClearPooledTail(mapping, size, std::min<VkDeviceSize>(capacity, allocationBytes), properties);
 #endif
         if (allocation->bufferBytes != size) {
+            exactRebinds.fetch_add(1, std::memory_order_relaxed);
             context.Resolved(&DeviceFunctions::destroyBuffer, "vkDestroyBuffer")(context.device, buffer, nullptr);
             buffer = VK_NULL_HANDLE;
             deviceAddress = 0;

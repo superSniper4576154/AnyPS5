@@ -3312,6 +3312,39 @@ void ValidatePushedImageData(const CompiledShader& shader) {
     ValidateRuntimeResources(shader, std::as_bytes(std::span(program.pushConstants)).first(size));
 }
 
+enum class BindSplit : std::size_t { GuestBuffers, DataBuffers, Images, Tables, RequiredBuffers, UploadPrepare, Count };
+constexpr std::array<const char*, static_cast<std::size_t>(BindSplit::Count)> BindSplitNames{"guest buffers", "data buffers", "images and samplers", "image tables", "required guest buffers", "upload prepare"};
+
+struct BindSplitTotals {
+    std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(BindSplit::Count)> ns{};
+    std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(BindSplit::Count)> calls{};
+    std::atomic<std::uint64_t> builds{0};
+    std::atomic<std::uint64_t> bindingsNs{0};
+    std::atomic<std::uint64_t> uploadNs{0};
+};
+
+BindSplitTotals& BindSplits() {
+    static BindSplitTotals totals;
+    return totals;
+}
+
+class BindSplitScope {
+public:
+    BindSplitScope(bool on, BindSplit part) : part(part), start(on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
+    ~BindSplitScope() {
+        if (start == std::chrono::steady_clock::time_point{}) return;
+        auto& totals = BindSplits();
+        totals.ns[static_cast<std::size_t>(part)].fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed);
+        totals.calls[static_cast<std::size_t>(part)].fetch_add(1, std::memory_order_relaxed);
+    }
+    BindSplitScope(const BindSplitScope&) = delete;
+    BindSplitScope& operator=(const BindSplitScope&) = delete;
+
+private:
+    BindSplit part;
+    std::chrono::steady_clock::time_point start;
+};
+
 }
 
 void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, const ColorTarget* target, std::uint32_t colorAttachments, std::uint64_t indexAddress, std::size_t indexBytes) {
@@ -3326,6 +3359,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
         auto& profile = ThreadBuilds();
         if (++profile.builds % 1000 == 0) profile.merge();
     }
+    const bool split = drawBuild && BuildProfiled();
     try {
         Require(!shaders.empty() && context.limits.maxBoundDescriptorSets >= 1, "shader descriptor set exceeds device limits");
         if (shaders.size() == 1u) refreshResourceKey = ContentKey(shaders.front(), false, true);
@@ -3373,6 +3407,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                 if (binding.role == ShaderRecompiler::DescriptorRole::ImageTable || binding.role == ShaderRecompiler::DescriptorRole::ImageStorageTable) {
                     const bool storage = binding.role == ShaderRecompiler::DescriptorRole::ImageStorageTable;
                     Require(binding.binding == (storage ? ShaderRecompiler::RuntimeAbi::ImageStorageTableBinding : ShaderRecompiler::RuntimeAbi::ImageTableBinding) && binding.kind == (storage ? ShaderRecompiler::DescriptorKind::StorageImage : ShaderRecompiler::DescriptorKind::SampledImage) && binding.guestDescriptor.size() == static_cast<std::size_t>(binding.count) * 8u && binding.imageShapes.size() == binding.count && binding.imageDepthCompare.size() == binding.count && binding.imageSamplers.size() == binding.count, "image table binding is malformed");
+                    const BindSplitScope timed(split, BindSplit::Tables);
                     auto& table = tableStage(shader);
                     Require(storage ? !table.storage : !table.sampled, "a stage binds two image tables");
                     Require(table.images == nullptr || table.images->count == binding.count, "a stage's image tables disagree on their elements");
@@ -3384,10 +3419,12 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                 Require(std::find(occupied.begin(), occupied.end(), binding.binding) == occupied.end(), "duplicate shader binding");
                 occupied.push_back(binding.binding);
                 if (binding.role == ShaderRecompiler::DescriptorRole::SamplerTable) {
+                    const BindSplitScope timed(split, BindSplit::Tables);
                     addSamplerTable(binding, flags, tableStage(shader));
                     continue;
                 }
                 if (binding.role == ShaderRecompiler::DescriptorRole::ImageTableMap) {
+                    const BindSplitScope timed(split, BindSplit::Tables);
                     Require(binding.kind == ShaderRecompiler::DescriptorKind::StorageBuffer && binding.count == 1 && binding.guestDescriptor.size() >= ShaderRecompiler::ImageTableAbi::HeaderWords && !binding.readOnly && binding.guestDescriptor[ShaderRecompiler::ImageTableAbi::HeaderVersion] == ShaderRecompiler::ImageTableAbi::Version, "image table map binding is malformed");
                     const auto size = binding.guestDescriptor.size() * sizeof(std::uint32_t);
                     Require(size <= context.limits.maxStorageBufferRange, "image table map exceeds the storage buffer range limit");
@@ -3409,6 +3446,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                 if (imageRole) {
                     if (binding.kind == ShaderRecompiler::DescriptorKind::SampledImage || binding.kind == ShaderRecompiler::DescriptorKind::StorageImage) stageResources += binding.count;
                     requireStageLimits();
+                    const BindSplitScope timed(split, BindSplit::Images);
                     addImageBinding(binding, flags);
                     continue;
                 }
@@ -3422,6 +3460,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                 requireStageLimits();
                 Binding item{{binding.binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, binding.count, flags, nullptr}, {}};
                 if (binding.role == ShaderRecompiler::DescriptorRole::GuestBuffers) {
+                    const BindSplitScope timed(split, BindSplit::GuestBuffers);
                     Require(binding.guestDescriptor.size() == static_cast<std::uint64_t>(binding.count) * 4, "guest buffer descriptor must contain four DWORDs per array element");
                     for (std::uint32_t element = 0; element < binding.count; ++element) {
                         // An element the recompiler did not classify (a producer without the
@@ -3456,6 +3495,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                     item.allocations.push_back(allocations.size());
                     allocations.push_back({gds, Pm4::GdsBytes, true, nullptr, ShaderRecompiler::DescriptorRole::ShaderData, true});
                 } else {
+                    const BindSplitScope timed(split, BindSplit::DataBuffers);
                     Require(binding.count == 1, "shader data and flattened SRT descriptors must not be arrays");
                     Require(!binding.guestDescriptor.empty(), "empty shader data descriptor");
                     if (binding.role == ShaderRecompiler::DescriptorRole::ShaderData) {
@@ -3513,13 +3553,24 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
             updateAfterBind = true;
         }
         timing.bindingsMs = phase(BuildPhase::Bindings);
+        if (split) {
+            BindSplits().builds.fetch_add(1, std::memory_order_relaxed);
+            BindSplits().bindingsNs.fetch_add(static_cast<std::uint64_t>(timing.bindingsMs * 1e6), std::memory_order_relaxed);
+        }
         // For every build, locked ones included: their stage B then takes the fast path too, and the
         // collects cost the same wherever they run.
         if (precollectImages()) phase(BuildPhase::Precollect);
         if (drawBuild && !usesBda && std::all_of(allocations.begin(), allocations.end(), [&](const Allocation& allocation) { return !allocation.guest || allocation.pushByte >= 0 || (allocation.dataAllocation >= 0 && allocation.dataByte < allocations[static_cast<std::size_t>(allocation.dataAllocation)].size); })) guestMemory.AllowAdjustedRegions();
-        if (!drawAhead) requireGuestBuffers();
-        guestMemory.UploadPrepare(usesBda);
+        if (!drawAhead) {
+            const BindSplitScope timed(split, BindSplit::RequiredBuffers);
+            requireGuestBuffers();
+        }
+        {
+            const BindSplitScope timed(split, BindSplit::UploadPrepare);
+            guestMemory.UploadPrepare(usesBda);
+        }
         timing.uploadMs = phase(BuildPhase::Upload);
+        if (split) BindSplits().uploadNs.fetch_add(static_cast<std::uint64_t>(timing.uploadMs * 1e6), std::memory_order_relaxed);
         splitSets = SplitsSets(context, shaders);
         std::array<std::vector<VkDescriptorSetLayoutBinding>, 2> descriptions;
         bool tablesUpdateAfterBind = false;
@@ -4113,6 +4164,20 @@ void ShaderResources::reportDescriptorCaches() const {
     std::string refusals;
     for (std::size_t reason = 0; reason < SpaceRefusalNames.size(); ++reason) refusals += std::string(reason == 0 ? " " : ", ") + SpaceRefusalNames[reason] + " " + std::to_string(SpaceRefusals()[reason].exchange(0, std::memory_order_relaxed));
     AgcDriver::ProfilePrint_nid_no_patch("[space-reuse] address-based draw builds (10 s) by the first reason their space is not reused:%s\n", refusals.c_str());
+    auto& totals = BindSplits();
+    const auto builds = totals.builds.exchange(0, std::memory_order_relaxed);
+    std::string parts;
+    for (std::size_t part = 0; part < BindSplitNames.size(); ++part) {
+        const auto ns = totals.ns[part].exchange(0, std::memory_order_relaxed);
+        const auto calls = totals.calls[part].exchange(0, std::memory_order_relaxed);
+        char text[160];
+        std::snprintf(text, sizeof(text), "%s%s %.1f ms in %llu calls", part == 0 ? " " : ", ", BindSplitNames[part], static_cast<double>(ns) / 1e6, static_cast<unsigned long long>(calls));
+        parts += text;
+    }
+    const auto rebinds = Buffer::ExactRebinds();
+    static std::uint64_t rebindsSeen = 0;
+    AgcDriver::ProfilePrint_nid_no_patch("[bindings-split] draw builds (10 s): %llu, bindings %.1f ms, upload %.1f ms; by part:%s; pooled buffers rebound to their exact size %llu\n", static_cast<unsigned long long>(builds), static_cast<double>(totals.bindingsNs.exchange(0, std::memory_order_relaxed)) / 1e6, static_cast<double>(totals.uploadNs.exchange(0, std::memory_order_relaxed)) / 1e6, parts.c_str(), static_cast<unsigned long long>(rebinds - rebindsSeen));
+    rebindsSeen = rebinds;
 }
 
 constexpr std::size_t CompactTableKeyWords = 8192;
