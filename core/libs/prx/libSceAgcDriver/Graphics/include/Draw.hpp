@@ -159,6 +159,21 @@ std::array<std::uint64_t, static_cast<std::size_t>(IndirectDrawPath::Count)> Ind
 void CountEmptyIndirectDraw(double readMs);
 std::uint64_t EmptyIndirectDrawCount();
 
+enum class SlowTargetLookupStep : std::uint8_t { Flush, Create, Compare, Keys, Upload, Clear, Other, Count };
+struct SlowTargetLookupSample {
+    double totalUs = 0;
+    double waitUs = 0;
+    std::array<double, static_cast<std::size_t>(SlowTargetLookupStep::Count)> stepUs{};
+};
+struct SlowTargetLookupClass {
+    SlowTargetLookupStep step = SlowTargetLookupStep::Other;
+    bool waited = false;
+    double otherUs = 0;
+};
+SlowTargetLookupClass ClassifySlowTargetLookup(const SlowTargetLookupSample& sample);
+const char* SlowTargetLookupStepName(SlowTargetLookupStep step);
+std::size_t SlowTargetLookupBucket(double us);
+
 struct DrawPassCounts {
     std::uint64_t draws = 0;
     std::uint64_t passesBegun = 0;

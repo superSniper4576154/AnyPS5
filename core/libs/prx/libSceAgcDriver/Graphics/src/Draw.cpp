@@ -933,6 +933,92 @@ DrawProfile& Profile() {
     return profile;
 }
 
+constexpr std::size_t SlowLookupSteps = static_cast<std::size_t>(SlowTargetLookupStep::Count);
+constexpr std::size_t SlowLookupBuckets = 5;
+constexpr std::array<const char*, SlowLookupBuckets> SlowLookupBucketNames{"1-2 ms", "2-4", "4-8", "8-16", ">=16"};
+
+struct SlowTargetLookups {
+    AgcDriver::Mutex mutex;
+    std::uint64_t count = 0;
+    double us = 0;
+    std::array<std::uint64_t, SlowLookupBuckets> buckets{};
+    std::array<std::uint64_t, SlowLookupSteps> steps{};
+    std::array<double, SlowLookupSteps> stepUs{};
+    std::array<std::uint64_t, SlowLookupSteps> waitedSteps{};
+    std::array<double, SlowLookupSteps> waitedUs{};
+    std::uint64_t pages = 0;
+    std::uint64_t dcc = 0;
+    double slowestUs = 0;
+    double slowestWaitUs = 0;
+    std::uint64_t slowestAddress = 0;
+    std::uint64_t slowestBytes = 0;
+    std::uint64_t slowestPages = 0;
+    bool slowestDcc = false;
+    SlowTargetLookupStep slowestStep = SlowTargetLookupStep::Other;
+};
+
+SlowTargetLookups& slowTargetLookups() {
+    static SlowTargetLookups lookups;
+    return lookups;
+}
+
+void noteSlowTargetLookup(const SlowTargetLookupSample& sample, std::uint64_t address, std::uint64_t bytes, bool dcc, std::uint64_t pages) {
+    const auto classified = ClassifySlowTargetLookup(sample);
+    const auto step = static_cast<std::size_t>(classified.step);
+    auto& lookups = slowTargetLookups();
+    std::lock_guard lock(lookups.mutex);
+    ++lookups.count;
+    lookups.us += sample.totalUs;
+    ++lookups.buckets[SlowTargetLookupBucket(sample.totalUs)];
+    ++lookups.steps[step];
+    lookups.stepUs[step] += sample.totalUs;
+    if (classified.waited) {
+        ++lookups.waitedSteps[step];
+        lookups.waitedUs[step] += sample.waitUs;
+    }
+    lookups.pages += pages;
+    if (dcc) ++lookups.dcc;
+    if (sample.totalUs > lookups.slowestUs) {
+        lookups.slowestUs = sample.totalUs;
+        lookups.slowestWaitUs = sample.waitUs;
+        lookups.slowestAddress = address;
+        lookups.slowestBytes = bytes;
+        lookups.slowestPages = pages;
+        lookups.slowestDcc = dcc;
+        lookups.slowestStep = classified.step;
+    }
+}
+
+void reportSlowTargetLookups() {
+    auto& lookups = slowTargetLookups();
+    std::lock_guard lock(lookups.mutex);
+    char line[1024];
+    int n = std::snprintf(line, sizeof(line), "[target-lookups] 10 s: %llu resident target lookups >= 1 ms, %.1f ms (", static_cast<unsigned long long>(lookups.count), lookups.us / 1000.0);
+    const auto room = [&] { return n > 0 && static_cast<std::size_t>(n) < sizeof(line); };
+    for (std::size_t bucket = 0; bucket < SlowLookupBuckets && room(); ++bucket) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "%s%s %llu", bucket == 0 ? "" : ", ", SlowLookupBucketNames[bucket], static_cast<unsigned long long>(lookups.buckets[bucket]));
+    if (room()) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "); by longest step (count, ms; of them waiting on the GPU for half the lookup or more: count, wait ms):");
+    for (std::size_t step = 0; step < SlowLookupSteps && room(); ++step) {
+        if (lookups.steps[step] == 0) continue;
+        n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), " %s %llu %.1f, waited %llu %.1f;", SlowTargetLookupStepName(static_cast<SlowTargetLookupStep>(step)), static_cast<unsigned long long>(lookups.steps[step]), lookups.stepUs[step] / 1000.0, static_cast<unsigned long long>(lookups.waitedSteps[step]), lookups.waitedUs[step] / 1000.0);
+    }
+    if (room()) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), " with DCC %llu, pages walked %llu", static_cast<unsigned long long>(lookups.dcc), static_cast<unsigned long long>(lookups.pages));
+    if (lookups.count != 0 && room()) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "; slowest %.1f ms (waited %.1f) at 0x%llx, %llu bytes, DCC %d, pages walked %llu, longest step %s", lookups.slowestUs / 1000.0, lookups.slowestWaitUs / 1000.0, static_cast<unsigned long long>(lookups.slowestAddress), static_cast<unsigned long long>(lookups.slowestBytes), lookups.slowestDcc ? 1 : 0, static_cast<unsigned long long>(lookups.slowestPages), SlowTargetLookupStepName(lookups.slowestStep));
+    AgcDriver::ProfilePrint_nid_no_patch("%s\n", line);
+    lookups.count = 0;
+    lookups.us = 0;
+    lookups.buckets.fill(0);
+    lookups.steps.fill(0);
+    lookups.stepUs.fill(0);
+    lookups.waitedSteps.fill(0);
+    lookups.waitedUs.fill(0);
+    lookups.pages = 0;
+    lookups.dcc = 0;
+    lookups.slowestUs = lookups.slowestWaitUs = 0;
+    lookups.slowestAddress = lookups.slowestBytes = lookups.slowestPages = 0;
+    lookups.slowestDcc = false;
+    lookups.slowestStep = SlowTargetLookupStep::Other;
+}
+
 // Adds one draw's phases to the totals and prints the [draws] and [rescache] lines every 10 s.
 void reportDraw(const std::array<double, PhaseCount>& us, const ShaderResources::BuildTiming* built, const DrawOutcome& outcome) {
     auto& profile = Profile();
@@ -1053,6 +1139,7 @@ void reportDraw(const std::array<double, PhaseCount>& us, const ShaderResources:
         n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), " %s %llu", DrawRecipeMissName(static_cast<DrawRecipeMiss>(i)), static_cast<unsigned long long>(profile.recipeMisses[i]));
     }
     AgcDriver::ProfilePrint_nid_no_patch("%s\n", line);
+    reportSlowTargetLookups();
     AgcDriver::ProfilePrint_nid_no_patch("[rescache] draws: %llu hits, %llu misses, %llu invalidated, %llu uncacheable; validation memo %llu hits / %llu misses (which key words the misses differ in: the miss churn line)\n", static_cast<unsigned long long>(profile.cacheHits), static_cast<unsigned long long>(profile.cacheMisses), static_cast<unsigned long long>(profile.cacheInvalidated), static_cast<unsigned long long>(profile.uncacheable), static_cast<unsigned long long>(profile.validateHits), static_cast<unsigned long long>(profile.validateMisses));
     const auto address = AddressDrawReuseCounters();
     if (address != profile.addressSeen) {
@@ -1463,6 +1550,37 @@ void CountEmptyIndirectDraw(double readMs) {
     std::lock_guard lock(stats.mutex);
     ++stats.indirectEmpty;
     stats.indirectReadUs += readMs * 1000.0;
+}
+
+SlowTargetLookupClass ClassifySlowTargetLookup(const SlowTargetLookupSample& sample) {
+    SlowTargetLookupClass classified;
+    constexpr auto other = static_cast<std::size_t>(SlowTargetLookupStep::Other);
+    double named = 0;
+    for (std::size_t step = 0; step < SlowLookupSteps; ++step) {
+        if (step != other) named += std::max(0.0, sample.stepUs[step]);
+    }
+    classified.otherUs = std::max(0.0, sample.totalUs - named) + std::max(0.0, sample.stepUs[other]);
+    double longest = classified.otherUs;
+    for (std::size_t step = 0; step < SlowLookupSteps; ++step) {
+        if (step == other || sample.stepUs[step] <= longest) continue;
+        longest = sample.stepUs[step];
+        classified.step = static_cast<SlowTargetLookupStep>(step);
+    }
+    classified.waited = sample.totalUs > 0 && sample.waitUs * 2.0 >= sample.totalUs;
+    return classified;
+}
+
+const char* SlowTargetLookupStepName(SlowTargetLookupStep step) {
+    constexpr std::array<const char*, SlowLookupSteps> names{"pending flush", "image made", "refresh compare", "dcc keys", "upload", "clear materialization", "other"};
+    const auto index = static_cast<std::size_t>(step);
+    Require(index < names.size(), "unknown slow target lookup step");
+    return names[index];
+}
+
+std::size_t SlowTargetLookupBucket(double us) {
+    std::size_t bucket = 0;
+    for (double bound = 2000.0; bucket + 1 < SlowLookupBuckets && us >= bound; bound *= 2.0) ++bucket;
+    return bucket;
 }
 
 std::uint64_t EmptyIndirectDrawCount() {
@@ -2396,9 +2514,13 @@ std::shared_ptr<StorageTexture> refreshResidentTarget(const Context& context, co
     const GuestMemory::GpuWaitScope waitScope("refresh resident target", color.address, color.bytes);
     const auto lookupStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto walkedBefore = profile ? GuestMemory::ThreadCollectedBytes() : 0;
+    const auto waitedBefore = profile ? Recorder::ThreadWaitedMs() : 0.0;
+    const auto outcomesBefore = profile ? ThreadLookupOutcomes().ms : std::array<double, LookupOutcomes::Count>{};
+    auto clearStart = lookupStart;
     std::shared_ptr<StorageTexture> resident;
     try {
         resident = lookup();
+        if (profile) clearStart = std::chrono::steady_clock::now();
         if (resident != nullptr) materializeRegisterClear(context, color, *resident);
     } catch (const std::exception& error) {
         resident = nullptr;
@@ -2410,14 +2532,33 @@ std::shared_ptr<StorageTexture> refreshResidentTarget(const Context& context, co
     if (resident != nullptr) materializeCmaskClear(context, color, resident);
     if (resident != nullptr) materializeMipClear(context, color, resident);
     if (profile) {
-        const auto lookupUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - lookupStart).count();
+        const auto lookupEnd = std::chrono::steady_clock::now();
+        const auto lookupUs = std::chrono::duration<double, std::micro>(lookupEnd - lookupStart).count();
+        const auto pages = (GuestMemory::ThreadCollectedBytes() - walkedBefore) / 4096;
         ++outcome.targetLookups;
         if (lookupUs >= 1000.0) {
             ++outcome.slowLookups;
             outcome.slowLookupUs += lookupUs;
+            const auto& outcomesAfter = ThreadLookupOutcomes().ms;
+            const auto spent = [&](std::initializer_list<LookupOutcomes::Kind> kinds) {
+                double ms = 0;
+                for (const auto kind : kinds) ms += outcomesAfter[kind] - outcomesBefore[kind];
+                return ms * 1000.0;
+            };
+            SlowTargetLookupSample sample;
+            sample.totalUs = lookupUs;
+            sample.waitUs = std::max(0.0, Recorder::ThreadWaitedMs() - waitedBefore) * 1000.0;
+            const auto at = [&](SlowTargetLookupStep step) -> double& { return sample.stepUs[static_cast<std::size_t>(step)]; };
+            at(SlowTargetLookupStep::Flush) = spent({LookupOutcomes::PendingFlush});
+            at(SlowTargetLookupStep::Create) = spent({LookupOutcomes::StorageMade});
+            at(SlowTargetLookupStep::Compare) = spent({LookupOutcomes::RefreshUnchanged, LookupOutcomes::RefreshCompared, LookupOutcomes::RefreshProved});
+            at(SlowTargetLookupStep::Keys) = spent({LookupOutcomes::DccScan});
+            at(SlowTargetLookupStep::Upload) = spent({LookupOutcomes::UploadDirect, LookupOutcomes::UploadCpu, LookupOutcomes::UploadClear});
+            at(SlowTargetLookupStep::Clear) = std::chrono::duration<double, std::micro>(lookupEnd - clearStart).count();
+            noteSlowTargetLookup(sample, color.address, color.bytes, color.dccAddress != 0, pages);
         }
         outcome.lookupUs += lookupUs;
-        outcome.pagesWalked += (GuestMemory::ThreadCollectedBytes() - walkedBefore) / 4096;
+        outcome.pagesWalked += pages;
         const bool fullScissor = state.scissor.offset.x <= 0 && state.scissor.offset.y <= 0 && state.scissor.extent.width >= color.extent.width && state.scissor.extent.height >= color.extent.height;
         ++(fullScissor ? outcome.fullScissorLookups : outcome.partialLookups);
     }
