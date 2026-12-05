@@ -493,6 +493,35 @@ public:
     std::uint64_t SubmitAndEpoch();
     std::uint64_t OpenBatchSerial();
     bool HasTimeline() const { return timeline != VK_NULL_HANDLE; }
+    static bool SubmitsWhenIdle();
+    static std::uint32_t IdleSubmitCommands();
+    bool SubmitWhenIdle();
+    void CountCommand(VkCommandBuffer commands);
+    std::uint32_t OpenCommands() const { return open != nullptr ? open->commandCount : 0; }
+    struct IdleSubmitStatistics {
+        std::uint64_t submits;
+        std::uint64_t commands;
+        std::uint64_t busyChecks;
+    };
+    static IdleSubmitStatistics IdleSubmitCounts();
+    static bool SubmitsUnlocked();
+    static void FlushUnlockedSubmits();
+    static std::size_t UnlockedSubmitsPending();
+    struct UnlockedSubmitStatistics {
+        std::uint64_t deferred;
+        std::uint64_t outsideMutex;
+        std::uint64_t underMutex;
+        double outsideUs;
+        double maxUs;
+    };
+    static UnlockedSubmitStatistics UnlockedSubmitCounts();
+    class QueueAccess {
+    public:
+        QueueAccess();
+        ~QueueAccess();
+        QueueAccess(const QueueAccess&) = delete;
+        QueueAccess& operator=(const QueueAccess&) = delete;
+    };
     bool RecordDispatchArguments(VkCommandBuffer commands, VkDeviceAddress source, VkDeviceAddress arguments, const std::array<std::uint32_t, 3>* threadGroup = nullptr);
     struct StorePageGather {
         VkDeviceAddress fault = 0;
@@ -992,6 +1021,7 @@ private:
         std::uint64_t traceId = 0;
         bool submitted = false;
         bool guestWork = false;
+        std::uint32_t commandCount = 0;
         std::atomic<bool> submitStarted{false};
         // The GpuMutex queue tag of the thread that opened the batch, and when it was submitted
         // (the [syncwait] line reports what a wait's target and the batches ahead of it were).

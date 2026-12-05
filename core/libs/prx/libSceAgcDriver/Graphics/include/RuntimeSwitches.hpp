@@ -41,6 +41,8 @@ enum class RuntimeSwitch : std::size_t {
     NoSnapshotDigest,
     ShortGpuLock,
     ExactBarriers,
+    SubmitWhenIdle,
+    SubmitUnlocked,
     Count,
 };
 

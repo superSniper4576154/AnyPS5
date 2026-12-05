@@ -497,6 +497,7 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
             auto prepared = localDevice->PrepareDispatch(compiled, partSnapshots[part], dispatchThreads, address, std::nullopt, views, borderColorTable);
             GuestMemory::TagGpuLockSite(indirectArguments != 0 ? GuestMemory::GpuLockSite::Indirect : GuestMemory::GpuLockSite::Dispatch);
             std::lock_guard gpuLock(GuestMemory::GpuMutex());
+            const IdleSubmitAtRelease idleSubmit{localDevice.get()};
             recordLabelsForPacket(localDevice.get(), submission.queue);
             auto current = base;
             current.groupBase = static_cast<std::uint32_t>(slice * sliceGroups);
@@ -1479,6 +1480,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                     if (recipeHit == nullptr || VulkanDevice::VerifyRecipes() || htileClearCompletion.has_value()) prepared = localDevice->PrepareDispatch(compiledCommit, snapshots, prepareThreads, address, htileClearCompletion, registeredViews, borderColorTable);
                     GuestMemory::TagGpuLockSite(indirectArguments != 0 ? GuestMemory::GpuLockSite::Indirect : GuestMemory::GpuLockSite::Dispatch);
                     std::lock_guard gpuLock(GuestMemory::GpuMutex());
+                    const IdleSubmitAtRelease idleSubmit{localDevice.get()};
                     recordLabelsForPacket(localDevice.get(), queueId);
                     if (noteWrites && writerKeyedEvidence() && !writersNoted) {
                         noteWrittenBuffers(address, queueId, compiledCommit);
@@ -1644,6 +1646,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         const auto lockSite = indirectArguments != 0 ? GuestMemory::GpuLockSite::Indirect : GuestMemory::GpuLockSite::Dispatch;
         GuestMemory::TagGpuLockSite(lockSite);
         std::unique_lock gpuLock(GuestMemory::GpuMutex());
+        const IdleSubmitAtRelease idleSubmit{localDevice.get()};
         localDevice->SettleKeptBytesUnlocked(lockSite);
         phaseTiming.Phase(PhaseLockWait);
         HeldTiming held(profile && Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::ShortGpuLock), indirectArguments != 0, submission.queue);
