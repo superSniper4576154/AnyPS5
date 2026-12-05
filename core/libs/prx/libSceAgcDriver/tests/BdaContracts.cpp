@@ -475,6 +475,37 @@ void RunLeanOffIdentityTests() {
     AgcDriver::Graphics::Require(same, "BDA modules built without a lean mask differ from the modules before the lean variant existed: " + actual);
 }
 
+std::vector<BdaAnchoredRead> DirectBdaTestReads() {
+    std::vector<BdaAnchoredRead> reads;
+    for (const std::int32_t immediate : {0, 4, -8}) {
+        for (const auto& [bits, dwords, used] : std::initializer_list<std::array<std::uint32_t, 3>>{{8, 1, 1}, {16, 1, 1}, {32, 1, 1}, {32, 4, 15}, {32, 4, 10}, {32, 3, 4}}) reads.push_back({immediate, bits, dwords, used});
+    }
+    return reads;
+}
+
+void RunDirectBdaOffIdentityTests() {
+    const auto reads = DirectBdaTestReads();
+    const std::array<std::vector<std::uint32_t>, 6> modules{
+        MakeBdaAnchoredReadTestShader({reads, true, false, false, 1, false}, false),
+        MakeBdaAnchoredReadTestShader({reads, true, false, false, 1, false}, true),
+        MakeBdaAnchoredReadTestShader({reads, false, true, false, 64, false}, false),
+        MakeBdaAnchoredReadTestShader({reads, false, true, false, 64, false}, true),
+        MakeBdaAnchoredReadTestShader({{reads[2], reads[3]}, false, false, true, 64, false}, true),
+        MakeBdaAnchoredReadTestShader({reads, true, false, false, 1, true}, true),
+    };
+    const std::array<std::uint64_t, 6> expected{0x3aebcbe2358a8586ull, 0x3250146906100a15ull, 0xe94e135c7e45b2cbull, 0xcf3ad2e9649e2fa9ull, 0x313ce29d332f1731ull, 0xdbf70ed3aff538d2ull};
+    std::string actual;
+    bool same = true;
+    for (std::size_t index = 0; index < modules.size(); ++index) {
+        const auto hash = WordsHash(modules[index]);
+        char text[32];
+        std::snprintf(text, sizeof(text), "0x%016llxull, ", static_cast<unsigned long long>(hash));
+        actual += text;
+        same = same && hash == expected[index];
+    }
+    AgcDriver::Graphics::Require(same, "BDA read modules built without APS5_DIRECT_BDA differ from the modules before the range cache existed: " + actual);
+}
+
 void RunLeanSelectorTests() {
     namespace Lean = AgcDriver::Graphics::LeanShaderVariant;
     namespace Abi = ShaderRecompiler::BdaAbi;
@@ -511,6 +542,7 @@ void RunLeanVariantStaticTests() {
     using AgcDriver::Graphics::Require;
     RunLeanSelectorTests();
     RunLeanOffIdentityTests();
+    RunDirectBdaOffIdentityTests();
     const auto normal = CensusOf(MakeBdaTestShader(0x1000, 32));
     const auto lean = CensusOf(MakeBdaTestShader(0x1000, 32, 0, Abi::LeanAll));
     const auto records = CensusOf(MakeBdaTestShader(0x1000, 32, 0, Abi::LeanHeaderChecks));
