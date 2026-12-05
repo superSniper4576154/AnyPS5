@@ -2941,8 +2941,8 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) 
     const bool orderedEligible = refreshOrdered && !scoped && alias == nullptr && !handOverKeys.has_value() && (descriptor.dccAddress == 0 || dccOrdered) && !layerPending.Any() && HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes)) != nullptr;
     static const bool traceEligible = std::getenv("APS5_TRACE_FLUSH") != nullptr;
     if (traceEligible && !orderedEligible) {
-        const char* why = !refreshOrdered ? "disabled" : scoped ? "scoped" : alias != nullptr ? "alias" : handOverKeys.has_value() ? "clear hand-over" : descriptor.dccAddress != 0 && !dccOrdered ? "dcc" : layerPending.Any() ? "own layers pending" : "no host import";
-        std::fprintf(stderr, "[refresh-eligible] %s\n", why);
+        const char* why = !refreshOrdered ? "disabled" : scoped ? "scoped" : alias != nullptr ? "alias" : handOverKeys.has_value() ? "clear hand-over" : descriptor.dccAddress != 0 && !RuntimeSwitches::Set(RuntimeSwitch::DccOrderedRefresh) ? "dcc" : descriptor.dccAddress != 0 && uploadedKeys != DccKeys::Uncompressed ? "dcc keys not uncompressed" : descriptor.dccAddress != 0 && !dccOrdered ? "dcc without the GPU mutex" : layerPending.Any() ? "own layers pending" : "no host import";
+        std::fprintf(stderr, "[refresh-eligible] %s (dcc keys %s)\n", why, descriptor.dccAddress != 0 ? DccKeysName(uploadedKeys) : "none");
     }
     bool orderedSkipped = false;
     bool flushed = false;
@@ -2963,6 +2963,7 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) 
         flushed = !handOverKeys.has_value() && FlushPending(scopeBegin, scopeBytes, alias.get(), "storage refresh", PublishScope::None);
         orderedSkipped = orderedEligible && GpuOrderedSkipped();
     }
+    if (traceEligible && orderedEligible && !orderedSkipped) std::fprintf(stderr, "[refresh-eligible] eligible, but the flush did not skip on the GPU (flushed %d)\n", flushed ? 1 : 0);
     if (orderedSkipped) orderedRefreshSkips.fetch_add(1, std::memory_order_relaxed);
     if (orderedSkipped && descriptor.dccAddress != 0) dccOrderedRefreshSkips.fetch_add(1, std::memory_order_relaxed);
     pruneAdoptedSources();
