@@ -31,7 +31,15 @@ struct HtileSettleStatistics {
     std::uint64_t unorderedTaken = 0;
     std::uint64_t unorderedRefused = 0;
     std::uint64_t unorderedVerified = 0;
+    std::uint64_t skipped = 0;
+    std::uint64_t skipTaken = 0;
+    std::uint64_t skipRefused = 0;
+    std::uint64_t skipVerified = 0;
+    double skipVerifiedMs = 0;
 };
+enum class HtileUnorderedSkip : std::uint8_t { Off, On, Verify };
+HtileUnorderedSkip HtileUnorderedSkipMode();
+void SetHtileUnorderedSkipForTest(std::optional<HtileUnorderedSkip> mode);
 HtileSettleStatistics HtileSettleCounts();
 std::string TakeHtileSettleWriters();
 bool DepthTargetOverlaps(const DepthTarget& target, std::uint64_t address, std::uint64_t bytes);

@@ -5196,13 +5196,28 @@ void Recorder::SetOrderedReadModeForTest(std::optional<OrderedReads> mode) {
     orderedReadsForTest.store(mode.has_value() ? static_cast<int>(*mode) : -1, std::memory_order_relaxed);
 }
 
+bool Recorder::NoUnlandedStore(std::uint64_t address, std::size_t bytes) {
+    return !(QueuedLabelsOnThread::Get() && QueuedLabelOverlaps(address, bytes)) && StorageTexture::PendingClearOnThread(address, bytes) && LiveUnitsClear(address, bytes);
+}
+
+bool Recorder::WriteNotedSince(std::uint64_t address, std::size_t bytes, std::uint64_t note) const {
+    const auto end = address + bytes;
+    const auto noted = [&](const Batch& batch) {
+        for (auto index = batch.writes.size(); index != 0 && batch.writeNotes[index - 1] > note; --index) {
+            if (address < batch.writes[index - 1].second && batch.writes[index - 1].first < end) return true;
+        }
+        return false;
+    };
+    return (open != nullptr && noted(*open)) || std::any_of(inFlight.begin(), inFlight.end(), [&](const auto& batch) { return noted(*batch); });
+}
+
 bool Recorder::PendingWritesUnordered(std::uint64_t address, std::size_t bytes) {
     const auto& order = readOrder;
     if (bytes == 0 || order.queue == UnknownWriter) return false;
     const auto count = [](std::atomic<std::uint64_t> OrderedReadCounters::* counter) {
         if (DrawProfiled()) CountOrderedRead(counter);
     };
-    if ((QueuedLabelsOnThread::Get() && QueuedLabelOverlaps(address, bytes)) || !StorageTexture::PendingClearOnThread(address, bytes) || !LiveUnitsClear(address, bytes)) {
+    if (!NoUnlandedStore(address, bytes)) {
         count(&OrderedReadCounters::unlanded);
         return false;
     }
@@ -5223,6 +5238,18 @@ bool Recorder::PendingWritesUnordered(std::uint64_t address, std::size_t bytes) 
     }
     count(&OrderedReadCounters::unordered);
     return true;
+}
+
+bool Recorder::ForeignUnorderedOnly(std::span<const PendingWrite> writes, std::uint64_t address, std::size_t bytes, const ReadOrder& order) const {
+    if (bytes == 0 || writes.empty() || order.queue == UnknownWriter || activeRecorder != this) return false;
+    if (!NoUnlandedStore(address, bytes)) return false;
+    return std::all_of(writes.begin(), writes.end(), [&](const PendingWrite& write) { return ClassifyWriter(write.queue, write.note, order) == WriterKind::ForeignUnordered; });
+}
+
+std::size_t Recorder::OrderedWriteEntriesForTest() {
+    auto& index = OrderedWriteIndex();
+    std::lock_guard lock(index.mutex);
+    return index.narrow.size() + index.wide.size() + index.byBatch.size();
 }
 
 std::array<bool, 5> Recorder::PendingWriterKinds(std::uint64_t address, std::size_t bytes, const ReadOrder& order) const {
