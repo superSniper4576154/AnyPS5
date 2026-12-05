@@ -86,19 +86,6 @@ std::uint64_t ResidentUses() {
     return counts.fromResident + counts.keptResident;
 }
 
-std::string AliasRefusals(const AgcDriver::Graphics::ResidentShadowCounts& after, const AgcDriver::Graphics::ResidentShadowCounts& before) {
-    constexpr std::array<const char*, 8> names{"watched by then", "outside the tracker", "a host region", "unwatched", "an import", "an import walk", "a store walk", "too many views"};
-    std::string text = "; refused because another view was";
-    for (std::size_t index = 0; index < names.size(); ++index) {
-        if (after.aliasRefusedWhy[index] != before.aliasRefusedWhy[index]) text += std::string(" ") + names[index] + " " + std::to_string(after.aliasRefusedWhy[index] - before.aliasRefusedWhy[index]);
-    }
-    text += ", while the region itself was";
-    for (std::size_t index = 0; index < after.aliasRefusedSelf.size(); ++index) {
-        if (after.aliasRefusedSelf[index] != before.aliasRefusedSelf[index]) text += std::string(" ") + names[index] + " " + std::to_string(after.aliasRefusedSelf[index] - before.aliasRefusedSelf[index]);
-    }
-    return text;
-}
-
 void AliasTest(bool later) {
     const std::string what = later ? "a view mapped after the capture" : "a view mapped before the capture";
     const char* aliasValue = std::getenv("APS5_ALIASED_RESIDENT_SHADOWS");
@@ -118,7 +105,7 @@ void AliasTest(bool later) {
     if (later) mapSecond();
     const auto captured = AgcDriver::Graphics::ResidentShadowCountsForTests();
     if (aliasShadows) {
-        check(captured.captures > before.captures && captured.refusedAliased == before.refusedAliased && (captured.aliasCaptures > before.aliasCaptures) == !later, what + ": with APS5_ALIASED_RESIDENT_SHADOWS a region was not captured, or captured without its other view (captures " + std::to_string(captured.captures - before.captures) + ", with other views " + std::to_string(captured.aliasCaptures - before.aliasCaptures) + ", refused for another view " + std::to_string(captured.refusedAliased - before.refusedAliased) + ")" + AliasRefusals(captured, before));
+        check(captured.captures > before.captures && captured.refusedAliased == before.refusedAliased && (captured.aliasCaptures > before.aliasCaptures) == !later, what + ": with APS5_ALIASED_RESIDENT_SHADOWS a region was not captured, or captured without its other view (captures " + std::to_string(captured.captures - before.captures) + ", with other views " + std::to_string(captured.aliasCaptures - before.aliasCaptures) + ", refused for another view " + std::to_string(captured.refusedAliased - before.refusedAliased) + ")");
     } else {
         check((captured.captures > before.captures) == later && (captured.refusedAliased > before.refusedAliased) == !later, what + ": a region with two views was captured, or one with a single view was not");
     }

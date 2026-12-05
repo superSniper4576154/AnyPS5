@@ -278,8 +278,6 @@ struct ResidentShadowCounts {
     std::uint64_t adopted = 0;
     std::uint64_t adoptHeld = 0;
     std::uint64_t aliasCaptures = 0;
-    std::array<std::uint64_t, 8> aliasRefusedWhy{};
-    std::array<std::uint64_t, 7> aliasRefusedSelf{};
     std::uint64_t trackerMisses = 0;
     std::uint64_t absentMisses = 0;
     std::uint64_t importMisses = 0;

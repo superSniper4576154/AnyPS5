@@ -538,8 +538,6 @@ struct PersistentStats {
     std::atomic<std::uint64_t> aliasCaptures{0};
     std::atomic<std::uint64_t> aliasRefreshes{0};
     std::atomic<std::uint64_t> aliasGpuMarks{0};
-    std::array<std::atomic<std::uint64_t>, 8> aliasRefusedWhy{};
-    std::array<std::atomic<std::uint64_t>, 7> aliasRefusedSelf{};
     std::atomic<std::uint64_t> gpuDirtyNotes{0};
     std::atomic<std::uint64_t> refusedAddressStores{0};
     std::atomic<std::uint64_t> refusedDeferredCopyBack{0};
@@ -10687,26 +10685,6 @@ bool sameAliasViews(const AliasViews& left, const AliasViews& right) {
     return std::equal(left.begin(), left.end(), right.begin(), right.end(), [](const DirectMemoryAlias& a, const DirectMemoryAlias& b) { return a.begin == b.begin && a.end == b.end && a.self == b.self; });
 }
 
-constexpr std::array<const char*, 8> AliasRefusalNames{"watched by then", "outside the tracker", "a host region", "unwatched", "an import", "an import walk", "a store walk", "too many views"};
-
-void noteAliasRefusal(std::uint64_t begin, std::uint64_t end) {
-    auto& stats = Persistent();
-    const auto bytes = static_cast<std::size_t>(end - begin);
-    stats.aliasRefusedSelf[static_cast<std::size_t>(GuestMemory::WhyUntracked(begin, bytes))].fetch_add(1, std::memory_order_relaxed);
-    std::array<DirectMemoryAlias, MaxAliasViews> found{};
-    const auto count = DirectMemoryOtherViews_nid_postfix(static_cast<std::uintptr_t>(begin), bytes, found.data(), found.size());
-    auto why = AliasRefusalNames.size() - 1;
-    if (count <= found.size()) {
-        why = 0;
-        for (std::size_t index = 0; index < count && why == 0; ++index) {
-            const auto& view = found[index];
-            if (view.end <= view.begin) why = AliasRefusalNames.size() - 1;
-            else why = static_cast<std::size_t>(GuestMemory::WhyUntracked(view.begin, static_cast<std::size_t>(view.end - view.begin)));
-        }
-    }
-    stats.aliasRefusedWhy[why].fetch_add(1, std::memory_order_relaxed);
-}
-
 struct ResidentShadow {
     std::shared_ptr<Buffer> buffer;
     VkDevice device = VK_NULL_HANDLE;
@@ -11042,8 +11020,6 @@ void reportPersistent() {
     for (const auto* counter : {&stats.refreshedBlocks, &stats.gpuDirtyNotes, &stats.refusedAddressStores, &stats.refusedDeferredCopyBack, &stats.refusedAliased, &stats.refreshedPages}) current.push_back(counter->load(std::memory_order_relaxed));
     take(stats.adopted);
     for (const auto* counter : {&stats.adoptHeld, &stats.adoptRefused, &stats.aliasCaptures, &stats.aliasRefreshes, &stats.aliasGpuMarks}) current.push_back(counter->load(std::memory_order_relaxed));
-    for (const auto& counter : stats.aliasRefusedWhy) current.push_back(counter.load(std::memory_order_relaxed));
-    for (const auto& counter : stats.aliasRefusedSelf) current.push_back(counter.load(std::memory_order_relaxed));
     static std::vector<std::uint64_t> previous;
     previous.resize(current.size(), 0);
     std::vector<std::uint64_t> delta(current.size());
@@ -11110,18 +11086,6 @@ void reportPersistent() {
     text += piece;
     std::snprintf(piece, sizeof(piece), "; shadows of memory with other views (APS5_ALIASED_RESIDENT_SHADOWS=%d): captured %llu, refreshed from the other views %llu, marked by GPU stores through them %llu", aliasedResidentShadowsEnabled() ? 1 : 0, static_cast<unsigned long long>(aliasCaptures), static_cast<unsigned long long>(aliasRefreshes), static_cast<unsigned long long>(aliasGpuMarks));
     text += piece;
-    if (aliasedResidentShadowsEnabled()) {
-        text += "; refused because another view was";
-        for (const auto* name : AliasRefusalNames) {
-            std::snprintf(piece, sizeof(piece), " %s %llu", name, static_cast<unsigned long long>(delta[at++]));
-            text += piece;
-        }
-        text += ", while the region itself was";
-        for (std::size_t index = 0; index + 1 < AliasRefusalNames.size(); ++index) {
-            std::snprintf(piece, sizeof(piece), " %s %llu", AliasRefusalNames[index], static_cast<unsigned long long>(delta[at++]));
-            text += piece;
-        }
-    }
     AgcDriver::ProfilePrint_nid_no_patch("%s\n", text.c_str());
     reportImpliedWrites();
 }
@@ -12423,7 +12387,6 @@ void GuestBufferMemory::NoteDeferredCaptures(const Recorder& recorder) {
         if (aliasedResidentShadowsEnabled() && !residentAliasViews(capture.begin, capture.end, aliases)) {
             Persistent().captureRefusals.fetch_add(1, std::memory_order_relaxed);
             Persistent().refusedAliased.fetch_add(1, std::memory_order_relaxed);
-            noteAliasRefusal(capture.begin, capture.end);
             continue;
         }
         captureResident(context, capture.begin, capture.end, found->buffer, capture.serial, capture.generation, aliases);
@@ -12451,7 +12414,6 @@ void GuestBufferMemory::NoteCarriedShadows(const Recorder& recorder) const {
             if (serial == 0 || aliased) {
                 stats.captureRefusals.fetch_add(1, std::memory_order_relaxed);
                 if (aliased) stats.refusedAliased.fetch_add(1, std::memory_order_relaxed);
-                if (aliased && aliasedResidentShadowsEnabled()) noteAliasRefusal(region.begin, region.end);
                 continue;
             }
             if (generation == 0) generation = GuestMemory::TrackerGeneration();
@@ -13928,8 +13890,6 @@ ResidentShadowCounts ResidentShadowCountsForTests() {
     counts.adopted = stats.adopted.count.load(std::memory_order_relaxed);
     counts.adoptHeld = stats.adoptHeld.load(std::memory_order_relaxed);
     counts.aliasCaptures = stats.aliasCaptures.load(std::memory_order_relaxed);
-    for (std::size_t index = 0; index < counts.aliasRefusedWhy.size(); ++index) counts.aliasRefusedWhy[index] = stats.aliasRefusedWhy[index].load(std::memory_order_relaxed);
-    for (std::size_t index = 0; index < counts.aliasRefusedSelf.size(); ++index) counts.aliasRefusedSelf[index] = stats.aliasRefusedSelf[index].load(std::memory_order_relaxed);
     counts.trackerMisses = stats.misses[static_cast<std::size_t>(ResidentMiss::Tracker)].load(std::memory_order_relaxed);
     counts.absentMisses = stats.misses[static_cast<std::size_t>(ResidentMiss::Absent)].load(std::memory_order_relaxed);
     counts.importMisses = stats.misses[static_cast<std::size_t>(ResidentMiss::Import)].load(std::memory_order_relaxed);
