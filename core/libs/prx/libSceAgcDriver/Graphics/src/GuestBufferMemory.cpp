@@ -462,10 +462,18 @@ CoherenceStats& Coherence() {
     return stats;
 }
 
+bool stagingDirtyPagesEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_STAGING_DIRTY_PAGES");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    return enabled;
+}
+
 bool stagingDirtyBlocksEnabled() {
     static const bool enabled = [] {
         const char* value = std::getenv("APS5_STAGING_DIRTY_BLOCKS");
-        return value != nullptr && value[0] != '\0' && value[0] != '0';
+        return stagingDirtyPagesEnabled() || (value != nullptr && value[0] != '\0' && value[0] != '0');
     }();
     return enabled;
 }
@@ -520,6 +528,7 @@ struct PersistentStats {
     std::atomic<std::uint64_t> mismatches{0};
     PersistentTally refreshed;
     std::atomic<std::uint64_t> refreshedBlocks{0};
+    std::atomic<std::uint64_t> refreshedPages{0};
     std::atomic<std::uint64_t> gpuDirtyNotes{0};
     std::atomic<std::uint64_t> refusedAddressStores{0};
     std::atomic<std::uint64_t> refusedDeferredCopyBack{0};
@@ -10818,9 +10827,17 @@ ResidentTake takeResidentShadow(const Context& context, std::uint64_t begin, std
     static_cast<void>(GuestMemory::CollectWrites(begin, bytes));
     ResidentTake taken;
     if (!GuestMemory::UnchangedSince(begin, bytes, shadow.generation)) {
-        std::uint64_t blocks = 0;
-        if (!stagingDirtyBlocksEnabled() || !cpuDirtyBlocks(begin, end, shadow.generation, taken.dirty, blocks)) return miss(ResidentMiss::Tracker);
-        stats.refreshedBlocks.fetch_add(blocks, std::memory_order_relaxed);
+        if (!stagingDirtyBlocksEnabled()) return miss(ResidentMiss::Tracker);
+        if (stagingDirtyPagesEnabled()) {
+            GuestMemory::ChangedPageCounts changed;
+            if (!GuestMemory::ChangedPages(begin, bytes, shadow.generation, taken.dirty, changed)) return miss(ResidentMiss::Tracker);
+            stats.refreshedBlocks.fetch_add(changed.blocks, std::memory_order_relaxed);
+            stats.refreshedPages.fetch_add(changed.pages, std::memory_order_relaxed);
+        } else {
+            std::uint64_t blocks = 0;
+            if (!cpuDirtyBlocks(begin, end, shadow.generation, taken.dirty, blocks)) return miss(ResidentMiss::Tracker);
+            stats.refreshedBlocks.fetch_add(blocks, std::memory_order_relaxed);
+        }
     }
     for (const auto& [from, to] : shadow.gpuDirty) {
         const auto clippedFrom = std::max(from, begin);
@@ -10911,7 +10928,7 @@ void reportPersistent() {
     for (const auto& miss : stats.misses) current.push_back(miss.load(std::memory_order_relaxed));
     for (const auto* counter : {&stats.captures, &stats.captureRefusals, &stats.gpuWriteDrops, &stats.readDrops, &stats.evictions, &stats.verified, &stats.mismatches}) current.push_back(counter->load(std::memory_order_relaxed));
     take(stats.refreshed);
-    for (const auto* counter : {&stats.refreshedBlocks, &stats.gpuDirtyNotes, &stats.refusedAddressStores, &stats.refusedDeferredCopyBack, &stats.refusedAliased}) current.push_back(counter->load(std::memory_order_relaxed));
+    for (const auto* counter : {&stats.refreshedBlocks, &stats.gpuDirtyNotes, &stats.refusedAddressStores, &stats.refusedDeferredCopyBack, &stats.refusedAliased, &stats.refreshedPages}) current.push_back(counter->load(std::memory_order_relaxed));
     static std::vector<std::uint64_t> previous;
     previous.resize(current.size(), 0);
     std::vector<std::uint64_t> delta(current.size());
@@ -10960,10 +10977,13 @@ void reportPersistent() {
     const auto refusedStores = delta[at++];
     const auto refusedDeferred = delta[at++];
     const auto refusedAliased = delta[at++];
+    const auto refreshPages = delta[at++];
     auto& shadows = Residents();
     std::snprintf(piece, sizeof(piece), "; captured %llu, refused %llu, dropped by GPU write notes %llu, by read-only bindings %llu, evicted %llu, live %zu %.1f MiB; verified %llu, mismatches %llu", static_cast<unsigned long long>(captures), static_cast<unsigned long long>(refusals), static_cast<unsigned long long>(gpuDrops), static_cast<unsigned long long>(readDrops), static_cast<unsigned long long>(evictions), shadows.live.load(std::memory_order_relaxed), mib(shadows.liveBytes.load(std::memory_order_relaxed)), static_cast<unsigned long long>(verified), static_cast<unsigned long long>(mismatches));
     text += piece;
     std::snprintf(piece, sizeof(piece), "; refused for address stores %llu, for a deferred copy-back %llu, for another view of the memory %llu; dirty refresh (APS5_STAGING_DIRTY_BLOCKS=%d): %llu uses %.1f MiB copied from imports, %llu CPU-written 64 KiB blocks, %llu GPU write notes marked", static_cast<unsigned long long>(refusedStores), static_cast<unsigned long long>(refusedDeferred), static_cast<unsigned long long>(refusedAliased), stagingDirtyBlocksEnabled() ? 1 : 0, refreshCount, refreshMiB, static_cast<unsigned long long>(refreshBlocks), static_cast<unsigned long long>(gpuDirty));
+    text += piece;
+    std::snprintf(piece, sizeof(piece), "; refreshed 4 KiB pages (APS5_STAGING_DIRTY_PAGES=%d) %llu", stagingDirtyPagesEnabled() ? 1 : 0, static_cast<unsigned long long>(refreshPages));
     text += piece;
     AgcDriver::ProfilePrint_nid_no_patch("%s\n", text.c_str());
     reportImpliedWrites();
@@ -13756,6 +13776,7 @@ ResidentShadowCounts ResidentShadowCountsForTests() {
     counts.keptResident = stats.keptResident.count.load(std::memory_order_relaxed);
     counts.refreshed = stats.refreshed.count.load(std::memory_order_relaxed);
     counts.refreshedBytes = stats.refreshed.bytes.load(std::memory_order_relaxed);
+    counts.refreshedPages = stats.refreshedPages.load(std::memory_order_relaxed);
     counts.trackerMisses = stats.misses[static_cast<std::size_t>(ResidentMiss::Tracker)].load(std::memory_order_relaxed);
     counts.absentMisses = stats.misses[static_cast<std::size_t>(ResidentMiss::Absent)].load(std::memory_order_relaxed);
     counts.importMisses = stats.misses[static_cast<std::size_t>(ResidentMiss::Import)].load(std::memory_order_relaxed);

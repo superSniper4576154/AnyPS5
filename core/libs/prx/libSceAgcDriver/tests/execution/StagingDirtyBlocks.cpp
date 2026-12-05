@@ -124,6 +124,8 @@ int main() {
     setVariable("APS5_WRITTEN_SHADOW_MIN_KIB", "0");
     setVariable("APS5_STAGING_DIRTY_BLOCKS", "1");
     setVariable("APS5_VERIFY_PERSISTENT_GUEST_MEMORY", "1");
+    const char* pagesValue = std::getenv("APS5_STAGING_DIRTY_PAGES");
+    const bool pages = pagesValue != nullptr && pagesValue[0] != '\0' && pagesValue[0] != '0';
     void* block = nullptr;
     try {
         {
@@ -166,6 +168,21 @@ int main() {
         check(copied != 0 && copied < RegionBytes, "the refresh after a CPU store into one block copied " + std::to_string(copied) + " bytes of a " + std::to_string(RegionBytes) + "-byte region");
         check(Read(data, FarDword) == 0xabcu, "a byte the shader never touched changed");
         std::printf("staging dirty blocks: a CPU store into one block refreshed %llu of %zu bytes\n", static_cast<unsigned long long>(copied), RegionBytes);
+        if (pages) {
+            check(copied <= 4096u, "with APS5_STAGING_DIRTY_PAGES a CPU store of " + std::to_string(Lanes * 4u) + " bytes into one 4 KiB page refreshed " + std::to_string(copied) + " bytes");
+            check(refreshAfter.refreshedPages > refreshBefore.refreshedPages, "with APS5_STAGING_DIRTY_PAGES the refresh counted no 4 KiB page");
+            const auto pageBefore = AgcDriver::Graphics::ResidentShadowCountsForTests();
+            data[1024u + 3u] = 0x5a5au;
+            data[FarDword] = 0x1234u;
+            Dispatch(IncrementCode.data(), data, RegionBytes);
+            Expect(data, 102, "a use after CPU stores into two pages of two blocks");
+            const auto pageAfter = AgcDriver::Graphics::ResidentShadowCountsForTests();
+            const auto pageCopied = pageAfter.refreshedBytes - pageBefore.refreshedBytes;
+            check(Read(data, 1024u + 3u) == 0x5a5au && Read(data, FarDword) == 0x1234u, "a CPU store into a page outside the shader's range was lost");
+            check(pageCopied >= 2u * 4096u && pageCopied <= 3u * 4096u, "with APS5_STAGING_DIRTY_PAGES CPU stores into two pages and the shader's page refreshed " + std::to_string(pageCopied) + " bytes");
+            for (std::uint32_t lane = 0; lane < Lanes; ++lane) data[lane] = 101u + lane;
+            std::printf("staging dirty blocks: with 4 KiB pages two stored pages refreshed %llu bytes\n", static_cast<unsigned long long>(pageCopied));
+        }
 
         data[FarDword] = 0xdefu;
         Dispatch(IncrementCode.data(), data, RegionBytes);

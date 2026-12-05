@@ -3693,6 +3693,35 @@ bool ChangedBlocks(std::uint64_t address, std::size_t bytes, std::span<const std
     return true;
 }
 
+bool ChangedPages(std::uint64_t address, std::size_t bytes, std::uint64_t generation, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, ChangedPageCounts& counts) {
+    if (bytes == 0u || generation == 0u || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
+    auto& tracker = Tracker();
+    const auto lock = lockTracker(tracker);
+    tracker.initialize();
+    if (!tracker.watched || !tracker.covers(address, bytes)) return false;
+    const auto end = address + bytes;
+    const auto add = [&](std::uint64_t from, std::uint64_t to) {
+        if (!ranges.empty() && ranges.back().second == from) ranges.back().second = to;
+        else ranges.emplace_back(from, to);
+    };
+    for (auto block = tracker.blockOf(address); block <= tracker.blockOf(end - 1u); ++block) {
+        if (tracker.stampOf(block) <= generation) continue;
+        const auto blockStart = tracker.blockBegin(block);
+        const auto from = std::max(address, blockStart);
+        const auto to = std::min<std::uint64_t>(end, blockStart + WriteBlockBytes);
+        ++counts.blocks;
+        const bool refused = tracker.refusedSince(from, to, generation);
+        for (auto page = blockStart + (from - blockStart) / WritePageBytes * WritePageBytes; page < to; page += WritePageBytes) {
+            const auto pageFrom = std::max(from, page);
+            const auto pageTo = std::min<std::uint64_t>(to, page + WritePageBytes);
+            if (!refused && !tracker.storedOver(pageFrom, pageTo, generation, true)) continue;
+            add(pageFrom, pageTo);
+            ++counts.pages;
+        }
+    }
+    return true;
+}
+
 namespace {
 
 // Per-thread GpuMutex wait accounting (APS5_PROFILE_DRAW): a queue worker tags its thread, other

@@ -276,6 +276,7 @@ struct ResidentShadowCounts {
     std::uint64_t keptResident = 0;
     std::uint64_t refreshed = 0;
     std::uint64_t refreshedBytes = 0;
+    std::uint64_t refreshedPages = 0;
     std::uint64_t trackerMisses = 0;
     std::uint64_t absentMisses = 0;
     std::uint64_t importMisses = 0;
