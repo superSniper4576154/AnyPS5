@@ -443,6 +443,7 @@ struct SpirvTarget {
     bool spannedUnreachableVerify = false;
     bool bindlessImages = false;
     bool runtimeImageDescriptors = false;
+    std::uint32_t leanOverhead = 0;
 };
 
 struct BindingLayout {
@@ -1033,6 +1034,7 @@ struct CompiledShaderArtifact {
     bool vertexOffsetConflict = false;
     bool instanceOffsetConflict = false;
     std::uint32_t hostSubgroupSize = 0;
+    std::uint32_t leanOverhead = 0;
     bool fullSubgroups = false;
     bool functionLdsBuffer = false;
     bool meshWindowBuffer = false;

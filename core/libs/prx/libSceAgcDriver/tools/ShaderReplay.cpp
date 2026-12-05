@@ -6,6 +6,7 @@
 #include "Optimization/ResourceMaterializer.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "Optimization/RequestMemoryView.hpp"
+#include "BdaAbi.hpp"
 #include "Recompiler.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 
@@ -17,6 +18,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <exception>
 #include <fstream>
@@ -61,6 +63,7 @@ bool g_shaderFma = false;
 bool g_f16HostNans = false;
 bool g_spannedShuffleThroughMemory = false;
 bool g_twoLaneSpanReadInline = false;
+std::uint32_t g_leanOverhead = 0;
 bool g_shaderInt16 = false;
 bool g_code = false;
 bool g_float16WidenNans = false;
@@ -105,6 +108,7 @@ bool Replay(const char* path) {
     if (g_f16HostNans) request.request.target.float16HostNans = true;
     if (g_spannedShuffleThroughMemory) request.request.target.spannedShuffleThroughMemory = true;
     if (g_twoLaneSpanReadInline) request.request.target.twoLaneSpanReadInline = true;
+    if (g_leanOverhead != 0u) request.request.target.leanOverhead = g_leanOverhead;
     if (g_shaderFma) {
         request.supportedCapabilities.push_back(spv::CapabilityFMAKHR);
         request.supportedExtensions.push_back("SPV_KHR_fma");
@@ -275,7 +279,7 @@ bool Replay(const char* path) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: agc_shader_replay [--dis] [--asm] [--cfg] [--mem] [--spv] [--prepare] [--materialize] [--code] [--maintenance8] [--robust2] [--wave-lds-memory-barriers] [--device-scope-lds-memory-barriers] [--lds-lock-fences] [--device-atomic-workgroup-memory-barriers] [--shader-fma] [--shader-int16] [--f16-widen-nans] [--f16-narrow-nans] [--f16-host-nans] [--spanned-shuffle-memory] [--two-lane-span-read-inline] <shader.req>...\n  the driver writes shader_<address>.req files when APS5_DUMP_SHADERS is set; shader_<address>.prepare.req holds a request whose preparation failed before any resource capture, so replay it with --prepare\n");
+        std::fprintf(stderr, "usage: agc_shader_replay [--dis] [--asm] [--cfg] [--mem] [--spv] [--prepare] [--materialize] [--code] [--maintenance8] [--robust2] [--wave-lds-memory-barriers] [--device-scope-lds-memory-barriers] [--lds-lock-fences] [--device-atomic-workgroup-memory-barriers] [--shader-fma] [--shader-int16] [--f16-widen-nans] [--f16-narrow-nans] [--f16-host-nans] [--spanned-shuffle-memory] [--two-lane-span-read-inline] [--lean <mask: 1 fault records, 2 table header checks, 4 loop guards>] <shader.req>...\n  the driver writes shader_<address>.req files when APS5_DUMP_SHADERS is set; shader_<address>.prepare.req holds a request whose preparation failed before any resource capture, so replay it with --prepare\n");
         return 2;
     }
     int failures = 0;
@@ -346,6 +350,10 @@ int main(int argc, char** argv) {
         }
         if (std::string(argv[i]) == "--two-lane-span-read-inline") {
             g_twoLaneSpanReadInline = true;
+            continue;
+        }
+        if (std::string(argv[i]) == "--lean" && i + 1 < argc) {
+            g_leanOverhead = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0)) & ShaderRecompiler::BdaAbi::LeanAll;
             continue;
         }
         if (std::string(argv[i]) == "--mem") {
