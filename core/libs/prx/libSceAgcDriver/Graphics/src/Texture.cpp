@@ -2857,6 +2857,8 @@ bool& GpuOrderedFlush();
 bool& GpuOrderedSkipped();
 std::atomic<std::uint64_t> orderedFlushSkips{0};
 std::atomic<std::uint64_t> orderedRefreshSkips{0};
+std::atomic<std::uint64_t> dccOrderedRefreshSkips{0};
+std::atomic<std::uint64_t> dccOrderedFallbacks{0};
 std::atomic<bool> flushFailureForTest{false};
 std::atomic<int> flushFailureFiredForTest{0};
 
@@ -2931,10 +2933,11 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) 
         static_cast<void>(DiscardPendingCovered(claim->bytes, this));
     }
     static const bool refreshOrdered = std::getenv("APS5_NO_REFRESH_GPU_ORDERED") == nullptr;
-    const bool orderedEligible = refreshOrdered && !scoped && alias == nullptr && !handOverKeys.has_value() && descriptor.dccAddress == 0 && !layerPending.Any() && HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes)) != nullptr;
+    const bool dccOrdered = descriptor.dccAddress != 0 && RuntimeSwitches::Set(RuntimeSwitch::DccOrderedRefresh) && uploadedKeys == DccKeys::Uncompressed && GuestMemory::GpuMutex().HeldByThisThread();
+    const bool orderedEligible = refreshOrdered && !scoped && alias == nullptr && !handOverKeys.has_value() && (descriptor.dccAddress == 0 || dccOrdered) && !layerPending.Any() && HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes)) != nullptr;
     static const bool traceEligible = std::getenv("APS5_TRACE_FLUSH") != nullptr;
     if (traceEligible && !orderedEligible) {
-        const char* why = !refreshOrdered ? "disabled" : scoped ? "scoped" : alias != nullptr ? "alias" : handOverKeys.has_value() ? "clear hand-over" : descriptor.dccAddress != 0 ? "dcc" : layerPending.Any() ? "own layers pending" : "no host import";
+        const char* why = !refreshOrdered ? "disabled" : scoped ? "scoped" : alias != nullptr ? "alias" : handOverKeys.has_value() ? "clear hand-over" : descriptor.dccAddress != 0 && !dccOrdered ? "dcc" : layerPending.Any() ? "own layers pending" : "no host import";
         std::fprintf(stderr, "[refresh-eligible] %s\n", why);
     }
     bool orderedSkipped = false;
@@ -2957,6 +2960,7 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) 
         orderedSkipped = orderedEligible && GpuOrderedSkipped();
     }
     if (orderedSkipped) orderedRefreshSkips.fetch_add(1, std::memory_order_relaxed);
+    if (orderedSkipped && descriptor.dccAddress != 0) dccOrderedRefreshSkips.fetch_add(1, std::memory_order_relaxed);
     pruneAdoptedSources();
     if (profile && flushed) start = LookupOutcomes::Add(LookupOutcomes::PendingFlush, start);
     // `original` holds the guest bytes the image was last uploaded from or written back as; while the
@@ -3150,6 +3154,10 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) 
                 borrowedUnits.clear();
             }
         }
+    }
+    if (orderedSkipped && descriptor.dccAddress != 0 && !direct) {
+        dccOrderedFallbacks.fetch_add(1, std::memory_order_relaxed);
+        if (auto* recorder = Recorder::Active(); recorder != nullptr) recorder->SyncThrough(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     }
     if (orderedSkipped) {
         changed.assign(trackedLayers, true);
@@ -7411,7 +7419,7 @@ void StorageTexture::NoteRefreshWork() {
 }
 
 StorageTexture::OrderedSkipCounts StorageTexture::TakeOrderedSkipCounts() {
-    return {orderedFlushSkips.exchange(0, std::memory_order_relaxed), orderedRefreshSkips.exchange(0, std::memory_order_relaxed)};
+    return {orderedFlushSkips.exchange(0, std::memory_order_relaxed), orderedRefreshSkips.exchange(0, std::memory_order_relaxed), dccOrderedRefreshSkips.exchange(0, std::memory_order_relaxed), dccOrderedFallbacks.exchange(0, std::memory_order_relaxed)};
 }
 
 void StorageTexture::SetFlushFailureForTest(bool fail) {

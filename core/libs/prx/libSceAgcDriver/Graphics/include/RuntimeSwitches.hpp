@@ -42,6 +42,7 @@ enum class RuntimeSwitch : std::size_t {
     ShortGpuLock,
     ExactBarriers,
     KeepRenderPass,
+    DccOrderedRefresh,
     Count,
 };
 

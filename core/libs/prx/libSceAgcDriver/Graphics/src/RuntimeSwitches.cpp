@@ -53,6 +53,7 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_SHORT_GPU_LOCK",
     "APS5_EXACT_BARRIERS",
     "APS5_KEEP_RENDER_PASS",
+    "APS5_DCC_REFRESH_GPU_ORDERED",
 };
 
 struct SwitchValues {
@@ -90,6 +91,7 @@ struct SwitchValues {
             std::getenv("APS5_SHORT_GPU_LOCK") != nullptr,
             std::getenv("APS5_EXACT_BARRIERS") != nullptr,
             std::getenv("APS5_KEEP_RENDER_PASS") != nullptr,
+            std::getenv("APS5_DCC_REFRESH_GPU_ORDERED") != nullptr,
         };
         for (std::size_t index = 0; index < SwitchCount; ++index) set[index].store(environment[index], std::memory_order_relaxed);
     }

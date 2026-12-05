@@ -501,6 +501,8 @@ public:
     struct OrderedSkipCounts {
         std::uint64_t flushes;
         std::uint64_t refreshes;
+        std::uint64_t dccRefreshes;
+        std::uint64_t dccFallbacks;
     };
     static OrderedSkipCounts TakeOrderedSkipCounts();
     static void SetFlushFailureForTest(bool fail);
