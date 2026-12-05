@@ -43,6 +43,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -58,6 +59,7 @@ using AgcDriver::Graphics::BindlessUse;
 using AgcDriver::Graphics::Buffer;
 using AgcDriver::Graphics::Check;
 using AgcDriver::Graphics::Context;
+using AgcDriver::Graphics::PresentCompareMode;
 using AgcDriver::Graphics::DescriptorHeap;
 using AgcDriver::Graphics::DeviceImageKeys;
 using AgcDriver::Graphics::DeviceImageValue;
@@ -1800,6 +1802,281 @@ void sharedLookupTests(const Device& device) {
     std::cout << "shared lookups" << (sharing ? "" : " (off)") << ": entries over one doubly mapped surface " << (sharing ? "share one lookup per present" : "each look up their surface") << ", a guest write through the second mapping re-writes them all to the next draw's texture, unchanged entries are kept, a driver store ends the sharing\n";
 }
 
+class UnlockedCompareFixture {
+public:
+    static constexpr std::uint32_t Surfaces = GuestBlock::Surfaces;
+
+    UnlockedCompareFixture(const Device& device, PresentCompareMode mode, std::uint64_t base) : base(base), context(device.GetContext()), detiler(context), recorder((context.detiler = &detiler, context), device.Timeline()), clearTextures{context.device}, table(context, Capacities(context)), service(table, std::make_shared<AgcDriver::Graphics::DriverBindlessResolver>(context), std::make_shared<AgcDriver::Graphics::GuestBindlessMemory>(), ServiceOptions(mode)) {
+        using ShaderRecompiler::ResourceMaterializer;
+        recorder.Activate();
+        ShaderRecompiler::ImageResource image{};
+        image.resourceClass = ShaderRecompiler::ImageResourceClass::Sampled;
+        image.dimension = ShaderRecompiler::RdnaImageDimension::Dim2D;
+        image.read = true;
+        imageInterface = ResourceMaterializer::RegisterBindlessInterface(image, ResourceMaterializer::RuntimeImageModes(image));
+        for (std::uint32_t surface = 0; surface < Surfaces; ++surface) {
+            const auto descriptor = GuestDescriptor(Address(surface), GuestBlock::SurfaceSide);
+            words.insert(words.end(), descriptor.begin(), descriptor.end());
+        }
+        const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint64_t, 1> served{service.Register(BindlessTableRegistration{reinterpret_cast<std::uint64_t>(words.data()), Surfaces, 32u, {BindlessUse{imageInterface, 0u, {}}}})};
+        service.Serve(served, recorder);
+        Require(service.Totals().created == Surfaces, "the surfaces of the unlocked compares were not resolved");
+        service.Revalidate(recorder);
+        service.Revalidate(recorder);
+    }
+    ~UnlockedCompareFixture() {
+        const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        recorder.Sync();
+        recorder.FlushDeferredReleases();
+    }
+    UnlockedCompareFixture(const UnlockedCompareFixture&) = delete;
+    UnlockedCompareFixture& operator=(const UnlockedCompareFixture&) = delete;
+
+    std::uint64_t Address(std::uint32_t surface) const { return base + surface * GuestBlock::SurfaceBytes; }
+    void Store(std::uint32_t surface) const { *reinterpret_cast<volatile std::uint8_t*>(Address(surface) + 4321u) ^= 0x10u; }
+    std::shared_ptr<void> Owner(std::uint32_t surface) const { return service.Owner(Abi::MakeKey(std::span<const std::uint32_t, 8>(words.data() + surface * 8u, 8u), imageInterface, 0u)); }
+    bool Begin() {
+        const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        return service.BeginPresentCheck(recorder);
+    }
+    void Compare() { service.RunPresentCompares(); }
+    void Finish() {
+        const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        service.Revalidate(recorder);
+    }
+    void Present() {
+        Require(Begin(), "a present check with known snapshots kept the GPU lock");
+        Compare();
+        Finish();
+    }
+
+    static DescriptorHeap::Capacities Capacities(const Context& context) {
+        const auto capacities = DescriptorHeap::DeviceCapacities(context);
+        return {std::min(capacities.samplers, 64u), std::min(capacities.sampledImages, 1024u), std::min(capacities.storageImages, 64u)};
+    }
+    static TextureService::Options ServiceOptions(PresentCompareMode mode) {
+        TextureService::Options options;
+        options.worker = false;
+        options.compareThreads = 4u;
+        options.presentCompares = mode;
+        return options;
+    }
+
+    struct ClearTextures {
+        VkDevice device;
+        ~ClearTextures() { AgcDriver::Graphics::ClearCachedTextures(device); }
+    };
+    std::uint64_t base;
+    Context context;
+    AgcDriver::Graphics::TextureDetiler detiler;
+    Recorder recorder;
+    ClearTextures clearTextures;
+    BindlessTable table;
+    TextureService service;
+    std::uint64_t imageInterface = 0;
+    std::vector<std::uint32_t> words;
+};
+
+void unlockedCompareTests(const Device& device) {
+    constexpr auto Surfaces = UnlockedCompareFixture::Surfaces;
+    constexpr auto SurfaceBytes = GuestBlock::SurfaceBytes;
+    GuestBlock block;
+    const auto base = block.Surface(0u);
+    {
+        UnlockedCompareFixture locked(device, PresentCompareMode::Locked, base);
+        Require(!locked.Begin(), "the switched-off present check gave the GPU lock up");
+    }
+    UnlockedCompareFixture fixture(device, PresentCompareMode::Unlocked, base);
+    auto& service = fixture.service;
+    auto& recorder = fixture.recorder;
+    const auto changed = [&](const std::string& what, const auto& between, const auto& before) {
+        const auto first = fixture.Owner(0u);
+        const auto second = fixture.Owner(1u);
+        before();
+        Require(fixture.Begin(), what + ": the present check kept the GPU lock");
+        fixture.Compare();
+        between();
+        fixture.Finish();
+        Require(fixture.Owner(0u) != first && fixture.Owner(1u) == second, what + ": the written surface kept its texture, or an unchanged one lost it");
+        fixture.Present();
+        Require(fixture.Owner(1u) == second, what + ": the next present lost an unchanged surface");
+    };
+    const auto nothing = [] {};
+    {
+        const auto before = service.Totals();
+        fixture.Present();
+        const auto after = service.Totals();
+        Require(after.compares.made - before.compares.made == Surfaces && after.compares.used - before.compares.used == Surfaces && after.compares.locked == before.compares.locked, "unchanged surfaces were compared under the GPU lock: " + std::to_string(after.compares.used - before.compares.used) + " compares used, " + std::to_string(after.compares.locked - before.compares.locked) + " made under it");
+        Require(after.replaceKept - before.replaceKept == Surfaces && after.stale - before.stale == Surfaces && after.checks - before.checks == 1u, "an unlocked present check did not check every entry once");
+    }
+    changed("a guest store before the present", nothing, [&] { fixture.Store(0u); });
+    {
+        const auto first = fixture.Owner(0u);
+        const auto second = fixture.Owner(1u);
+        const auto before = service.Totals();
+        fixture.Store(0u);
+        Require(fixture.Begin(), "the present check kept the GPU lock");
+        bool entered = false;
+        std::shared_ptr<void> seen;
+        std::thread draw([&] {
+            auto& gpu = AgcDriver::GuestMemory::GpuMutex();
+            entered = gpu.try_lock();
+            if (!entered) return;
+            service.Publish(recorder);
+            seen = fixture.Owner(0u);
+            gpu.unlock();
+        });
+        draw.join();
+        Require(entered, "another thread could not take the GPU lock during the unlocked compares");
+        Require(seen != nullptr && seen != first && fixture.Owner(1u) == second, "a draw recorded during the unlocked compares used an entry that was not checked again");
+        fixture.Compare();
+        fixture.Finish();
+        const auto after = service.Totals();
+        Require(after.checksFinishedByUse - before.checksFinishedByUse == 1u && after.stale - before.stale == Surfaces, "a present check finished by a draw was repeated by the presenter");
+        fixture.Present();
+    }
+    changed("a driver store during the compares", [&] {
+        fixture.Store(0u);
+        static_cast<void>(AgcDriver::GuestMemory::MarkWritten(fixture.Address(0u) + 4321u, 1u));
+    }, nothing);
+    const auto recorded = [&](bool reach) {
+        const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        static_cast<void>(recorder.Commands());
+        if (reach) recorder.NotePendingReachList(std::make_shared<const Recorder::ReadList>(Recorder::ReadList{{fixture.Address(0u), fixture.Address(0u) + SurfaceBytes}}));
+        else recorder.NotePendingWrite(fixture.Address(0u), SurfaceBytes);
+        recorder.Submit();
+    };
+    const auto finished = [&] {
+        const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        fixture.Store(0u);
+        recorder.Sync();
+    };
+    for (const bool reach : {false, true}) {
+        const std::string what = reach ? "a GPU reach" : "a GPU write";
+        changed(what + " recorded and finished during the compares", [&] {
+            recorded(reach);
+            finished();
+        }, nothing);
+        changed(what + " recorded before the compares and finished during them", finished, [&] { recorded(reach); });
+    }
+    changed("a mapping change during the compares", [&] {
+        fixture.Store(0u);
+        GuestAllocations::GuestAllocationsInvalidate_nid_postfix(fixture.Address(0u), SurfaceBytes);
+    }, nothing);
+    {
+        const auto first = fixture.Owner(0u);
+        Require(fixture.Begin(), "the present check kept the GPU lock");
+        fixture.Compare();
+        fixture.Store(0u);
+        fixture.Finish();
+        fixture.Present();
+        Require(fixture.Owner(0u) != first, "a guest store made after its surface was compared was not seen by the next present");
+        fixture.Present();
+    }
+#ifdef _WIN32
+    if (AgcDriver::GuestMemory::WriteWatched()) {
+        constexpr std::size_t Bytes = GuestBlock::Bytes;
+        struct Hinted {
+            std::uint8_t* memory = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(Bytes, 65536u));
+            Hinted() {
+                Require(memory != nullptr, "cannot allocate the hinted surfaces");
+                GuestArena::GuestArenaCommit_nid_postfix(memory, Bytes, PAGE_READWRITE, Bytes);
+                GuestAllocations::Mutation().Add(memory, Bytes, true, true, true);
+                for (std::size_t at = 0; at < Bytes; ++at) memory[at] = static_cast<std::uint8_t>(at * 31u);
+                AgcDriver::GuestMemory::Unwatch(reinterpret_cast<std::uint64_t>(memory), Bytes);
+            }
+            ~Hinted() {
+                GuestAllocations::Mutation().Remove(memory);
+                GuestArena::GuestArenaReset_nid_postfix(memory, Bytes);
+                GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uint64_t>(memory), Bytes);
+                GuestArena::GuestArenaRelease_nid_postfix(memory, Bytes);
+            }
+        } hinted;
+        const auto hintedBase = reinterpret_cast<std::uint64_t>(hinted.memory);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        Require(AgcDriver::GuestMemory::UntrackedHint(hintedBase, SurfaceBytes) != 0u, "the unwatched arena surfaces have no write hint");
+        UnlockedCompareFixture unwatched(device, PresentCompareMode::Unlocked, hintedBase);
+        unwatched.Present();
+        const auto first = unwatched.Owner(0u);
+        Require(unwatched.Begin(), "the present check of hinted surfaces kept the GPU lock");
+        unwatched.Compare();
+        unwatched.Store(0u);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        unwatched.Finish();
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        unwatched.Present();
+        Require(unwatched.Owner(0u) != first, "a store made after the compare was taken for seen by the write hint read after it");
+        AgcDriver::GuestMemory::AdoptLatestCollectEpoch();
+        const auto next = unwatched.Owner(0u);
+        static_cast<void>(AgcDriver::GuestMemory::UntrackedHint(unwatched.Address(0u), SurfaceBytes));
+        unwatched.Store(0u);
+        unwatched.Present();
+        Require(unwatched.Owner(0u) != next, "a write hint memoized before the present hid a store made before it");
+        fixture.recorder.Activate();
+        std::cout << "unlocked compares: write-hinted surfaces checked\n";
+    }
+#endif
+    {
+        UnlockedCompareFixture verify(device, PresentCompareMode::Verify, base);
+        verify.Present();
+        auto totals = verify.service.Totals();
+        Require(totals.compares.verified == Surfaces && totals.compares.mismatched == 0u, "the verify mode did not compare every proved surface again");
+        const auto first = verify.Owner(0u);
+        Require(verify.Begin(), "the verified present check kept the GPU lock");
+        verify.Compare();
+        verify.Store(0u);
+        verify.Finish();
+        totals = verify.service.Totals();
+        Require(totals.compares.mismatched == 1u && verify.Owner(0u) != first, "the verify mode did not report and read a surface that changed after its compare");
+        fixture.recorder.Activate();
+    }
+    {
+        std::atomic<bool> stop{false};
+        std::atomic<std::uint64_t> draws{0};
+        std::atomic<std::uint64_t> wrong{0};
+        std::uint32_t written = Surfaces;
+        std::shared_ptr<void> replaced;
+        const auto before = service.Totals();
+        std::vector<std::thread> threads;
+        for (int thread = 0; thread < 2; ++thread) {
+            threads.emplace_back([&] {
+                while (!stop.load()) {
+                    {
+                        const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                        service.Publish(recorder);
+                        if (written != Surfaces && fixture.Owner(written) == replaced) wrong.fetch_add(1u);
+                        draws.fetch_add(1u);
+                    }
+                    std::this_thread::yield();
+                }
+            });
+        }
+        for (std::uint32_t round = 0; round < 300u; ++round) {
+            const auto surface = round % Surfaces;
+            {
+                const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                const auto old = fixture.Owner(surface);
+                fixture.Store(surface);
+                static_cast<void>(service.BeginPresentCheck(recorder));
+                written = surface;
+                replaced = old;
+            }
+            fixture.Compare();
+            const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            service.Revalidate(recorder);
+            if (fixture.Owner(surface) == replaced) wrong.fetch_add(1u);
+            if (round % 8u == 7u) recorder.Sync();
+        }
+        stop = true;
+        for (auto& thread : threads) thread.join();
+        const auto after = service.Totals();
+        Require(wrong.load() == 0u, std::to_string(wrong.load()) + " draws used a surface the guest had written before the present check began");
+        Require(after.checks - before.checks == 300u && after.checksFinishedByUse != before.checksFinishedByUse, "no draw ran during 300 unlocked present checks");
+        std::cout << "unlocked compares: " << draws.load() << " concurrent draws, " << after.checksFinishedByUse - before.checksFinishedByUse << " of 300 present checks finished by one, " << after.compares.used - before.compares.used << " compares used\n";
+    }
+}
+
 int flagTests(bool on) {
     const auto device = [] {
         try {
@@ -1861,6 +2138,10 @@ int main(int argc, char** argv) {
         }
         if (mode == "--shared-lookups") {
             sharedLookupTests(*device);
+            return 0;
+        }
+        if (mode == "--unlocked-compares") {
+            unlockedCompareTests(*device);
             return 0;
         }
         if (mode == "--driver") {
