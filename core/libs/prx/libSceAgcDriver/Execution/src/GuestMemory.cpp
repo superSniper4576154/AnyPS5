@@ -4384,6 +4384,14 @@ void ForgetKnownZero(std::uint64_t address, std::size_t bytes) {
 #endif
 }
 
+void ForgetKnownZero(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+#ifdef _WIN32
+    GuestArena::GuestArenaForgetKnownZeroRanges_nid_no_patch(ranges.data(), ranges.size());
+#else
+    static_cast<void>(ranges);
+#endif
+}
+
 std::uint64_t KnownZeroMarks() {
 #ifdef _WIN32
     return GuestArena::GuestArenaKnownZeroMarks_nid_no_patch();

@@ -203,6 +203,8 @@ struct GuestBufferMemory::AddressSpace {
     };
     mutable std::map<std::vector<std::uint64_t>, Table> tables;
     mutable std::list<const std::vector<std::uint64_t>*> tableRecency;
+    mutable std::once_flag storesOnce;
+    mutable std::shared_ptr<const std::vector<std::pair<std::uint64_t, std::uint64_t>>> addressStores;
     mutable AgcDriver::Mutex phantomMutex;
     mutable std::shared_ptr<const AddressSpace> phantom;
 };
@@ -4491,6 +4493,25 @@ void dropEpochUploads(std::uint64_t begin, std::uint64_t end, bool host = false)
         }
         entry = uploads.Erase(entry, released);
         (host ? uploads.hostDropped : uploads.dropped).fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void dropEpochUploadsOver(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    auto& uploads = EpochUploadCache();
+    if (uploads.live.load(std::memory_order_seq_cst) == 0) return;
+    std::vector<std::shared_ptr<Buffer>> released;
+    std::lock_guard lock(uploads.mutex);
+    const auto hullBegin = ranges.front().first;
+    const auto from = hullBegin > uploads.longest ? hullBegin - uploads.longest : 0;
+    for (auto entry = uploads.entries.lower_bound({from, 0, 0}); entry != uploads.entries.end() && std::get<0>(entry->first) < ranges.back().second;) {
+        const auto begin = std::get<0>(entry->first);
+        const auto range = std::partition_point(ranges.begin(), ranges.end(), [&](const auto& reached) { return reached.second <= begin; });
+        if (range == ranges.end() || range->first >= begin + std::get<1>(entry->first)) {
+            ++entry;
+            continue;
+        }
+        entry = uploads.Erase(entry, released);
+        uploads.dropped.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -11538,6 +11559,41 @@ void GuestBufferMemory::NoteGpuStore(std::uint64_t begin, std::uint64_t end, boo
     if (dropped != 0) Persistent().gpuWriteDrops.fetch_add(dropped, std::memory_order_relaxed);
 }
 
+void GuestBufferMemory::NoteGpuReach(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    if (ranges.empty()) return;
+    const auto hullBegin = ranges.front().first;
+    const auto hullEnd = ranges.back().second;
+    const auto firstOver = [&](std::uint64_t begin) { return std::partition_point(ranges.begin(), ranges.end(), [&](const auto& range) { return range.second <= begin; }); };
+    if (epochUploadsEnabled()) dropEpochUploadsOver(ranges);
+    if (!persistentGuestMemoryEnabled()) return;
+    auto& shadows = Residents();
+    if (shadows.live.load(std::memory_order_acquire) == 0) return;
+    std::size_t touched = 0;
+    if (!stagingDirtyBlocksEnabled()) {
+        {
+            std::lock_guard lock(shadows.mutex);
+            for (const auto& [begin, end] : ranges) touched += dropResidentLocked(shadows, begin, end);
+        }
+        if (touched != 0) Persistent().gpuWriteDrops.fetch_add(touched, std::memory_order_relaxed);
+        return;
+    }
+    {
+        std::lock_guard lock(shadows.mutex);
+        const auto from = hullBegin > shadows.longest ? hullBegin - shadows.longest : 0;
+        for (auto entry = shadows.entries.lower_bound({from, 0}); entry != shadows.entries.end() && entry->first.first < hullEnd; ++entry) {
+            const auto [shadowBegin, shadowEnd] = entry->first;
+            for (auto range = firstOver(shadowBegin); range != ranges.end() && range->first < shadowEnd;) {
+                const auto begin = range->first;
+                auto end = range->second;
+                for (++range; range != ranges.end() && range->first == end && end < shadowEnd; ++range) end = range->second;
+                addGpuDirty(entry->second.gpuDirty, std::max(begin, shadowBegin), std::min(end, shadowEnd));
+                ++touched;
+            }
+        }
+    }
+    if (touched != 0) Persistent().gpuDirtyNotes.fetch_add(touched, std::memory_order_relaxed);
+}
+
 void GuestBufferMemory::prepareCoherentReads() {
     coherentReads.clear();
     if (!pageCoherenceEnabled() || context.hostImportAlignment == 0) return;
@@ -13385,6 +13441,23 @@ void GuestBufferMemory::AddressStores(std::vector<std::pair<std::uint64_t, std::
     for (const auto& region : regions) {
         if (addressWritable(region)) result.emplace_back(region.begin, inPlaceEnd(region));
     }
+}
+
+std::optional<GuestBufferMemory::SplitReads> GuestBufferMemory::SplitAddressStores() const {
+    if (!uploaded || committed || space == nullptr) return std::nullopt;
+    std::call_once(space->storesOnce, [&] {
+        auto stores = std::make_shared<Recorder::ReadList>();
+        for (const auto& region : space->base) {
+            if (addressWritable(region) && inPlaceEnd(region) > region.begin) stores->emplace_back(region.begin, inPlaceEnd(region));
+        }
+        if (Recorder::ValidReadList(*stores)) space->addressStores = std::move(stores);
+    });
+    if (space->addressStores == nullptr) return std::nullopt;
+    SplitReads split{space->addressStores, {}};
+    for (const auto& region : regions) {
+        if (addressWritable(region)) split.own.emplace_back(region.begin, inPlaceEnd(region));
+    }
+    return split;
 }
 
 void GuestBufferMemory::RecordStagingCopies(Recorder& recorder) {

@@ -8703,9 +8703,14 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
         if (usesBda && !bdaReadOnly && Recorder::CountsTableStores()) recorder.NoteStoreTables(program, descriptorTables);
         recorder.NotePendingWrites(guestMemory.Writes());
         if (usesBda && !bdaReadOnly) {
-            std::vector<std::pair<std::uint64_t, std::uint64_t>> reachable;
-            guestMemory.AddressStores(reachable);
-            recorder.NotePendingReach(reachable);
+            if (auto split = Recorder::SharedReachNotes() ? guestMemory.SplitAddressStores() : std::nullopt) {
+                recorder.NotePendingReachList(std::move(split->space));
+                recorder.NotePendingReach(split->own);
+            } else {
+                std::vector<std::pair<std::uint64_t, std::uint64_t>> reachable;
+                guestMemory.AddressStores(reachable);
+                recorder.NotePendingReach(reachable);
+            }
         }
     }
     guestMemory.MarkDirectWrites();

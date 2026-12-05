@@ -706,6 +706,7 @@ public:
     static std::uint64_t CarriedShadowReadDrops();
     static std::uint64_t CarriedShadowCopies();
     static void NoteGpuStore(std::uint64_t begin, std::uint64_t end, bool reach = false);
+    static void NoteGpuReach(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static void NoteHostWrite(std::uintptr_t address, std::size_t bytes);
     struct EpochUploadCounts {
         std::uint64_t shared = 0;
@@ -772,6 +773,7 @@ public:
     const std::vector<std::pair<std::uint64_t, std::uint64_t>>& DescriptorReads() const { return reads; }
     void DeviceReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const;
     void AddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const;
+    std::optional<SplitReads> SplitAddressStores() const;
 
 private:
     struct Region {

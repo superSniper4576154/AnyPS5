@@ -324,6 +324,9 @@ public:
     void NoteStampedWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static constexpr std::int16_t ReachValue = -2;
     void NotePendingReach(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+    using ReadList = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+    static bool SharedReachNotes();
+    void NotePendingReachList(std::shared_ptr<const ReadList> ranges);
     static bool CountsTableStores();
     static std::array<std::uint64_t, 7> TableStoreCountsForTest(std::uint64_t program);
     void NoteStoreTables(std::uint64_t program, std::vector<std::pair<std::uint64_t, std::uint64_t>> tables) const;
@@ -426,7 +429,6 @@ public:
     static bool ReadTracking();
     void NotePendingRead(std::uint64_t address, std::size_t bytes, ReadKind kind);
     void NotePendingReads(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, ReadKind kind);
-    using ReadList = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
     void NotePendingReadList(std::shared_ptr<const ReadList> ranges, ReadKind kind);
     static bool ValidReadList(const ReadList& ranges);
     // Whether an unexecuted batch (open, or in flight with its fence unsignaled) reads the range in
@@ -949,6 +951,14 @@ private:
         std::vector<std::uint32_t> writeQueues;
         std::vector<std::int64_t> writeWords;
         std::vector<WriterSource> writeSources;
+        struct ReachListNote {
+            std::shared_ptr<const ReadList> ranges;
+            std::size_t position;
+            std::uint64_t note;
+            std::uint32_t queue;
+            WriterSource source;
+        };
+        std::vector<ReachListNote> reachLists;
         // In-place reads (see NotePendingRead), dying with the batch: a finished batch's reads are done.
         struct Read {
             std::uint64_t begin;
@@ -1214,6 +1224,9 @@ private:
     void removeLabels(Batch& batch);
     void release(Batch& batch) noexcept;
     static bool overlaps(const Batch& batch, std::uint64_t address, std::uint64_t end);
+    static bool reaches(const Batch& batch, std::uint64_t address, std::uint64_t end);
+    static void appendWrites(const Batch& batch, std::vector<const ReadList*>& lists, ReadList& ranges);
+    static const std::pair<std::uint64_t, std::uint64_t>* firstWriteOver(const Batch& batch, std::uint64_t address, std::uint64_t end);
     static std::optional<ReadKind> readOverlap(const Batch& batch, std::uint64_t address, std::uint64_t end, std::optional<ReadKind> only = std::nullopt);
     static std::vector<std::pair<std::uint64_t, std::uint64_t>> notedReads(const Batch& batch);
     bool signaled(const Batch& batch) const;
@@ -1233,6 +1246,7 @@ private:
     void markBehindCompletion(const Batch& batch, std::uint64_t begin, std::uint64_t end);
     // Flags the recorded entries of the dwords overlapping [address, end) as overwritten.
     void markOverwritten(std::uint64_t address, std::uint64_t end);
+    void markOverwritten(const ReadList& ranges);
     // Whether a write-back noted after `sequence` overlapped [begin, end); true when the ring no
     // longer reaches back to `sequence` (conservative: the store runs as before).
     bool writtenBackSince(std::uint64_t sequence, std::uint64_t begin, std::uint64_t end);
