@@ -177,8 +177,10 @@ int main() {
     try {
 #ifdef _WIN32
         _putenv_s("APS5_PROFILE_DRAW", "1");
+        _putenv_s("APS5_NO_SETTLED_INDIRECT_READ", "1");
 #else
         setenv("APS5_PROFILE_DRAW", "1", 1);
+        setenv("APS5_NO_SETTLED_INDIRECT_READ", "1", 1);
 #endif
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
@@ -192,12 +194,14 @@ int main() {
             std::puts("skipped, the argument block could not be imported");
             return VulkanTestSkipped;
         }
-        auto* words = block.Words();
-        words[0] = static_cast<std::uint32_t>(Triangles().size());
-        words[1] = 1u;
-        words[2] = 0u;
-        words[3] = 0u;
-        words[CountOffset / 4u] = 1u;
+        const auto writeRecords = [&] {
+            auto* words = block.Words();
+            words[0] = static_cast<std::uint32_t>(Triangles().size());
+            words[1] = 1u;
+            words[2] = 0u;
+            words[3] = 0u;
+            words[CountOffset / 4u] = 1u;
+        };
         const bool countDraws = context.drawIndirectCount;
         const auto shaders = Compile(*device);
         device->WaitIdle();
@@ -211,32 +215,40 @@ int main() {
             const auto at = ", round " + std::to_string(repeat + 1);
             for (const bool keep : {false, true}) {
                 RuntimeSwitches::Assign(RuntimeSwitch::KeepRenderPass, keep);
+                writeRecords();
                 const auto copied = Measure(context, *device, shaders, recorder, snapshot);
                 Expect(copied.gpu, "the indirect draw whose records the host can copy did not take the GPU path" + at);
                 std::optional<Outcome> read;
                 std::optional<Outcome> scratch;
+                std::optional<Outcome> written;
+                std::uint64_t hoisted = 0;
                 if (countDraws) {
                     read = Measure(context, *device, shaders, recorder, inPlace);
+                    const auto prologuesBefore = Recorder::PrologueUses();
                     scratch = Measure(context, *device, shaders, recorder, rewritten);
-                    Expect(read->gpu && scratch->gpu, "a count-indirect draw did not take the GPU path" + at);
+                    hoisted = Recorder::PrologueUses() - prologuesBefore;
+                    recorder.NotePendingWrite(block.Address(), 16u);
+                    written = Measure(context, *device, shaders, recorder, rewritten);
+                    Expect(read->gpu && scratch->gpu && written->gpu, "a count-indirect draw did not take the GPU path" + at);
                 }
                 recorder.Submit();
                 recorder.Sync();
                 if (!keep) {
                     Expect(!copied.continued && copied.forced, "with the switch off the indirect draw with copied records did not force a new pass" + at);
-                    if (countDraws) Expect(!read->continued && read->forced && !scratch->continued && scratch->forced, "with the switch off a count-indirect draw did not force a new pass" + at);
+                    if (countDraws) Expect(!read->continued && read->forced && !scratch->continued && scratch->forced && !written->continued && written->forced && hoisted == 0u, "with the switch off a count-indirect draw did not force a new pass, or its rewrite was recorded ahead of the batch" + at);
                     continue;
                 }
                 Expect(copied.continued, "with the switch on the indirect draw whose records the host copied did not continue the open pass" + at);
                 if (countDraws) {
                     Expect(read->continued, "with the switch on the count-indirect draw that reads its records in place did not continue the open pass" + at);
-                    Expect(!scratch->continued && scratch->forced, "with the switch on the count-indirect draw whose records are rewritten on the GPU did not force a new pass" + at);
+                    Expect(scratch->continued && hoisted == 1u, "with the switch on the count-indirect draw whose records no earlier work of the batch writes was not rewritten ahead of the batch and kept in the open pass" + at);
+                    Expect(!written->continued && written->forced, "with the switch on the count-indirect draw whose records an earlier command of the batch writes did not force a new pass for its rewrite" + at);
                 }
             }
         }
         RuntimeSwitches::Assign(RuntimeSwitch::KeepRenderPass, false);
         if (!countDraws) std::puts("keep render pass indirect: the count-indirect cases were skipped, the device lacks VK_KHR_draw_indirect_count");
-        std::puts("keep render pass indirect: under APS5_KEEP_RENDER_PASS a GPU indirect draw whose records need no GPU rewrite continues the open pass; one whose records are rewritten forces a new pass");
+        std::puts("keep render pass indirect: under APS5_KEEP_RENDER_PASS a GPU indirect draw continues the open pass unless its records are rewritten on the GPU after an earlier write of the same batch");
         std::puts("keep render pass indirect tests passed");
         return 0;
     } catch (const std::exception& error) {

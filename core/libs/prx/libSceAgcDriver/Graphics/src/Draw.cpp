@@ -3488,10 +3488,36 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         keptIndirect = planIndirectArguments(context, recorder, *record.indirect, argumentSnapshot, argumentBuffer, argumentOffset);
         rewritten = keptIndirect->rewritten;
     }
+    const auto argumentReads = [&] {
+        std::array<std::pair<std::uint64_t, std::uint64_t>, 2> reads{};
+        const auto* args = record.indirect->args;
+        reads[0] = {args->arguments, args->arguments + args->RangeBytes()};
+        if (args->countIndirect) reads[1] = {args->countAddress, args->countAddress + 4};
+        return reads;
+    };
+    if (keptIndirect.has_value() && keptIndirect->copy) {
+        const auto reads = argumentReads();
+        if (const auto prologue = recorder->PrologueCommands(reads); prologue != VK_NULL_HANDLE) {
+            recordIndirectBarrier(context, prologue, countBarrier);
+            recordIndirectCopy(context, prologue, *record.indirect, scratch, argumentBuffer, argumentOffset, countBarrier);
+            recorder->Keep(std::shared_ptr<DeviceBuffer>(std::move(scratch)));
+            keptIndirect->copy = false;
+        }
+    }
     const bool meshOnGpu = meshIndirect && record.indirect->path == IndirectDrawPath::Gpu && (record.indirect->argumentImport == nullptr || record.indirect->argumentImport->address != 0);
     const bool keptMesh = keepIndirect && meshIndirect && !meshOnGpu;
-    const bool indirectForced = gpuIndirect && !(keptIndirect.has_value() && !keptIndirect->copy);
-    const bool meshForced = meshIndirect && !keptMesh;
+    bool hoistedMesh = false;
+    if (keepIndirect && meshOnGpu && record.indirect->argumentImport != nullptr) {
+        const auto reads = argumentReads();
+        if (const auto prologue = recorder->PrologueCommands(reads); prologue != VK_NULL_HANDLE) {
+            meshArguments = recordMeshArguments(context, prologue, recorder, true, state, draw, *record.indirect, countBarrier, inputs.restartTable);
+            argumentBuffer = meshArguments->Handle();
+            recorder->Keep(meshArguments);
+            hoistedMesh = true;
+        }
+    }
+    const bool indirectForced = gpuIndirect && !(keptIndirect.has_value() && !keptIndirect->copy) && !hoistedMesh;
+    const bool meshForced = meshIndirect && !keptMesh && !hoistedMesh;
     const std::array<bool, ForcedPassReasons> forcedBy{inputs.indexInputBehindGpuWrite, capture, readsTarget, indirectForced, meshForced, captured, heap, !record.staged.empty(), mergePass == MergePass::Stage, PixelFunctionLdsSubgroup(shaders) != 0u};
     const auto start = recorder->StartDrawPass(passKey, std::ranges::any_of(forcedBy, [](bool forced) { return forced; }), fenced, passAccess, parallelThis);
     if (start.reason == PassBreak::Forced) CountForcedPass(forcedBy);
@@ -3571,7 +3597,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
             countBarrier(1);
             meshArguments = state.tessellationCapture->header;
             argumentBuffer = meshArguments->Handle();
-        } else if (meshIndirect && !keptMesh) {
+        } else if (meshIndirect && !keptMesh && !hoistedMesh) {
             meshArguments = recordMeshArguments(context, cb, recorder, true, state, draw, *record.indirect, countBarrier, inputs.restartTable);
             argumentBuffer = meshArguments->Handle();
         } else if (gpuIndirect && keptIndirect.has_value()) {
