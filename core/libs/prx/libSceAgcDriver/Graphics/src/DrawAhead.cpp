@@ -13,7 +13,7 @@ namespace AgcDriver::Graphics {
 
 namespace {
 
-constexpr std::array<const char*, DrawAheadMissCount> MissNames{"no device context", "cacheable", "unsuited draw", "border color table", "no address space", "address space dissolved", "threw", "queue full", "not started", "not finished", "draw returned early", "device changed", "inputs changed", "not recorded", "recorder changed", "registry moved", "pages changed", "address space moved"};
+constexpr std::array<const char*, DrawAheadMissCount> MissNames{"no device context", "cacheable", "unsuited draw", "border color table", "no address space", "address space dissolved", "threw", "queue full", "not started", "not finished", "draw returned early", "device changed", "inputs changed", "not recorded", "recorder changed", "registry moved", "pages changed", "address space moved", "written since", "reads unbounded"};
 
 struct Window {
     std::atomic<std::uint64_t> posted{0};

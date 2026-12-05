@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/DrawAhead.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Sampler.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "Recompiler.hpp"
 #include "IntermediateRepresentation/IrMetadata/ResourcePlan.hpp"
@@ -922,6 +923,7 @@ private:
     bool drawAhead = false;
     std::uint64_t aheadGeneration = 0;
     std::uint64_t aheadRecorder = 0;
+    GuestMemory::ReadLog aheadReads;
     bool completed = false;
     std::chrono::steady_clock::time_point phaseStart;
 };

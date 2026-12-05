@@ -749,12 +749,50 @@ void OtherRecorder(Scene& scene) {
     Require(miss == DrawAheadMiss::Recorder, "draw prepare: a draw prepared for one recorder was committed to another");
 }
 
+void ReadLogged(Scene& scene) {
+    scene.Store(0, 40);
+    scene.Store(8, 50);
+    scene.Store(16, 60);
+    AgcDriver::GuestMemory::ReadLog log;
+    {
+        const AgcDriver::GuestMemory::ReadLogScope logged(log);
+        std::array<std::byte, 4> word{};
+        AgcDriver::GuestMemory::Read(scene.constants.Address(8), word);
+        std::array<std::byte, 4> expected{};
+        std::memcpy(expected.data(), scene.constants.Data() + 16, expected.size());
+        Require(AgcDriver::GuestMemory::EqualsCommitted(scene.constants.Address(16), expected), "draw prepare: a comparison of unchanged guest memory failed");
+        static_cast<void>(AgcDriver::GuestMemory::ReadLabel(scene.constants.Address(0), 4));
+    }
+    Require(log.reads.size() == 3 && !log.overflowed, "draw prepare: the read log kept " + std::to_string(log.reads.size()) + " of 3 reads");
+    Require(AgcDriver::GuestMemory::ReadLogCurrent(log), "draw prepare: an unchanged read set was reported as written");
+    scene.Store(16, 61);
+    Require(!AgcDriver::GuestMemory::ReadLogCurrent(log), "draw prepare: a host write over a compared range was not seen");
+    scene.Store(16, 60);
+    Require(AgcDriver::GuestMemory::ReadLogCurrent(log), "draw prepare: a restored range was reported as written");
+    const auto storing = scene.Make(StoringPixelCode, scene.constants.Address());
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        scene.device.Draw(storing->state, storing->draw, storing->shaders, storing->snapshots, nullptr, nullptr, 0, nullptr, std::nullopt, nullptr);
+    }
+    scene.Expect(40, "the draw that stores over a logged read");
+    std::array<std::byte, 4> stored{};
+    AgcDriver::GuestMemory::Read(scene.constants.Address(8), stored);
+    Require(!AgcDriver::GuestMemory::ReadLogCurrent(log), "draw prepare: a GPU store over a logged read was not seen after it ran");
+    AgcDriver::GuestMemory::ReadLog large;
+    {
+        const AgcDriver::GuestMemory::ReadLogScope logged(large);
+        std::vector<std::byte> bytes(BlockBytes);
+        for (int read = 0; read < 5; ++read) AgcDriver::GuestMemory::Read(scene.constants.Address(), bytes);
+    }
+    Require(large.overflowed && large.reads.empty(), "draw prepare: a read set over the limit was kept");
+}
+
 struct NamedCase {
     const char* name;
     void (*run)(Scene&);
 };
 
-constexpr std::array<NamedCase, 11> Cases{{
+constexpr std::array<NamedCase, 12> Cases{{
     {"mutex-held", PreparedWhileMutexHeld},
     {"host-write", HostWrite},
     {"registry", RegistryChange},
@@ -766,6 +804,7 @@ constexpr std::array<NamedCase, 11> Cases{{
     {"returned-early", ReturnedEarly},
     {"concurrent", ConcurrentDraws},
     {"recorder", OtherRecorder},
+    {"read-log", ReadLogged},
 }};
 
 }

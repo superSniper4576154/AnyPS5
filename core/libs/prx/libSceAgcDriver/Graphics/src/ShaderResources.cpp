@@ -2622,6 +2622,8 @@ struct BorderColorRead : std::runtime_error {
 
 std::shared_ptr<ShaderResources> ShaderResources::PrepareDraw(const Context& context, std::span<const CompiledShader> shaders, const ColorTarget& target, std::uint32_t colorAttachments, std::uint64_t indexAddress, std::size_t indexBytes, std::span<const GuestMemorySnapshot> snapshots, bool deviceStaging, DrawAheadMiss& miss) {
     try {
+        GuestMemory::ReadLog reads;
+        const GuestMemory::ReadLogScope logged(reads);
         auto resources = std::make_shared<ShaderResources>(context, shaders, deviceStaging, DrawAheadBuild{});
         if (resources->usesBda) {
             Require(context.bufferDeviceAddress, "buffer device address is not enabled");
@@ -2633,6 +2635,11 @@ std::shared_ptr<ShaderResources> ShaderResources::PrepareDraw(const Context& con
             for (const auto& snapshot : snapshots) resources->guestMemory.AddSnapshot(snapshot);
         }
         resources->buildPrepare(shaders, &target, colorAttachments, indexAddress, indexBytes);
+        if (reads.overflowed) {
+            miss = DrawAheadMiss::Unbounded;
+            return nullptr;
+        }
+        resources->aheadReads = std::move(reads);
         if (!resources->usesBda || resources->guestMemory.UnorderedIntact()) return resources;
         miss = DrawAheadMiss::Dissolved;
     } catch (const BorderColorRead&) {
@@ -2650,6 +2657,12 @@ std::optional<DrawAheadMiss> ShaderResources::CommitDraw(std::span<const Compile
     if ((recorder != nullptr ? recorder->Id() : 0) != aheadRecorder) return DrawAheadMiss::Recorder;
     if (GuestAllocations::GuestAllocationsGeneration_nid_postfix() != aheadGeneration) return DrawAheadMiss::Registry;
     if (!guestMemory.AheadPagesCurrent()) return DrawAheadMiss::Pages;
+    for (const auto& [address, bytes] : aheadReads.reads) {
+        static_cast<void>(Recorder::RecordQueuedLabelsOver(address, bytes.size()));
+        if (recorder != nullptr && (recorder->PendingWriteOverlaps(address, bytes.size()) || recorder->PendingStoreOverlaps(address, bytes.size()) || recorder->PendingReachOverlaps(address, bytes.size()))) return DrawAheadMiss::WrittenSince;
+        if (!Recorder::NoUnlandedStore(address, bytes.size())) return DrawAheadMiss::WrittenSince;
+    }
+    if (!GuestMemory::ReadLogCurrent(aheadReads)) return DrawAheadMiss::WrittenSince;
     if (usesBda && guestMemory.CommitUnordered().has_value()) return DrawAheadMiss::SpaceMoved;
     timing = {};
     requireGuestBuffers();

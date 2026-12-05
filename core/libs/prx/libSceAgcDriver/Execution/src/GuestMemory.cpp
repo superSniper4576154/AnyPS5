@@ -4518,6 +4518,32 @@ bool StopHostWrites(std::uint32_t boundMs) {
     return true;
 }
 
+namespace {
+
+thread_local ReadLog* readLog = nullptr;
+
+void logRead(std::uint64_t address, std::span<const std::byte> bytes) {
+    auto* log = readLog;
+    if (log == nullptr || log->overflowed || bytes.empty()) return;
+    if (bytes.size() > ReadLog::MaxBytes - log->bytes) {
+        log->overflowed = true;
+        log->reads.clear();
+        return;
+    }
+    log->bytes += bytes.size();
+    log->reads.emplace_back(address, std::vector<std::byte>(bytes.begin(), bytes.end()));
+}
+
+}
+
+ReadLogScope::ReadLogScope(ReadLog& log) : previous(readLog) {
+    readLog = &log;
+}
+
+ReadLogScope::~ReadLogScope() {
+    readLog = previous;
+}
+
 void Read(std::uint64_t address, std::span<std::byte> destination, std::size_t alignment) {
     if (destination.empty()) return;
     GuardRead(address, destination.size());
@@ -4533,6 +4559,7 @@ void Read(std::uint64_t address, std::span<std::byte> destination, std::size_t a
         throw;
     }
     CopyGuestBytes(destination.data(), source, destination.size());
+    logRead(address, destination);
 }
 
 std::uint64_t ReadLabel(std::uint64_t address, std::size_t bytes) {
@@ -4542,8 +4569,9 @@ std::uint64_t ReadLabel(std::uint64_t address, std::size_t bytes) {
     const TimedAccess timed(CounterRead, bytes);
     CountReadCaller(__builtin_return_address(0));
     CheckRange(reinterpret_cast<const void*>(address), bytes, bytes);
-    if (bytes == sizeof(std::uint64_t)) return std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(address)).load(std::memory_order_acquire);
-    return std::atomic_ref<std::uint32_t>(*reinterpret_cast<std::uint32_t*>(address)).load(std::memory_order_acquire);
+    std::uint64_t value = bytes == sizeof(std::uint64_t) ? std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(address)).load(std::memory_order_acquire) : std::atomic_ref<std::uint32_t>(*reinterpret_cast<std::uint32_t*>(address)).load(std::memory_order_acquire);
+    if (readLog != nullptr) logRead(address, std::as_bytes(std::span(&value, 1)).first(bytes));
+    return value;
 }
 
 #ifdef ANYPS5_ENABLE_ASAN
@@ -4732,6 +4760,7 @@ void ReadCommitted(std::uint64_t address, std::span<std::byte> destination) {
     const TimedAccess timed(CounterRead, destination.size());
     CountReadCaller(__builtin_return_address(0));
     copyCommitted(address, destination);
+    logRead(address, destination);
 }
 
 void ReadCommittedUnsynced(std::uint64_t address, std::span<std::byte> destination) {
@@ -4740,6 +4769,7 @@ void ReadCommittedUnsynced(std::uint64_t address, std::span<std::byte> destinati
     const TimedAccess timed(CounterRead, destination.size());
     CountReadCaller(__builtin_return_address(0));
     copyCommitted(address, destination);
+    logRead(address, destination);
 }
 
 bool EqualsCommitted(std::uint64_t address, std::span<const std::byte> bytes) {
@@ -4748,14 +4778,42 @@ bool EqualsCommitted(std::uint64_t address, std::span<const std::byte> bytes) {
     return EqualsCommittedUnsynced(address, bytes);
 }
 
-bool EqualsCommittedUnsynced(std::uint64_t address, std::span<const std::byte> bytes) {
-    if (bytes.empty()) return true;
+namespace {
+
+bool equalsCommittedUnlogged(std::uint64_t address, std::span<const std::byte> bytes) {
     const TimedAccess timed(CounterCompare, bytes.size());
     if (Accessible(reinterpret_cast<const void*>(address), bytes.size())) return equalsCommittedBytes(address, bytes.data(), bytes.size());
     for (const auto& [begin, end] : CommittedRanges(address, bytes.size())) {
         if (!equalsCommittedBytes(begin, bytes.data() + (begin - address), static_cast<std::size_t>(end - begin))) return false;
     }
     return true;
+}
+
+void logCompared(std::uint64_t address, std::size_t bytes) {
+    auto* log = readLog;
+    if (log == nullptr || log->overflowed) return;
+    if (bytes > ReadLog::MaxBytes - log->bytes) {
+        log->overflowed = true;
+        log->reads.clear();
+        return;
+    }
+    std::vector<std::byte> copy(bytes);
+    copyCommitted(address, copy);
+    log->bytes += bytes;
+    log->reads.emplace_back(address, std::move(copy));
+}
+
+}
+
+bool EqualsCommittedUnsynced(std::uint64_t address, std::span<const std::byte> bytes) {
+    if (bytes.empty()) return true;
+    const bool equal = equalsCommittedUnlogged(address, bytes);
+    if (equal) logRead(address, bytes);
+    return equal;
+}
+
+bool ReadLogCurrent(const ReadLog& log) {
+    return !log.overflowed && std::ranges::all_of(log.reads, [](const auto& read) { return equalsCommittedUnlogged(read.first, read.second); });
 }
 
 DigestRunnerScope::DigestRunnerScope(ChunkRunner runner) : previous(std::exchange(digestRunner, runner)) {}
@@ -4784,13 +4842,17 @@ bool EqualsCommittedDigestsUnsynced(std::uint64_t address, std::size_t bytes, st
     if (bytes == 0) return true;
     require(digests.size() == DigestPages(address, bytes), "page digests do not cover the compared guest memory");
     const TimedAccess timed(CounterCompare, bytes);
-    if (Accessible(reinterpret_cast<const void*>(address), bytes)) return equalsCommittedDigestBytes(address, bytes, address, digests);
-    const auto end = address + bytes;
-    for (const auto& [first, last] : CommittedRanges(address, bytes)) {
-        require((first == address || first % DigestPageBytes == 0) && (last == end || last % DigestPageBytes == 0), "a committed run of compared guest memory does not start and end on page boundaries");
-        if (!equalsCommittedDigestBytes(first, static_cast<std::size_t>(last - first), address, digests)) return false;
-    }
-    return true;
+    const auto equal = [&] {
+        if (Accessible(reinterpret_cast<const void*>(address), bytes)) return equalsCommittedDigestBytes(address, bytes, address, digests);
+        const auto end = address + bytes;
+        for (const auto& [first, last] : CommittedRanges(address, bytes)) {
+            require((first == address || first % DigestPageBytes == 0) && (last == end || last % DigestPageBytes == 0), "a committed run of compared guest memory does not start and end on page boundaries");
+            if (!equalsCommittedDigestBytes(first, static_cast<std::size_t>(last - first), address, digests)) return false;
+        }
+        return true;
+    }();
+    if (equal) logCompared(address, bytes);
+    return equal;
 }
 
 namespace {

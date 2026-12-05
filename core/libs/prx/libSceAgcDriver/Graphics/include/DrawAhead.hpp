@@ -12,7 +12,7 @@ namespace AgcDriver::Graphics {
 class ShaderResources;
 struct State;
 
-enum class DrawAheadMiss : std::uint8_t { Context, Keyed, Unsuited, BorderColor, NoSpace, Dissolved, Threw, Full, Late, Slow, Unused, Device, Inputs, Unrecorded, Recorder, Registry, Pages, SpaceMoved, Count };
+enum class DrawAheadMiss : std::uint8_t { Context, Keyed, Unsuited, BorderColor, NoSpace, Dissolved, Threw, Full, Late, Slow, Unused, Device, Inputs, Unrecorded, Recorder, Registry, Pages, SpaceMoved, WrittenSince, Unbounded, Count };
 inline constexpr std::size_t DrawAheadMissCount = static_cast<std::size_t>(DrawAheadMiss::Count);
 const char* DrawAheadMissName(DrawAheadMiss miss);
 
