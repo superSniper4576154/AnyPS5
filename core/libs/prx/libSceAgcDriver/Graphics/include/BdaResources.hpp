@@ -102,6 +102,7 @@ public:
     };
     static TableMemoryStats TableMemoryCounters();
     static void ReportTableMemory();
+    static void ReportArena();
     enum class TableMemoryFault : std::uint8_t { None, NoType, NoHeadroom, AllocationFails };
     static void SetTableMemoryFault(TableMemoryFault fault);
     bool TableInDeviceMemory() const;

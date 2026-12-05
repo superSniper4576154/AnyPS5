@@ -85,7 +85,11 @@ inline constexpr std::uint32_t StorePagesWord = SrtGuardWord + 1;
 inline constexpr std::uint32_t StorePageBaseWord = StorePagesWord + 2;
 inline constexpr std::uint32_t StorePageSlotsWord = StorePageBaseWord + 2;
 inline constexpr std::uint32_t StorePageOverflowWord = StorePageSlotsWord + 1;
-inline constexpr std::size_t FaultBufferBytes = (StorePageOverflowWord + 1) * sizeof(std::uint32_t);
+inline constexpr std::uint32_t ArenaInlineHitsWord = StorePageOverflowWord + 1;
+inline constexpr std::uint32_t ArenaInlineMissesWord = ArenaInlineHitsWord + 1;
+inline constexpr std::uint32_t ArenaLookupHitsWord = ArenaInlineMissesWord + 1;
+inline constexpr std::uint32_t ArenaLookupMissesWord = ArenaLookupHitsWord + 1;
+inline constexpr std::size_t FaultBufferBytes = (ArenaLookupMissesWord + 1) * sizeof(std::uint32_t);
 static_assert((WrittenPageSlots & (WrittenPageSlots - 1)) == 0);
 static_assert(WrittenChunkPages == 32);
 

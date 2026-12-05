@@ -677,6 +677,22 @@ bool BdaArenaEnabled() {
     return text != nullptr && std::strtoul(text, nullptr, 0) != 0u;
 }
 
+bool BdaArenaCounting() {
+    const char* text = std::getenv("APS5_BDA_ARENA_COUNT");
+    return text != nullptr && std::strtoul(text, nullptr, 0) != 0u;
+}
+
+void CountBdaArena(SpirvEmitterState& state, std::uint32_t inside, std::uint32_t hitsWord) {
+    if (state.faultBufferVariable == 0u || !BdaArenaCounting()) return;
+    const auto u32 = TypeU32(state);
+    const auto scope = ConstantU32(state, spv::ScopeDevice);
+    const auto relaxed = ConstantU32(state, spv::MemorySemanticsMaskNone);
+    const auto one = ConstantU32(state, 1u);
+    const auto zero = ConstantU32(state, 0u);
+    state.module.AddFunction(spv::OpAtomicIAdd, u32, state.module.AllocateId(), BdaWord(state, state.faultBufferVariable, ConstantU32(state, hitsWord)), scope, relaxed, Select(state, u32, inside, one, zero));
+    state.module.AddFunction(spv::OpAtomicIAdd, u32, state.module.AllocateId(), BdaWord(state, state.faultBufferVariable, ConstantU32(state, hitsWord + 1u)), scope, relaxed, Select(state, u32, inside, zero, one));
+}
+
 void DefineBdaArena(SpirvEmitterState& state) {
     const auto u64 = TypeScalarU64(state);
     const auto rangeType = state.module.Type(spv::OpTypeVector, u64, 3u);
@@ -912,7 +928,7 @@ std::array<std::uint32_t, 4> EmitDirectOrLookupBdaRead(SpirvEmitterState& state,
 
 }
 
-std::array<std::uint32_t, 4> EmitAnchoredBdaRead(SpirvEmitterState& state, const IrValue& inst, const SpirvEmitterState::BdaAnchor& anchor, std::uint32_t low, std::int32_t immediate, std::uint32_t bits, std::uint32_t dwords, std::uint32_t usedDwords, const std::function<std::array<std::uint32_t, 4>()>& lookup) {
+std::array<std::uint32_t, 4> EmitAnchoredBdaRead(SpirvEmitterState& state, const IrValue& inst, const SpirvEmitterState::BdaAnchor& anchor, std::uint32_t low, std::int32_t immediate, std::uint32_t bits, std::uint32_t dwords, std::uint32_t usedDwords, const std::function<std::array<std::uint32_t, 4>()>& lookup, bool arena) {
     if (bits != 8u && bits != 16u && bits != 32u) throw std::runtime_error("unsupported anchored BDA read width");
     if (bits == 32u && (dwords == 0u || dwords > 4u)) throw std::runtime_error("unsupported anchored BDA read dword count");
     const auto used = bits != 32u ? 1u : usedDwords != 0u ? usedDwords : UsedBdaDwords(inst, dwords);
@@ -928,6 +944,7 @@ std::array<std::uint32_t, 4> EmitAnchoredBdaRead(SpirvEmitterState& state, const
     std::uint32_t translated = 0;
     auto direct = BdaAnchorHolds(state, anchor, low, static_cast<std::int32_t>(static_cast<std::uint32_t>(immediate) + first * 4u), bytes, translated);
     if (bits == 32u) direct = Binary(state, spv::OpLogicalAnd, boolean, direct, Unary(state, spv::OpLogicalNot, boolean, BdaAddressUnaligned(state, translated)));
+    if (arena) CountBdaArena(state, direct, BdaAbi::ArenaInlineHitsWord);
     return EmitDirectOrLookupBdaRead(state, inst, direct, translated, bits, dwords, used, lookup);
 }
 

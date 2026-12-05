@@ -240,6 +240,7 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
         const auto width = Unary(state, spv::OpUConvert, u64, bytes);
         const auto arenaOffset = binary(spv::OpISub, u64, address, arenaBegin);
         const auto inside = binary(spv::OpLogicalAnd, boolean, binary(spv::OpUGreaterThanEqual, boolean, arenaSize, width), binary(spv::OpULessThanEqual, boolean, arenaOffset, binary(spv::OpISub, u64, arenaSize, width)));
+        CountBdaArena(state, inside, BdaAbi::ArenaLookupHitsWord);
         const auto hit = state.module.AllocateId();
         const auto next = state.module.AllocateId();
         state.module.AddFunction(spv::OpSelectionMerge, next, spv::SelectionControlMaskNone);

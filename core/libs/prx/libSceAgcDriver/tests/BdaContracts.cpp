@@ -721,16 +721,36 @@ void SetBdaArena(bool arena) {
 #endif
 }
 
-std::vector<std::uint32_t> ArenaModule(bool arena, std::uint32_t wave) {
+void SetBdaArenaCount(bool count) {
+    const char* text = count ? "1" : "0";
+#ifdef _WIN32
+    AgcDriver::Graphics::Require(_putenv_s("APS5_BDA_ARENA_COUNT", text) == 0, "cannot set APS5_BDA_ARENA_COUNT");
+#else
+    AgcDriver::Graphics::Require(setenv("APS5_BDA_ARENA_COUNT", text, 1) == 0, "cannot set APS5_BDA_ARENA_COUNT");
+#endif
+}
+
+std::vector<std::uint32_t> ArenaModule(bool arena, std::uint32_t wave, bool count = false) {
     SetBdaArena(arena);
+    SetBdaArenaCount(count);
     try {
         auto words = PairBaseModule(0u, wave);
         SetBdaArena(false);
+        SetBdaArenaCount(false);
         return words;
     } catch (...) {
         SetBdaArena(false);
+        SetBdaArenaCount(false);
         throw;
     }
+}
+
+std::size_t AtomicAdds(const std::vector<std::uint32_t>& spirv) {
+    std::size_t count = 0;
+    for (std::size_t at = 5; at < spirv.size() && (spirv[at] >> 16u) != 0u; at += spirv[at] >> 16u) {
+        if ((spirv[at] & 0xffffu) == spv::OpAtomicIAdd) ++count;
+    }
+    return count;
 }
 
 void RunBdaArenaStaticTests() {
@@ -749,6 +769,8 @@ void RunBdaArenaStaticTests() {
         Require(off.size() == 3u && on.size() == 3u, label + " changed the number of lookups under APS5_BDA_ARENA: " + std::to_string(off.size()) + " and " + std::to_string(on.size()));
         const auto shallowest = [](const std::vector<EntryCall>& calls) { return std::ranges::min_element(calls, {}, &EntryCall::selections)->selections; };
         Require(shallowest(on) == shallowest(off) + 1u, label + " with APS5_BDA_ARENA still looks up a read outside the arena range check");
+        const auto counted = AtomicAdds(ArenaModule(true, wave, true));
+        Require(AtomicAdds(onModule) == AtomicAdds(offModule) && counted >= AtomicAdds(onModule) + 8u, label + " with APS5_BDA_ARENA_COUNT does not count the arena checks of its three reads and its lookups: " + std::to_string(counted) + " atomic adds against " + std::to_string(AtomicAdds(onModule)));
     }
 }
 

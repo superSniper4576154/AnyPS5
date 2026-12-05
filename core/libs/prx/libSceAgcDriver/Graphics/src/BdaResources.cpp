@@ -17,8 +17,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <list>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <iomanip>
@@ -108,18 +110,87 @@ bool arenaEnabled() {
     return text != nullptr && std::strtoul(text, nullptr, 0) != 0u;
 }
 
-std::uint32_t arenaEntry(std::span<const ShaderRecompiler::BdaAbi::Range> ranges, bool arena) {
-    if (!arena) return 0u;
-    std::uint32_t entry = 0u;
-    std::uint64_t largest = 0u;
+bool profileDraw() {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    return profile;
+}
+
+struct ArenaSurvey {
+    std::uint32_t entry = 0;
+    std::uint64_t largest = 0;
+    std::uint64_t begin = 0;
+    std::uint64_t second = 0;
+    std::uint64_t readable = 0;
+    std::uint32_t readableRanges = 0;
+    std::uint32_t half = 0;
+    std::uint32_t most = 0;
+};
+
+ArenaSurvey surveyArena(std::span<const ShaderRecompiler::BdaAbi::Range> ranges, bool sizes) {
+    namespace Abi = ShaderRecompiler::BdaAbi;
+    ArenaSurvey survey;
+    std::vector<std::uint64_t> spans;
     for (std::size_t index = 0; index < ranges.size(); ++index) {
         const auto& range = ranges[index];
-        if ((range.permissions & (ShaderRecompiler::BdaAbi::Read | ShaderRecompiler::BdaAbi::Spill)) != ShaderRecompiler::BdaAbi::Read) continue;
-        if (range.end <= range.begin || range.deviceAddress == 0u || range.end > (~std::uint64_t{0} << 32u) || range.end - range.begin > (std::uint64_t{1} << 62u) || range.end - range.begin <= largest) continue;
-        largest = range.end - range.begin;
-        entry = static_cast<std::uint32_t>(index + 1u);
+        if ((range.permissions & Abi::Read) == 0u || range.end <= range.begin) continue;
+        const auto span = range.end - range.begin;
+        survey.readable += span;
+        ++survey.readableRanges;
+        if (sizes) spans.push_back(span);
+        if ((range.permissions & Abi::Spill) != 0u || range.deviceAddress == 0u || range.end > (~std::uint64_t{0} << 32u) || span > (std::uint64_t{1} << 62u)) continue;
+        if (span <= survey.largest) {
+            survey.second = std::max(survey.second, span);
+            continue;
+        }
+        survey.second = survey.largest;
+        survey.largest = span;
+        survey.begin = range.begin;
+        survey.entry = static_cast<std::uint32_t>(index + 1u);
     }
-    return entry;
+    if (!spans.empty()) {
+        std::ranges::sort(spans, std::greater<>());
+        std::uint64_t covered = 0;
+        for (std::size_t index = 0; index < spans.size(); ++index) {
+            covered += spans[index];
+            if (survey.half == 0u && covered * 2u >= survey.readable) survey.half = static_cast<std::uint32_t>(index + 1u);
+            if (covered * 10u >= survey.readable * 9u) {
+                survey.most = static_cast<std::uint32_t>(index + 1u);
+                break;
+            }
+        }
+    }
+    return survey;
+}
+
+struct ArenaTally {
+    std::mutex mutex;
+    std::uint64_t builds = 0;
+    double shareSum = 0.0;
+    double shareMin = 1.0;
+    ArenaSurvey last;
+    std::uint32_t lastRanges = 0;
+    std::map<std::uint64_t, std::array<std::uint64_t, 4>> programs;
+};
+
+ArenaTally& ArenaTallies() {
+    static ArenaTally tally;
+    return tally;
+}
+
+std::uint32_t arenaEntry(std::span<const ShaderRecompiler::BdaAbi::Range> ranges, bool arena) {
+    if (!arena && !profileDraw()) return 0u;
+    const auto survey = surveyArena(ranges, profileDraw());
+    if (profileDraw()) {
+        auto& tally = ArenaTallies();
+        std::lock_guard lock(tally.mutex);
+        const double share = survey.readable != 0u ? static_cast<double>(survey.largest) / static_cast<double>(survey.readable) : 0.0;
+        ++tally.builds;
+        tally.shareSum += share;
+        tally.shareMin = std::min(tally.shareMin, share);
+        tally.last = survey;
+        tally.lastRanges = static_cast<std::uint32_t>(ranges.size());
+    }
+    return arena ? survey.entry : 0u;
 }
 
 }
@@ -312,6 +383,7 @@ void clearFaultSlot(std::span<std::byte> bytes) {
     }
     std::memset(bytes.data(), 0, Abi::WrittenListWord * sizeof(std::uint32_t));
     std::memset(bytes.data() + Abi::SrtGuardWord * sizeof(std::uint32_t), 0, sizeof(std::uint32_t));
+    std::memset(bytes.data() + Abi::ArenaInlineHitsWord * sizeof(std::uint32_t), 0, 4u * sizeof(std::uint32_t));
 }
 
 void dropChunk(FaultArena& arena, const std::shared_ptr<BdaFaultChunk>& chunk, std::vector<std::shared_ptr<BdaFaultChunk>>& dropped) {
@@ -618,6 +690,29 @@ void BdaResources::ReportTableMemory() {
     seen = now;
 }
 
+void BdaResources::ReportArena() {
+    auto& tally = ArenaTallies();
+    std::lock_guard lock(tally.mutex);
+    const auto& last = tally.last;
+    const auto mib = [](std::uint64_t bytes) { return static_cast<double>(bytes) / 1048576.0; };
+    const double lastShare = last.readable != 0u ? 100.0 * static_cast<double>(last.largest) / static_cast<double>(last.readable) : 0.0;
+    std::string programs;
+    std::vector<std::pair<std::uint64_t, std::array<std::uint64_t, 4>>> ranked(tally.programs.begin(), tally.programs.end());
+    std::ranges::sort(ranked, std::greater<>(), [](const auto& entry) { return entry.second[0] + entry.second[1] + entry.second[2] + entry.second[3]; });
+    const auto percent = [](std::uint64_t hits, std::uint64_t misses) { return hits + misses != 0u ? 100.0 * static_cast<double>(hits) / static_cast<double>(hits + misses) : 0.0; };
+    for (std::size_t index = 0; index < ranked.size() && index < 8u; ++index) {
+        const auto& [address, counts] = ranked[index];
+        char text[192];
+        std::snprintf(text, sizeof(text), "%s0x%llx inline %llu/%llu (%.1f%%) lookup %llu/%llu (%.1f%%)", programs.empty() ? "" : "; ", static_cast<unsigned long long>(address), static_cast<unsigned long long>(counts[0]), static_cast<unsigned long long>(counts[0] + counts[1]), percent(counts[0], counts[1]), static_cast<unsigned long long>(counts[2]), static_cast<unsigned long long>(counts[2] + counts[3]), percent(counts[2], counts[3]));
+        programs += text;
+    }
+    AgcDriver::ProfilePrint_nid_no_patch("[bda-arena] (10 s, APS5_BDA_ARENA=%d) %llu table builds, largest direct range share of readable bytes: mean %.1f%%, min %.1f%%; last table: %u ranges, %u readable (%.1f MiB), largest direct range 0x%llx+%.1f MiB = %.1f%% of readable bytes and 1 of %u readable ranges, next largest %.1f MiB; largest ranges needed for 50%% of readable bytes %u, for 90%% %u; GPU arena hits/reads by program (APS5_BDA_ARENA_COUNT): %s\n", arenaEnabled() ? 1 : 0, static_cast<unsigned long long>(tally.builds), tally.builds != 0u ? 100.0 * tally.shareSum / static_cast<double>(tally.builds) : 0.0, tally.builds != 0u ? 100.0 * tally.shareMin : 0.0, tally.lastRanges, last.readableRanges, mib(last.readable), static_cast<unsigned long long>(last.begin), mib(last.largest), lastShare, last.readableRanges, mib(last.second), last.half, last.most, programs.empty() ? "none" : programs.c_str());
+    tally.builds = 0;
+    tally.shareSum = 0.0;
+    tally.shareMin = 1.0;
+    tally.programs.clear();
+}
+
 void BdaResources::SetTableMemoryFault(TableMemoryFault fault) {
     auto& tally = TableMemoryTallies();
     tally.fault.store(fault, std::memory_order_relaxed);
@@ -730,6 +825,16 @@ void BdaResources::CheckUse(const BdaResources* record) const {
 
 void BdaResources::checkFault(const BdaResources& record) const {
     if (record.faultChunk == nullptr) return;
+    if (const auto bytes = record.faultBytes(); bytes.size() >= ShaderRecompiler::BdaAbi::FaultBufferBytes) {
+        auto* words = reinterpret_cast<std::uint32_t*>(bytes.data()) + ShaderRecompiler::BdaAbi::ArenaInlineHitsWord;
+        if ((words[0] | words[1] | words[2] | words[3]) != 0u) {
+            auto& tally = ArenaTallies();
+            std::lock_guard lock(tally.mutex);
+            auto& counts = tally.programs[program];
+            for (std::size_t index = 0; index < counts.size(); ++index) counts[index] += words[index];
+        }
+        std::memset(words, 0, 4u * sizeof(std::uint32_t));
+    }
     record.collectStorePages();
     if (!reportOnly) markWrittenPages(record);
     ShaderRecompiler::BdaAbi::Fault report{};
