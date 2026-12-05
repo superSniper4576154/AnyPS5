@@ -260,6 +260,43 @@ std::pair<std::uint32_t, std::uint32_t> LoopsKeptRolled(const std::vector<std::u
     return {loops, kept};
 }
 
+std::vector<std::size_t> CallDepths(const std::vector<std::uint32_t>& spirv, const char* caller, const char* callee) {
+    std::uint32_t callerId = 0;
+    std::uint32_t calleeId = 0;
+    for (std::size_t at = 5; at < spirv.size() && (spirv[at] >> 16u) != 0u; at += spirv[at] >> 16u) {
+        if ((spirv[at] & 0xffffu) != spv::OpName) continue;
+        const auto* name = reinterpret_cast<const char*>(&spirv[at + 2u]);
+        if (std::strcmp(name, caller) == 0) callerId = spirv[at + 1u];
+        if (std::strcmp(name, callee) == 0) calleeId = spirv[at + 1u];
+    }
+    std::vector<std::size_t> depths;
+    if (callerId == 0u || calleeId == 0u) return depths;
+    std::vector<std::uint32_t> merges;
+    bool inside = false;
+    for (std::size_t at = 5; at < spirv.size() && (spirv[at] >> 16u) != 0u; at += spirv[at] >> 16u) {
+        const auto opcode = spirv[at] & 0xffffu;
+        if (opcode == spv::OpFunction) {
+            inside = spirv[at + 2u] == callerId;
+            merges.clear();
+        }
+        if (!inside) continue;
+        if (opcode == spv::OpSelectionMerge || opcode == spv::OpLoopMerge) merges.push_back(spirv[at + 1u]);
+        if (opcode == spv::OpLabel) {
+            while (!merges.empty() && merges.back() == spirv[at + 1u]) merges.pop_back();
+        }
+        if (opcode == spv::OpFunctionCall && spirv[at + 3u] == calleeId) depths.push_back(merges.size());
+    }
+    return depths;
+}
+
+std::uint32_t NamedObjects(const std::vector<std::uint32_t>& spirv, const char* name) {
+    std::uint32_t count = 0;
+    for (std::size_t at = 5; at < spirv.size() && (spirv[at] >> 16u) != 0u; at += spirv[at] >> 16u) {
+        if ((spirv[at] & 0xffffu) == spv::OpName && std::strcmp(reinterpret_cast<const char*>(&spirv[at + 2u]), name) == 0) ++count;
+    }
+    return count;
+}
+
 std::optional<std::size_t> CallNesting(const std::vector<std::uint32_t>& spirv, const char* caller, const char* callee) {
     std::uint32_t callerId = 0;
     std::uint32_t calleeId = 0;
@@ -506,6 +543,31 @@ void RunDirectBdaOffIdentityTests() {
     AgcDriver::Graphics::Require(same, "BDA read modules built without APS5_DIRECT_BDA differ from the modules before the range cache existed: " + actual);
 }
 
+void RunDirectBdaCacheStaticTests() {
+    using AgcDriver::Graphics::Require;
+    const auto reads = DirectBdaTestReads();
+    const auto uncached = MakeBdaAnchoredReadTestShader({reads, true, false, false, 1, false, 0, 3}, false);
+    Require(NamedObjects(uncached, "bda_cache_range") == 0u && NamedObjects(uncached, "bda_range_cache") == 0u, "a BDA program built without APS5_DIRECT_BDA has a range cache");
+    Require(WordsHash(MakeBdaAnchoredReadTestShader({reads, true, false, false, 1, false, 2, 1}, true)) == WordsHash(MakeBdaAnchoredReadTestShader({reads, true, false, false, 1, false, 0, 1}, true)), "an anchored BDA read changed with the range cache enabled");
+    for (const std::uint32_t entries : {1u, 2u, 4u}) {
+        const auto cached = MakeBdaAnchoredReadTestShader({reads, true, false, false, 1, false, entries, 3}, false);
+        const auto label = std::to_string(entries) + "-entry range cache";
+        Require(NamedObjects(cached, "bda_range_cache") == entries, "a " + label + " does not hold one private range per entry");
+        const auto fills = CallDepths(cached, "main", "bda_cache_range");
+        Require(fills.size() == reads.size(), "a " + label + " does not search the table once per read site on a miss: " + std::to_string(fills.size()) + " searches for " + std::to_string(reads.size()) + " reads");
+        for (const char* lookup : {"read_bda_span_stop", "get_bda_pointer"}) {
+            const auto before = CallDepths(uncached, "main", lookup);
+            const auto after = CallDepths(cached, "main", lookup);
+            Require(!before.empty() && after.size() == before.size(), "a " + label + " changed the number of " + lookup + " calls in the read loop");
+            Require(*std::min_element(after.begin(), after.end()) == *std::min_element(before.begin(), before.end()) + 1u, std::string("a ") + lookup + " call in the read loop is not behind the " + label + " check, so a hit still searches the table");
+        }
+        const auto shallowestFill = *std::min_element(fills.begin(), fills.end());
+        const auto spans = CallDepths(uncached, "main", "read_bda_span_stop");
+        const auto shallowestSpan = *std::min_element(spans.begin(), spans.end());
+        Require(shallowestFill == shallowestSpan + 1u, "the table search of a " + label + " runs outside its miss branch");
+    }
+}
+
 void RunLeanSelectorTests() {
     namespace Lean = AgcDriver::Graphics::LeanShaderVariant;
     namespace Abi = ShaderRecompiler::BdaAbi;
@@ -543,6 +605,7 @@ void RunLeanVariantStaticTests() {
     RunLeanSelectorTests();
     RunLeanOffIdentityTests();
     RunDirectBdaOffIdentityTests();
+    RunDirectBdaCacheStaticTests();
     const auto normal = CensusOf(MakeBdaTestShader(0x1000, 32));
     const auto lean = CensusOf(MakeBdaTestShader(0x1000, 32, 0, Abi::LeanAll));
     const auto records = CensusOf(MakeBdaTestShader(0x1000, 32, 0, Abi::LeanHeaderChecks));
