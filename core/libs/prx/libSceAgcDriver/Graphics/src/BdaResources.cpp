@@ -109,7 +109,7 @@ struct BdaTable {
     BdaTable(const Context& context, std::span<const ShaderRecompiler::BdaAbi::Range> ranges) : bytes(sizeof(ShaderRecompiler::BdaAbi::Header) + ranges.size_bytes()), buffer(deviceTableBuffer(context, bytes)), deviceLocal(buffer != nullptr) {
         const ShaderRecompiler::BdaAbi::Header header{ShaderRecompiler::BdaAbi::Version, static_cast<std::uint32_t>(ranges.size()), sizeof(ShaderRecompiler::BdaAbi::Range), 0};
         if (deviceLocal) copy.resize(bytes);
-        else buffer = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        else buffer = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Buffer::RangedUse{});
         auto* words = deviceLocal ? copy.data() : buffer->Bytes().data();
         std::memcpy(words, &header, sizeof(header));
         if (!ranges.empty()) std::memcpy(words + sizeof(header), ranges.data(), ranges.size_bytes());
@@ -556,7 +556,6 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
             }
             auto shared = it->buffer.lock();
             if (shared == nullptr) {
-                // Every build that owned the table is gone, and its buffer with it.
                 expiredMatch = expiredMatch || sameRanges(it->ranges, ranges);
                 it = cache.entries.erase(it);
                 continue;

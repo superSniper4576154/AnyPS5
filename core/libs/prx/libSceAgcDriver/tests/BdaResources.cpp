@@ -6072,6 +6072,7 @@ void RunHostImportValidityTests(const Context& context, const BdaTestAccess& acc
 
 void retainedTableTests(const Context& context) {
     if (!AddressSpaceCounters().enabled) return;
+    const bool initial = RuntimeSwitches::Set(RuntimeSwitch::RetainBdaTables);
     constexpr std::size_t piece = 65536;
     void* block = ::operator new(piece, std::align_val_t{piece});
     std::memset(block, 0x5a, piece);
@@ -6117,12 +6118,40 @@ void retainedTableTests(const Context& context) {
         secondMemory->WriteBack();
         firstMemory->WriteBack();
     }
-    RuntimeSwitches::Assign(RuntimeSwitch::RetainBdaTables, false);
+    RuntimeSwitches::Assign(RuntimeSwitch::RetainBdaTables, initial);
     BdaResources::ClearTables(importing.device);
     ClearSnapshotCopies(importing.device);
     ClearUploadCopies(importing.device);
     change(false);
     ::operator delete(block, std::align_val_t{piece});
+}
+
+void pooledKeepSizeTests(const Context& context) {
+    if (std::getenv("APS5_NO_BUFFER_CLASSES") != nullptr) return;
+    constexpr VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    const bool initial = RuntimeSwitches::Set(RuntimeSwitch::PooledBufferKeepSize);
+    for (const bool keep : {false, true}) {
+        const std::string mode = keep ? "with APS5_POOLED_BUFFER_KEEP_SIZE: " : "without APS5_POOLED_BUFFER_KEEP_SIZE: ";
+        RuntimeSwitches::Assign(RuntimeSwitch::PooledBufferKeepSize, keep);
+        { const Buffer first(context, 236, usage, Buffer::RangedUse{}); }
+        const auto rebinds = Buffer::ExactRebinds();
+        const auto kept = Buffer::KeptLargerBuffers();
+        Buffer second(context, 148, usage, Buffer::RangedUse{});
+        Require(second.Bytes().size() == 148, mode + "a pooled buffer's host bytes are not its requested size");
+        std::memset(second.Bytes().data(), 0x5c, second.Bytes().size());
+        Require(std::all_of(second.Bytes().begin(), second.Bytes().end(), [](std::byte value) { return value == std::byte{0x5c}; }), mode + "a pooled buffer did not hold its bytes");
+        if (keep) {
+            Require(Buffer::ExactRebinds() == rebinds && Buffer::KeptLargerBuffers() == kept + 1, mode + "a ranged pooled buffer was rebound to its exact size (rebinds " + std::to_string(Buffer::ExactRebinds() - rebinds) + ", kept " + std::to_string(Buffer::KeptLargerBuffers() - kept) + ")");
+        } else {
+            Require(Buffer::KeptLargerBuffers() == kept && Buffer::ExactRebinds() == rebinds + 1, mode + "a ranged pooled buffer of another size was not rebound to its exact size");
+        }
+        { const Buffer plain(context, 100, usage); }
+        const auto plainRebinds = Buffer::ExactRebinds();
+        const auto plainKept = Buffer::KeptLargerBuffers();
+        { const Buffer exact(context, 92, usage); }
+        Require(Buffer::KeptLargerBuffers() == plainKept && Buffer::ExactRebinds() == plainRebinds + 1, mode + "a pooled buffer without explicit-range consumers kept a larger VkBuffer");
+    }
+    RuntimeSwitches::Assign(RuntimeSwitch::PooledBufferKeepSize, initial);
 }
 
 void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
@@ -6356,6 +6385,7 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     addressTableKeyTests();
     snapshotTableTests(context, access);
     retainedTableTests(context);
+    pooledKeepSizeTests(context);
     importSpanTests(context);
     importRunGrowthTests(context);
     importRunReplacedTests(context);

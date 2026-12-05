@@ -45,6 +45,7 @@ enum class RuntimeSwitch : std::size_t {
     ReachNoteDedup,
     LazyReadNotes,
     RetainBdaTables,
+    PooledBufferKeepSize,
     Count,
 };
 

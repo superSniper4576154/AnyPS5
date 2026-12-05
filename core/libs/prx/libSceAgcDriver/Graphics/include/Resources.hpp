@@ -13,7 +13,10 @@ public:
     ~Buffer();
     Buffer(const Buffer&) = delete;
     Buffer& operator=(const Buffer&) = delete;
+    struct RangedUse {};
+    Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, RangedUse);
     static std::uint64_t ExactRebinds();
+    static std::uint64_t KeptLargerBuffers();
     static std::shared_ptr<Buffer> WithinDeviceLocalHeadroom(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     VkBuffer Handle() const;
     VkDeviceAddress DeviceAddress() const;
@@ -24,7 +27,7 @@ public:
     void Invalidate();
 
 private:
-    Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, bool headroom);
+    Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, bool headroom, bool ranged);
     void initializeAddress(VkBufferUsageFlags usage);
     void release() noexcept;
     Context context;
@@ -33,6 +36,7 @@ private:
     VkDeviceMemory memory = VK_NULL_HANDLE;
     void* mapping = nullptr;
     std::size_t size;
+    std::size_t bufferBytes;
     std::size_t capacity;
     // Fully made (or taken from the pool), so release returns it to the pool instead of destroying
     // the handles a failed construction left.
