@@ -1218,11 +1218,54 @@ struct KeyWaitTotals {
     std::atomic<std::uint64_t> known{0};
     std::atomic<std::uint64_t> fillsUncompressed{0};
     std::atomic<std::uint64_t> synced{0};
+    AgcDriver::Mutex writersMutex;
+    std::vector<DccKeyWaitWriter> writers;
 };
 
 KeyWaitTotals& KeyWaits() {
     static KeyWaitTotals totals;
     return totals;
+}
+
+const char* keyWriterOriginName(Recorder::NoteOrigin origin) {
+    switch (origin) {
+    case Recorder::NoteOrigin::Label: return "label";
+    case Recorder::NoteOrigin::Copy: return "copy";
+    case Recorder::NoteOrigin::SampleDump: return "sample-dump";
+    case Recorder::NoteOrigin::Image: return "image";
+    case Recorder::NoteOrigin::UnitShadow: return "unit-shadow";
+    case Recorder::NoteOrigin::CmaskClear: return "cmask-clear";
+    case Recorder::NoteOrigin::HtileClear: return "htile-clear";
+    case Recorder::NoteOrigin::Unnamed: break;
+    }
+    return "unnamed store";
+}
+
+void noteSyncedKeyWriter(KeyWaitTotals& waits, const Recorder& recorder, std::uint64_t metaAddress, std::size_t count) {
+    DccKeyWaitWriter writer;
+    if (AnyShadowedOverlaps(metaAddress, count)) {
+        writer.cause = DccKeyWaitCause::Shadowed;
+    } else if (!GuestMemory::Accessible(reinterpret_cast<const void*>(metaAddress), count)) {
+        writer.cause = DccKeyWaitCause::Unreadable;
+    } else {
+        std::uint64_t newest = 0;
+        for (const auto& write : recorder.PendingWritesOver(metaAddress, count)) {
+            if (write.value >= 0 || write.word >= 0 || write.note < newest) continue;
+            newest = write.note;
+            writer.shader = write.source.shader;
+            writer.program = write.source.program;
+            writer.origin = static_cast<std::uint8_t>(write.source.origin);
+        }
+    }
+    std::lock_guard lock(waits.writersMutex);
+    const auto found = std::find_if(waits.writers.begin(), waits.writers.end(), [&](const DccKeyWaitWriter& seen) { return seen.cause == writer.cause && seen.shader == writer.shader && seen.program == writer.program && seen.origin == writer.origin; });
+    if (found != waits.writers.end()) {
+        ++found->count;
+        return;
+    }
+    if (waits.writers.size() >= 64) return;
+    writer.count = 1;
+    waits.writers.push_back(writer);
 }
 
 }
@@ -1266,9 +1309,34 @@ std::optional<DccKeys> WaitForKeyWriters(const GuestTextureResource& resource, s
         return DccKeys::Uncompressed;
     }
     waits.synced.fetch_add(1, std::memory_order_relaxed);
+    if (ScanProfileEnabled()) noteSyncedKeyWriter(waits, *recorder, metaAddress, count);
     Recorder::CountSync(2);
     recorder->SyncThrough(metaAddress, count);
     return std::nullopt;
+}
+
+std::vector<DccKeyWaitWriter> KeyWaitWriters() {
+    auto& waits = KeyWaits();
+    std::lock_guard lock(waits.writersMutex);
+    auto writers = waits.writers;
+    std::stable_sort(writers.begin(), writers.end(), [](const DccKeyWaitWriter& a, const DccKeyWaitWriter& b) { return a.count > b.count; });
+    return writers;
+}
+
+std::string KeyWaitWritersText(std::size_t limit) {
+    const auto writers = KeyWaitWriters();
+    std::string text;
+    char entry[96];
+    for (std::size_t index = 0; index < writers.size() && index < limit; ++index) {
+        const auto& writer = writers[index];
+        if (writer.cause == DccKeyWaitCause::Shadowed) std::snprintf(entry, sizeof(entry), "unit shadow over the keys");
+        else if (writer.cause == DccKeyWaitCause::Unreadable) std::snprintf(entry, sizeof(entry), "keys not readable by the host");
+        else if (writer.shader) std::snprintf(entry, sizeof(entry), "shader 0x%llx", static_cast<unsigned long long>(writer.program));
+        else std::snprintf(entry, sizeof(entry), "%s", keyWriterOriginName(static_cast<Recorder::NoteOrigin>(writer.origin)));
+        text += (index == 0 ? "" : ", ") + std::string(entry) + " " + std::to_string(writer.count);
+    }
+    if (writers.size() > limit) text += ", " + std::to_string(writers.size() - limit) + " more writers";
+    return text.empty() ? std::string("none") : text;
 }
 
 }

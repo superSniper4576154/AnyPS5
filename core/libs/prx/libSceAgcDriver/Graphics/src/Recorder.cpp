@@ -2492,7 +2492,7 @@ struct DispatchOrder {
 };
 
 thread_local DispatchOrder nextDispatchOrder;
-std::atomic<std::uint64_t> overlapDeferred{0}, overlapJoined{0}, overlapFlushed{0};
+std::atomic<std::uint64_t> overlapDeferred{0}, overlapJoined{0}, overlapFlushed{0}, overlapHazards{0};
 
 }
 
@@ -2505,18 +2505,30 @@ void Recorder::SetDispatchOrder(std::uint32_t queueKey, bool unordered) {
     nextDispatchOrder = {queueKey, unordered};
 }
 
+bool Recorder::ExactBarriers() {
+    return RuntimeSwitches::Set(RuntimeSwitch::ExactBarriers);
+}
+
+bool Recorder::KeepRenderPass() {
+    return RuntimeSwitches::Set(RuntimeSwitch::KeepRenderPass);
+}
+
 std::uint32_t Recorder::PeekUnorderedDispatch() {
-    return nextDispatchOrder.unordered ? nextDispatchOrder.queueKey : 0u;
+    return nextDispatchOrder.unordered || ExactBarriers() ? nextDispatchOrder.queueKey : 0u;
 }
 
 std::uint32_t Recorder::TakeDispatchOrder(bool& unordered) {
     const auto order = std::exchange(nextDispatchOrder, DispatchOrder{});
+    if (ExactBarriers()) {
+        unordered = true;
+        return order.queueKey != 0 ? order.queueKey : ExactQueueKey;
+    }
     unordered = order.unordered;
     return order.queueKey;
 }
 
 Recorder::OverlapStatistics Recorder::OverlapCounts() {
-    return OverlapStatistics{overlapDeferred.load(std::memory_order_relaxed), overlapJoined.load(std::memory_order_relaxed), overlapFlushed.load(std::memory_order_relaxed)};
+    return OverlapStatistics{overlapDeferred.load(std::memory_order_relaxed), overlapJoined.load(std::memory_order_relaxed), overlapFlushed.load(std::memory_order_relaxed), overlapHazards.load(std::memory_order_relaxed)};
 }
 
 void Recorder::flushDeferredDispatch() {
@@ -2526,7 +2538,8 @@ void Recorder::flushDeferredDispatch() {
     open->runAccess.clear();
     auto after = std::move(open->afterRun);
     open->afterRun.clear();
-    constexpr VkAccessFlags dispatchedAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+    constexpr VkAccessFlags runAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+    const VkAccessFlags dispatchedAccess = after.empty() ? ExactCovering(runAccess) : runAccess;
     recordBarrier(open->commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, dispatchedAccess);
     CountBarriers(CommandClass::DispatchTrailing);
     open->coveredAccess = dispatchedAccess;
@@ -2553,15 +2566,19 @@ bool Recorder::runConflict(std::span<const RunAccess> accesses) const {
     return false;
 }
 
-bool Recorder::joinsRun(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses) const {
-    if (queueKey == 0 || open == nullptr || open->deferredDispatchQueue != queueKey || open->renderPass.open || open->run.open) return false;
+Recorder::RunJoin Recorder::joinsRun(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, bool hazardBarrier) const {
+    if (queueKey == 0 || open == nullptr || open->deferredDispatchQueue == 0 || open->renderPass.open || open->run.open) return RunJoin::Refused;
+    const bool exact = ExactBarriers();
+    if (!exact && open->deferredDispatchQueue != queueKey) return RunJoin::Refused;
     const auto taken = [&](const void* owner) { return std::find(open->deferredRun.begin(), open->deferredRun.end(), owner) != open->deferredRun.end(); };
-    return std::none_of(owners.begin(), owners.end(), taken) && !runConflict(accesses);
+    if (std::any_of(owners.begin(), owners.end(), taken)) return RunJoin::Refused;
+    if (!runConflict(accesses)) return RunJoin::Joins;
+    return exact && hazardBarrier && open->afterRun.empty() ? RunJoin::AfterHazardBarrier : RunJoin::Refused;
 }
 
 VkCommandBuffer Recorder::RunCommands(std::uint32_t queueKey, const void* owner, std::span<const RunAccess> accesses, bool& inRun, VkAccessFlags* coveredAccess) {
     GuestMemory::AssertGpuLockHeld("Recorder::RunCommands");
-    inRun = joinsRun(queueKey, std::span(&owner, 1), accesses);
+    inRun = joinsRun(queueKey, std::span(&owner, 1), accesses, false) == RunJoin::Joins;
     if (!inRun) return Commands(coveredAccess);
     if (coveredAccess != nullptr) *coveredAccess = 0;
     return open->commands;
@@ -2581,8 +2598,15 @@ bool Recorder::CloseRunOwing(const void* owner) {
 
 VkCommandBuffer Recorder::OverlapCommands(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, VkAccessFlags* coveredAccess, bool& overlapped) {
     GuestMemory::AssertGpuLockHeld("Recorder::OverlapCommands");
-    overlapped = joinsRun(queueKey, owners, accesses);
+    const auto join = joinsRun(queueKey, owners, accesses, true);
+    overlapped = join != RunJoin::Refused;
     if (!overlapped) return Commands(coveredAccess);
+    if (join == RunJoin::AfterHazardBarrier) {
+        recordBarrier(open->commands, ExactHazardBarrier.srcStage, ExactHazardBarrier.dstStage, ExactHazardBarrier.srcAccess, ExactHazardBarrier.dstAccess);
+        CountBarriers(CommandClass::DispatchHazard);
+        overlapHazards.fetch_add(1, std::memory_order_relaxed);
+        open->runAccess.clear();
+    }
     if (coveredAccess != nullptr) *coveredAccess = 0;
     return open->commands;
 }
@@ -2703,14 +2727,24 @@ std::uint64_t Recorder::ReapsWithWork() {
     return holdCounters.reapsWithWork;
 }
 
-VkCommandBuffer Recorder::Commands(VkAccessFlags* coveredAccess) {
+namespace {
+void notePassClose(const void* site);
+void notePassCommand();
+void settlePassClose(std::size_t kind);
+}
+
+[[gnu::noinline]] VkCommandBuffer Recorder::Commands(VkAccessFlags* coveredAccess) {
     ensureOpen();
+    const bool closing = open->renderPass.open;
+    if (closing) notePassClose(__builtin_return_address(0));
+    else settlePassClose(PassCloseUnclassified);
     flushDeferredDispatch();
     // Work recorded after a draw's render pass or an inline store run must see their writes: the
     // pass's end and the run's trailing barrier go in first (a per-batch run waits for Submit, or
     // for a caller whose ranges overlap a queued store: FlushStores).
     if (open->renderPass.open) endOpenRenderPass(PassBreak::Command);
     if (open->run.open && !LabelRunsPerBatch()) closeStoreRun();
+    if (closing && !startingPass) notePassCommand();
     if (coveredAccess != nullptr) *coveredAccess = open->coveredAccess;
     open->coveredAccess = 0;
     return open->commands;
@@ -2720,17 +2754,29 @@ void Recorder::MarkCovered(VkAccessFlags access) {
     if (open != nullptr) open->coveredAccess = access;
 }
 
-Recorder::DrawPassStart Recorder::StartDrawPass(std::uint64_t key, bool forced, bool fenced, const PassAccess& access, bool secondaryContents) {
+Recorder::DrawPassStart Recorder::StartDrawPass(std::uint64_t key, bool forced, bool fenced, const PassAccess& access, bool secondaryContents, bool slotBefore) {
     ensureOpen();
+    settlePassClose(PassCloseUnclassified);
     flushDeferredDispatch();
     auto& pass = open->renderPass;
     const bool contentsDiffer = pass.open && pass.secondaryContents != secondaryContents;
+    const auto coversPassStart = [&](VkAccessFlags covered, bool storeRunOpen) { return ExactBarriers() && !(storeRunOpen && !LabelRunsPerBatch()) && (covered & PassStartReads()) == PassStartReads(); };
     if (!pass.open || forced || contentsDiffer || (countingSamples && segmentMode() && !segmentSlotReady(*open))) {
         const auto reason = !pass.open ? pass.closedBy : forced || contentsDiffer ? PassBreak::Forced : PassBreak::Segment;
-        const auto commands = Commands();
+        const bool storeRunOpen = open->run.open;
+        VkAccessFlags covered = 0;
+        startingPass = true;
+        try {
+            static_cast<void>(Commands(&covered));
+        } catch (...) {
+            startingPass = false;
+            throw;
+        }
+        startingPass = false;
         open->passHazards.Clear();
         open->passHazards.BeginPass();
-        return {commands, false, true, reason};
+        if (slotBefore && KeepRenderPass()) splitBeforePass();
+        return {open->commands, false, true, reason, coversPassStart(covered, storeRunOpen)};
     }
     const auto hazard = open->passHazards.Check(access, pass.key == key);
     if (hazard == PassHazard::None && pass.key == key) {
@@ -2741,10 +2787,13 @@ Recorder::DrawPassStart Recorder::StartDrawPass(std::uint64_t key, bool forced, 
     const bool merge = MergeBarriers() && !fenced && !pass.fenced && !pass.afterPass && pass.afterEnd.empty();
     const bool elide = merge && hazard == PassHazard::None;
     endOpenRenderPass(reason, !merge);
-    const auto commands = Commands();
+    const bool storeRunOpen = open->run.open;
+    VkAccessFlags covered = 0;
+    static_cast<void>(Commands(&covered));
     if (!elide) open->passHazards.Clear();
     open->passHazards.BeginPass();
-    return {commands, false, !elide, reason};
+    if (slotBefore && KeepRenderPass()) splitBeforePass();
+    return {open->commands, false, !elide, reason, coversPassStart(covered, storeRunOpen)};
 }
 
 void Recorder::LeaveRenderPassOpen(std::uint64_t key, std::uint32_t timing, bool fenced, const PassAccess& access, std::function<void(CommandState&)> afterPass, bool secondaryContents) {
@@ -2776,18 +2825,20 @@ bool Recorder::RenderPassOpen() const {
 
 void Recorder::endOpenRenderPass(PassBreak by, bool barrier) {
     ++passGeneration;
+    open->passSlot = ~std::size_t{0};
     auto& pass = open->renderPass;
     if (open->segmentActive) endSegment(*open);
     EndRenderPass(context, open->commands);
     // The pass's attachment and shader writes are visible to everything recorded after it (the
     // host sees them at the batch's fence).
+    const VkAccessFlags passEndAccess = pass.afterPass ? PassEndBarrier.dstAccess : ExactCovering(PassEndBarrier.dstAccess);
     if (barrier) {
-        recordBarrier(open->commands, PassEndBarrier.srcStage, PassEndBarrier.dstStage, PassEndBarrier.srcAccess, PassEndBarrier.dstAccess);
+        recordBarrier(open->commands, PassEndBarrier.srcStage, PassEndBarrier.dstStage, PassEndBarrier.srcAccess, passEndAccess);
         CountBarriers(CommandClass::Draw);
     }
     if (pass.afterPass) pass.afterPass(open->graphicsState);
     EndGpuTiming(pass.timing);
-    open->coveredAccess = barrier ? VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT : 0;
+    open->coveredAccess = barrier ? VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | (passEndAccess & PassStartReads()) : 0;
     open->hostReadOwed = true;
     auto after = std::move(pass.afterEnd);
     pass = {};
@@ -3174,13 +3225,89 @@ std::uint64_t TimestampMask(std::uint32_t validBits) {
     return validBits >= 64u ? ~std::uint64_t{0} : (std::uint64_t{1} << validBits) - 1u;
 }
 constexpr std::size_t CommandClasses = static_cast<std::size_t>(Recorder::CommandClass::Count);
-constexpr const char* CommandClassNames[CommandClasses] = {"dispatch-lead", "dispatch-trail", "indirect-args", "label-run", "fill", "fill-clear", "copy", "staging-in", "staging-out", "draw", "storage-upload", "storage-writeback", "dcc-clear", "dcc-keys", "present-blit", "shadow-publish", "template-refresh", "input-mirror", "mirror-publish", "page-gather", "page-coherence"};
-constexpr const char* BarrierScopes[CommandClasses] = {"Graphics.Barrier.dispatch-lead", "Graphics.Barrier.dispatch-trail", "Graphics.Barrier.indirect-args", "Graphics.Barrier.label-run", "Graphics.Barrier.fill", "Graphics.Barrier.fill-clear", "Graphics.Barrier.copy", "Graphics.Barrier.staging-in", "Graphics.Barrier.staging-out", "Graphics.Barrier.draw", "Graphics.Barrier.storage-upload", "Graphics.Barrier.storage-writeback", "Graphics.Barrier.dcc-clear", "Graphics.Barrier.dcc-keys", "Graphics.Barrier.present-blit", "Graphics.Barrier.shadow-publish", "Graphics.Barrier.template-refresh", "Graphics.Barrier.input-mirror", "Graphics.Barrier.mirror-publish", "Graphics.Barrier.page-gather", "Graphics.Barrier.page-coherence"};
-constexpr const char* BarrierMergedScopes[CommandClasses] = {"Graphics.BarrierMerged.dispatch-lead", "Graphics.BarrierMerged.dispatch-trail", "Graphics.BarrierMerged.indirect-args", "Graphics.BarrierMerged.label-run", "Graphics.BarrierMerged.fill", "Graphics.BarrierMerged.fill-clear", "Graphics.BarrierMerged.copy", "Graphics.BarrierMerged.staging-in", "Graphics.BarrierMerged.staging-out", "Graphics.BarrierMerged.draw", "Graphics.BarrierMerged.storage-upload", "Graphics.BarrierMerged.storage-writeback", "Graphics.BarrierMerged.dcc-clear", "Graphics.BarrierMerged.dcc-keys", "Graphics.BarrierMerged.present-blit", "Graphics.BarrierMerged.shadow-publish", "Graphics.BarrierMerged.template-refresh", "Graphics.BarrierMerged.input-mirror", "Graphics.BarrierMerged.mirror-publish", "Graphics.BarrierMerged.page-gather", "Graphics.BarrierMerged.page-coherence"};
+constexpr const char* CommandClassNames[CommandClasses] = {"dispatch-lead", "dispatch-trail", "indirect-args", "label-run", "fill", "fill-clear", "copy", "staging-in", "staging-out", "draw", "storage-upload", "storage-writeback", "dcc-clear", "dcc-keys", "present-blit", "shadow-publish", "template-refresh", "input-mirror", "mirror-publish", "page-gather", "page-coherence", "dispatch-hazard"};
+constexpr const char* BarrierScopes[CommandClasses] = {"Graphics.Barrier.dispatch-lead", "Graphics.Barrier.dispatch-trail", "Graphics.Barrier.indirect-args", "Graphics.Barrier.label-run", "Graphics.Barrier.fill", "Graphics.Barrier.fill-clear", "Graphics.Barrier.copy", "Graphics.Barrier.staging-in", "Graphics.Barrier.staging-out", "Graphics.Barrier.draw", "Graphics.Barrier.storage-upload", "Graphics.Barrier.storage-writeback", "Graphics.Barrier.dcc-clear", "Graphics.Barrier.dcc-keys", "Graphics.Barrier.present-blit", "Graphics.Barrier.shadow-publish", "Graphics.Barrier.template-refresh", "Graphics.Barrier.input-mirror", "Graphics.Barrier.mirror-publish", "Graphics.Barrier.page-gather", "Graphics.Barrier.page-coherence", "Graphics.Barrier.dispatch-hazard"};
+constexpr const char* BarrierMergedScopes[CommandClasses] = {"Graphics.BarrierMerged.dispatch-lead", "Graphics.BarrierMerged.dispatch-trail", "Graphics.BarrierMerged.indirect-args", "Graphics.BarrierMerged.label-run", "Graphics.BarrierMerged.fill", "Graphics.BarrierMerged.fill-clear", "Graphics.BarrierMerged.copy", "Graphics.BarrierMerged.staging-in", "Graphics.BarrierMerged.staging-out", "Graphics.BarrierMerged.draw", "Graphics.BarrierMerged.storage-upload", "Graphics.BarrierMerged.storage-writeback", "Graphics.BarrierMerged.dcc-clear", "Graphics.BarrierMerged.dcc-keys", "Graphics.BarrierMerged.present-blit", "Graphics.BarrierMerged.shadow-publish", "Graphics.BarrierMerged.template-refresh", "Graphics.BarrierMerged.input-mirror", "Graphics.BarrierMerged.mirror-publish", "Graphics.BarrierMerged.page-gather", "Graphics.BarrierMerged.page-coherence", "Graphics.BarrierMerged.dispatch-hazard"};
 // [barriers] counters by class (relaxed: only reported) and the [gputime] totals, which the
 // presenter's thread adds to without the GPU mutex (AddGpuTiming).
 std::atomic<std::uint64_t> classBarriers[CommandClasses]{};
 std::atomic<std::uint64_t> classMerged[CommandClasses]{};
+struct BarrierSite {
+    std::atomic<std::uint64_t> key{0};
+    std::atomic<std::uint64_t> count{0};
+};
+constexpr std::size_t BarrierSiteSlots = 256;
+constexpr std::size_t BarrierSiteProbes = 16;
+BarrierSite barrierSites[BarrierSiteSlots];
+std::atomic<std::uint64_t> barrierSitesDropped{0};
+std::atomic<std::uint64_t> barrierSitePresents{0};
+std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(Recorder::OverlapRefusal::Count)> overlapRefusals{};
+constexpr std::array<const char*, static_cast<std::size_t>(Recorder::OverlapRefusal::Count)> OverlapRefusalNames{"capable", "split-lanes", "no-order", "disabled", "indirect", "thread-group", "workgroup-memory", "markers", "group-limit", "host-copies"};
+
+constexpr std::uint64_t BarrierSiteAddressMask = (std::uint64_t{1} << 56u) - 1u;
+
+void countBarrierSite(const void* site, std::size_t which, std::uint32_t count) {
+    const auto key = (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(site)) & BarrierSiteAddressMask) | (static_cast<std::uint64_t>(which + 1u) << 56u);
+    const auto hash = (key >> 2u) * 0x9e3779b97f4a7c15ull;
+    for (std::size_t probe = 0; probe < BarrierSiteProbes; ++probe) {
+        auto& slot = barrierSites[(hash + probe) % BarrierSiteSlots];
+        auto current = slot.key.load(std::memory_order_acquire);
+        if (current == 0 && slot.key.compare_exchange_strong(current, key, std::memory_order_acq_rel)) current = key;
+        if (current != key) continue;
+        slot.count.fetch_add(count, std::memory_order_relaxed);
+        return;
+    }
+    barrierSitesDropped.fetch_add(count, std::memory_order_relaxed);
+}
+
+constexpr std::size_t BarrierCallSite = CommandClasses;
+constexpr std::size_t PassCloseSite = CommandClasses + 1u;
+std::atomic<std::uint64_t> barrierCalls{0}, barrierCallsTotal{0};
+std::atomic<PFN_vkGetDeviceProcAddr> realDeviceProc{nullptr};
+std::atomic<PFN_vkCmdPipelineBarrier> realPipelineBarrier{nullptr};
+
+[[gnu::noinline]] void VKAPI_CALL countedPipelineBarrier(VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkDependencyFlags dependency, std::uint32_t memoryCount, const VkMemoryBarrier* memory, std::uint32_t bufferCount, const VkBufferMemoryBarrier* buffers, std::uint32_t imageCount, const VkImageMemoryBarrier* images) {
+    barrierCalls.fetch_add(1, std::memory_order_relaxed);
+    barrierCallsTotal.fetch_add(1, std::memory_order_relaxed);
+    countBarrierSite(__builtin_return_address(0), BarrierCallSite, 1);
+    realPipelineBarrier.load(std::memory_order_acquire)(commands, sourceStage, destinationStage, dependency, memoryCount, memory, bufferCount, buffers, imageCount, images);
+}
+
+PFN_vkVoidFunction VKAPI_CALL countingDeviceProc(VkDevice device, const char* name) {
+    const auto function = realDeviceProc.load(std::memory_order_acquire)(device, name);
+    if (function == nullptr || std::strcmp(name, "vkCmdPipelineBarrier") != 0) return function;
+    const auto barrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(function);
+    PFN_vkCmdPipelineBarrier expected = nullptr;
+    if (realPipelineBarrier.compare_exchange_strong(expected, barrier, std::memory_order_acq_rel) || expected == barrier) return reinterpret_cast<PFN_vkVoidFunction>(&countedPipelineBarrier);
+    return function;
+}
+
+std::string barrierSiteReport(std::uint64_t presents, std::uint64_t& total) {
+    struct Entry {
+        std::uint64_t key;
+        std::uint64_t count;
+    };
+    std::vector<Entry> entries;
+    total = 0;
+    for (auto& slot : barrierSites) {
+        const auto count = slot.count.exchange(0, std::memory_order_relaxed);
+        if (count == 0) continue;
+        const auto key = slot.key.load(std::memory_order_relaxed);
+        if (static_cast<std::size_t>(key >> 56u) - 1u < CommandClasses) total += count;
+        entries.push_back({key, count});
+    }
+    std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.count > b.count; });
+    std::string report;
+    const double frames = presents != 0 ? static_cast<double>(presents) : 1.0;
+    for (std::size_t i = 0; i < entries.size() && i < 40; ++i) {
+        char text[128];
+        const auto which = static_cast<std::size_t>(entries[i].key >> 56u) - 1u;
+        const auto* site = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(entries[i].key & BarrierSiteAddressMask));
+        std::snprintf(text, sizeof(text), " %s@+0x%llx %.0f", which < CommandClasses ? CommandClassNames[which] : which == BarrierCallSite ? "call" : which == PassCloseSite ? "pass-close" : "?",GuestMemory::CodeOffset(site), static_cast<double>(entries[i].count) / frames);
+        report += text;
+    }
+    return report;
+}
 // The hazard tracker's counts (APS5_BARRIER_VALIDATE=1): simulated barriers by class and by
 // hazard kind, leading barriers it would have skipped by class, batch-end barriers, and the
 // APS5_TRACE_BARRIERS budget left.
@@ -3208,6 +3335,44 @@ bool DrawOrGpuProfiled() {
     static const bool profiled = std::getenv("APS5_PROFILE_DRAW") != nullptr || Recorder::GpuTimingEnabled();
     return profiled;
 }
+
+void notePassClose(const void* site) {
+    if (DrawOrGpuProfiled()) countBarrierSite(site, PassCloseSite, 1);
+}
+
+std::array<std::atomic<std::uint64_t>, Recorder::PassCloseKinds> passCloseKinds{};
+thread_local bool passClosePending = false;
+
+void settlePassClose(std::size_t kind) {
+    if (!DrawOrGpuProfiled() || !passClosePending) return;
+    passClosePending = false;
+    passCloseKinds[kind].fetch_add(1, std::memory_order_relaxed);
+}
+
+void notePassCommand() {
+    if (!DrawOrGpuProfiled()) return;
+    settlePassClose(Recorder::PassCloseUnclassified);
+    passClosePending = true;
+}
+
+}
+
+PFN_vkGetDeviceProcAddr Recorder::CountingDeviceProc(PFN_vkGetDeviceProcAddr real) {
+    if (real == nullptr || !DrawOrGpuProfiled()) return real;
+    PFN_vkGetDeviceProcAddr expected = nullptr;
+    if (!realDeviceProc.compare_exchange_strong(expected, real, std::memory_order_acq_rel) && expected != real) return real;
+    return &countingDeviceProc;
+}
+
+void Recorder::CountOverlapRefusal(OverlapRefusal reason) {
+    if (DrawOrGpuProfiled()) overlapRefusals[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
+}
+
+std::uint64_t Recorder::PipelineBarrierCalls() {
+    return barrierCallsTotal.load(std::memory_order_relaxed);
+}
+
+namespace {
 
 void reportBarriers() {
     if (!DrawOrGpuProfiled()) return;
@@ -3251,6 +3416,22 @@ void reportBarriers() {
         AgcDriver::ProfilePrint_nid_no_patch("; validate: would emit %llu (%s) + %llu batch ends, would skip %llu; emitted/skipped by class:%s", static_cast<unsigned long long>(emitted), kinds.c_str() + 1, static_cast<unsigned long long>(validateBatchEnds.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(skipped), classes.c_str());
     }
     AgcDriver::ProfilePrint_nid_no_patch("\n");
+    {
+        const auto presentsNow = presentSerial.load(std::memory_order_relaxed);
+        const auto presents = presentsNow - barrierSitePresents.exchange(presentsNow, std::memory_order_relaxed);
+        std::uint64_t sited = 0;
+        const auto sites = barrierSiteReport(presents, sited);
+        const auto dropped = barrierSitesDropped.exchange(0, std::memory_order_relaxed);
+        const double frames = presents != 0 ? static_cast<double>(presents) : 1.0;
+        std::string refusals;
+        for (std::size_t i = 0; i < overlapRefusals.size(); ++i) {
+            char text[64];
+            std::snprintf(text, sizeof(text), " %s %.0f", OverlapRefusalNames[i], static_cast<double>(overlapRefusals[i].exchange(0, std::memory_order_relaxed)) / frames);
+            refusals += text;
+        }
+        AgcDriver::ProfilePrint_nid_no_patch("[overlap] dispatches per present by run capability:%s\n", refusals.c_str());
+        AgcDriver::ProfilePrint_nid_no_patch("[barrier-sites] %llu presents (10 s): %.0f vkCmdPipelineBarrier calls per present, %.0f class-counted barriers per present, %.0f in sites beyond the table; dispatch runs (cumulative): %llu joined, %llu flushed, %llu hazard barriers; by class@site, per present:%s\n", static_cast<unsigned long long>(presents), static_cast<double>(barrierCalls.exchange(0, std::memory_order_relaxed)) / frames, static_cast<double>(sited + dropped) / frames, static_cast<double>(dropped) / frames, static_cast<unsigned long long>(overlapJoined.load(std::memory_order_relaxed)), static_cast<unsigned long long>(overlapFlushed.load(std::memory_order_relaxed)), static_cast<unsigned long long>(overlapHazards.load(std::memory_order_relaxed)), sites.c_str());
+    }
     AgcDriver::ProfilePrint_nid_no_patch("[samples] occlusion dumps (cumulative): %llu queued (%llu inside an open pass), %llu recorded at once; %llu segments closed; %llu folds of queued dumps, %llu at capacity\n", static_cast<unsigned long long>(dumpsQueued.load(std::memory_order_relaxed)), static_cast<unsigned long long>(dumpsQueuedInPass.load(std::memory_order_relaxed)), static_cast<unsigned long long>(dumpsAtOnce.load(std::memory_order_relaxed)), static_cast<unsigned long long>(segmentsClosed.load(std::memory_order_relaxed)), static_cast<unsigned long long>(dumpFolds.load(std::memory_order_relaxed)), static_cast<unsigned long long>(capacityFolds.load(std::memory_order_relaxed)));
 }
 
@@ -3286,11 +3467,13 @@ bool Recorder::BatchStampsEnabled() {
     return GpuTimingEnabled() || DrawProfiled() || PerformanceTrace::Configured() || batchStampsRequested.load(std::memory_order_relaxed);
 }
 
-void Recorder::CountBarriers(CommandClass which, std::uint32_t count) {
+[[gnu::noinline]] void Recorder::CountBarriers(CommandClass which, std::uint32_t count) {
     const auto index = static_cast<std::size_t>(which);
     PerformanceTrace::Amount(BarrierScopes[index], count);
     if (!DrawOrGpuProfiled()) return;
+    settlePassClose(index);
     classBarriers[index].fetch_add(count, std::memory_order_relaxed);
+    countBarrierSite(__builtin_return_address(0), index, count);
 }
 
 bool Recorder::MergeBarriers() {
@@ -3311,7 +3494,26 @@ bool Recorder::ElideCovered(CommandClass which, const BarrierMask& wanted, VkAcc
 void Recorder::CountMerged(CommandClass which) {
     PerformanceTrace::Amount(BarrierMergedScopes[static_cast<std::size_t>(which)], 1);
     if (!DrawOrGpuProfiled()) return;
+    settlePassClose(static_cast<std::size_t>(which));
     classMerged[static_cast<std::size_t>(which)].fetch_add(1, std::memory_order_relaxed);
+}
+
+void Recorder::ClaimPassClose(std::size_t kind) {
+    Require(kind < PassCloseKinds, "unknown kind of command that ended a render pass");
+    if (DrawOrGpuProfiled()) settlePassClose(kind);
+}
+
+std::array<std::uint64_t, Recorder::PassCloseKinds> Recorder::PassClosesByKind() {
+    std::array<std::uint64_t, PassCloseKinds> counts{};
+    for (std::size_t kind = 0; kind < PassCloseKinds; ++kind) counts[kind] = passCloseKinds[kind].load(std::memory_order_relaxed);
+    return counts;
+}
+
+const char* Recorder::PassCloseKindName(std::size_t kind) {
+    if (kind < CommandClasses) return CommandClassNames[kind];
+    if (kind == PassCloseBindless) return "bindless-publish";
+    if (kind == PassCloseUnclassified) return "unclassified";
+    return "?";
 }
 
 bool Recorder::BarrierValidate() {
@@ -4075,6 +4277,133 @@ bool Recorder::DumpSamples(VkDeviceAddress target, std::uint64_t address, std::u
     open->samples = VK_NULL_HANDLE;
     beginSamples(*open);
     return true;
+}
+
+namespace {
+std::atomic<std::uint64_t> prologueUses{0};
+std::atomic<std::uint64_t> prologueRefusals{0};
+std::atomic<std::uint64_t> writerSplits{0};
+std::atomic<std::uint64_t> passSlotSplits{0};
+std::atomic<std::uint64_t> passSlotUses{0};
+constexpr std::size_t ArgumentRangeLimit = 64;
+
+bool rangesOverlap(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uint64_t begin, std::uint64_t end) {
+    return std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) { return range.first < end && begin < range.second; });
+}
+}
+
+std::uint64_t Recorder::PrologueUses() {
+    return prologueUses.load(std::memory_order_relaxed);
+}
+
+std::uint64_t Recorder::PrologueRefusals() {
+    return prologueRefusals.load(std::memory_order_relaxed);
+}
+
+std::uint64_t Recorder::WriterSplits() {
+    return writerSplits.load(std::memory_order_relaxed);
+}
+
+std::uint64_t Recorder::PassSlotSplits() {
+    return passSlotSplits.load(std::memory_order_relaxed);
+}
+
+std::uint64_t Recorder::PassSlotUses() {
+    return passSlotUses.load(std::memory_order_relaxed);
+}
+
+void Recorder::splitBeforePass() {
+    if (countingSamples || open->segmentActive || open->run.open || HasQueuedStores() || HasQueuedKeyStores()) return;
+    const auto next = beginExtraCommands("vkAllocateCommandBuffers recorder pass slot split");
+    const auto ended = function(endCommandBuffer, "vkEndCommandBuffer")(open->commands);
+    if (ended != VK_SUCCESS) {
+        context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, 1, &next);
+        Check(ended, "vkEndCommandBuffer recorder pass slot split");
+    }
+    open->writerSplits.push_back({open->commands, VK_NULL_HANDLE, open->writes.size(), open->reachLists.size()});
+    open->commands = next;
+    static const bool suppress = std::getenv("APS5_NO_STATE_SUPPRESSION") == nullptr;
+    open->graphicsState.Begin(next, suppress);
+    open->passSlot = open->writerSplits.size() - 1u;
+    passSlotSplits.fetch_add(1, std::memory_order_relaxed);
+}
+
+VkCommandBuffer Recorder::PassSlotCommands() {
+    if (open == nullptr || !open->renderPass.open || open->passSlot >= open->writerSplits.size()) return VK_NULL_HANDLE;
+    auto& slot = open->writerSplits[open->passSlot].slot;
+    if (slot == VK_NULL_HANDLE) slot = beginExtraCommands("vkAllocateCommandBuffers recorder pass slot");
+    passSlotUses.fetch_add(1, std::memory_order_relaxed);
+    return slot;
+}
+
+bool Recorder::PassAllows(const PassAccess& access) {
+    if (open == nullptr || !open->renderPass.open || open->passHazards.Check(access, true) != PassHazard::None) return false;
+    open->passHazards.Add(access);
+    return true;
+}
+
+VkCommandBuffer Recorder::beginExtraCommands(const char* what) {
+    VkCommandBuffer commands = VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo allocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    allocation.commandPool = context.pool;
+    allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    allocation.commandBufferCount = 1;
+    Check(context.Function<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(context.device, &allocation, &commands), what);
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    const auto result = function(beginCommandBuffer, "vkBeginCommandBuffer")(commands, &begin);
+    if (result != VK_SUCCESS) {
+        context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, 1, &commands);
+        Check(result, what);
+    }
+    return commands;
+}
+
+VkCommandBuffer Recorder::PrologueCommands(std::span<const std::pair<std::uint64_t, std::uint64_t>> reads) {
+    ensureOpen();
+    for (const auto& range : reads) {
+        if (range.first >= range.second || rangesOverlap(argumentRanges, range.first, range.second)) continue;
+        if (argumentRanges.size() == ArgumentRangeLimit) argumentRanges.erase(argumentRanges.begin());
+        argumentRanges.push_back(range);
+    }
+    const std::size_t writesFrom = open->writerSplits.empty() ? 0u : open->writerSplits.back().writes;
+    const std::size_t reachesFrom = open->writerSplits.empty() ? 0u : open->writerSplits.back().reaches;
+    const auto writtenSince = [&](std::uint64_t begin, std::uint64_t end) {
+        for (std::size_t index = writesFrom; index < open->writes.size(); ++index) {
+            if (open->writes[index].first < end && begin < open->writes[index].second) return true;
+        }
+        for (std::size_t index = reachesFrom; index < open->reachLists.size(); ++index) {
+            if (ReachesInto(*open->reachLists[index].ranges, begin, end)) return true;
+        }
+        return false;
+    };
+    if (std::any_of(reads.begin(), reads.end(), [&](const auto& range) { return range.first < range.second && writtenSince(range.first, range.second); })) {
+        prologueRefusals.fetch_add(1, std::memory_order_relaxed);
+        return VK_NULL_HANDLE;
+    }
+    auto& slot = open->writerSplits.empty() ? open->prologue : open->writerSplits.back().slot;
+    if (slot == VK_NULL_HANDLE) slot = beginExtraCommands("vkAllocateCommandBuffers recorder prologue");
+    prologueUses.fetch_add(1, std::memory_order_relaxed);
+    return slot;
+}
+
+void Recorder::SplitAfterWriter() {
+    if (!KeepRenderPass() || open == nullptr || argumentRanges.empty() || open->renderPass.open || countingSamples || open->segmentActive || open->run.open || HasQueuedStores() || HasQueuedKeyStores()) return;
+    const std::size_t writesFrom = open->writerSplits.empty() ? 0u : open->writerSplits.back().writes;
+    bool wanted = false;
+    for (std::size_t index = writesFrom; index < open->writes.size() && !wanted; ++index) wanted = rangesOverlap(argumentRanges, open->writes[index].first, open->writes[index].second);
+    if (!wanted) return;
+    const auto next = beginExtraCommands("vkAllocateCommandBuffers recorder writer split");
+    const auto ended = function(endCommandBuffer, "vkEndCommandBuffer")(open->commands);
+    if (ended != VK_SUCCESS) {
+        context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, 1, &next);
+        Check(ended, "vkEndCommandBuffer recorder writer split");
+    }
+    open->writerSplits.push_back({open->commands, VK_NULL_HANDLE, open->writes.size(), open->reachLists.size()});
+    open->commands = next;
+    static const bool suppress = std::getenv("APS5_NO_STATE_SUPPRESSION") == nullptr;
+    open->graphicsState.Begin(next, suppress);
+    writerSplits.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool Recorder::RecordMeshArguments(VkCommandBuffer commands, VkDeviceAddress record, VkDeviceAddress arguments, std::span<const std::uint32_t, 8> rules) {
@@ -6480,11 +6809,25 @@ void Recorder::Submit() {
             if (batch != nullptr && !batch->submitted) recorder.discard(std::move(batch));
         }
     } discardUnsubmitted{*this, batch};
+    if (batch->prologue != VK_NULL_HANDLE) Check(function(endCommandBuffer, "vkEndCommandBuffer")(batch->prologue), "vkEndCommandBuffer recorder prologue");
+    for (const auto& split : batch->writerSplits) {
+        if (split.slot != VK_NULL_HANDLE) Check(function(endCommandBuffer, "vkEndCommandBuffer")(split.slot), "vkEndCommandBuffer recorder writer slot");
+    }
     Check(function(endCommandBuffer, "vkEndCommandBuffer")(batch->commands), "vkEndCommandBuffer recorder");
     if (injectedSubmitFailures.load(std::memory_order_relaxed) != 0 && injectedSubmitFailures.fetch_sub(1, std::memory_order_relaxed) != 0) throw std::runtime_error("vkQueueSubmit recorder: injected failure");
     VkSubmitInfo submission{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    submission.commandBufferCount = 1;
-    submission.pCommandBuffers = &batch->commands;
+    std::vector<VkCommandBuffer> submitted;
+    if (batch->prologue != VK_NULL_HANDLE || !batch->writerSplits.empty()) {
+        submitted.reserve(2u + batch->writerSplits.size() * 2u);
+        if (batch->prologue != VK_NULL_HANDLE) submitted.push_back(batch->prologue);
+        for (const auto& split : batch->writerSplits) {
+            submitted.push_back(split.body);
+            if (split.slot != VK_NULL_HANDLE) submitted.push_back(split.slot);
+        }
+        submitted.push_back(batch->commands);
+    }
+    submission.commandBufferCount = submitted.empty() ? 1u : static_cast<std::uint32_t>(submitted.size());
+    submission.pCommandBuffers = submitted.empty() ? &batch->commands : submitted.data();
     // The timeline reaches this batch's serial when it completes (see WaitSerial).
     const std::uint64_t serial = submissions + 1;
     if (CheckpointMarkersEnabled() && batch->queue == 0 && batch->predictedSerial != 0) {
@@ -7265,6 +7608,14 @@ void Recorder::release(Batch& batch) noexcept {
         if (profile) commandBuffersFreed.fetch_add(1, std::memory_order_relaxed);
     }
     batch.commands = VK_NULL_HANDLE;
+    if (batch.prologue != VK_NULL_HANDLE) context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, 1, &batch.prologue);
+    batch.prologue = VK_NULL_HANDLE;
+    for (auto& split : batch.writerSplits) {
+        if (split.body != VK_NULL_HANDLE) context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, 1, &split.body);
+        if (split.slot != VK_NULL_HANDLE) context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, 1, &split.slot);
+    }
+    batch.writerSplits.clear();
+    batch.passSlot = ~std::size_t{0};
     if (batch.fence != VK_NULL_HANDLE && spare.size() < 64 && function(resetFences, "vkResetFences")(context.device, 1, &batch.fence) == VK_SUCCESS) {
         try {
             spare.push_back(batch.fence);

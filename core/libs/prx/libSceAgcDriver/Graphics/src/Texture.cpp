@@ -971,7 +971,7 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
         viewComponents = viewInfo.components;
 
         Check(context.Function<PFN_vkCreateImageView>("vkCreateImageView")(context.device, &viewInfo, nullptr, &view), "vkCreateImageView");
-        viewRange = {viewInfo.viewType, viewInfo.subresourceRange.levelCount, viewInfo.subresourceRange.layerCount};
+        viewRange = {viewInfo.viewType, viewInfo.subresourceRange.levelCount, viewInfo.subresourceRange.layerCount, viewInfo.subresourceRange.baseMipLevel, viewInfo.subresourceRange.baseArrayLayer};
         createFirstLayerView(descriptor, viewInfo);
         prepareBaseLevelView(descriptor, viewInfo);
         prepareSrgbView(descriptor, viewInfo);
@@ -1088,7 +1088,7 @@ Texture::Texture(const Context& context, const std::shared_ptr<StorageTexture>& 
         ChainMinLod(context, descriptor, viewInfo, minLod);
         viewComponents = viewInfo.components;
         Check(context.Function<PFN_vkCreateImageView>("vkCreateImageView")(context.device, &viewInfo, nullptr, &view), "vkCreateImageView repacked copy");
-        viewRange = {viewInfo.viewType, viewInfo.subresourceRange.levelCount, viewInfo.subresourceRange.layerCount};
+        viewRange = {viewInfo.viewType, viewInfo.subresourceRange.levelCount, viewInfo.subresourceRange.layerCount, viewInfo.subresourceRange.baseMipLevel, viewInfo.subresourceRange.baseArrayLayer};
         createFirstLayerView(descriptor, viewInfo);
         prepareBaseLevelView(descriptor, viewInfo);
     } catch (...) {
@@ -1144,7 +1144,7 @@ Texture::Texture(const Context& context, const std::shared_ptr<StorageTexture>& 
         ChainMinLod(context, descriptor, viewInfo, minLod);
         viewComponents = viewInfo.components;
         Check(context.Function<PFN_vkCreateImageView>("vkCreateImageView")(context.device, &viewInfo, nullptr, &view), "vkCreateImageView block copy");
-        viewRange = {viewInfo.viewType, viewInfo.subresourceRange.levelCount, viewInfo.subresourceRange.layerCount};
+        viewRange = {viewInfo.viewType, viewInfo.subresourceRange.levelCount, viewInfo.subresourceRange.layerCount, viewInfo.subresourceRange.baseMipLevel, viewInfo.subresourceRange.baseArrayLayer};
         createFirstLayerView(descriptor, viewInfo);
         prepareBaseLevelView(descriptor, viewInfo);
         prepareSrgbView(descriptor, viewInfo);
@@ -1204,7 +1204,7 @@ Texture::Texture(const Context& context, const std::shared_ptr<StorageTexture>& 
         ChainMinLod(context, descriptor, viewInfo, minLod);
         viewComponents = viewInfo.components;
         Check(context.Function<PFN_vkCreateImageView>("vkCreateImageView")(context.device, &viewInfo, nullptr, &view), "vkCreateImageView depth copy");
-        viewRange = {viewInfo.viewType, viewInfo.subresourceRange.levelCount, viewInfo.subresourceRange.layerCount};
+        viewRange = {viewInfo.viewType, viewInfo.subresourceRange.levelCount, viewInfo.subresourceRange.layerCount, viewInfo.subresourceRange.baseMipLevel, viewInfo.subresourceRange.baseArrayLayer};
         createFirstLayerView(descriptor, viewInfo);
         prepareBaseLevelView(descriptor, viewInfo);
         static_cast<void>(components);
@@ -1252,7 +1252,7 @@ Texture::Texture(const Context& context, const std::shared_ptr<StorageTexture>& 
         ChainMinLod(context, descriptor, viewInfo, minLod);
         viewComponents = viewInfo.components;
         Check(context.Function<PFN_vkCreateImageView>("vkCreateImageView")(context.device, &viewInfo, nullptr, &view), "vkCreateImageView sRGB copy");
-        viewRange = {viewInfo.viewType, viewInfo.subresourceRange.levelCount, viewInfo.subresourceRange.layerCount};
+        viewRange = {viewInfo.viewType, viewInfo.subresourceRange.levelCount, viewInfo.subresourceRange.layerCount, viewInfo.subresourceRange.baseMipLevel, viewInfo.subresourceRange.baseArrayLayer};
         createFirstLayerView(descriptor, viewInfo);
         prepareBaseLevelView(descriptor, viewInfo);
         sourceDescriptor = descriptor;
@@ -1489,7 +1489,7 @@ Texture::Texture(const Context& context, const std::shared_ptr<StorageTexture>& 
         ChainMinLod(context, descriptor, viewInfo, minLod);
         viewComponents = viewInfo.components;
         Check(context.Function<PFN_vkCreateImageView>("vkCreateImageView")(context.device, &viewInfo, nullptr, &view), "vkCreateImageView storage view");
-        viewRange = {viewInfo.viewType, viewInfo.subresourceRange.levelCount, viewInfo.subresourceRange.layerCount};
+        viewRange = {viewInfo.viewType, viewInfo.subresourceRange.levelCount, viewInfo.subresourceRange.layerCount, viewInfo.subresourceRange.baseMipLevel, viewInfo.subresourceRange.baseArrayLayer};
         createFirstLayerView(descriptor, viewInfo);
         prepareBaseLevelView(descriptor, viewInfo);
         prepareSrgbView(descriptor, viewInfo);
@@ -1520,12 +1520,18 @@ Texture::Texture(const Context& context, VkImage depthImage, VkFormat depthForma
     viewComponents = viewInfo.components;
     viewInfo.subresourceRange = {aspect, 0, 1, baseLayer, viewType == VK_IMAGE_VIEW_TYPE_2D ? 1u : layerCount};
     Check(context.Function<PFN_vkCreateImageView>("vkCreateImageView")(context.device, &viewInfo, nullptr, &view), "vkCreateImageView depth plane");
-    viewRange = {viewInfo.viewType, viewInfo.subresourceRange.levelCount, viewInfo.subresourceRange.layerCount};
+    viewRange = {viewInfo.viewType, viewInfo.subresourceRange.levelCount, viewInfo.subresourceRange.layerCount, viewInfo.subresourceRange.baseMipLevel, viewInfo.subresourceRange.baseArrayLayer};
     if (viewType != VK_IMAGE_VIEW_TYPE_2D_ARRAY) return;
     viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
     viewInfo.subresourceRange.layerCount = 1;
     Check(context.Function<PFN_vkCreateImageView>("vkCreateImageView")(context.device, &viewInfo, nullptr, &firstLayerView), "vkCreateImageView depth plane first layer");
-    firstLayerRange = {viewInfo.viewType, viewInfo.subresourceRange.levelCount, viewInfo.subresourceRange.layerCount};
+    firstLayerRange = {viewInfo.viewType, viewInfo.subresourceRange.levelCount, viewInfo.subresourceRange.layerCount, viewInfo.subresourceRange.baseMipLevel, viewInfo.subresourceRange.baseArrayLayer};
+}
+
+PassSampled Texture::ViewedStorageImage() const {
+    if (image != VK_NULL_HANDLE || storageSource == nullptr) return {};
+    if (viewRange.type == VK_IMAGE_VIEW_TYPE_3D) return {storageSource->Image(), viewRange.baseLevel, viewRange.levels, 0u, 0u};
+    return {storageSource->Image(), viewRange.baseLevel, viewRange.levels, viewRange.baseLayer, viewRange.layers};
 }
 
 Texture::~Texture() {
@@ -1547,7 +1553,7 @@ void Texture::createFirstLayerView(const GuestTextureResource& descriptor, VkIma
     viewInfo.viewType = line ? VK_IMAGE_VIEW_TYPE_1D : VK_IMAGE_VIEW_TYPE_2D;
     viewInfo.subresourceRange.layerCount = 1;
     Check(context.Function<PFN_vkCreateImageView>("vkCreateImageView")(context.device, &viewInfo, nullptr, &firstLayerView), "vkCreateImageView first layer");
-    firstLayerRange = {viewInfo.viewType, viewInfo.subresourceRange.levelCount, viewInfo.subresourceRange.layerCount};
+    firstLayerRange = {viewInfo.viewType, viewInfo.subresourceRange.levelCount, viewInfo.subresourceRange.layerCount, viewInfo.subresourceRange.baseMipLevel, viewInfo.subresourceRange.baseArrayLayer};
 }
 
 void Texture::prepareBaseLevelView(const GuestTextureResource& descriptor, VkImageViewCreateInfo viewInfo) {
@@ -2855,6 +2861,8 @@ bool& GpuOrderedFlush();
 bool& GpuOrderedSkipped();
 std::atomic<std::uint64_t> orderedFlushSkips{0};
 std::atomic<std::uint64_t> orderedRefreshSkips{0};
+std::atomic<std::uint64_t> dccOrderedRefreshSkips{0};
+std::atomic<std::uint64_t> dccOrderedFallbacks{0};
 std::atomic<bool> flushFailureForTest{false};
 std::atomic<int> flushFailureFiredForTest{0};
 
@@ -2929,10 +2937,11 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) 
         static_cast<void>(DiscardPendingCovered(claim->bytes, this));
     }
     static const bool refreshOrdered = std::getenv("APS5_NO_REFRESH_GPU_ORDERED") == nullptr;
-    const bool orderedEligible = refreshOrdered && !scoped && alias == nullptr && !handOverKeys.has_value() && descriptor.dccAddress == 0 && !layerPending.Any() && HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes)) != nullptr;
+    const bool dccOrdered = descriptor.dccAddress != 0 && RuntimeSwitches::Set(RuntimeSwitch::DccOrderedRefresh) && uploadedKeys == DccKeys::Uncompressed && GuestMemory::GpuMutex().HeldByThisThread();
+    const bool orderedEligible = refreshOrdered && !scoped && alias == nullptr && !handOverKeys.has_value() && (descriptor.dccAddress == 0 || dccOrdered) && !layerPending.Any() && HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes)) != nullptr;
     static const bool traceEligible = std::getenv("APS5_TRACE_FLUSH") != nullptr;
     if (traceEligible && !orderedEligible) {
-        const char* why = !refreshOrdered ? "disabled" : scoped ? "scoped" : alias != nullptr ? "alias" : handOverKeys.has_value() ? "clear hand-over" : descriptor.dccAddress != 0 ? "dcc" : layerPending.Any() ? "own layers pending" : "no host import";
+        const char* why = !refreshOrdered ? "disabled" : scoped ? "scoped" : alias != nullptr ? "alias" : handOverKeys.has_value() ? "clear hand-over" : descriptor.dccAddress != 0 && !dccOrdered ? "dcc" : layerPending.Any() ? "own layers pending" : "no host import";
         std::fprintf(stderr, "[refresh-eligible] %s\n", why);
     }
     bool orderedSkipped = false;
@@ -2955,6 +2964,7 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) 
         orderedSkipped = orderedEligible && GpuOrderedSkipped();
     }
     if (orderedSkipped) orderedRefreshSkips.fetch_add(1, std::memory_order_relaxed);
+    if (orderedSkipped && descriptor.dccAddress != 0) dccOrderedRefreshSkips.fetch_add(1, std::memory_order_relaxed);
     pruneAdoptedSources();
     if (profile && flushed) start = LookupOutcomes::Add(LookupOutcomes::PendingFlush, start);
     // `original` holds the guest bytes the image was last uploaded from or written back as; while the
@@ -3148,6 +3158,10 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) 
                 borrowedUnits.clear();
             }
         }
+    }
+    if (orderedSkipped && descriptor.dccAddress != 0 && !direct) {
+        dccOrderedFallbacks.fetch_add(1, std::memory_order_relaxed);
+        if (auto* recorder = Recorder::Active(); recorder != nullptr) recorder->SyncThrough(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     }
     if (orderedSkipped) {
         changed.assign(trackedLayers, true);
@@ -7412,7 +7426,7 @@ void StorageTexture::NoteRefreshWork() {
 }
 
 StorageTexture::OrderedSkipCounts StorageTexture::TakeOrderedSkipCounts() {
-    return {orderedFlushSkips.exchange(0, std::memory_order_relaxed), orderedRefreshSkips.exchange(0, std::memory_order_relaxed)};
+    return {orderedFlushSkips.exchange(0, std::memory_order_relaxed), orderedRefreshSkips.exchange(0, std::memory_order_relaxed), dccOrderedRefreshSkips.exchange(0, std::memory_order_relaxed), dccOrderedFallbacks.exchange(0, std::memory_order_relaxed)};
 }
 
 void StorageTexture::SetFlushFailureForTest(bool fail) {
@@ -8078,6 +8092,17 @@ std::shared_ptr<StorageTexture> StorageTexture::FindLive(std::uint64_t address, 
     for (auto it = live.textures.rbegin(); it != live.textures.rend(); ++it) {
         auto* texture = *it;
         if (texture->released || !texture->Cached() || texture->descriptor.baseAddress != address || texture->guestBytes != bytes) continue;
+        return texture->weak_from_this().lock();
+    }
+    return nullptr;
+}
+
+std::shared_ptr<StorageTexture> StorageTexture::FindLiveAt(std::uint64_t address) {
+    auto& live = Live();
+    std::lock_guard lock(live.mutex);
+    for (auto it = live.textures.rbegin(); it != live.textures.rend(); ++it) {
+        auto* texture = *it;
+        if (texture->released || !texture->Cached() || texture->descriptor.baseAddress != address) continue;
         return texture->weak_from_this().lock();
     }
     return nullptr;

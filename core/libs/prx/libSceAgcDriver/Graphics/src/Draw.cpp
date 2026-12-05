@@ -918,9 +918,105 @@ void completeSnapshotWrites(std::span<const GuestMemorySnapshot> snapshots) {
     }
 }
 
+constexpr std::size_t ForcedPassReasons = 10;
+constexpr std::array<const char*, ForcedPassReasons> ForcedPassNames{"index behind a GPU write", "capture", "reads its target", "GPU indirect", "mesh indirect", "tessellation capture", "bindless heap", "staged", "staged merge", "pixel LDS"};
+std::array<std::atomic<std::uint64_t>, ForcedPassReasons> forcedPasses{};
+
+void CountForcedPass(const std::array<bool, ForcedPassReasons>& forcedBy) {
+    for (std::size_t i = 0; i < ForcedPassReasons; ++i) {
+        if (forcedBy[i]) forcedPasses[i].fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 DrawProfile& Profile() {
     static DrawProfile profile;
     return profile;
+}
+
+constexpr std::size_t SlowLookupSteps = static_cast<std::size_t>(SlowTargetLookupStep::Count);
+constexpr std::size_t SlowLookupBuckets = 5;
+constexpr std::array<const char*, SlowLookupBuckets> SlowLookupBucketNames{"1-2 ms", "2-4", "4-8", "8-16", ">=16"};
+
+struct SlowTargetLookups {
+    AgcDriver::Mutex mutex;
+    std::uint64_t count = 0;
+    double us = 0;
+    std::array<std::uint64_t, SlowLookupBuckets> buckets{};
+    std::array<std::uint64_t, SlowLookupSteps> steps{};
+    std::array<double, SlowLookupSteps> stepUs{};
+    std::array<std::uint64_t, SlowLookupSteps> waitedSteps{};
+    std::array<double, SlowLookupSteps> waitedUs{};
+    std::uint64_t pages = 0;
+    std::uint64_t dcc = 0;
+    double slowestUs = 0;
+    double slowestWaitUs = 0;
+    std::uint64_t slowestAddress = 0;
+    std::uint64_t slowestBytes = 0;
+    std::uint64_t slowestPages = 0;
+    bool slowestDcc = false;
+    SlowTargetLookupStep slowestStep = SlowTargetLookupStep::Other;
+};
+
+SlowTargetLookups& slowTargetLookups() {
+    static SlowTargetLookups lookups;
+    return lookups;
+}
+
+void noteSlowTargetLookup(const SlowTargetLookupSample& sample, std::uint64_t address, std::uint64_t bytes, bool dcc, std::uint64_t pages) {
+    const auto classified = ClassifySlowTargetLookup(sample);
+    const auto step = static_cast<std::size_t>(classified.step);
+    auto& lookups = slowTargetLookups();
+    std::lock_guard lock(lookups.mutex);
+    ++lookups.count;
+    lookups.us += sample.totalUs;
+    ++lookups.buckets[SlowTargetLookupBucket(sample.totalUs)];
+    ++lookups.steps[step];
+    lookups.stepUs[step] += sample.totalUs;
+    if (classified.waited) {
+        ++lookups.waitedSteps[step];
+        lookups.waitedUs[step] += sample.waitUs;
+    }
+    lookups.pages += pages;
+    if (dcc) ++lookups.dcc;
+    if (sample.totalUs > lookups.slowestUs) {
+        lookups.slowestUs = sample.totalUs;
+        lookups.slowestWaitUs = sample.waitUs;
+        lookups.slowestAddress = address;
+        lookups.slowestBytes = bytes;
+        lookups.slowestPages = pages;
+        lookups.slowestDcc = dcc;
+        lookups.slowestStep = classified.step;
+    }
+}
+
+void reportSlowTargetLookups() {
+    auto& lookups = slowTargetLookups();
+    std::lock_guard lock(lookups.mutex);
+    char line[1024];
+    int n = std::snprintf(line, sizeof(line), "[target-lookups] 10 s: %llu resident target lookups >= 1 ms, %.1f ms (", static_cast<unsigned long long>(lookups.count), lookups.us / 1000.0);
+    const auto room = [&] { return n > 0 && static_cast<std::size_t>(n) < sizeof(line); };
+    for (std::size_t bucket = 0; bucket < SlowLookupBuckets && room(); ++bucket) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "%s%s %llu", bucket == 0 ? "" : ", ", SlowLookupBucketNames[bucket], static_cast<unsigned long long>(lookups.buckets[bucket]));
+    if (room()) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "); by longest step (count, ms; of them waiting on the GPU for half the lookup or more: count, wait ms):");
+    for (std::size_t step = 0; step < SlowLookupSteps && room(); ++step) {
+        if (lookups.steps[step] == 0) continue;
+        n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), " %s %llu %.1f, waited %llu %.1f;", SlowTargetLookupStepName(static_cast<SlowTargetLookupStep>(step)), static_cast<unsigned long long>(lookups.steps[step]), lookups.stepUs[step] / 1000.0, static_cast<unsigned long long>(lookups.waitedSteps[step]), lookups.waitedUs[step] / 1000.0);
+    }
+    if (room()) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), " with DCC %llu, pages walked %llu", static_cast<unsigned long long>(lookups.dcc), static_cast<unsigned long long>(lookups.pages));
+    if (lookups.count != 0 && room()) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "; slowest %.1f ms (waited %.1f) at 0x%llx, %llu bytes, DCC %d, pages walked %llu, longest step %s", lookups.slowestUs / 1000.0, lookups.slowestWaitUs / 1000.0, static_cast<unsigned long long>(lookups.slowestAddress), static_cast<unsigned long long>(lookups.slowestBytes), lookups.slowestDcc ? 1 : 0, static_cast<unsigned long long>(lookups.slowestPages), SlowTargetLookupStepName(lookups.slowestStep));
+    AgcDriver::ProfilePrint_nid_no_patch("%s\n", line);
+    lookups.count = 0;
+    lookups.us = 0;
+    lookups.buckets.fill(0);
+    lookups.steps.fill(0);
+    lookups.stepUs.fill(0);
+    lookups.waitedSteps.fill(0);
+    lookups.waitedUs.fill(0);
+    lookups.pages = 0;
+    lookups.dcc = 0;
+    lookups.slowestUs = lookups.slowestWaitUs = 0;
+    lookups.slowestAddress = lookups.slowestBytes = lookups.slowestPages = 0;
+    lookups.slowestDcc = false;
+    lookups.slowestStep = SlowTargetLookupStep::Other;
 }
 
 // Adds one draw's phases to the totals and prints the [draws] and [rescache] lines every 10 s.
@@ -991,6 +1087,36 @@ void reportDraw(const std::array<double, PhaseCount>& us, const ShaderResources:
         n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "%s%s %llu", listed ? ", " : " (", PassBreakNames[i], static_cast<unsigned long long>(count));
         listed = true;
     }
+    bool forcedListed = false;
+    for (std::size_t i = 0; i < ForcedPassReasons && room(); ++i) {
+        const auto count = forcedPasses[i].exchange(0, std::memory_order_relaxed);
+        if (count == 0) continue;
+        n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "%s%s %llu", forcedListed ? ", " : "; forced by ", ForcedPassNames[i], static_cast<unsigned long long>(count));
+        forcedListed = true;
+    }
+    static std::array<std::uint64_t, 3> reportedPrologue{};
+    const std::array<std::uint64_t, 3> prologue{Recorder::PrologueUses(), Recorder::PrologueRefusals(), Recorder::WriterSplits()};
+    if (prologue != reportedPrologue && room()) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "; indirect rewrites ahead of the pass %llu, refused %llu, writer splits %llu", static_cast<unsigned long long>(prologue[0] - reportedPrologue[0]), static_cast<unsigned long long>(prologue[1] - reportedPrologue[1]), static_cast<unsigned long long>(prologue[2] - reportedPrologue[2]));
+    reportedPrologue = prologue;
+    static std::array<std::uint64_t, 2> reportedSlots{};
+    const std::array<std::uint64_t, 2> slots{Recorder::PassSlotSplits(), Recorder::PassSlotUses()};
+    if (slots != reportedSlots && room()) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "; pass slots %llu, bindless publications into them %llu", static_cast<unsigned long long>(slots[0] - reportedSlots[0]), static_cast<unsigned long long>(slots[1] - reportedSlots[1]));
+    reportedSlots = slots;
+    static std::array<std::uint64_t, Recorder::PassCloseKinds> reportedCloses{};
+    const auto closes = Recorder::PassClosesByKind();
+    if (closes != reportedCloses && room()) {
+        std::array<std::size_t, Recorder::PassCloseKinds> order{};
+        for (std::size_t kind = 0; kind < order.size(); ++kind) order[kind] = kind;
+        std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return closes[a] - reportedCloses[a] > closes[b] - reportedCloses[b]; });
+        n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "; passes ended by a command, by kind:");
+        for (std::size_t rank = 0; rank < 8u && room(); ++rank) {
+            const auto kind = order[rank];
+            const auto count = closes[kind] - reportedCloses[kind];
+            if (count == 0u) break;
+            n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), " %s %llu", Recorder::PassCloseKindName(kind), static_cast<unsigned long long>(count));
+        }
+    }
+    reportedCloses = closes;
     if (room()) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "%s, %llu draws continued one; waited or synchronous because:", listed ? ")" : "", static_cast<unsigned long long>(profile.passesContinued));
     for (std::size_t i = SyncNone + 1; i < SyncCount && room(); ++i) {
         if (profile.reasons[i] != 0) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), " %s %llu", SyncReasonNames[i], static_cast<unsigned long long>(profile.reasons[i]));
@@ -1032,6 +1158,7 @@ void reportDraw(const std::array<double, PhaseCount>& us, const ShaderResources:
         n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), " %s %llu", DrawRecipeMissName(static_cast<DrawRecipeMiss>(i)), static_cast<unsigned long long>(profile.recipeMisses[i]));
     }
     AgcDriver::ProfilePrint_nid_no_patch("%s\n", line);
+    reportSlowTargetLookups();
     AgcDriver::ProfilePrint_nid_no_patch("[rescache] draws: %llu hits, %llu misses, %llu invalidated, %llu uncacheable; validation memo %llu hits / %llu misses (which key words the misses differ in: the miss churn line)\n", static_cast<unsigned long long>(profile.cacheHits), static_cast<unsigned long long>(profile.cacheMisses), static_cast<unsigned long long>(profile.cacheInvalidated), static_cast<unsigned long long>(profile.uncacheable), static_cast<unsigned long long>(profile.validateHits), static_cast<unsigned long long>(profile.validateMisses));
     const auto address = AddressDrawReuseCounters();
     if (address != profile.addressSeen) {
@@ -1442,6 +1569,37 @@ void CountEmptyIndirectDraw(double readMs) {
     std::lock_guard lock(stats.mutex);
     ++stats.indirectEmpty;
     stats.indirectReadUs += readMs * 1000.0;
+}
+
+SlowTargetLookupClass ClassifySlowTargetLookup(const SlowTargetLookupSample& sample) {
+    SlowTargetLookupClass classified;
+    constexpr auto other = static_cast<std::size_t>(SlowTargetLookupStep::Other);
+    double named = 0;
+    for (std::size_t step = 0; step < SlowLookupSteps; ++step) {
+        if (step != other) named += std::max(0.0, sample.stepUs[step]);
+    }
+    classified.otherUs = std::max(0.0, sample.totalUs - named) + std::max(0.0, sample.stepUs[other]);
+    double longest = classified.otherUs;
+    for (std::size_t step = 0; step < SlowLookupSteps; ++step) {
+        if (step == other || sample.stepUs[step] <= longest) continue;
+        longest = sample.stepUs[step];
+        classified.step = static_cast<SlowTargetLookupStep>(step);
+    }
+    classified.waited = sample.totalUs > 0 && sample.waitUs * 2.0 >= sample.totalUs;
+    return classified;
+}
+
+const char* SlowTargetLookupStepName(SlowTargetLookupStep step) {
+    constexpr std::array<const char*, SlowLookupSteps> names{"pending flush", "image made", "refresh compare", "dcc keys", "upload", "clear materialization", "other"};
+    const auto index = static_cast<std::size_t>(step);
+    Require(index < names.size(), "unknown slow target lookup step");
+    return names[index];
+}
+
+std::size_t SlowTargetLookupBucket(double us) {
+    std::size_t bucket = 0;
+    for (double bound = 2000.0; bucket + 1 < SlowLookupBuckets && us >= bound; bound *= 2.0) ++bucket;
+    return bucket;
 }
 
 std::uint64_t EmptyIndirectDrawCount() {
@@ -2375,9 +2533,13 @@ std::shared_ptr<StorageTexture> refreshResidentTarget(const Context& context, co
     const GuestMemory::GpuWaitScope waitScope("refresh resident target", color.address, color.bytes);
     const auto lookupStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto walkedBefore = profile ? GuestMemory::ThreadCollectedBytes() : 0;
+    const auto waitedBefore = profile ? Recorder::ThreadWaitedMs() : 0.0;
+    const auto outcomesBefore = profile ? ThreadLookupOutcomes().ms : std::array<double, LookupOutcomes::Count>{};
+    auto clearStart = lookupStart;
     std::shared_ptr<StorageTexture> resident;
     try {
         resident = lookup();
+        if (profile) clearStart = std::chrono::steady_clock::now();
         if (resident != nullptr) materializeRegisterClear(context, color, *resident);
     } catch (const std::exception& error) {
         resident = nullptr;
@@ -2389,14 +2551,33 @@ std::shared_ptr<StorageTexture> refreshResidentTarget(const Context& context, co
     if (resident != nullptr) materializeCmaskClear(context, color, resident);
     if (resident != nullptr) materializeMipClear(context, color, resident);
     if (profile) {
-        const auto lookupUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - lookupStart).count();
+        const auto lookupEnd = std::chrono::steady_clock::now();
+        const auto lookupUs = std::chrono::duration<double, std::micro>(lookupEnd - lookupStart).count();
+        const auto pages = (GuestMemory::ThreadCollectedBytes() - walkedBefore) / 4096;
         ++outcome.targetLookups;
         if (lookupUs >= 1000.0) {
             ++outcome.slowLookups;
             outcome.slowLookupUs += lookupUs;
+            const auto& outcomesAfter = ThreadLookupOutcomes().ms;
+            const auto spent = [&](std::initializer_list<LookupOutcomes::Kind> kinds) {
+                double ms = 0;
+                for (const auto kind : kinds) ms += outcomesAfter[kind] - outcomesBefore[kind];
+                return ms * 1000.0;
+            };
+            SlowTargetLookupSample sample;
+            sample.totalUs = lookupUs;
+            sample.waitUs = std::max(0.0, Recorder::ThreadWaitedMs() - waitedBefore) * 1000.0;
+            const auto at = [&](SlowTargetLookupStep step) -> double& { return sample.stepUs[static_cast<std::size_t>(step)]; };
+            at(SlowTargetLookupStep::Flush) = spent({LookupOutcomes::PendingFlush});
+            at(SlowTargetLookupStep::Create) = spent({LookupOutcomes::StorageMade});
+            at(SlowTargetLookupStep::Compare) = spent({LookupOutcomes::RefreshUnchanged, LookupOutcomes::RefreshCompared, LookupOutcomes::RefreshProved});
+            at(SlowTargetLookupStep::Keys) = spent({LookupOutcomes::DccScan});
+            at(SlowTargetLookupStep::Upload) = spent({LookupOutcomes::UploadDirect, LookupOutcomes::UploadCpu, LookupOutcomes::UploadClear});
+            at(SlowTargetLookupStep::Clear) = std::chrono::duration<double, std::micro>(lookupEnd - clearStart).count();
+            noteSlowTargetLookup(sample, color.address, color.bytes, color.dccAddress != 0, pages);
         }
         outcome.lookupUs += lookupUs;
-        outcome.pagesWalked += (GuestMemory::ThreadCollectedBytes() - walkedBefore) / 4096;
+        outcome.pagesWalked += pages;
         const bool fullScissor = state.scissor.offset.x <= 0 && state.scissor.offset.y <= 0 && state.scissor.extent.width >= color.extent.width && state.scissor.extent.height >= color.extent.height;
         ++(fullScissor ? outcome.fullScissorLookups : outcome.partialLookups);
     }
@@ -2745,11 +2926,20 @@ void recordDrawCommands(const Context& context, VkCommandBuffer commands, const 
 // the record's dword as the first vertex / instance, and the constant is what the fixed-function
 // fetch must start at). The scratch is kept until the batch completed. Returns whether a copy was
 // rewritten; `argumentBuffer`/`argumentOffset` receive where the draw reads the records.
-bool recordIndirectArguments(const Context& context, VkCommandBuffer commands, Recorder* recorder, bool recorded, const IndirectRecord& indirect, std::unique_ptr<DeviceBuffer>& scratch, std::shared_ptr<Buffer>& snapshot, VkBuffer& argumentBuffer, VkDeviceSize& argumentOffset, const std::function<void(std::uint32_t)>& countBarrier) {
-    using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
-    const auto* args = indirect.args;
+struct IndirectArguments {
+    bool rewritten = false;
+    bool inPlace = false;
+    bool copy = false;
+};
+
+void recordIndirectBarrier(const Context& context, VkCommandBuffer commands, const std::function<void(std::uint32_t)>& countBarrier) {
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
     countBarrier(1);
+}
+
+IndirectArguments planIndirectArguments(const Context& context, Recorder* recorder, const IndirectRecord& indirect, std::shared_ptr<Buffer>& snapshot, VkBuffer& argumentBuffer, VkDeviceSize& argumentOffset) {
+    using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
+    const auto* args = indirect.args;
     const bool rewritten = args->vertexRule == Rule::Constant || args->instanceRule == Rule::Constant;
     const auto bytes = static_cast<std::size_t>(args->RangeBytes());
     const auto* source = reinterpret_cast<const std::byte*>(args->arguments);
@@ -2764,16 +2954,23 @@ bool recordIndirectArguments(const Context& context, VkCommandBuffer commands, R
         }
         argumentBuffer = snapshot->Handle();
         argumentOffset = 0;
-        return rewritten;
-    }
-    if (recorded) {
-        // Read in place from the import when the batch runs (a synchronous draw waits for its own).
-        recorder->NotePendingRead(args->arguments, static_cast<std::size_t>(args->RangeBytes()), Recorder::ReadKind::Indirect);
-        if (args->countIndirect) recorder->NotePendingRead(args->countAddress, 4, Recorder::ReadKind::Indirect);
+        return {rewritten, false, false};
     }
     argumentBuffer = indirect.argumentImport->buffer;
     argumentOffset = HostImportOffset(*indirect.argumentImport, args->arguments);
-    if (!rewritten) return false;
+    return {rewritten, true, rewritten};
+}
+
+void noteIndirectReads(Recorder& recorder, const IndirectRecord& indirect) {
+    const auto* args = indirect.args;
+    recorder.NotePendingRead(args->arguments, static_cast<std::size_t>(args->RangeBytes()), Recorder::ReadKind::Indirect);
+    if (args->countIndirect) recorder.NotePendingRead(args->countAddress, 4, Recorder::ReadKind::Indirect);
+}
+
+void recordIndirectCopy(const Context& context, VkCommandBuffer commands, const IndirectRecord& indirect, std::unique_ptr<DeviceBuffer>& scratch, VkBuffer& argumentBuffer, VkDeviceSize& argumentOffset, const std::function<void(std::uint32_t)>& countBarrier) {
+    using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
+    const auto* args = indirect.args;
+    const auto bytes = static_cast<std::size_t>(args->RangeBytes());
     scratch = std::make_unique<DeviceBuffer>(context, bytes, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     CopyBuffer(context, commands, argumentBuffer, argumentOffset, scratch->Handle(), 0, bytes);
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -2788,7 +2985,14 @@ bool recordIndirectArguments(const Context& context, VkCommandBuffer commands, R
     countBarrier(1);
     argumentBuffer = scratch->Handle();
     argumentOffset = 0;
-    return true;
+}
+
+bool recordIndirectArguments(const Context& context, VkCommandBuffer commands, Recorder* recorder, bool recorded, const IndirectRecord& indirect, std::unique_ptr<DeviceBuffer>& scratch, std::shared_ptr<Buffer>& snapshot, VkBuffer& argumentBuffer, VkDeviceSize& argumentOffset, const std::function<void(std::uint32_t)>& countBarrier) {
+    recordIndirectBarrier(context, commands, countBarrier);
+    const auto plan = planIndirectArguments(context, recorder, indirect, snapshot, argumentBuffer, argumentOffset);
+    if (plan.inPlace && recorded) noteIndirectReads(*recorder, indirect);
+    if (plan.copy) recordIndirectCopy(context, commands, indirect, scratch, argumentBuffer, argumentOffset, countBarrier);
+    return plan.rewritten;
 }
 
 void recordCaptureBarrier(const Context& context, VkCommandBuffer commands) {
@@ -3209,8 +3413,13 @@ bool ParallelAtlasEnabled() {
     return enabled;
 }
 
-bool serveBindlessTables(const Context& context, Recorder& recorder, std::span<const CompiledShader> shaders) {
-    if (BindlessHeapStages(shaders) == 0u) return false;
+struct ServedHeap {
+    bool heap = false;
+    std::optional<std::vector<PassSampled>> images;
+};
+
+ServedHeap serveBindlessTables(const Context& context, Recorder& recorder, std::span<const CompiledShader> shaders) {
+    if (BindlessHeapStages(shaders) == 0u) return {};
     Require(context.bindlessTable != nullptr && context.textureService != nullptr, "a bindless image draw needs the device's descriptor heap and texture service");
     std::vector<BindlessTableRegistration> tables;
     for (const auto& shader : shaders) {
@@ -3218,8 +3427,7 @@ bool serveBindlessTables(const Context& context, Recorder& recorder, std::span<c
     }
     std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
     if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
-    ServeBindlessTables(context, recorder, tables);
-    return true;
+    return {true, ServeBindlessTables(context, recorder, tables)};
 }
 
 std::uint64_t timingVariant(std::span<const CompiledShader> shaders) {
@@ -3356,7 +3564,8 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         recorder->FlushStores();
         outcome.storesFlushed = true;
     }
-    const bool heap = serveBindlessTables(context, *recorder, shaders);
+    const auto served = serveBindlessTables(context, *recorder, shaders);
+    const bool keepHeapPass = served.heap && served.images.has_value() && Recorder::KeepRenderPass();
     const bool capture = CaptureInputsEnabled();
     const bool meshIndirect = state.stages.mesh && args != nullptr;
     const bool captured = state.stages.mesh && state.tessellationCapture != nullptr;
@@ -3393,6 +3602,9 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         }
     }
     for (const auto image : record.multisampleImages) passAttachments.EmplaceBack(PassAttachment{image, true, 0u, 0u, 0u});
+    const std::span<const PassSampled> heapSampled = keepHeapPass ? std::span<const PassSampled>(*served.images) : std::span<const PassSampled>{};
+    const bool heapReadsTarget = std::any_of(heapSampled.begin(), heapSampled.end(), [&](const PassSampled& sampled) { return std::any_of(passAttachments.Span().begin(), passAttachments.Span().end(), [&](const PassAttachment& attachment) { return SampledOverlaps(sampled, attachment); }); });
+    const bool heap = served.heap && (!keepHeapPass || heapReadsTarget);
     const bool unknownMemory = addressBased || resources.UsesAddressTable() || resources.HasCopiedWrites();
     static_cast<void>(StorageTexture::StoreDrawnLinearTouching("draw access", [&](std::uint64_t begin, std::uint64_t end) { return std::any_of(passReads.begin(), passReads.end(), [&](const auto& read) { return read.first < end && begin < read.second; }) || resources.WritesOverlap(begin, static_cast<std::size_t>(end - begin)); }, unknownMemory));
     const auto drawUse = resources.BeginDrawUse(*recorder);
@@ -3423,12 +3635,56 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         passWrites = hazardWrites;
         passWriteOnly = writeOnly;
     }
-    const PassAccess passAccess{passReads, passWrites, passImages, passAttachments.Span(), unknownMemory, unknownWrites, passWriteOnly};
+    const PassAccess passAccess{passReads, passWrites, passImages, passAttachments.Span(), unknownMemory, unknownWrites, passWriteOnly, heapSampled};
     const bool fenced = state.depth.has_value() || !record.proxies.empty();
     resources.RequireGuestBuffers();
     if (UsesMeshWindow(shaders)) PrepareMeshWindow(context);
     const bool parallelThis = ParallelAtlasEnabled() && !DrawFaultTokens() && state.depth.has_value() && !state.hasColorTarget && state.samples == 1u && !state.rasterizerDiscard && pipeline->DynamicRendering() && !pipeline->BindsColor() && !recorder->CountingSamples() && !gpuIndirect && !meshIndirect && !captured;
-    const auto start = recorder->StartDrawPass(passKey, inputs.indexInputBehindGpuWrite || capture || readsTarget || gpuIndirect || meshIndirect || captured || heap || !record.staged.empty() || mergePass == MergePass::Stage || PixelFunctionLdsSubgroup(shaders) != 0u, fenced, passAccess, parallelThis);
+    std::unique_ptr<DeviceBuffer> scratch;
+    std::shared_ptr<Buffer> argumentSnapshot;
+    std::shared_ptr<Buffer> meshArguments;
+    VkBuffer argumentBuffer = VK_NULL_HANDLE;
+    VkDeviceSize argumentOffset = 0;
+    bool rewritten = false;
+    const bool keepIndirect = Recorder::KeepRenderPass() && !captured && !capture;
+    std::optional<IndirectArguments> keptIndirect;
+    if (keepIndirect && gpuIndirect && !meshIndirect) {
+        keptIndirect = planIndirectArguments(context, recorder, *record.indirect, argumentSnapshot, argumentBuffer, argumentOffset);
+        rewritten = keptIndirect->rewritten;
+    }
+    const auto argumentReads = [&] {
+        std::array<std::pair<std::uint64_t, std::uint64_t>, 2> reads{};
+        const auto* args = record.indirect->args;
+        reads[0] = {args->arguments, args->arguments + args->RangeBytes()};
+        if (args->countIndirect) reads[1] = {args->countAddress, args->countAddress + 4};
+        return reads;
+    };
+    if (keptIndirect.has_value() && keptIndirect->copy) {
+        const auto reads = argumentReads();
+        if (const auto prologue = recorder->PrologueCommands(reads); prologue != VK_NULL_HANDLE) {
+            recordIndirectBarrier(context, prologue, countBarrier);
+            recordIndirectCopy(context, prologue, *record.indirect, scratch, argumentBuffer, argumentOffset, countBarrier);
+            recorder->Keep(std::shared_ptr<DeviceBuffer>(std::move(scratch)));
+            keptIndirect->copy = false;
+        }
+    }
+    const bool meshOnGpu = meshIndirect && record.indirect->path == IndirectDrawPath::Gpu && (record.indirect->argumentImport == nullptr || record.indirect->argumentImport->address != 0);
+    const bool keptMesh = keepIndirect && meshIndirect && !meshOnGpu;
+    bool hoistedMesh = false;
+    if (keepIndirect && meshOnGpu && record.indirect->argumentImport != nullptr) {
+        const auto reads = argumentReads();
+        if (const auto prologue = recorder->PrologueCommands(reads); prologue != VK_NULL_HANDLE) {
+            meshArguments = recordMeshArguments(context, prologue, recorder, true, state, draw, *record.indirect, countBarrier, inputs.restartTable);
+            argumentBuffer = meshArguments->Handle();
+            recorder->Keep(meshArguments);
+            hoistedMesh = true;
+        }
+    }
+    const bool indirectForced = gpuIndirect && !(keptIndirect.has_value() && !keptIndirect->copy) && !hoistedMesh;
+    const bool meshForced = meshIndirect && !keptMesh && !hoistedMesh;
+    const std::array<bool, ForcedPassReasons> forcedBy{inputs.indexInputBehindGpuWrite, capture, readsTarget, indirectForced, meshForced, captured, heap, !record.staged.empty(), mergePass == MergePass::Stage, PixelFunctionLdsSubgroup(shaders) != 0u};
+    const auto start = recorder->StartDrawPass(passKey, std::ranges::any_of(forcedBy, [](bool forced) { return forced; }), fenced, passAccess, parallelThis, keepHeapPass);
+    if (start.reason == PassBreak::Forced) CountForcedPass(forcedBy);
     if (record.spaceKeep != nullptr) *record.spaceKeep = reserveSpaceKeep(*recorder, resources);
     for (const auto& target : record.multisampleTargets) KeepMultisampleTarget_nid_no_patch(target);
     const bool continued = start.continued;
@@ -3437,6 +3693,11 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     outcome.passBreak = start.reason;
     const auto commands = start.commands;
     auto& recording = recorder->GraphicsState();
+    if (keptIndirect.has_value() && keptIndirect->inPlace) noteIndirectReads(*recorder, *record.indirect);
+    if (keptMesh) {
+        meshArguments = recordMeshArguments(context, VK_NULL_HANDLE, recorder, true, state, draw, *record.indirect, countBarrier, inputs.restartTable);
+        argumentBuffer = meshArguments->Handle();
+    }
     if (!continued) {
         recorder->PrepareSampleSlot();
         PerformanceTrace::Amount(PerformanceTrace::RenderPassScope, 1);
@@ -3458,12 +3719,6 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         }
         recorder->NoteAccess(CommandClass::Draw, Recorder::Access{reads, resources.GpuWrites(), images, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | inputs.shaderStages, resources.HoldsLease()});
     }
-    std::unique_ptr<DeviceBuffer> scratch;
-    std::shared_ptr<Buffer> argumentSnapshot;
-    std::shared_ptr<Buffer> meshArguments;
-    VkBuffer argumentBuffer = VK_NULL_HANDLE;
-    VkDeviceSize argumentOffset = 0;
-    bool rewritten = false;
     if (!meshIndirect && !inputs.restartTable.empty()) meshArguments = directMeshArguments(context, draw, inputs.restartTable);
     static const bool timeEachDraw = std::getenv("APS5_PROFILE_GPU_DRAWS") != nullptr;
     auto eachDrawTiming = Recorder::NoTiming;
@@ -3487,8 +3742,10 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
             proxy->RecordAttachmentProxyLoad(cb, VK_IMAGE_LAYOUT_GENERAL);
             countBarrier(2);
         }
-        if (start.barrier) {
-            const VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+        if (start.barrier && start.covered && !capture && record.proxies.empty()) {
+            Recorder::CountMerged(CommandClass::Draw);
+        } else if (start.barrier) {
+            const VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | Recorder::PassStartReads()};
             context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0, 1, &before, 0, nullptr, 0, nullptr);
             countBarrier(1);
         }
@@ -3504,9 +3761,12 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
             countBarrier(1);
             meshArguments = state.tessellationCapture->header;
             argumentBuffer = meshArguments->Handle();
-        } else if (meshIndirect) {
+        } else if (meshIndirect && !keptMesh && !hoistedMesh) {
             meshArguments = recordMeshArguments(context, cb, recorder, true, state, draw, *record.indirect, countBarrier, inputs.restartTable);
             argumentBuffer = meshArguments->Handle();
+        } else if (gpuIndirect && keptIndirect.has_value()) {
+            recordIndirectBarrier(context, cb, countBarrier);
+            if (keptIndirect->copy) recordIndirectCopy(context, cb, *record.indirect, scratch, argumentBuffer, argumentOffset, countBarrier);
         } else if (gpuIndirect) {
             rewritten = recordIndirectArguments(context, cb, recorder, true, *record.indirect, scratch, argumentSnapshot, argumentBuffer, argumentOffset, countBarrier);
         }

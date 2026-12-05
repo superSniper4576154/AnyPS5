@@ -104,6 +104,7 @@ DeviceImageKeys::Insertion DeviceImageKeys::Insert(const Key& key, const DeviceI
     bool found = false;
     if (const auto bucket = place(words, key, found); bucket.has_value() && found) {
         store(*bucket);
+        updated = true;
         return Insertion::Updated;
     }
     if ((entries + 1u) * 2u > Buckets() && !grow()) return Insertion::Full;

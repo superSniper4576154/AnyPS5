@@ -58,6 +58,7 @@ using AgcDriver::Graphics::BindlessTableRegistration;
 using AgcDriver::Graphics::BindlessUse;
 using AgcDriver::Graphics::Buffer;
 using AgcDriver::Graphics::Check;
+using AgcDriver::Graphics::PassSampled;
 using AgcDriver::Graphics::Context;
 using AgcDriver::Graphics::PresentCompareMode;
 using AgcDriver::Graphics::DescriptorHeap;
@@ -569,6 +570,18 @@ public:
         return resolution;
     }
     bool Current(const BindlessResolution&) override { return true; }
+    std::optional<PassSampled> ViewedImage(const BindlessResolution& resolution) override {
+        if (!reportImages) return std::nullopt;
+        const auto owner = std::static_pointer_cast<std::uint32_t>(resolution.owner);
+        if (owner == nullptr) return PassSampled{};
+        return FakeImage(*owner);
+    }
+    static PassSampled FakeImage(std::uint32_t image) {
+        const std::uint64_t id = 0x1000u + image;
+        VkImage handle = VK_NULL_HANDLE;
+        std::memcpy(&handle, &id, sizeof(handle));
+        return {handle, image % 4u, 1u + image % 3u, image % 5u, 1u + image % 2u};
+    }
     std::uint64_t SourceGeneration(const BindlessResolution& resolution) override {
         const auto owner = std::static_pointer_cast<std::uint32_t>(resolution.owner);
         if (owner == nullptr) return 0u;
@@ -590,6 +603,7 @@ public:
     std::atomic<std::uint64_t> refreshes{0};
     std::set<std::uint32_t> reused;
     std::set<std::uint32_t> dcc;
+    bool reportImages = false;
     std::map<std::uint32_t, std::uint64_t> sources;
 
 private:
@@ -735,6 +749,21 @@ void serviceTests(const Device& device) {
     recorder.Submit();
     recorder.Sync();
     Require(fixture.Check("primed table", all) == 0u, "the primed table read wrong texels");
+    Require(!service.ServedImages(served).has_value(), "the served images were named although the resolver does not report the images its entries view");
+    fixture.resolver->reportImages = true;
+    const auto viewed = service.ServedImages(served);
+    fixture.resolver->reportImages = false;
+    const auto subresource = [](const PassSampled& sampled) { return std::tuple{reinterpret_cast<std::uintptr_t>(sampled.image), sampled.baseMip, sampled.mipCount, sampled.baseLayer, sampled.layerCount}; };
+    std::set<decltype(subresource(PassSampled{}))> expectedImages;
+    for (const auto& item : fixture.records) {
+        if (item.present && item.mode != RefusedMode && item.mode != PermanentMode) expectedImages.insert(subresource(TestResolver::FakeImage(item.image)));
+    }
+    std::set<decltype(subresource(PassSampled{}))> viewedImages;
+    if (viewed.has_value()) {
+        for (const auto& sampled : *viewed) viewedImages.insert(subresource(sampled));
+    }
+    Require(viewed.has_value() && viewedImages == expectedImages && viewed->size() == expectedImages.size(), "the served images are not exactly the images the table's entries view: " + std::to_string(viewed.has_value() ? viewed->size() : 0u) + " named, " + std::to_string(expectedImages.size()) + " expected");
+    std::cout << "served images: " << viewed->size() << " distinct images named for the table, none when the resolver cannot tell\n";
     Present(service, recorder);
     Require(service.Totals().misses == 0u, "a fully primed table missed");
     std::cout << "primer: " << primed.primedRecords << " records, " << primed.created << " entries, " << primed.imageSlots << " image slots, primed by the worker without the GPU lock; dispatch exact, 0 misses\n";

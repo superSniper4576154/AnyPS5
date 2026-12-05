@@ -1671,7 +1671,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, R
         state->window = window->context;
         APS5_LOG_OUT("Vulkan surface created surface=%p window=%p", reinterpret_cast<void*>(state->surface), state->window);
     }
-    state->deviceProc = state->InstanceFunction<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr");
+    state->deviceProc = Graphics::Recorder::CountingDeviceProc(state->InstanceFunction<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr"));
     const auto enumerate = state->InstanceFunction<PFN_vkEnumeratePhysicalDevices>("vkEnumeratePhysicalDevices");
     std::uint32_t count = 0;
     check(enumerate(state->instance, &count, nullptr), "vkEnumeratePhysicalDevices");
@@ -6462,6 +6462,7 @@ std::uint64_t VulkanDevice::presync(std::span<const Graphics::PresyncSurface> su
         if (nowMs - last >= 10000 && counters.lastReport.compare_exchange_strong(last, nowMs)) {
             const auto keyWaitCounts = Graphics::KeyWaitCounts();
             AgcDriver::ProfilePrint_nid_no_patch("[presync] %llu dispatches checked, %llu pre-syncs waited %.0f ms (cumulative); key ranges %llu checked, %llu pre-syncs that only the keys required; WaitForKeyWriters %llu calls: %llu without a pending writer, %llu known keys, %llu fills leaving uncompressed, %llu synced\n", static_cast<unsigned long long>(counters.checked.load()), static_cast<unsigned long long>(counters.presyncs.load()), counters.waitedUs.load() / 1000.0, static_cast<unsigned long long>(counters.keyChecks.load()), static_cast<unsigned long long>(counters.keyWaits.load()), static_cast<unsigned long long>(keyWaitCounts.calls), static_cast<unsigned long long>(keyWaitCounts.noPending), static_cast<unsigned long long>(keyWaitCounts.known), static_cast<unsigned long long>(keyWaitCounts.fillsUncompressed), static_cast<unsigned long long>(keyWaitCounts.synced));
+            AgcDriver::ProfilePrint_nid_no_patch("[key-waits] WaitForKeyWriters syncs by the newest key writer whose bytes no record names (cumulative): %s\n", Graphics::KeyWaitWritersText(6).c_str());
         }
     }
     return serial;
@@ -6927,10 +6928,26 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     bool unordered = false;
     const auto overlapQueue = Graphics::Recorder::TakeDispatchOrder(unordered);
     const auto* groupLimit = state->properties.limits.maxComputeWorkGroupCount;
-    const bool overlapCapable = !split && overlapQueue != 0 && Graphics::Recorder::DispatchOverlapEnabled() && arguments == 0 && argumentImport == nullptr && record.threadGroup == std::array<std::uint32_t, 3>{} && record.shader->program->workgroupMemoryDwords == 0 && state->checkpointMarker == nullptr && state->bufferMarker == nullptr && record.x <= groupLimit[0] && record.y <= groupLimit[1] && record.z <= groupLimit[2] && !resources.HasHostGpuCopies();
+    using OverlapRefusal = Graphics::Recorder::OverlapRefusal;
+    const auto overlapRefusal = split ? OverlapRefusal::SplitLanes
+        : overlapQueue == 0 ? OverlapRefusal::NoOrder
+        : !Graphics::Recorder::DispatchOverlapEnabled() ? OverlapRefusal::Disabled
+        : arguments != 0 || argumentImport != nullptr ? OverlapRefusal::Indirect
+        : record.threadGroup != std::array<std::uint32_t, 3>{} ? OverlapRefusal::ThreadGroup
+        : record.shader->program->workgroupMemoryDwords != 0 ? OverlapRefusal::WorkgroupMemory
+        : state->checkpointMarker != nullptr || state->bufferMarker != nullptr ? OverlapRefusal::Markers
+        : record.x > groupLimit[0] || record.y > groupLimit[1] || record.z > groupLimit[2] ? OverlapRefusal::GroupLimit
+        : resources.HasHostGpuCopies() ? OverlapRefusal::HostCopies
+        : OverlapRefusal::Capable;
+    Graphics::Recorder::CountOverlapRefusal(overlapRefusal);
+    const bool overlapCapable = overlapRefusal == OverlapRefusal::Capable;
     commandSections.Section(CommandScratchOrder);
     std::vector<Graphics::Recorder::RunAccess> runAccesses;
     if (overlapCapable) resources.RunAccesses(runAccesses, record.dataRefresh != RecordedDispatch::DataRefresh::None);
+    if (overlapCapable && pool != nullptr && Graphics::Recorder::ExactBarriers()) {
+        const auto handle = reinterpret_cast<std::uint64_t>(pool->buffer->Handle());
+        runAccesses.push_back({handle, handle + 1, Graphics::Recorder::RunAccessBuffer | Graphics::Recorder::RunAccessWritten});
+    }
     commandSections.Section(CommandRunAccesses);
     VkAccessFlags covered = 0;
     bool overlapped = false;
@@ -7212,7 +7229,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         resources.CopyBacksAfterRun(record.resources);
     } else {
         const auto trailingTiming = recorder.BeginGpuTiming(CommandClass::DispatchTrailing);
-        constexpr VkAccessFlags dispatchedAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+        const VkAccessFlags dispatchedAccess = Graphics::Recorder::ExactCovering(VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, dispatchedAccess);
         Graphics::Recorder::CountBarriers(CommandClass::DispatchTrailing);
         recorder.EndGpuTiming(gpuTiming);
@@ -7233,6 +7250,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         recorder.NotePendingWrite(record.htileClear->first, record.htileClear->second);
     }
     recordStep(PhaseRecordMarks);
+    if (Graphics::Recorder::KeepRenderPass()) recorder.SplitAfterWriter();
     // Only copied written buffers (and BDA fault checks) need work once the GPU is done; without them
     // the batch can signal its labels from the GPU.
     const bool completionNeeded = resources.NeedsCompletion() || record.htileClear.has_value();

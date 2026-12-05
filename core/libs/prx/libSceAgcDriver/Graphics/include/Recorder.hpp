@@ -174,6 +174,10 @@ public:
     static bool DispatchOverlapEnabled();
     static void SetDispatchOrder(std::uint32_t queueKey, bool unordered);
     static std::uint32_t TakeDispatchOrder(bool& unordered);
+    static bool ExactBarriers();
+    static bool KeepRenderPass();
+    static constexpr std::uint32_t ExactQueueKey = 0xffffffffu;
+    static constexpr BarrierMask ExactHazardBarrier{VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
     static constexpr std::uint64_t RunAccessWritten = 1, RunAccessImage = 2, RunAccessBuffer = 4;
     using RunAccess = std::array<std::uint64_t, 3>;
     static std::uint32_t PeekUnorderedDispatch();
@@ -185,16 +189,27 @@ public:
     void AfterRun(std::function<void(Recorder&)> work);
     bool CloseRunOwing(const void* owner);
     struct OverlapStatistics {
-        std::uint64_t deferred, overlapped, flushed;
+        std::uint64_t deferred, overlapped, flushed, hazards;
     };
     static OverlapStatistics OverlapCounts();
+    enum class OverlapRefusal : std::uint8_t { Capable = 0, SplitLanes, NoOrder, Disabled, Indirect, ThreadGroup, WorkgroupMemory, Markers, GroupLimit, HostCopies, Count };
+    static void CountOverlapRefusal(OverlapRefusal reason);
     struct DrawPassStart {
         VkCommandBuffer commands = VK_NULL_HANDLE;
         bool continued = false;
         bool barrier = true;
         PassBreak reason = PassBreak::Continued;
+        bool covered = false;
     };
-    DrawPassStart StartDrawPass(std::uint64_t key, bool forced, bool fenced, const PassAccess& access, bool secondaryContents = false);
+    static constexpr VkAccessFlags PassStartAccess = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    static VkAccessFlags PassStartReads() { return KeepRenderPass() ? PassStartAccess | VK_ACCESS_INDIRECT_COMMAND_READ_BIT : PassStartAccess; }
+    static VkAccessFlags ExactCovering(VkAccessFlags access) { return ExactBarriers() ? access | PassStartReads() : access; }
+    DrawPassStart StartDrawPass(std::uint64_t key, bool forced, bool fenced, const PassAccess& access, bool secondaryContents = false, bool slotBefore = false);
+    bool HasPassSlot() const { return open != nullptr && open->renderPass.open && open->passSlot < open->writerSplits.size(); }
+    VkCommandBuffer PassSlotCommands();
+    bool PassAllows(const PassAccess& access);
+    static std::uint64_t PassSlotSplits();
+    static std::uint64_t PassSlotUses();
     void LeaveRenderPassOpen(std::uint64_t key, std::uint32_t timing, bool fenced, const PassAccess& access, std::function<void(CommandState&)> afterPass = {}, bool secondaryContents = false);
     void AfterRenderPass(std::function<void(Recorder&)> work);
     void SealPassWriteOnly();
@@ -558,6 +573,11 @@ public:
     void CountSamples();
     bool CountingSamples() const { return countingSamples; }
     bool RecordMeshArguments(VkCommandBuffer commands, VkDeviceAddress record, VkDeviceAddress arguments, std::span<const std::uint32_t, 8> rules);
+    VkCommandBuffer PrologueCommands(std::span<const std::pair<std::uint64_t, std::uint64_t>> reads);
+    static std::uint64_t PrologueUses();
+    static std::uint64_t PrologueRefusals();
+    static std::uint64_t WriterSplits();
+    void SplitAfterWriter();
     bool RecordChangedCopy(VkCommandBuffer commands, VkDeviceAddress result, VkDeviceAddress snapshot, VkDeviceAddress target, std::uint32_t dwords, VkDeviceAddress counter = 0);
     struct BoundWords {
         VkBuffer buffer = VK_NULL_HANDLE;
@@ -889,15 +909,23 @@ public:
     // or APS5_PROFILE_GPU). A class range covers the command with its own barriers (a dispatch's
     // barriers are classes of their own, its program range stays keyed by the program), so the
     // union of every range of a batch and the batch span differ by what no class times ('untimed').
-    enum class CommandClass : std::uint8_t { DispatchLeading = 0, DispatchTrailing, IndirectArguments, LabelRun, Fill, FillClear, Copy, StagingIn, StagingOut, Draw, StorageUpload, StorageWriteBack, DccClear, DccKeyStore, PresentBlit, ShadowPublish, TemplateDataRefresh, InputMirror, MirrorPublish, StorePageGather, PageCoherence, Count };
+    enum class CommandClass : std::uint8_t { DispatchLeading = 0, DispatchTrailing, IndirectArguments, LabelRun, Fill, FillClear, Copy, StagingIn, StagingOut, Draw, StorageUpload, StorageWriteBack, DccClear, DccKeyStore, PresentBlit, ShadowPublish, TemplateDataRefresh, InputMirror, MirrorPublish, StorePageGather, PageCoherence, DispatchHazard, Count };
     static constexpr std::uint64_t ClassKey(CommandClass which) { return 0x10 + static_cast<std::uint64_t>(which); }
     std::uint32_t BeginGpuTiming(CommandClass which) { return BeginGpuTiming(ClassKey(which)); }
     static void CountBarriers(CommandClass which, std::uint32_t count = 1);
+    static PFN_vkGetDeviceProcAddr CountingDeviceProc(PFN_vkGetDeviceProcAddr real);
+    static std::uint64_t PipelineBarrierCalls();
     // A leading barrier a command left out because the previous trailing barrier covered its
     // accesses (see Commands), on the [barriers] line as 'merged'. Debug aid: APS5_FULL_BARRIERS=1
     // (or APS5_NO_BARRIER_ELISION=1) records every leading barrier, as before.
     static bool MergeBarriers();
     static void CountMerged(CommandClass which);
+    static constexpr std::size_t PassCloseBindless = static_cast<std::size_t>(CommandClass::Count);
+    static constexpr std::size_t PassCloseUnclassified = PassCloseBindless + 1;
+    static constexpr std::size_t PassCloseKinds = PassCloseUnclassified + 1;
+    static void ClaimPassClose(std::size_t kind);
+    static std::array<std::uint64_t, PassCloseKinds> PassClosesByKind();
+    static const char* PassCloseKindName(std::size_t kind);
     static bool BarrierBatch();
     static bool ElideCovered(CommandClass which, const BarrierMask& wanted, VkAccessFlags covered);
     // Hazard tracker, counting mode (APS5_BARRIER_VALIDATE=1): every command tells the tracker
@@ -981,6 +1009,15 @@ private:
         std::uint64_t sampleBatch = 0;
         std::vector<SampleSegment> foldedSamples;
         VkCommandBuffer commands = VK_NULL_HANDLE;
+        VkCommandBuffer prologue = VK_NULL_HANDLE;
+        struct WriterSplit {
+            VkCommandBuffer body = VK_NULL_HANDLE;
+            VkCommandBuffer slot = VK_NULL_HANDLE;
+            std::size_t writes = 0;
+            std::size_t reaches = 0;
+        };
+        std::vector<WriterSplit> writerSplits;
+        std::size_t passSlot = ~std::size_t{0};
         CommandState graphicsState;
         VkFence fence = VK_NULL_HANDLE;
         std::vector<std::shared_ptr<void>> kept;
@@ -1212,6 +1249,10 @@ private:
     // BeginGpuTiming on the open batch without Commands() (RecordStore times its own run, which
     // Commands() would close).
     std::uint32_t beginTiming(std::uint64_t key);
+    VkCommandBuffer beginExtraCommands(const char* what);
+    void splitBeforePass();
+    bool startingPass = false;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> argumentRanges;
     static std::optional<std::uint32_t> timingIndex(const Batch& batch, std::uint32_t handle);
     // Vulkan entry points resolved once (constructor): the loader's vkGetDeviceProcAddr is a name
     // lookup per call, paid by every reap, store and submit otherwise. APS5_NO_PROC_TABLE=1 leaves
@@ -1244,7 +1285,8 @@ private:
     void ensureOpen();
     void flushDeferredDispatch();
     bool runConflict(std::span<const RunAccess> accesses) const;
-    bool joinsRun(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses) const;
+    enum class RunJoin : std::uint8_t { Refused, Joins, AfterHazardBarrier };
+    RunJoin joinsRun(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, bool hazardBarrier) const;
     void dropStaleHoldKept();
     // Records the run's pending store (vkCmdUpdateBuffer), if any.
     void flushPendingStore();

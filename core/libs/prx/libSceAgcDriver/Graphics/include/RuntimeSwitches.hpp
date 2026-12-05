@@ -47,6 +47,9 @@ enum class RuntimeSwitch : std::size_t {
     RetainBdaTables,
     PooledBufferKeepSize,
     SpaceInPlaceRegions,
+    ExactBarriers,
+    KeepRenderPass,
+    DccOrderedRefresh,
     Count,
 };
 

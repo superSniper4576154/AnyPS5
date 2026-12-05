@@ -14378,6 +14378,19 @@ public:
         return continued;
     }
 
+    bool DrawWithSlot(Recorder& recorder, const PassAccess& access) const {
+        const auto start = recorder.StartDrawPass(PassKey, false, false, access, false, true);
+        if (!start.continued) {
+            recorder.PrepareSampleSlot();
+            begin(start.commands);
+        }
+        recorder.GraphicsState().BindPipeline(context, pipeline, 0);
+        recorder.NoteSampledDraw(start.commands);
+        context.Function<PFN_vkCmdDraw>("vkCmdDraw")(start.commands, 3, 1, 0, 0);
+        recorder.LeaveRenderPassOpen(PassKey, Recorder::NoTiming, false, access);
+        return start.continued;
+    }
+
     auto DrawSecondary(Recorder& recorder) const {
         const auto start = recorder.StartDrawPass(PassKey, false, false, PassAccess{}, true);
         if (!start.continued) begin(start.commands, true);
@@ -14603,6 +14616,81 @@ bool pendingKeyStoreTests(const Device& device, Recorder& recorder) {
     Require(std::all_of(keys, keys + consoleKeys, [](std::uint8_t key) { return key == 0xff; }), "the uncompressed key store over a 1920x1080 surface did not land on all 49152 keys");
     recorder.Sync();
     return true;
+}
+
+void keyWaitWriterTests(Recorder& recorder) {
+    constexpr std::size_t surfaceBytes = 65536;
+    constexpr std::size_t keyCount = surfaceBytes / 256;
+    constexpr std::size_t bytes = 65536;
+#ifdef _WIN32
+    void* block = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void* block = std::aligned_alloc(65536, bytes);
+#endif
+    Require(block != nullptr, "cannot allocate the key wait writer block");
+    std::memset(block, 0xff, bytes);
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, bytes, true, true, true);
+    }
+    struct Unregister {
+        void* block;
+        ~Unregister() {
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Remove(block);
+            }
+#ifdef _WIN32
+            VirtualFree(block, 0, MEM_RELEASE);
+#else
+            std::free(block);
+#endif
+        }
+    } unregister{block};
+    GuestTextureResource resource{};
+    resource.baseAddress = address + keyCount * 2;
+    resource.format = 56;
+    resource.dccAddress = address;
+    const auto writersOf = [](Recorder::NoteOrigin origin) {
+        std::uint64_t count = 0;
+        for (const auto& writer : KeyWaitWriters()) {
+            if (writer.cause == DccKeyWaitCause::UnknownWriter && !writer.shader && writer.origin == static_cast<std::uint8_t>(origin)) count += writer.count;
+        }
+        return count;
+    };
+    const auto allWriters = [] {
+        std::uint64_t count = 0;
+        for (const auto& writer : KeyWaitWriters()) count += writer.count;
+        return count;
+    };
+    const bool profiled = std::getenv("APS5_PROFILE_DRAW") != nullptr && std::getenv("APS5_NO_HOOKSYNC_PROFILE") == nullptr;
+    const std::uint64_t named = profiled ? 1u : 0u;
+    recorder.Sync();
+    const auto copiesBefore = writersOf(Recorder::NoteOrigin::Copy);
+    const auto allBefore = allWriters();
+    const auto waitsBefore = KeyWaitCounts();
+    {
+        const Recorder::NoteOriginScope origin(Recorder::NoteOrigin::Copy);
+        recorder.NotePendingWrite(address, keyCount);
+    }
+    Require(recorder.PendingWriteOverlaps(address, keyCount), "the copy over the keys is not pending");
+    Require(!WaitForKeyWriters(resource, surfaceBytes).has_value(), "the key writers over a copy of unknown bytes named keys");
+    const auto waitsAfter = KeyWaitCounts();
+    Require(waitsAfter.synced == waitsBefore.synced + 1, "the key writers over a copy of unknown bytes did not sync");
+    if (profiled) {
+        Require(writersOf(Recorder::NoteOrigin::Copy) == copiesBefore + 1, "the sync for a copy of unknown bytes over the keys was not counted against the copy");
+        Require(KeyWaitWritersText(64).find("copy ") != std::string::npos, "the key wait writers text does not name the copy");
+    } else {
+        Require(allWriters() == allBefore, "a key writer sync was sampled without APS5_PROFILE_DRAW");
+    }
+    recorder.Sync();
+    const auto knownBefore = KeyWaitCounts();
+    recorder.NotePendingFill(address, keyCount, 0x00);
+    static_cast<void>(WaitForKeyWriters(resource, surfaceBytes));
+    const auto knownAfter = KeyWaitCounts();
+    Require(knownAfter.synced == knownBefore.synced && writersOf(Recorder::NoteOrigin::Copy) == copiesBefore + named, "a pending fill of known keys was synced or counted as an unknown key writer");
+    recorder.Sync();
 }
 
 bool shadowedKeyStoreTests(const Device& device, Recorder& recorder) {
@@ -15217,6 +15305,105 @@ void graphicsStateTests(const Device& device) {
     statePipelines.clear();
     stateLog.clear();
     std::cout << "graphics state through the recorder passed (" << (suppressing ? "suppressing" : "unsuppressed") << ")\n";
+}
+
+void passCloseKindTests(const Device& device) {
+    auto context = device.GetContext();
+    Recorder recorder(context);
+    CoverPass cover(context);
+    const bool profiled = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    const auto counted = [&](std::size_t kind, std::uint64_t expected, const std::array<std::uint64_t, Recorder::PassCloseKinds>& before, const char* what) {
+        const auto after = Recorder::PassClosesByKind();
+        for (std::size_t other = 0; other < Recorder::PassCloseKinds; ++other) {
+            const auto wanted = other == kind && profiled ? expected : 0u;
+            Require(after[other] - before[other] == wanted, what);
+        }
+    };
+    static_cast<void>(cover.Draw(recorder));
+    auto before = Recorder::PassClosesByKind();
+    static_cast<void>(recorder.Commands());
+    Recorder::CountBarriers(Recorder::CommandClass::Fill);
+    counted(static_cast<std::size_t>(Recorder::CommandClass::Fill), 1u, before, "a fill that ended the open pass was not counted as a fill (or was counted without APS5_PROFILE_DRAW)");
+    static_cast<void>(cover.Draw(recorder));
+    before = Recorder::PassClosesByKind();
+    static_cast<void>(recorder.Commands());
+    Recorder::ClaimPassClose(Recorder::PassCloseBindless);
+    counted(Recorder::PassCloseBindless, 1u, before, "a bindless publication that ended the open pass was not counted as one");
+    static_cast<void>(cover.Draw(recorder));
+    before = Recorder::PassClosesByKind();
+    static_cast<void>(recorder.Commands());
+    static_cast<void>(cover.Draw(recorder));
+    counted(Recorder::PassCloseUnclassified, 1u, before, "a command of no class that ended the open pass was not counted as unclassified at the next pass");
+    before = Recorder::PassClosesByKind();
+    static_cast<void>(recorder.Commands());
+    static_cast<void>(recorder.Commands());
+    Recorder::CountBarriers(Recorder::CommandClass::Copy);
+    counted(Recorder::PassCloseUnclassified, 1u, before, "a later command took the count of the unclassified command that ended the pass");
+    before = Recorder::PassClosesByKind();
+    static_cast<void>(cover.Draw(recorder));
+    static_cast<void>(cover.DrawSecondary(recorder));
+    Recorder::CountBarriers(Recorder::CommandClass::Copy);
+    counted(Recorder::PassCloseUnclassified, 0u, before, "a forced pass break was counted as a command that ended the pass");
+    recorder.Submit();
+    recorder.Sync();
+}
+
+void passSlotTests(const Device& device) {
+    auto context = device.GetContext();
+    Recorder recorder(context);
+    CoverPass cover(context);
+    struct Restore {
+        ~Restore() { RuntimeSwitches::Assign(RuntimeSwitch::KeepRenderPass, false); }
+    } restore;
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> written{{{0x10000, 0x11000}}};
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> overlapping{{{0x10800, 0x10900}}};
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> apart{{{0x20000, 0x20100}}};
+    PassAccess writes;
+    writes.writes = written;
+    RuntimeSwitches::Assign(RuntimeSwitch::KeepRenderPass, false);
+    const auto splitsOff = Recorder::PassSlotSplits();
+    static_cast<void>(cover.DrawWithSlot(recorder, writes));
+    Require(!recorder.HasPassSlot() && Recorder::PassSlotSplits() == splitsOff, "with the switch off a pass took a slot ahead of it");
+    static_cast<void>(recorder.Commands());
+    recorder.Submit();
+    recorder.Sync();
+    RuntimeSwitches::Assign(RuntimeSwitch::KeepRenderPass, true);
+    Buffer values(context, 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    std::memset(values.Bytes().data(), 0, 16);
+    const auto update = [&](VkCommandBuffer commands, VkDeviceSize offset, std::uint32_t value) {
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        context.Function<PFN_vkCmdUpdateBuffer>("vkCmdUpdateBuffer")(commands, values.Handle(), offset, 4, &value);
+    };
+    update(recorder.Commands(), 0, 0xb0d1u);
+    const auto splits = Recorder::PassSlotSplits();
+    Require(!cover.DrawWithSlot(recorder, writes), "the first draw after a command continued a pass");
+    Require(recorder.HasPassSlot() && Recorder::PassSlotSplits() == splits + 1u, "with the switch on a pass begun for a heap draw took no slot ahead of it");
+    PassAccess overlappingReads;
+    overlappingReads.reads = overlapping;
+    Require(!recorder.PassAllows(overlappingReads), "a read of bytes the open pass writes was allowed ahead of the pass");
+    PassAccess apartReads;
+    apartReads.reads = apart;
+    Require(recorder.PassAllows(apartReads), "a read of bytes the open pass does not touch was refused ahead of the pass");
+    const auto uses = Recorder::PassSlotUses();
+    const auto slot = recorder.PassSlotCommands();
+    Require(slot != VK_NULL_HANDLE && Recorder::PassSlotUses() == uses + 1u, "the open pass handed out no slot");
+    update(slot, 0, 0x5107u);
+    update(slot, 4, 0x5107u);
+    Require(recorder.RenderPassOpen() && cover.Draw(recorder), "recording into the slot ahead of the pass ended the pass");
+    PassAccess laterWrites;
+    laterWrites.writes = apart;
+    Require(!cover.DrawWithSlot(recorder, laterWrites), "a draw writing bytes read ahead of the pass continued it");
+    static_cast<void>(recorder.Commands());
+    Require(!recorder.HasPassSlot(), "a closed pass kept its slot");
+    const auto commands = recorder.Commands();
+    update(commands, 4, 0xa17eu);
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+    recorder.Submit();
+    recorder.Sync();
+    std::uint32_t landed[2]{};
+    std::memcpy(landed, values.Bytes().data(), sizeof(landed));
+    Require(landed[0] == 0x5107u, "the slot ahead of the pass did not run after the commands recorded before the pass");
+    Require(landed[1] == 0xa17eu, "the slot ahead of the pass ran after the commands recorded after the pass");
 }
 
 void passContentsTests(const Device& device) {
@@ -21413,6 +21600,24 @@ int main(int argc, char** argv) {
             std::cout << "Snapshot read into staging tests passed\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--pass-close-kinds-only") {
+            if (!device.Graphics()) {
+                std::cout << "skipped, the test queue has no graphics\n";
+                return 77;
+            }
+            passCloseKindTests(device);
+            std::cout << "Pass close kind tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pass-slot-only") {
+            if (!device.Graphics()) {
+                std::cout << "skipped, the test queue has no graphics\n";
+                return 77;
+            }
+            passSlotTests(device);
+            std::cout << "Pass slot tests passed\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--pass-contents-only") {
             if (!device.Graphics()) {
                 std::cout << "skipped, the test queue has no graphics\n";
@@ -21429,6 +21634,11 @@ int main(int argc, char** argv) {
             }
             uncountedPassTests(device);
             std::cout << "Uncounted pass tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--key-wait-writers-only") {
+            keyWaitWriterTests(recorder);
+            std::cout << "Key wait writer tests passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--shadowed-key-stores-only") {
@@ -21684,6 +21894,7 @@ int main(int argc, char** argv) {
         metadataPassTests(device, recorder);
         cmaskPassTests(device, recorder);
         pendingKeyStoreTests(device, recorder);
+        keyWaitWriterTests(recorder);
         shadowedKeyStoreTests(device, recorder);
         sampleDumpTests(device, recorder);
         discardActionTests(device);

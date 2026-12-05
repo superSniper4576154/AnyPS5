@@ -53,7 +53,7 @@ public:
     DeviceImageKeys::Insertion Insert(const Key& key, const DeviceImageValue& value);
     std::optional<DeviceImageValue> Find(const Key& key) const;
     std::uint32_t Retire(const std::function<bool(const Key&, const DeviceImageValue&)>& drop);
-    void Publish(Recorder& recorder);
+    void Publish(Recorder& recorder, const std::function<bool()>& slotAllowed = {});
     std::vector<DeviceImageMiss> TakeMisses();
     std::shared_ptr<void> HoldRing();
     void ForgetReportedMisses();
@@ -70,6 +70,7 @@ public:
         std::uint64_t dropped = 0;
         std::uint64_t retired = 0;
         std::uint64_t seenClears = 0;
+        std::uint64_t slotPublications = 0;
         std::uint32_t entries = 0;
         std::uint32_t buckets = 0;
     };

@@ -253,6 +253,13 @@ std::uint64_t DriverBindlessResolver::SourceGeneration(const BindlessResolution&
     return source->GenerationFor(resolution.address, resolution.bytes);
 }
 
+std::optional<PassSampled> DriverBindlessResolver::ViewedImage(const BindlessResolution& resolution) {
+    if (resolution.owner == nullptr) return PassSampled{};
+    const auto texture = std::static_pointer_cast<Texture>(resolution.owner);
+    if (texture->Released()) return std::nullopt;
+    return texture->ViewedStorageImage();
+}
+
 bool DriverBindlessResolver::Current(const BindlessResolution& resolution) {
     const auto texture = std::static_pointer_cast<Texture>(resolution.owner);
     return texture == nullptr || !texture->Released();
