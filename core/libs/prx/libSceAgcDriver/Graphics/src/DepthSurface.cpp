@@ -3660,8 +3660,7 @@ bool RoutesToNativeDepthOwner(const DepthTarget& target) {
     return std::ranges::any_of(depthGuards(), [&](const auto& range) { return range.active->load(std::memory_order_acquire) && target.htileAddress < range.address + range.bytes && range.address < target.htileAddress + bytes; });
 }
 
-std::optional<std::uint32_t> htileAfterPendingFills(const Recorder& recorder, std::uint64_t address, std::size_t bytes) {
-    auto writes = recorder.PendingWritesOver(address, bytes);
+std::optional<std::uint32_t> htileAfterPendingFills(std::vector<Recorder::PendingWrite>& writes, std::uint64_t address, std::size_t bytes) {
     std::sort(writes.begin(), writes.end(), [](const Recorder::PendingWrite& a, const Recorder::PendingWrite& b) { return a.note > b.note; });
     std::vector<std::pair<std::uint64_t, std::uint64_t>> unwritten{{address, address + bytes}};
     std::optional<std::uint32_t> landed;
@@ -3692,6 +3691,11 @@ std::optional<std::uint32_t> htileAfterPendingFills(const Recorder& recorder, st
         }
     }
     return landed;
+}
+
+std::optional<std::uint32_t> htileAfterPendingFills(const Recorder& recorder, std::uint64_t address, std::size_t bytes) {
+    auto writes = recorder.PendingWritesOver(address, bytes);
+    return htileAfterPendingFills(writes, address, bytes);
 }
 
 struct HtileMaskWrite {
@@ -3781,12 +3785,15 @@ bool unlockedHtileSettle() {
     return enabled;
 }
 
-enum class HtileSettle : std::uint8_t { None, Waited, Unordered };
+enum class HtileSettle : std::uint8_t { None, Waited, Unordered, Skipped };
 
 struct SettledHtile {
     std::uint64_t address = 0;
     std::size_t bytes = 0;
     HtileSettle kind = HtileSettle::None;
+    const Recorder* recorder = nullptr;
+    std::uint64_t note = 0;
+    Recorder::ReadOrder order{};
 };
 
 SettledHtile& settledHtile() {
@@ -3802,7 +3809,14 @@ struct HtileSettleCounters {
     std::atomic<std::uint64_t> unorderedTaken{0};
     std::atomic<std::uint64_t> unorderedVerified{0};
     std::atomic<std::uint64_t> unorderedRefused{0};
+    std::atomic<std::uint64_t> skipped{0};
+    std::atomic<std::uint64_t> skipTaken{0};
+    std::atomic<std::uint64_t> skipRefused{0};
+    std::atomic<std::uint64_t> skipVerified{0};
+    std::atomic<std::uint64_t> skipVerifiedUs{0};
 };
+
+std::atomic<int> htileUnorderedSkipForTest{-1};
 
 HtileSettleCounters& htileSettleCounters() {
     static HtileSettleCounters counters;
@@ -3874,13 +3888,33 @@ void countHtileSettleWriter(const std::string& key, double ms) {
     writer.ms += ms;
 }
 
-HtileSettle takeSettledHtile(std::uint64_t address, std::size_t bytes) {
+SettledHtile takeSettledHtile(std::uint64_t address, std::size_t bytes) {
     auto& settled = settledHtile();
-    if (settled.address == 0 || settled.address != address) return HtileSettle::None;
-    const auto kind = settled.bytes == bytes ? settled.kind : HtileSettle::None;
-    settled = {};
-    if (kind == HtileSettle::Waited) htileSettleCounters().taken.fetch_add(1, std::memory_order_relaxed);
-    return kind;
+    if (settled.address == 0 || settled.address != address) return {};
+    const auto taken = std::exchange(settled, {});
+    if (taken.bytes != bytes) return {};
+    if (taken.kind == HtileSettle::Waited) htileSettleCounters().taken.fetch_add(1, std::memory_order_relaxed);
+    return taken;
+}
+
+bool skippableHtileRead(const Recorder& recorder, std::span<const Recorder::PendingWrite> writes, std::uint64_t address, std::size_t bytes) {
+    return recorder.ForeignUnorderedOnly(writes, address, bytes, Recorder::ThreadReadOrder());
+}
+
+bool skipStillHolds(const SettledHtile& settled, const Recorder& recorder) {
+    return settled.kind == HtileSettle::Skipped && settled.recorder == &recorder && settled.order == Recorder::ThreadReadOrder() && Recorder::NoUnlandedStore(settled.address, settled.bytes) && !recorder.WriteNotedSince(settled.address, settled.bytes, settled.note);
+}
+
+VkImageAspectFlags clearedInHtileWithoutWait(std::uint64_t address, std::size_t bytes, bool stencilInHtile, VkImageAspectFlags cleared) {
+    GuestMemory::GuardRead(address, bytes);
+    GuestMemory::CheckRange(reinterpret_cast<const void*>(address), bytes, 4);
+    std::array<std::uint32_t, 1024> words;
+    for (std::size_t offset = 0; offset < bytes && cleared != 0; offset += sizeof(words)) {
+        const auto count = std::min(sizeof(words), bytes - offset);
+        GuestMemory::CopyGuestBytes(words.data(), reinterpret_cast<const void*>(address + offset), count);
+        for (const auto word : std::span(words).first(count / 4u)) cleared &= HtileFillClears(word, stencilInHtile);
+    }
+    return cleared;
 }
 
 bool unorderedHtileRead(std::uint64_t address, std::size_t bytes) {
@@ -3891,7 +3925,8 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
     const GuestMemory::GpuWaitScope waitScope("store back cleared HTILE", target.htileAddress, static_cast<std::size_t>(HtileMetadataBytes(target.extent)));
     if (target.htileAddress == 0) return 0;
     const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(target.extent));
-    const auto settledKind = takeSettledHtile(target.htileAddress, bytes);
+    const auto settlement = takeSettledHtile(target.htileAddress, bytes);
+    const auto settledKind = settlement.kind;
     const bool settled = settledKind != HtileSettle::None;
     if (!GuestMemory::Accessible(reinterpret_cast<const void*>(target.htileAddress), bytes, true)) return 0;
     if (copiedOver(target.htileAddress, bytes)) return 0;
@@ -3908,10 +3943,19 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
             if (scanned != untrackedHtileScans().end() && scanned->second.bytes == bytes && scanned->second.stencil == target.htileStencil && scanned->second.stamp == *untracked) return 0;
         }
     }
-    if (pending && pendingHtileFills()) {
+    std::optional<bool> skippable;
+    if (pending && settledKind == HtileSettle::Skipped) {
         GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
         std::lock_guard gpu(GuestMemory::GpuMutex());
-        if (const auto landed = htileAfterPendingFills(*recorder, target.htileAddress, bytes)) {
+        if (skipStillHolds(settlement, *recorder)) skippable = true;
+        else if (!pendingHtileFills()) skippable = skippableHtileRead(*recorder, recorder->PendingWritesOver(target.htileAddress, bytes), target.htileAddress, bytes);
+    }
+    if (pending && pendingHtileFills() && !skippable.has_value()) {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
+        std::lock_guard gpu(GuestMemory::GpuMutex());
+        auto writes = recorder->PendingWritesOver(target.htileAddress, bytes);
+        if (settledKind == HtileSettle::Skipped) skippable = skippableHtileRead(*recorder, writes, target.htileAddress, bytes);
+        if (const auto landed = htileAfterPendingFills(writes, target.htileAddress, bytes)) {
             const VkImageAspectFlags cleared = (VK_IMAGE_ASPECT_DEPTH_BIT | (target.htileStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u)) & HtileFillClears(*landed, target.htileStencil);
             if (cleared == 0) {
                 std::lock_guard lock(htileReadsMutex());
@@ -3931,30 +3975,20 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
             return known->first;
         }
     }
-    std::vector<std::uint32_t> words(bytes / 4u);
     const VkImageAspectFlags aspects = VK_IMAGE_ASPECT_DEPTH_BIT | (target.htileStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
-    const auto clearedIn = [&] {
-        VkImageAspectFlags result = aspects;
-        for (const auto word : words) result &= HtileFillClears(word, target.htileStencil);
-        return result;
-    };
-    const bool raw = settledKind == HtileSettle::Unordered && pending && unorderedHtileRead(target.htileAddress, bytes);
+    const bool raw = pending && (settledKind == HtileSettle::Unordered ? unorderedHtileRead(target.htileAddress, bytes) : settledKind == HtileSettle::Skipped && skippable.value_or(false));
     if (settledKind == HtileSettle::Unordered) (raw ? htileSettleCounters().unorderedTaken : htileSettleCounters().unorderedRefused).fetch_add(1, std::memory_order_relaxed);
-    VkImageAspectFlags cleared = 0;
-    if (raw) {
-        GuestMemory::GuardRead(target.htileAddress, bytes);
-        GuestMemory::CheckRange(reinterpret_cast<const void*>(target.htileAddress), bytes, 4);
-        GuestMemory::CopyGuestBytes(words.data(), reinterpret_cast<const void*>(target.htileAddress), bytes);
-        cleared = clearedIn();
-        if (cleared == 0) {
-            std::lock_guard lock(htileReadsMutex());
-            htileReads().erase(target.htileAddress);
-            untrackedHtileScans().erase(target.htileAddress);
-            return 0;
-        }
+    if (settledKind == HtileSettle::Skipped) (raw ? htileSettleCounters().skipTaken : htileSettleCounters().skipRefused).fetch_add(1, std::memory_order_relaxed);
+    if (raw && clearedInHtileWithoutWait(target.htileAddress, bytes, target.htileStencil, aspects) == 0) {
+        std::lock_guard lock(htileReadsMutex());
+        htileReads().erase(target.htileAddress);
+        untrackedHtileScans().erase(target.htileAddress);
+        return 0;
     }
+    std::vector<std::uint32_t> words(bytes / 4u);
     GuestMemory::Read(target.htileAddress, std::as_writable_bytes(std::span(words)), 4);
-    cleared = clearedIn();
+    VkImageAspectFlags cleared = aspects;
+    for (const auto word : words) cleared &= HtileFillClears(word, target.htileStencil);
     auto generation = collected;
     if (cleared != 0) {
         for (auto& word : words) word = expandedHtileWord(word, target.htileStencil, cleared);
@@ -4497,16 +4531,29 @@ bool SettleClearedHtileUnlocked(const Context& context, const DepthTarget& targe
     if (!GuestMemory::Accessible(reinterpret_cast<const void*>(target.htileAddress), bytes, true) || copiedOver(target.htileAddress, bytes)) return false;
     const auto start = std::chrono::steady_clock::now();
     std::string writer;
+    bool wouldSkip = false;
     {
         GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Depth);
         std::lock_guard gpu(GuestMemory::GpuMutex());
         auto* recorder = RecorderFor(context);
         if (recorder == nullptr || !recorder->PendingWriteOverlaps(target.htileAddress, bytes)) return false;
-        if (pendingHtileFills() && (htileAfterPendingFills(*recorder, target.htileAddress, bytes).has_value() || htileAfterMaskClear(*recorder, target, bytes).has_value())) return false;
+        const auto skip = HtileUnorderedSkipMode();
+        std::vector<Recorder::PendingWrite> writes;
+        if (pendingHtileFills() || skip != HtileUnorderedSkip::Off) writes = recorder->PendingWritesOver(target.htileAddress, bytes);
+        if (pendingHtileFills() && (htileAfterPendingFills(writes, target.htileAddress, bytes).has_value() || htileAfterMaskClear(*recorder, target, bytes).has_value())) return false;
         const auto mode = Recorder::OrderedReadMode();
-        if (mode != Recorder::OrderedReads::Off && unorderedHtileRead(target.htileAddress, bytes)) {
+        if (skip != HtileUnorderedSkip::Off) {
+            if (skippableHtileRead(*recorder, writes, target.htileAddress, bytes)) {
+                if (skip == HtileUnorderedSkip::On) {
+                    settledHtile() = {target.htileAddress, bytes, HtileSettle::Skipped, recorder, recorder->WriteNoteCount(), Recorder::ThreadReadOrder()};
+                    htileSettleCounters().skipped.fetch_add(1, std::memory_order_relaxed);
+                    return false;
+                }
+                wouldSkip = true;
+            }
+        } else if (mode != Recorder::OrderedReads::Off && unorderedHtileRead(target.htileAddress, bytes)) {
             if (mode == Recorder::OrderedReads::On) {
-                settledHtile() = {target.htileAddress, bytes, HtileSettle::Unordered};
+                settledHtile() = {.address = target.htileAddress, .bytes = bytes, .kind = HtileSettle::Unordered};
                 htileSettleCounters().unordered.fetch_add(1, std::memory_order_relaxed);
                 return false;
             }
@@ -4515,18 +4562,36 @@ bool SettleClearedHtileUnlocked(const Context& context, const DepthTarget& targe
         if (htileSettleWritersProfiled()) writer = htileSettleWriterKey(*recorder, target.htileAddress, bytes);
         if (!recorder->WaitThroughUnlocked(target.htileAddress, bytes)) return false;
     }
-    settledHtile() = {target.htileAddress, bytes, HtileSettle::Waited};
+    settledHtile() = {.address = target.htileAddress, .bytes = bytes, .kind = HtileSettle::Waited};
     auto& counters = htileSettleCounters();
     const auto waitedUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
     counters.settled.fetch_add(1, std::memory_order_relaxed);
     counters.waitedUs.fetch_add(static_cast<std::uint64_t>(waitedUs), std::memory_order_relaxed);
+    if (wouldSkip) {
+        counters.skipVerified.fetch_add(1, std::memory_order_relaxed);
+        counters.skipVerifiedUs.fetch_add(static_cast<std::uint64_t>(waitedUs), std::memory_order_relaxed);
+    }
     if (!writer.empty()) countHtileSettleWriter(writer, static_cast<double>(waitedUs) / 1000.0);
     return true;
 }
 
 HtileSettleStatistics HtileSettleCounts() {
     auto& counters = htileSettleCounters();
-    return {counters.settled.load(std::memory_order_relaxed), counters.taken.load(std::memory_order_relaxed), static_cast<double>(counters.waitedUs.load(std::memory_order_relaxed)) / 1000.0, counters.unordered.load(std::memory_order_relaxed), counters.unorderedTaken.load(std::memory_order_relaxed), counters.unorderedRefused.load(std::memory_order_relaxed), counters.unorderedVerified.load(std::memory_order_relaxed)};
+    return {counters.settled.load(std::memory_order_relaxed), counters.taken.load(std::memory_order_relaxed), static_cast<double>(counters.waitedUs.load(std::memory_order_relaxed)) / 1000.0, counters.unordered.load(std::memory_order_relaxed), counters.unorderedTaken.load(std::memory_order_relaxed), counters.unorderedRefused.load(std::memory_order_relaxed), counters.unorderedVerified.load(std::memory_order_relaxed), counters.skipped.load(std::memory_order_relaxed), counters.skipTaken.load(std::memory_order_relaxed), counters.skipRefused.load(std::memory_order_relaxed), counters.skipVerified.load(std::memory_order_relaxed), static_cast<double>(counters.skipVerifiedUs.load(std::memory_order_relaxed)) / 1000.0};
+}
+
+HtileUnorderedSkip HtileUnorderedSkipMode() {
+    static const HtileUnorderedSkip mode = [] {
+        const char* text = std::getenv("APS5_HTILE_UNORDERED_SKIP");
+        if (text == nullptr || std::strcmp(text, "0") == 0) return HtileUnorderedSkip::Off;
+        return std::strcmp(text, "verify") == 0 ? HtileUnorderedSkip::Verify : HtileUnorderedSkip::On;
+    }();
+    const auto forced = htileUnorderedSkipForTest.load(std::memory_order_relaxed);
+    return forced < 0 ? mode : static_cast<HtileUnorderedSkip>(forced);
+}
+
+void SetHtileUnorderedSkipForTest(std::optional<HtileUnorderedSkip> mode) {
+    htileUnorderedSkipForTest.store(mode.has_value() ? static_cast<int>(*mode) : -1, std::memory_order_relaxed);
 }
 
 std::string TakeHtileSettleWriters() {
