@@ -130,8 +130,10 @@ int main() {
     try {
 #ifdef _WIN32
         _putenv_s("APS5_BINDLESS_IMAGES", "1");
+        _putenv_s("APS5_PROFILE_DRAW", "1");
 #else
         setenv("APS5_BINDLESS_IMAGES", "1", 1);
+        setenv("APS5_PROFILE_DRAW", "1", 1);
 #endif
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
