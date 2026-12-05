@@ -25,6 +25,7 @@
 #include <deque>
 #include <initializer_list>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <optional>
@@ -352,7 +353,13 @@ void RecordHtileWords(const AgcDriver::Graphics::Context& context, AgcDriver::Gr
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
     context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, import->buffer, htile.Address() - import->base, HtileBytes, word);
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
-    recorder.NotePendingWrite(htile.Address(), HtileBytes);
+    if (Recorder::SharedReachNotes()) {
+        const auto begin = htile.Address();
+        const auto middle = begin + HtileBytes / 2u;
+        recorder.NotePendingReachList(std::make_shared<const Recorder::ReadList>(Recorder::ReadList{{begin, middle}, {middle, begin + HtileBytes}}));
+    } else {
+        recorder.NotePendingWrite(htile.Address(), HtileBytes);
+    }
     if (markWritten) AgcDriver::GuestMemory::MarkWritten(htile.Address(), HtileBytes);
 }
 

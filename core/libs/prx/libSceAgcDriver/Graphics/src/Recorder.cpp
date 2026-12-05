@@ -5322,6 +5322,9 @@ bool Recorder::WriteNotedSince(std::uint64_t address, std::size_t bytes, std::ui
         for (auto index = batch.writes.size(); index != 0 && batch.writeNotes[index - 1] > note; --index) {
             if (address < batch.writes[index - 1].second && batch.writes[index - 1].first < end) return true;
         }
+        for (auto list = batch.reachLists.rbegin(); list != batch.reachLists.rend() && list->note > note; ++list) {
+            if (ReachesInto(*list->ranges, address, end)) return true;
+        }
         return false;
     };
     return (open != nullptr && noted(*open)) || std::any_of(inFlight.begin(), inFlight.end(), [&](const auto& batch) { return noted(*batch); });

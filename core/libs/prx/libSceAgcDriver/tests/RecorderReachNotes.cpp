@@ -267,6 +267,7 @@ std::vector<std::string> Transcript(std::uint32_t seed, bool shared, std::array<
                 if (operationOf[note] == except) notes.push_back(note);
             }
             add("except", recorder.PendingWriterSerial(at, size, notes));
+            add("since", recorder.WriteNotedSince(at, size, order.notes));
             add("newest", operationOf[recorder.NewestWriteNote(at, size)]);
             add("newest-store", operationOf[recorder.NewestStoreNote(at, size)]);
             for (const bool kind : recorder.PendingWriterKinds(at, size, order)) add("kind", kind);
