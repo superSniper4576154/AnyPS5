@@ -17,6 +17,7 @@ struct BdaTestAccess {
 };
 
 void RunBdaResourceTests(const AgcDriver::Graphics::Context& context, const BdaTestAccess& access);
+void RunCheapComputePrepareTableTests(const AgcDriver::Graphics::Context& context, const BdaTestAccess& access);
 void RunHostImportValidityTests(const AgcDriver::Graphics::Context& context, const BdaTestAccess& access);
 bool RunSparseBufferHoleTests(const AgcDriver::Graphics::Context& context, const BdaTestAccess& access);
 void RunHeapMirrorUnwatchTests(const AgcDriver::Graphics::Context& context, const BdaTestAccess& access, bool throughImport);
