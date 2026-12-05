@@ -3,7 +3,6 @@
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameDumpIo.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineSpecialization.hpp"
-#include "prx/libSceAgcDriver/Graphics/include/LeanShaderVariant.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
@@ -5212,11 +5211,10 @@ bool VulkanDevice::PresentsOnOwnQueue() const {
     return state->presentQueue != VK_NULL_HANDLE;
 }
 
-ShaderRecompiler::SpirvTarget VulkanDevice::ComputeTarget(std::uint32_t waveSize, std::uint64_t programAddress) const {
+ShaderRecompiler::SpirvTarget VulkanDevice::ComputeTarget(std::uint32_t waveSize) const {
     auto target = Target();
     target.float32FlushToZero = state->float32FlushToZero;
     if (waveSize == 32u && state->computeWave32) target.subgroupSize = 32u;
-    if (programAddress != 0) target.leanOverhead = Graphics::LeanShaderVariant::Overhead(programAddress);
     return target;
 }
 
@@ -7033,7 +7031,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     }
     static const bool reportingDispatch = LibcRunReportEnabled_nid_no_patch();
     if (reportingDispatch) recorder.NoteGuestWork(commands);
-    const auto gpuTiming = recorder.BeginGpuTiming((record.programAddress != 0 ? record.programAddress : record.shader->program->variantId) | (record.shader->program->leanOverhead != 0u ? Graphics::Recorder::LeanTimingFlag : 0u));
+    const auto gpuTiming = recorder.BeginGpuTiming(record.programAddress != 0 ? record.programAddress : record.shader->program->variantId);
     AgcDriver::FaultToken faultToken = 0;
     if (state->checkpointMarker != nullptr || state->bufferMarker != nullptr) {
         faultToken = AgcDriver::FaultTokenRing::Instance().Claim();

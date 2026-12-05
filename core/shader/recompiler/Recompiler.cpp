@@ -1302,7 +1302,6 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
     targetOptions.meshInlineFunctions = request.target.meshInlineFunctions;
     targetOptions.spannedShuffleThroughMemory = request.target.spannedShuffleThroughMemory;
     targetOptions.twoLaneSpanReadInline = request.target.twoLaneSpanReadInline;
-    targetOptions.leanOverhead = request.target.leanOverhead;
     targetOptions.spannedUnreachableStays = request.target.spannedUnreachableStays || request.target.spannedUnreachableVerify;
     targetOptions.spannedUnreachableVerify = request.target.spannedUnreachableVerify;
     targetOptions.bindlessImages = BindlessLowering(request);
@@ -1379,7 +1378,6 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
     result.imageMetadataDword = bindings.layout.ImageMetadataDword();
     result.runtimeImageCount = bindings.layout.runtimeImageCount;
     result.hostSubgroupSize = emitted.anySubgroupSize ? 0u : HostSubgroupSize(request);
-    result.leanOverhead = request.target.leanOverhead;
     result.fullSubgroups = emitted.fullSubgroups;
     result.functionLdsBuffer = emitted.functionLdsBuffer;
     result.meshWindowBuffer = emitted.meshWindowBuffer;
@@ -2091,8 +2089,7 @@ void dumpFinalSpirv(const RecompileRequest& request, const RecompileResult& resu
     std::snprintf(address, sizeof(address), "%llx", static_cast<unsigned long long>(request.shader.codeAddress));
     if (list != "all" && list.find(address) == std::string::npos) return;
     char path[128];
-    if (request.target.leanOverhead != 0u) std::snprintf(path, sizeof(path), "spirv-%d-%s-lean%u.spv", static_cast<int>(request.shader.stage), address, request.target.leanOverhead);
-    else std::snprintf(path, sizeof(path), "spirv-%d-%s.spv", static_cast<int>(request.shader.stage), address);
+    std::snprintf(path, sizeof(path), "spirv-%d-%s.spv", static_cast<int>(request.shader.stage), address);
     static std::mutex mutex;
     std::lock_guard lock(mutex);
     auto* file = std::fopen(path, "wb");
@@ -2152,7 +2149,6 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         .vertexOffsetConflict = artifact.vertexOffsetConflict,
         .instanceOffsetConflict = artifact.instanceOffsetConflict,
         .hostSubgroupSize = artifact.hostSubgroupSize,
-        .leanOverhead = artifact.leanOverhead,
         .fullSubgroups = artifact.fullSubgroups,
         .functionLdsBuffer = artifact.functionLdsBuffer,
         .meshWindowBuffer = artifact.meshWindowBuffer,

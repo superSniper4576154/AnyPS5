@@ -4,7 +4,6 @@
 #include "SpirvBackend/SpirvMemory/SpirvConstants.hpp"
 #include <spirv/unified1/GLSL.std.450.h>
 #include "PipelineSpecialization.hpp"
-#include <algorithm>
 #include <bit>
 #include <utility>
 #include <iterator>
@@ -180,25 +179,12 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
         state.module.AddFunction(spv::OpSelectionMerge, next, spv::SelectionControlMaskNone);
         state.module.AddFunction(spv::OpBranchConditional, condition, failed, next);
         EmitLabel(state, failed);
-        if (reason != 0u) RecordBdaFaultReason(state, address, bytes, instruction, reason);
+        if (recordFaults) RecordBdaFaultReason(state, address, bytes, instruction, reason);
         leave(zero);
         EmitLabel(state, next);
     };
-    const bool leanHeader = (state.leanOverhead & BdaAbi::LeanHeaderChecks) != 0u;
-    const auto records = [&](BdaAbi::FaultReason reason) { return recordFaults && !LeanDropsFault(state, reason); };
-    const auto fail = [&](std::uint32_t condition, BdaAbi::FaultReason reason) { leaveIf(condition, records(reason) ? constant(static_cast<std::uint32_t>(reason)) : 0u); };
+    const auto fail = [&](std::uint32_t condition, BdaAbi::FaultReason reason) { leaveIf(condition, recordFaults ? constant(static_cast<std::uint32_t>(reason)) : 0u); };
     const auto failFirst = [&](std::initializer_list<std::pair<std::uint32_t, BdaAbi::FaultReason>> checks) {
-        const bool record = std::ranges::any_of(checks, [&](const auto& check) { return records(check.second); });
-        if (!record) {
-            auto failed = ConstantBool(state, false);
-            bool first = true;
-            for (const auto& check : checks) {
-                failed = first ? check.first : binary(spv::OpLogicalOr, boolean, failed, check.first);
-                first = false;
-            }
-            leaveIf(failed, 0u);
-            return;
-        }
         auto reason = constant(0u);
         for (auto check = std::rbegin(checks); check != std::rend(checks); ++check) {
             reason = Select(state, u32, check->first, constant(static_cast<std::uint32_t>(check->second)), reason);
@@ -211,13 +197,7 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
     const auto count = BdaLoadWord(state, constant(1));
     const auto available = binary(spv::OpISub, u32, length, constant(4));
     const auto end = binary(spv::OpIAdd, u64, address, Unary(state, spv::OpUConvert, u64, bytes));
-    if (leanHeader) {
-        failFirst({
-            {binary(spv::OpINotEqual, boolean, count, binary(spv::OpShiftRightLogical, u32, available, constant(3))), BdaAbi::FaultReason::InvalidTable},
-            {binary(spv::OpIEqual, boolean, bytes, constant(0)), BdaAbi::FaultReason::Overflow},
-            {binary(spv::OpULessThanEqual, boolean, end, address), BdaAbi::FaultReason::Overflow},
-        });
-    } else failFirst({
+    failFirst({
         {binary(spv::OpINotEqual, boolean, BdaLoadWord(state, constant(0)), constant(BdaAbi::Version)), BdaAbi::FaultReason::InvalidTable},
         {binary(spv::OpINotEqual, boolean, BdaLoadWord(state, constant(2)), constant(sizeof(BdaAbi::Range))), BdaAbi::FaultReason::InvalidTable},
         {binary(spv::OpINotEqual, boolean, BdaLoadWord(state, constant(3)), constant(0)), BdaAbi::FaultReason::InvalidTable},
@@ -263,15 +243,7 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
     const auto offset = binary(spv::OpISub, u64, address, begin);
     const auto result = binary(spv::OpIAdd, u64, base, offset);
     const auto deviceEnd = binary(spv::OpIAdd, u64, result, Unary(state, spv::OpUConvert, u64, bytes));
-    if (leanHeader) {
-        failFirst({
-            {binary(spv::OpUGreaterThan, boolean, end, finish), BdaAbi::FaultReason::Unmapped},
-            {binary(spv::OpINotEqual, boolean, binary(spv::OpBitwiseAnd, u32, permissions, constant(permission)), constant(permission)), BdaAbi::FaultReason::Permission},
-            {binary(spv::OpIEqual, boolean, base, BdaConstant(state, 0)), BdaAbi::FaultReason::InvalidTable},
-            {binary(spv::OpULessThan, boolean, result, base), BdaAbi::FaultReason::Overflow},
-            {binary(spv::OpULessThanEqual, boolean, deviceEnd, result), BdaAbi::FaultReason::Overflow},
-        });
-    } else failFirst({
+    failFirst({
         {binary(spv::OpINotEqual, boolean, BdaLoadWord(state, at(7)), constant(0)), BdaAbi::FaultReason::InvalidTable},
         {binary(spv::OpUGreaterThanEqual, boolean, begin, finish), BdaAbi::FaultReason::InvalidTable},
         {binary(spv::OpUGreaterThan, boolean, end, finish), BdaAbi::FaultReason::Unmapped},

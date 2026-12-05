@@ -3,8 +3,6 @@
 #include "ControlFlow/RequestSerializer.hpp"
 #include "ControlFlow/Structurizer.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
-#include "BdaAbi.hpp"
-#include "CacheKey.hpp"
 #include "Recompiler.hpp"
 #include <algorithm>
 #include <array>
@@ -492,61 +490,6 @@ const std::vector<std::uint32_t> LongBranchVcc{
 const std::vector<std::uint32_t> LongBranchBack{
     0xbe880380u, 0x7e020280u, 0x4a020281u, 0x80089008u, 0xbf0ac008u, 0xbf840004u, 0xbe901f00u, 0x80909410u, 0x82918011u, 0xbefd2110u,
     0xe0700000u, 0x80000100u, 0xbf810000u};
-
-void setLoopGuard(const char* value) {
-#ifdef _WIN32
-    _putenv_s("APS5_LOOP_GUARD", value);
-#else
-    if (*value == ' ') unsetenv("APS5_LOOP_GUARD");
-    else setenv("APS5_LOOP_GUARD", value, 1);
-#endif
-}
-
-std::vector<std::uint32_t> leanWords(std::span<const std::uint32_t> code, std::uint32_t lean, std::vector<std::uint64_t>* key = nullptr) {
-    const std::array<std::uint32_t, 4> userData{0x10000000u, 0x00100000u, 0x40u, 0x00027facu};
-    const std::array<std::uint32_t, 2> capabilities{1u, 61u};
-    const std::array<std::string_view, 1> extensions{"SPV_KHR_storage_buffer_storage_class"};
-    RecompileRequest request{};
-    request.shader = {ShaderStage::Compute, 0x20000u, code, 0, {}};
-    request.context.waveSize = 32u;
-    request.context.userData = userData;
-    request.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
-    request.target.vulkanVersion = 0x00403000u;
-    request.target.spirvVersion = 0x00010600u;
-    request.target.subgroupSize = 32u;
-    request.target.bdaAbiVersion = 1;
-    request.target.supportedCapabilities = capabilities;
-    request.target.supportedExtensions = extensions;
-    request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
-    request.target.maxWorkgroupInvocations = 1024;
-    request.target.maxWorkgroupSharedMemoryBytes = 49152;
-    request.target.leanOverhead = lean;
-    request.layout = {0, 0, 0, 128};
-    request.useCache = false;
-    if (key != nullptr) RecompileCacheKey::Build(request, *key);
-    const auto result = Recompile(request);
-    require(!result.spirv.empty() && result.leanOverhead == lean, "lean loop guard test: no SPIR-V or a lost lean mask");
-    const auto words = result.spirv.Words();
-    return {words.begin(), words.end()};
-}
-
-void verifyLeanLoopGuards() {
-    std::vector<std::uint64_t> normalKey;
-    std::vector<std::uint64_t> leanKey;
-    setLoopGuard("");
-    const auto unguarded = leanWords(LongBranchBack, 0, &normalKey);
-    const auto unguardedLean = leanWords(LongBranchBack, ShaderRecompiler::BdaAbi::LeanLoopGuards, &leanKey);
-    require(normalKey != leanKey, "the lean mask is not part of the recompiler cache key");
-    require(unguarded == unguardedLean, "a lean build without loop guards changed a program that had none");
-    setLoopGuard("0x100");
-    const auto guarded = leanWords(LongBranchBack, 0);
-    const auto lean = leanWords(LongBranchBack, ShaderRecompiler::BdaAbi::LeanLoopGuards);
-    const auto kept = leanWords(LongBranchBack, ShaderRecompiler::BdaAbi::LeanFaultRecords | ShaderRecompiler::BdaAbi::LeanHeaderChecks);
-    setLoopGuard("");
-    require(guarded.size() > unguarded.size(), "APS5_LOOP_GUARD did not guard the backward branch");
-    require(lean == unguarded, "the lean build without loop guards differs from a build without APS5_LOOP_GUARD");
-    require(kept.size() == guarded.size(), "a lean build that keeps loop guards dropped some");
-}
 
 std::vector<std::uint32_t> patched(std::vector<std::uint32_t> code, std::size_t word, std::initializer_list<std::uint32_t> replacement) {
     std::copy(replacement.begin(), replacement.end(), code.begin() + static_cast<std::ptrdiff_t>(word));
@@ -1599,7 +1542,6 @@ done:
         verifyNestedExitForwarders();
         verifyEmptyLoopContinues();
         verifyIrreducibleLoopEntry();
-        verifyLeanLoopGuards();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         ++failures;
