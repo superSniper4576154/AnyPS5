@@ -5,6 +5,7 @@
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "BdaAbi.hpp"
 #include "CacheKey.hpp"
+#include "ShaderDiskCache.hpp"
 #include "Recompiler.hpp"
 #include <algorithm>
 #include <array>
@@ -502,32 +503,69 @@ void setLoopGuard(const char* value) {
 #endif
 }
 
-std::vector<std::uint32_t> leanWords(std::span<const std::uint32_t> code, std::uint32_t lean, std::vector<std::uint64_t>* key = nullptr) {
-    const std::array<std::uint32_t, 4> userData{0x10000000u, 0x00100000u, 0x40u, 0x00027facu};
-    const std::array<std::uint32_t, 2> capabilities{1u, 61u};
-    const std::array<std::string_view, 1> extensions{"SPV_KHR_storage_buffer_storage_class"};
+constexpr std::array<std::uint32_t, 4> LeanUserData{0x10000000u, 0x00100000u, 0x40u, 0x00027facu};
+constexpr std::array<std::uint32_t, 2> LeanCapabilities{1u, 61u};
+constexpr std::array<std::string_view, 1> LeanExtensions{"SPV_KHR_storage_buffer_storage_class"};
+
+RecompileRequest leanRequest(std::span<const std::uint32_t> code, std::uint64_t address, std::uint32_t lean, bool useCache) {
     RecompileRequest request{};
-    request.shader = {ShaderStage::Compute, 0x20000u, code, 0, {}};
+    request.shader = {ShaderStage::Compute, address, code, 0, {}};
     request.context.waveSize = 32u;
-    request.context.userData = userData;
+    request.context.userData = LeanUserData;
     request.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
     request.target.vulkanVersion = 0x00403000u;
     request.target.spirvVersion = 0x00010600u;
     request.target.subgroupSize = 32u;
     request.target.bdaAbiVersion = 1;
-    request.target.supportedCapabilities = capabilities;
-    request.target.supportedExtensions = extensions;
+    request.target.supportedCapabilities = LeanCapabilities;
+    request.target.supportedExtensions = LeanExtensions;
     request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
     request.target.maxWorkgroupInvocations = 1024;
     request.target.maxWorkgroupSharedMemoryBytes = 49152;
     request.target.leanOverhead = lean;
     request.layout = {0, 0, 0, 128};
-    request.useCache = false;
+    request.useCache = useCache;
+    return request;
+}
+
+std::vector<std::uint32_t> leanWords(std::span<const std::uint32_t> code, std::uint32_t lean, std::vector<std::uint64_t>* key = nullptr) {
+    const auto request = leanRequest(code, 0x20000u, lean, false);
     if (key != nullptr) RecompileCacheKey::Build(request, *key);
     const auto result = Recompile(request);
     require(!result.spirv.empty() && result.leanOverhead == lean, "lean loop guard test: no SPIR-V or a lost lean mask");
     const auto words = result.spirv.Words();
     return {words.begin(), words.end()};
+}
+
+void verifyLeanOffCachesHit() {
+    constexpr std::uint64_t address = 0x31000u;
+    const auto first = leanRequest(LongBranchBack, address, 0, true);
+    const auto second = leanRequest(LongBranchBack, address, 0, true);
+    const auto lean = leanRequest(LongBranchBack, address, ShaderRecompiler::BdaAbi::LeanAll, true);
+    std::vector<std::uint64_t> firstKey;
+    std::vector<std::uint64_t> secondKey;
+    std::vector<std::uint64_t> leanKey;
+    RecompileCacheKey::Build(first, firstKey);
+    RecompileCacheKey::Build(second, secondKey);
+    RecompileCacheKey::Build(lean, leanKey);
+    require(firstKey == secondKey, "two identical lean-off requests have different recompiler cache keys");
+    require(firstKey.size() < leanKey.size() && std::equal(firstKey.begin(), firstKey.end(), leanKey.begin()), "a lean-off request does not keep the recompiler cache key layout it had before the lean mask");
+    std::vector<std::byte> firstDisk;
+    std::vector<std::byte> secondDisk;
+    std::vector<std::byte> leanDisk;
+    ShaderDiskCache::BuildKey(first, 32u, firstDisk);
+    ShaderDiskCache::BuildKey(second, 32u, secondDisk);
+    ShaderDiskCache::BuildKey(lean, 32u, leanDisk);
+    require(firstDisk == secondDisk && firstDisk != leanDisk, "the disk cache key of a lean-off request is unstable or ignores the lean mask");
+    const auto compiled = Recompile(first);
+    const auto served = Recompile(second);
+    require(!compiled.cacheHit && served.cacheHit, "a second identical lean-off compile missed the variant memo");
+    require(compiled.leanOverhead == 0u && served.leanOverhead == 0u, "a lean-off compile returned a lean mask");
+    require(compiled.Identity() == served.Identity() && compiled.spirv.ContentHash() == served.spirv.ContentHash(), "two identical lean-off compiles have different pipeline identities");
+    const auto leanCompiled = Recompile(lean);
+    require(!leanCompiled.cacheHit && leanCompiled.leanOverhead == ShaderRecompiler::BdaAbi::LeanAll && !(leanCompiled.Identity() == compiled.Identity()), "a lean request was served the lean-off variant");
+    const auto servedAgain = Recompile(second);
+    require(servedAgain.cacheHit && servedAgain.leanOverhead == 0u && servedAgain.Identity() == compiled.Identity(), "a lean compile displaced the lean-off variant from the memo");
 }
 
 void verifyLeanLoopGuards() {
@@ -1600,6 +1638,7 @@ done:
         verifyEmptyLoopContinues();
         verifyIrreducibleLoopEntry();
         verifyLeanLoopGuards();
+        verifyLeanOffCachesHit();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         ++failures;
