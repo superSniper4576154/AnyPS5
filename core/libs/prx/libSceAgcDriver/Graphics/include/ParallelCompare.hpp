@@ -30,6 +30,7 @@ public:
     ~DigestHelperScope();
     DigestHelperScope(const DigestHelperScope&) = delete;
     DigestHelperScope& operator=(const DigestHelperScope&) = delete;
+    bool Open() const { return runner.has_value(); }
 
 private:
     std::optional<GuestMemory::DigestRunnerScope> runner;

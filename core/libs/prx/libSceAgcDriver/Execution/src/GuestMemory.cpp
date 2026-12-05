@@ -2721,6 +2721,14 @@ void BumpCollectEpoch() {
     bumpCollectPrefetch();
 }
 
+CollectEpochSuspension::CollectEpochSuspension() : epoch(HostThreadSlot<std::uint64_t, CollectEpochSlot>::Get()) {
+    HostThreadSlot<std::uint64_t, CollectEpochSlot>::Set(0);
+}
+
+CollectEpochSuspension::~CollectEpochSuspension() {
+    HostThreadSlot<std::uint64_t, CollectEpochSlot>::Set(epoch);
+}
+
 std::uint64_t ThreadCollectEpoch() {
     return collectMemoEnabled() ? HostThreadSlot<std::uint64_t, CollectEpochSlot>::Get() : 0;
 }
@@ -4629,6 +4637,7 @@ bool equalsCommittedBytes(std::uint64_t address, const std::byte* expected, std:
 static_assert(PageBytes % DigestPageBytes == 0, "a guest page holds whole digest pages");
 
 thread_local ChunkRunner digestRunner = nullptr;
+thread_local DigestCompareSource* digestSource = nullptr;
 
 bool equalsCommittedDigestRun(std::uint64_t address, std::size_t bytes, std::uint64_t base, std::span<const std::uint64_t> digests) {
     const auto firstPage = base / DigestPageBytes;
@@ -4760,6 +4769,12 @@ DigestRunnerScope::~DigestRunnerScope() {
     digestRunner = previous;
 }
 
+DigestCompareScope::DigestCompareScope(DigestCompareSource* source) : previous(std::exchange(digestSource, source)) {}
+
+DigestCompareScope::~DigestCompareScope() {
+    digestSource = previous;
+}
+
 void PageDigests(std::uint64_t address, std::span<const std::byte> bytes, std::vector<std::uint64_t>& digests) {
     digests.clear();
     digests.reserve(DigestPages(address, bytes.size()));
@@ -4773,6 +4788,7 @@ void PageDigests(std::uint64_t address, std::span<const std::byte> bytes, std::v
 bool EqualsCommittedDigests(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> digests) {
     if (bytes == 0) return true;
     FlushGpuWrites(address, bytes);
+    if (digestSource != nullptr) return digestSource->Equal(address, bytes, digests);
     return EqualsCommittedDigestsUnsynced(address, bytes, digests);
 }
 

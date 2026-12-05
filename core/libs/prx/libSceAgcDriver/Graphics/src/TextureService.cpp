@@ -146,10 +146,14 @@ TextureService::Options TextureService::OptionsFromEnvironment(std::uint64_t def
     const auto compareThreads = EnvironmentNumber("APS5_TEXTURE_COMPARE_THREADS", 0u);
     Require(compareThreads <= MaxDigestThreads, "APS5_TEXTURE_COMPARE_THREADS takes at most " + std::to_string(MaxDigestThreads) + " threads");
     options.compareThreads = static_cast<unsigned>(compareThreads);
+    if (const char* unlocked = std::getenv("APS5_UNLOCKED_PRESENT_COMPARES"); unlocked != nullptr && *unlocked != '\0' && std::string_view(unlocked) != "0") {
+        Require(std::string_view(unlocked) == "1" || std::string_view(unlocked) == "verify", std::string("APS5_UNLOCKED_PRESENT_COMPARES takes 0, 1 or verify, not ") + unlocked);
+        options.presentCompares = std::string_view(unlocked) == "1" ? PresentCompareMode::Unlocked : PresentCompareMode::Verify;
+    }
     return options;
 }
 
-TextureService::TextureService(BindlessTable& table, std::shared_ptr<BindlessResolver> resolver, std::shared_ptr<BindlessMemory> memory, Options options) : table(table), resolver(std::move(resolver)), memory(std::move(memory)), options(options) {
+TextureService::TextureService(BindlessTable& table, std::shared_ptr<BindlessResolver> resolver, std::shared_ptr<BindlessMemory> memory, Options options) : table(table), resolver(std::move(resolver)), memory(std::move(memory)), options(options), compares(options.presentCompares) {
     Require(this->resolver != nullptr && this->memory != nullptr, "the texture service needs a resolver and a guest memory view");
     mappingSerial = this->memory->MappingSerial();
     budgetBytes = this->options.budgetBytes;
@@ -881,6 +885,13 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
     const auto started = std::chrono::steady_clock::now();
     {
         Lock lock(mutex);
+        if (check.state == CheckState::Open) {
+            const auto finishStarted = std::chrono::steady_clock::now();
+            const std::lock_guard held(GuestMemory::GpuMutex());
+            finishCheck(recorder, lock);
+            ++totals.checksFinishedByUse;
+            totals.checkUseNanoseconds += Elapsed(finishStarted);
+        }
         const auto serial = recorder.OpenSerial();
         for (const auto id : served) {
             auto found = tables.find(id);
@@ -1049,10 +1060,10 @@ void TextureService::PrepareRevalidation() {
     totals.earlyNanoseconds += Elapsed(started);
 }
 
-void TextureService::Revalidate(Recorder& recorder) {
+void TextureService::openCheck(std::uint64_t checkedFrame, Recorder& recorder, Lock& lock) {
     const auto started = std::chrono::steady_clock::now();
-    Lock lock(mutex);
-    auto prepared = std::exchange(early, {});
+    check = {};
+    check.prepared = std::exchange(early, {});
     checkMapping(recorder);
     const auto surfaces = surfaceRanges();
     lock.unlock();
@@ -1061,48 +1072,121 @@ void TextureService::Revalidate(Recorder& recorder) {
     const auto collectNanoseconds = Elapsed(collectStarted);
     lock.lock();
     totals.revalidateCollectNanoseconds += collectNanoseconds;
-    const bool verify = options.asyncRevalidation && options.verifyEvery != 0u && frame % options.verifyEvery == 0u;
+    check.verify = options.asyncRevalidation && options.verifyEvery != 0u && checkedFrame % options.verifyEvery == 0u;
     const auto checkStarted = std::chrono::steady_clock::now();
-    std::vector<std::pair<DeviceImageKeys::Key, BindlessStaleReason>> stale;
-    std::vector<DeviceImageKeys::Key> lockedStale;
     for (auto& [key, entry] : entries) {
         if (entry.resolution.owner == nullptr) continue;
         ++totals.revalidated;
         const auto proven = totals.provenBySerial;
         const auto reason = unproven(entry, uncollected);
-        if (verify && (reason.has_value() || totals.provenBySerial != proven)) lockedStale.push_back(key);
-        if (reason.has_value()) stale.emplace_back(key, *reason);
+        if (check.verify && (reason.has_value() || totals.provenBySerial != proven)) check.lockedStale.push_back(key);
+        if (reason.has_value()) check.stale.emplace_back(key, *reason);
     }
     totals.revalidateCheckNanoseconds += Elapsed(checkStarted);
-    std::optional<DigestHelperScope> helpers;
-    std::optional<SampledLookupPass> pass;
-    if (!stale.empty()) {
-        helpers.emplace(options.compareThreads);
-        pass.emplace();
+    check.state = CheckState::Open;
+    ++totals.checks;
+    totals.revalidateNanoseconds += Elapsed(started);
+}
+
+void TextureService::finishCheck(Recorder& recorder, Lock& lock) {
+    const auto started = std::chrono::steady_clock::now();
+    auto open = std::exchange(check, {});
+    check.state = CheckState::Finished;
+    const bool unlocked = compares.Mode() != PresentCompareMode::Locked;
+    struct NeutralThread {
+        GuestMemory::CollectEpochSuspension epoch;
+        Recorder::WriterScope writer{Recorder::UnknownWriter};
+        Recorder::ReadOrder order = Recorder::ThreadReadOrder();
+        NeutralThread() { Recorder::SetReadOrder({}); }
+        ~NeutralThread() { Recorder::SetReadOrder(order); }
+    };
+    std::optional<NeutralThread> neutral;
+    if (unlocked) neutral.emplace();
+    if (open.job != nullptr) {
+        lock.unlock();
+        const auto waited = std::chrono::steady_clock::now();
+        open.job->Wait();
+        const auto waitNanoseconds = Elapsed(waited);
+        lock.lock();
+        totals.compareWaitNanoseconds += waitNanoseconds;
     }
-    for (const auto& [key, reason] : stale) {
-        if (!entries.contains(key)) continue;
-        ++totals.stale;
-        ++totals.staleReasons[static_cast<std::size_t>(reason)];
-        const auto found = prepared.find(key);
-        if (found == prepared.end()) {
-            replace(key, recorder, lock);
-            continue;
+    {
+        struct Compared {
+            PresentCompares& compares;
+            Recorder& recorder;
+            ~Compared() { compares.End(recorder); }
+        };
+        std::optional<Compared> compared;
+        std::optional<GuestMemory::DigestCompareScope> source;
+        if (unlocked || BindlessStatsRequested()) {
+            compares.Use(open.job);
+            compared.emplace(compares, recorder);
+            source.emplace(&compares);
         }
-        const auto item = std::move(found->second);
-        prepared.erase(found);
-        replace(key, recorder, lock, &item);
+        std::optional<DigestHelperScope> helpers;
+        std::optional<SampledLookupPass> pass;
+        if (!open.stale.empty()) {
+            helpers.emplace(options.compareThreads);
+            pass.emplace();
+        }
+        for (const auto& [key, reason] : open.stale) {
+            if (!entries.contains(key)) continue;
+            ++totals.stale;
+            ++totals.staleReasons[static_cast<std::size_t>(reason)];
+            const auto found = open.prepared.find(key);
+            if (found == open.prepared.end()) {
+                replace(key, recorder, lock);
+                continue;
+            }
+            const auto item = std::move(found->second);
+            open.prepared.erase(found);
+            replace(key, recorder, lock, &item);
+        }
+        if (pass.has_value()) totals.sharedLookups += pass->Shared();
     }
-    if (pass.has_value()) totals.sharedLookups += pass->Shared();
-    pass.reset();
-    helpers.reset();
-    totals.earlyDropped += prepared.size();
-    std::uint64_t verifyNanoseconds = 0;
-    if (verify) {
-        const auto verifyStarted = std::chrono::steady_clock::now();
-        verifyRevalidation(lockedStale, recorder, lock);
-        verifyNanoseconds = Elapsed(verifyStarted);
+    totals.compares = compares.Totals();
+    totals.earlyDropped += open.prepared.size();
+    totals.revalidateNanoseconds += Elapsed(started);
+    if (open.verify) verifyRevalidation(open.lockedStale, recorder, lock);
+}
+
+bool TextureService::BeginPresentCheck(Recorder& recorder) {
+    if (compares.Mode() == PresentCompareMode::Locked) return false;
+    Require(GuestMemory::GpuMutex().HeldByThisThread(), "the texture service opens a present check only under the GPU lock");
+    Lock lock(mutex);
+    if (check.state == CheckState::Open) finishCheck(recorder, lock);
+    openCheck(frame + 1u, recorder, lock);
+    const auto started = std::chrono::steady_clock::now();
+    std::vector<std::uint64_t> addresses;
+    addresses.reserve(check.stale.size());
+    for (const auto& [key, reason] : check.stale) addresses.push_back(entries.at(key).resolution.address);
+    std::sort(addresses.begin(), addresses.end());
+    check.job = compares.Begin(recorder, addresses);
+    if (check.job != nullptr) ++totals.checksReleased;
+    totals.revalidateNanoseconds += Elapsed(started);
+    return check.job != nullptr;
+}
+
+void TextureService::RunPresentCompares() {
+    std::shared_ptr<PresentCompares::Job> job;
+    {
+        std::lock_guard lock(mutex);
+        job = check.job;
     }
+    if (job == nullptr) return;
+    const auto started = std::chrono::steady_clock::now();
+    job->Run(options.compareThreads);
+    const auto nanoseconds = Elapsed(started);
+    std::lock_guard lock(mutex);
+    totals.unlockedCompareNanoseconds += nanoseconds;
+}
+
+void TextureService::Revalidate(Recorder& recorder) {
+    Lock lock(mutex);
+    if (check.state == CheckState::None) openCheck(frame, recorder, lock);
+    if (check.state == CheckState::Open) finishCheck(recorder, lock);
+    check.state = CheckState::None;
+    const auto started = std::chrono::steady_clock::now();
     const auto budget = currentBudget();
     if (budget != 0 && pinnedBytes > budget) {
         const auto open = recorder.OpenSerial();
@@ -1110,8 +1194,7 @@ void TextureService::Revalidate(Recorder& recorder) {
         if (idleBefore != 0) evictIdle(recorder, 0u, idleBefore, budget / 4u * 3u);
     }
     retireNow(recorder);
-    const auto revalidateNanoseconds = Elapsed(started);
-    totals.revalidateNanoseconds += revalidateNanoseconds - std::min(revalidateNanoseconds, verifyNanoseconds);
+    totals.revalidateNanoseconds += Elapsed(started);
 }
 
 void TextureService::AfterPresentWait(Recorder& recorder, std::uint64_t waitedNanoseconds) {
@@ -1219,8 +1302,14 @@ std::string TextureService::TakeFrameLine(std::uint64_t oldPathNanoseconds) {
     char text[4096];
     std::snprintf(text, sizeof(text), "[bindless] frame %llu: misses %llu (%llu dropped), created %llu, refused %llu, primed %llu tables (%llu records, %llu new keys, primer %.1f ms), re-decoded %llu pages (%llu records changed), served-checked %llu (%llu stale), queue %llu, revalidated %llu (%llu stale, %llu per-use, %llu dcc), retired %llu (%llu unmapped, %llu evicted, %llu full), serve %.1f ms over %llu calls, present wait %.1f ms, entries %llu, slots %llu+%llu, pinned %.1f MiB of a %llu MiB budget, old-path resolve %.1f ms, refusals (%s), kept refusals %llu, host: tables %llu (%.1f MiB), entries %.1f MiB, rejections %llu (%.1f MiB), miss ring: %llu records, %llu set clears; revalidate %.1f ms under the GPU lock (collect %.1f, check %.1f, prepare %.1f, commit %.1f), publish %.1f ms, early prepare %.1f ms off the lock (%llu prepared, %llu used, %llu dropped), replaced %llu (%llu kept, %llu re-written), proven by serial %llu, verify %llu passes (%llu entries, %.1f ms under the GPU lock), stale by reason (%s), served-stale by reason (%s), lookups shared by the present check %llu",
         static_cast<unsigned long long>(frame), delta(now.misses, reported.misses), static_cast<unsigned long long>(dropped), delta(now.created, reported.created), delta(now.refused, reported.refused), delta(now.primed, reported.primed), delta(now.primedRecords, reported.primedRecords), delta(now.primedKeys, reported.primedKeys), Milliseconds(now.primerNanoseconds - reported.primerNanoseconds), delta(now.pagesChanged, reported.pagesChanged), delta(now.recordsChanged, reported.recordsChanged), delta(now.servedChecked, reported.servedChecked), delta(now.servedStale, reported.servedStale), static_cast<unsigned long long>(now.queued), delta(now.revalidated, reported.revalidated), delta(now.stale, reported.stale), delta(now.refreshed, reported.refreshed), delta(now.dccRefreshed, reported.dccRefreshed), delta(now.retired, reported.retired), delta(now.unmapped, reported.unmapped), delta(now.evicted, reported.evicted), delta(now.fullEvictions, reported.fullEvictions), Milliseconds(now.serveNanoseconds - reported.serveNanoseconds), delta(now.serves, reported.serves), Milliseconds(now.presentWaitNanoseconds - reported.presentWaitNanoseconds), static_cast<unsigned long long>(now.entries), static_cast<unsigned long long>(now.imageSlots), static_cast<unsigned long long>(now.samplerSlots), static_cast<double>(now.pinnedBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(now.budgetBytes >> 20u), Milliseconds(oldPath), refusals.c_str(), delta(now.keptRefusals, reported.keptRefusals), static_cast<unsigned long long>(now.tables), static_cast<double>(now.tableHostBytes) / static_cast<double>(1u << 20u), static_cast<double>(now.entryHostBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(now.rejections), static_cast<double>(now.rejectionHostBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(records), static_cast<unsigned long long>(clears), Milliseconds(now.revalidateNanoseconds - reported.revalidateNanoseconds), Milliseconds(now.revalidateCollectNanoseconds - reported.revalidateCollectNanoseconds), Milliseconds(now.revalidateCheckNanoseconds - reported.revalidateCheckNanoseconds), Milliseconds(now.replacePrepareNanoseconds - reported.replacePrepareNanoseconds), Milliseconds(now.replaceCommitNanoseconds - reported.replaceCommitNanoseconds), Milliseconds(now.publishNanoseconds - reported.publishNanoseconds), Milliseconds(now.earlyNanoseconds - reported.earlyNanoseconds), delta(now.earlyPrepared, reported.earlyPrepared), delta(now.earlyUsed, reported.earlyUsed), delta(now.earlyDropped, reported.earlyDropped), delta(now.replaceKept + now.replaceRewritten, reported.replaceKept + reported.replaceRewritten), delta(now.replaceKept, reported.replaceKept), delta(now.replaceRewritten, reported.replaceRewritten), delta(now.provenBySerial, reported.provenBySerial), delta(now.verifyPasses, reported.verifyPasses), delta(now.verifyChecked, reported.verifyChecked), Milliseconds(now.verifyNanoseconds - reported.verifyNanoseconds), staleReasons.c_str(), servedReasons.c_str(), delta(now.sharedLookups, reported.sharedLookups));
+    std::string line = text;
+    const auto& compared = now.compares;
+    const auto& comparedBefore = reported.compares;
+    std::snprintf(text, sizeof(text), "; present checks %llu: snapshot compares under the GPU lock %llu (%.1f MiB, %.1f ms); GPU lock given up for %llu checks, %.1f ms comparing without it, %llu of them finished by a draw or dispatch (%.1f ms of its hold), %.1f ms waited for compares under it; compares made without it %llu, used %llu, %llu dropped for a driver write, %llu for other bytes, verified %llu (%llu mismatches)",
+        delta(now.checks, reported.checks), delta(compared.locked, comparedBefore.locked), static_cast<double>(compared.lockedBytes - comparedBefore.lockedBytes) / static_cast<double>(1u << 20u), Milliseconds(compared.lockedNanoseconds - comparedBefore.lockedNanoseconds), delta(now.checksReleased, reported.checksReleased), Milliseconds(now.unlockedCompareNanoseconds - reported.unlockedCompareNanoseconds), delta(now.checksFinishedByUse, reported.checksFinishedByUse), Milliseconds(now.checkUseNanoseconds - reported.checkUseNanoseconds), Milliseconds(now.compareWaitNanoseconds - reported.compareWaitNanoseconds), delta(compared.made, comparedBefore.made), delta(compared.used, comparedBefore.used), delta(compared.written, comparedBefore.written), delta(compared.different, comparedBefore.different), delta(compared.verified, comparedBefore.verified), delta(compared.mismatched, comparedBefore.mismatched));
+    line += text;
     reported = now;
-    return text;
+    return line;
 }
 
 }

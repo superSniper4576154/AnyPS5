@@ -5330,6 +5330,32 @@ bool Recorder::WriteNotedSince(std::uint64_t address, std::size_t bytes, std::ui
     return (open != nullptr && noted(*open)) || std::any_of(inFlight.begin(), inFlight.end(), [&](const auto& batch) { return noted(*batch); });
 }
 
+void Recorder::KeepNotesOfFinishedBatches() {
+    GuestMemory::AssertGpuLockHeld("Recorder::KeepNotesOfFinishedBatches");
+    finishedNotes = FinishedNotes{writeNoteCount, {}, {}};
+}
+
+void Recorder::DropNotesOfFinishedBatches() {
+    GuestMemory::AssertGpuLockHeld("Recorder::DropNotesOfFinishedBatches");
+    finishedNotes.reset();
+}
+
+void Recorder::keepFinishedNotes(const Batch& batch) {
+    if (!finishedNotes.has_value()) return;
+    try {
+        for (auto index = batch.writes.size(); index != 0 && batch.writeNotes[index - 1] > finishedNotes->since; --index) finishedNotes->writes.push_back(batch.writes[index - 1]);
+        for (auto list = batch.reachLists.rbegin(); list != batch.reachLists.rend() && list->note > finishedNotes->since; ++list) finishedNotes->reaches.push_back(list->ranges);
+    } catch (const std::bad_alloc&) {
+        finishedNotes.reset();
+    }
+}
+
+bool Recorder::UnwrittenSinceKept(std::uint64_t address, std::size_t bytes, std::uint64_t note) const {
+    if (!finishedNotes.has_value() || finishedNotes->since > note || WriteNotedSince(address, bytes, note)) return false;
+    const auto end = address + bytes;
+    return std::ranges::none_of(finishedNotes->writes, [&](const auto& write) { return address < write.second && write.first < end; }) && std::ranges::none_of(finishedNotes->reaches, [&](const auto& ranges) { return ReachesInto(*ranges, address, end); });
+}
+
 bool Recorder::PendingWritesUnordered(std::uint64_t address, std::size_t bytes) {
     const auto& order = readOrder;
     if (bytes == 0 || order.queue == UnknownWriter) return false;
@@ -6641,6 +6667,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
         }
     } finishingScope{*this, batch.get()};
     finishing.push_back(batch.get());
+    keepFinishedNotes(*batch);
     if (wait) {
         // APS5_PROFILE_DRAW: how long the CPU waits for recorded GPU work, reported every 10 s.
         static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;

@@ -419,6 +419,9 @@ public:
     };
     std::vector<PendingWrite> PendingWritesOver(std::uint64_t address, std::size_t bytes) const;
     bool WriteNotedSince(std::uint64_t address, std::size_t bytes, std::uint64_t note) const;
+    void KeepNotesOfFinishedBatches();
+    void DropNotesOfFinishedBatches();
+    bool UnwrittenSinceKept(std::uint64_t address, std::size_t bytes, std::uint64_t note) const;
     static bool NoUnlandedStore(std::uint64_t address, std::size_t bytes);
     bool ForeignUnorderedOnly(std::span<const PendingWrite> writes, std::uint64_t address, std::size_t bytes, const ReadOrder& order) const;
     static std::size_t OrderedWriteEntriesForTest();
@@ -1325,6 +1328,13 @@ private:
     };
     std::unordered_map<const void*, InFlightOwner> inFlightOwners;
     std::uint64_t writeNoteCount = 0;
+    struct FinishedNotes {
+        std::uint64_t since = 0;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
+        std::vector<std::shared_ptr<const ReadList>> reaches;
+    };
+    std::optional<FinishedNotes> finishedNotes;
+    void keepFinishedNotes(const Batch& batch);
     std::shared_ptr<Buffer> drawUpload;
     VkDeviceSize drawUploadUsed = 0;
     std::vector<VkFence> spare;

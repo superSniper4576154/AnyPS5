@@ -5257,10 +5257,17 @@ void VulkanDevice::BindlessPresentWait() {
     state->textureService->PrepareRevalidation();
     timing.Mark("early_prepare");
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::PresentWait);
-    std::lock_guard lock(GuestMemory::GpuMutex());
+    std::unique_lock lock(GuestMemory::GpuMutex());
     timing.Mark("gpu_mutex_wait");
     if (serial != 0 && state->recorder->HasTimeline()) state->recorder->FinishUpTo(serial);
     timing.Mark("finish_up_to");
+    if (state->textureService->BeginPresentCheck(*state->recorder)) {
+        lock.unlock();
+        state->textureService->RunPresentCompares();
+        timing.Mark("unlocked_compares");
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::PresentWait);
+        lock.lock();
+    }
     state->textureService->AfterPresentWait(*state->recorder, waited);
     timing.Mark("after_present_wait");
     if (Graphics::BindlessStatsRequested()) std::fprintf(stderr, "%s\n", state->textureService->TakeFrameLine(Graphics::BindlessOldPathNanoseconds()).c_str());
