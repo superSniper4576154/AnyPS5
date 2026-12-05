@@ -504,6 +504,7 @@ public:
     static bool SubmitsUnlocked();
     static void FlushUnlockedSubmits();
     void SettleUnlockedSubmits();
+    static void SetDeviceLostHookForTest(std::function<void()> hook);
     static std::size_t UnlockedSubmitsPending();
     struct UnlockedSubmitStatistics {
         std::uint64_t deferred;

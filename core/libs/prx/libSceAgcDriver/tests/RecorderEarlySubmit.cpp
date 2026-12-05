@@ -1,5 +1,4 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
-#include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include <algorithm>
@@ -622,7 +621,7 @@ void UnlockedSubmitFailureAtWait(Mode mode) {
 }
 
 int main() {
-    DeviceLostHook() = [] { ++deviceLostReports; };
+    Recorder::SetDeviceLostHookForTest([] { ++deviceLostReports; });
     try {
         for (const auto mode : Modes) {
             IdleSubmitWaitsForMinimumAndDryGpu(mode);

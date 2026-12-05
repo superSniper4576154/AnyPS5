@@ -6335,6 +6335,10 @@ void Recorder::settleUnlockedSubmitFailure() {
     Check(failure.result, "vkQueueSubmit recorder");
 }
 
+void Recorder::SetDeviceLostHookForTest(std::function<void()> hook) {
+    DeviceLostHook() = std::move(hook);
+}
+
 void Recorder::SettleUnlockedSubmits() {
     if (timeline == VK_NULL_HANDLE) return;
     DrainUnlockedSubmitsThrough(timeline, submissions);
