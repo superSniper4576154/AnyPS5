@@ -449,14 +449,6 @@ CoherenceStats& Coherence() {
     return stats;
 }
 
-bool aliasedResidentShadowsEnabled() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("APS5_ALIASED_RESIDENT_SHADOWS");
-        return value != nullptr && value[0] != '\0' && value[0] != '0';
-    }();
-    return enabled;
-}
-
 bool stagingDirtyPagesEnabled() {
     static const bool enabled = [] {
         const char* value = std::getenv("APS5_STAGING_DIRTY_PAGES");
@@ -468,7 +460,7 @@ bool stagingDirtyPagesEnabled() {
 bool stagingDirtyBlocksEnabled() {
     static const bool enabled = [] {
         const char* value = std::getenv("APS5_STAGING_DIRTY_BLOCKS");
-        return stagingDirtyPagesEnabled() || aliasedResidentShadowsEnabled() || (value != nullptr && value[0] != '\0' && value[0] != '0');
+        return stagingDirtyPagesEnabled() || (value != nullptr && value[0] != '\0' && value[0] != '0');
     }();
     return enabled;
 }
@@ -535,9 +527,6 @@ struct PersistentStats {
     PersistentTally adopted;
     std::atomic<std::uint64_t> adoptHeld{0};
     std::atomic<std::uint64_t> adoptRefused{0};
-    std::atomic<std::uint64_t> aliasCaptures{0};
-    std::atomic<std::uint64_t> aliasRefreshes{0};
-    std::atomic<std::uint64_t> aliasGpuMarks{0};
     std::atomic<std::uint64_t> gpuDirtyNotes{0};
     std::atomic<std::uint64_t> refusedAddressStores{0};
     std::atomic<std::uint64_t> refusedDeferredCopyBack{0};
@@ -10670,21 +10659,6 @@ using DirtyRanges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
 constexpr std::size_t MaxGpuDirtyRanges = 16;
 constexpr std::uint64_t DirtyBlockBytes = 65536;
 
-using AliasViews = std::vector<DirectMemoryAlias>;
-constexpr std::size_t MaxAliasViews = 8;
-
-bool residentAliasViews(std::uint64_t begin, std::uint64_t end, AliasViews& views) {
-    std::array<DirectMemoryAlias, MaxAliasViews> found{};
-    const auto count = DirectMemoryOtherViews_nid_postfix(static_cast<std::uintptr_t>(begin), static_cast<std::size_t>(end - begin), found.data(), found.size());
-    if (count > found.size()) return false;
-    views.assign(found.begin(), found.begin() + static_cast<std::ptrdiff_t>(count));
-    return std::all_of(views.begin(), views.end(), [](const DirectMemoryAlias& view) { return view.end > view.begin && GuestMemory::Watched(view.begin, static_cast<std::size_t>(view.end - view.begin)); });
-}
-
-bool sameAliasViews(const AliasViews& left, const AliasViews& right) {
-    return std::equal(left.begin(), left.end(), right.begin(), right.end(), [](const DirectMemoryAlias& a, const DirectMemoryAlias& b) { return a.begin == b.begin && a.end == b.end && a.self == b.self; });
-}
-
 struct ResidentShadow {
     std::shared_ptr<Buffer> buffer;
     VkDevice device = VK_NULL_HANDLE;
@@ -10692,14 +10666,6 @@ struct ResidentShadow {
     std::uint64_t generation = 0;
     std::uint64_t stamp = 0;
     DirtyRanges gpuDirty;
-    AliasViews aliases;
-};
-
-struct AliasLink {
-    std::uint64_t end = 0;
-    std::pair<std::uint64_t, std::uint64_t> key;
-    std::uint64_t stamp = 0;
-    std::uint64_t self = 0;
 };
 
 struct ResidentTake {
@@ -10757,8 +10723,6 @@ struct ResidentShadows {
     std::uint64_t clock = 0;
     std::atomic<std::size_t> live{0};
     std::atomic<std::uint64_t> liveBytes{0};
-    std::multimap<std::uint64_t, AliasLink> aliasLinks;
-    std::uint64_t longestAlias = 0;
 };
 
 ResidentShadows& Residents() {
@@ -10813,23 +10777,7 @@ std::uint64_t residentCaptureLimit() {
     return std::min<std::uint64_t>(ResidentShadows::MaxBytes, liveShadowLimit.load(std::memory_order_relaxed) / 2u);
 }
 
-std::size_t markAliasesLocked(ResidentShadows& shadows, std::uint64_t begin, std::uint64_t end) {
-    if (shadows.aliasLinks.empty() || begin >= end) return 0;
-    std::size_t marked = 0;
-    const auto from = begin > shadows.longestAlias ? begin - shadows.longestAlias : 0;
-    for (auto link = shadows.aliasLinks.lower_bound(from); link != shadows.aliasLinks.end() && link->first < end; ++link) {
-        if (link->second.end <= begin) continue;
-        const auto entry = shadows.entries.find(link->second.key);
-        if (entry == shadows.entries.end() || entry->second.stamp != link->second.stamp) continue;
-        const auto low = std::max(begin, link->first);
-        const auto high = std::min(end, link->second.end);
-        addGpuDirty(entry->second.gpuDirty, link->second.self + (low - link->first), link->second.self + (high - link->first));
-        ++marked;
-    }
-    return marked;
-}
-
-void captureResident(const Context& context, std::uint64_t begin, std::uint64_t end, const std::shared_ptr<Buffer>& buffer, std::uint64_t serial, std::uint64_t generation, const AliasViews& aliases = {}) {
+void captureResident(const Context& context, std::uint64_t begin, std::uint64_t end, const std::shared_ptr<Buffer>& buffer, std::uint64_t serial, std::uint64_t generation) {
     auto& shadows = Residents();
     auto& stats = Persistent();
     const auto bytes = end - begin;
@@ -10837,22 +10785,7 @@ void captureResident(const Context& context, std::uint64_t begin, std::uint64_t 
     std::vector<std::shared_ptr<Buffer>> released;
     std::lock_guard lock(shadows.mutex);
     static_cast<void>(dropResidentLocked(shadows, begin, end));
-    auto& captured = shadows.entries[{begin, end}];
-    captured = ResidentShadow{buffer, context.device, serial, generation, ++shadows.clock, {}, aliases};
-    if (!aliases.empty()) {
-        if (shadows.aliasLinks.size() > ResidentShadows::MaxEntries * 4u) {
-            for (auto link = shadows.aliasLinks.begin(); link != shadows.aliasLinks.end();) {
-                const auto entry = shadows.entries.find(link->second.key);
-                if (entry == shadows.entries.end() || entry->second.stamp != link->second.stamp) link = shadows.aliasLinks.erase(link);
-                else ++link;
-            }
-        }
-        for (const auto& view : aliases) {
-            shadows.aliasLinks.emplace(view.begin, AliasLink{view.end, {begin, end}, captured.stamp, view.self});
-            shadows.longestAlias = std::max<std::uint64_t>(shadows.longestAlias, view.end - view.begin);
-        }
-        stats.aliasCaptures.fetch_add(1, std::memory_order_relaxed);
-    }
+    shadows.entries[{begin, end}] = ResidentShadow{buffer, context.device, serial, generation, ++shadows.clock, {}};
     shadows.bytes += bytes;
     shadows.longest = std::max(shadows.longest, bytes);
     while (shadows.entries.size() > ResidentShadows::MaxEntries || shadows.bytes > limit) {
@@ -10897,12 +10830,7 @@ ResidentTake takeResidentShadow(const Context& context, std::uint64_t begin, std
     const auto bytes = static_cast<std::size_t>(end - begin);
     if (shadow.device != context.device || shadow.buffer == nullptr) return miss(ResidentMiss::Device);
     if (shadow.importSerial == 0 || HostImportSerial(context, begin, bytes, false) != shadow.importSerial) return miss(ResidentMiss::Import);
-    if (aliasedResidentShadowsEnabled()) {
-        AliasViews current;
-        if (!residentAliasViews(begin, end, current) || !sameAliasViews(current, shadow.aliases)) return miss(ResidentMiss::Aliased);
-    } else if (DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(begin), bytes)) {
-        return miss(ResidentMiss::Aliased);
-    }
+    if (DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(begin), bytes)) return miss(ResidentMiss::Aliased);
     static_cast<void>(GuestMemory::CollectWrites(begin, bytes));
     ResidentTake taken;
     if (!GuestMemory::UnchangedSince(begin, bytes, shadow.generation)) {
@@ -10917,16 +10845,6 @@ ResidentTake takeResidentShadow(const Context& context, std::uint64_t begin, std
             if (!cpuDirtyBlocks(begin, end, shadow.generation, taken.dirty, blocks)) return miss(ResidentMiss::Tracker);
             stats.refreshedBlocks.fetch_add(blocks, std::memory_order_relaxed);
         }
-    }
-    for (const auto& view : shadow.aliases) {
-        const auto viewBytes = static_cast<std::size_t>(view.end - view.begin);
-        static_cast<void>(GuestMemory::CollectWrites(view.begin, viewBytes));
-        if (GuestMemory::UnchangedSince(view.begin, viewBytes, shadow.generation)) continue;
-        DirtyRanges viewDirty;
-        GuestMemory::ChangedPageCounts changed;
-        if (!GuestMemory::ChangedPages(view.begin, viewBytes, shadow.generation, viewDirty, changed)) return miss(ResidentMiss::Tracker);
-        for (const auto& [from, to] : viewDirty) taken.dirty.emplace_back(view.self + (from - view.begin), view.self + (to - view.begin));
-        stats.aliasRefreshes.fetch_add(1, std::memory_order_relaxed);
     }
     for (const auto& [from, to] : shadow.gpuDirty) {
         const auto clippedFrom = std::max(from, begin);
@@ -11019,7 +10937,7 @@ void reportPersistent() {
     take(stats.refreshed);
     for (const auto* counter : {&stats.refreshedBlocks, &stats.gpuDirtyNotes, &stats.refusedAddressStores, &stats.refusedDeferredCopyBack, &stats.refusedAliased, &stats.refreshedPages}) current.push_back(counter->load(std::memory_order_relaxed));
     take(stats.adopted);
-    for (const auto* counter : {&stats.adoptHeld, &stats.adoptRefused, &stats.aliasCaptures, &stats.aliasRefreshes, &stats.aliasGpuMarks}) current.push_back(counter->load(std::memory_order_relaxed));
+    for (const auto* counter : {&stats.adoptHeld, &stats.adoptRefused}) current.push_back(counter->load(std::memory_order_relaxed));
     static std::vector<std::uint64_t> previous;
     previous.resize(current.size(), 0);
     std::vector<std::uint64_t> delta(current.size());
@@ -11072,9 +10990,6 @@ void reportPersistent() {
     const auto [adoptCount, adoptMiB] = nextTally();
     const auto adoptHeld = delta[at++];
     const auto adoptRefused = delta[at++];
-    const auto aliasCaptures = delta[at++];
-    const auto aliasRefreshes = delta[at++];
-    const auto aliasGpuMarks = delta[at++];
     auto& shadows = Residents();
     std::snprintf(piece, sizeof(piece), "; captured %llu, refused %llu, dropped by GPU write notes %llu, by read-only bindings %llu, evicted %llu, live %zu %.1f MiB; verified %llu, mismatches %llu", static_cast<unsigned long long>(captures), static_cast<unsigned long long>(refusals), static_cast<unsigned long long>(gpuDrops), static_cast<unsigned long long>(readDrops), static_cast<unsigned long long>(evictions), shadows.live.load(std::memory_order_relaxed), mib(shadows.liveBytes.load(std::memory_order_relaxed)), static_cast<unsigned long long>(verified), static_cast<unsigned long long>(mismatches));
     text += piece;
@@ -11083,8 +10998,6 @@ void reportPersistent() {
     std::snprintf(piece, sizeof(piece), "; refreshed 4 KiB pages (APS5_STAGING_DIRTY_PAGES=%d) %llu", stagingDirtyPagesEnabled() ? 1 : 0, static_cast<unsigned long long>(refreshPages));
     text += piece;
     std::snprintf(piece, sizeof(piece), "; shadows adopted by new builds (APS5_ADOPT_RESIDENT_SHADOWS=%d) %llu %.1f MiB, held elsewhere %llu, refused %llu", adoptResidentShadowsEnabled() ? 1 : 0, adoptCount, adoptMiB, static_cast<unsigned long long>(adoptHeld), static_cast<unsigned long long>(adoptRefused));
-    text += piece;
-    std::snprintf(piece, sizeof(piece), "; shadows of memory with other views (APS5_ALIASED_RESIDENT_SHADOWS=%d): captured %llu, refreshed from the other views %llu, marked by GPU stores through them %llu", aliasedResidentShadowsEnabled() ? 1 : 0, static_cast<unsigned long long>(aliasCaptures), static_cast<unsigned long long>(aliasRefreshes), static_cast<unsigned long long>(aliasGpuMarks));
     text += piece;
     AgcDriver::ProfilePrint_nid_no_patch("%s\n", text.c_str());
     reportImpliedWrites();
@@ -11741,9 +11654,6 @@ void GuestBufferMemory::NoteGpuStore(std::uint64_t begin, std::uint64_t end, boo
                 addGpuDirty(entry->second.gpuDirty, std::max(begin, entry->first.first), std::min(end, entry->first.second));
                 ++marked;
             }
-            const auto aliased = markAliasesLocked(shadows, begin, end);
-            if (aliased != 0) Persistent().aliasGpuMarks.fetch_add(aliased, std::memory_order_relaxed);
-            marked += aliased;
         }
         if (marked != 0) Persistent().gpuDirtyNotes.fetch_add(marked, std::memory_order_relaxed);
         return;
@@ -11786,12 +11696,6 @@ void GuestBufferMemory::NoteGpuReach(std::span<const std::pair<std::uint64_t, st
                 addGpuDirty(entry->second.gpuDirty, std::max(begin, shadowBegin), std::min(end, shadowEnd));
                 ++touched;
             }
-        }
-        if (!shadows.aliasLinks.empty()) {
-            std::size_t aliased = 0;
-            for (const auto& [begin, end] : ranges) aliased += markAliasesLocked(shadows, begin, end);
-            if (aliased != 0) Persistent().aliasGpuMarks.fetch_add(aliased, std::memory_order_relaxed);
-            touched += aliased;
         }
         if (Recorder::VerifiesReachNotes()) {
             for (const auto& [key, shadow] : shadows.entries) {
@@ -12383,13 +12287,7 @@ void GuestBufferMemory::NoteDeferredCaptures(const Recorder& recorder) {
             Persistent().refusedDeferredCopyBack.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
-        AliasViews aliases;
-        if (aliasedResidentShadowsEnabled() && !residentAliasViews(capture.begin, capture.end, aliases)) {
-            Persistent().captureRefusals.fetch_add(1, std::memory_order_relaxed);
-            Persistent().refusedAliased.fetch_add(1, std::memory_order_relaxed);
-            continue;
-        }
-        captureResident(context, capture.begin, capture.end, found->buffer, capture.serial, capture.generation, aliases);
+        captureResident(context, capture.begin, capture.end, found->buffer, capture.serial, capture.generation);
     }
 }
 
@@ -12409,8 +12307,7 @@ void GuestBufferMemory::NoteCarriedShadows(const Recorder& recorder) const {
                 continue;
             }
             const auto serial = HostImportSerial(context, region.begin, static_cast<std::size_t>(bytes), false);
-            AliasViews aliases;
-            const bool aliased = serial != 0 && (aliasedResidentShadowsEnabled() ? !residentAliasViews(region.begin, region.end, aliases) : DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(region.begin), static_cast<std::size_t>(bytes)));
+            const bool aliased = serial != 0 && DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(region.begin), static_cast<std::size_t>(bytes));
             if (serial == 0 || aliased) {
                 stats.captureRefusals.fetch_add(1, std::memory_order_relaxed);
                 if (aliased) stats.refusedAliased.fetch_add(1, std::memory_order_relaxed);
@@ -12421,7 +12318,7 @@ void GuestBufferMemory::NoteCarriedShadows(const Recorder& recorder) const {
                 deferredCaptures.push_back({region.begin, region.end, serial, generation, recorder.NewestWriteNote(region.begin, static_cast<std::size_t>(bytes)), recorder.Id()});
                 continue;
             }
-            captureResident(context, region.begin, region.end, region.buffer, serial, generation, aliases);
+            captureResident(context, region.begin, region.end, region.buffer, serial, generation);
         }
         return;
     }
@@ -13889,7 +13786,6 @@ ResidentShadowCounts ResidentShadowCountsForTests() {
     counts.refreshedPages = stats.refreshedPages.load(std::memory_order_relaxed);
     counts.adopted = stats.adopted.count.load(std::memory_order_relaxed);
     counts.adoptHeld = stats.adoptHeld.load(std::memory_order_relaxed);
-    counts.aliasCaptures = stats.aliasCaptures.load(std::memory_order_relaxed);
     counts.trackerMisses = stats.misses[static_cast<std::size_t>(ResidentMiss::Tracker)].load(std::memory_order_relaxed);
     counts.absentMisses = stats.misses[static_cast<std::size_t>(ResidentMiss::Absent)].load(std::memory_order_relaxed);
     counts.importMisses = stats.misses[static_cast<std::size_t>(ResidentMiss::Import)].load(std::memory_order_relaxed);

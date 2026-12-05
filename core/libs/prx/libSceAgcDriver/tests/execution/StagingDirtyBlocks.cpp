@@ -88,8 +88,6 @@ std::uint64_t ResidentUses() {
 
 void AliasTest(bool later) {
     const std::string what = later ? "a view mapped after the capture" : "a view mapped before the capture";
-    const char* aliasValue = std::getenv("APS5_ALIASED_RESIDENT_SHADOWS");
-    const bool aliasShadows = aliasValue != nullptr && aliasValue[0] != '\0' && aliasValue[0] != '0';
     std::int64_t physical = 0;
     check(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, RegionBytes, 65536, 0, &physical) == 0, "cannot allocate direct memory");
     void* first = nullptr;
@@ -104,25 +102,13 @@ void AliasTest(bool later) {
     Expect(data, 1, what + ": first use");
     if (later) mapSecond();
     const auto captured = AgcDriver::Graphics::ResidentShadowCountsForTests();
-    if (aliasShadows) {
-        check(captured.captures > before.captures && captured.refusedAliased == before.refusedAliased && (captured.aliasCaptures > before.aliasCaptures) == !later, what + ": with APS5_ALIASED_RESIDENT_SHADOWS a region was not captured, or captured without its other view (captures " + std::to_string(captured.captures - before.captures) + ", with other views " + std::to_string(captured.aliasCaptures - before.aliasCaptures) + ", refused for another view " + std::to_string(captured.refusedAliased - before.refusedAliased) + ")");
-    } else {
-        check((captured.captures > before.captures) == later && (captured.refusedAliased > before.refusedAliased) == !later, what + ": a region with two views was captured, or one with a single view was not");
-    }
+    check((captured.captures > before.captures) == later && (captured.refusedAliased > before.refusedAliased) == !later, what + ": a region with two views was captured, or one with a single view was not");
     auto* other = static_cast<std::uint32_t*>(second);
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) std::atomic_ref<std::uint32_t>(other[lane]).store(500u + lane, std::memory_order_release);
     Dispatch(IncrementCode.data(), data, RegionBytes);
     Expect(data, 501, what + ": a use after CPU stores through the other view");
     const auto after = AgcDriver::Graphics::ResidentShadowCountsForTests();
-    const bool used = after.fromResident + after.keptResident != captured.fromResident + captured.keptResident;
-    if (aliasShadows && later) {
-        check(!used && after.aliasedMisses > captured.aliasedMisses, what + ": with APS5_ALIASED_RESIDENT_SHADOWS a shadow captured before another view was mapped was used");
-    } else if (aliasShadows) {
-        check(used || after.trackerMisses > captured.trackerMisses, what + ": with APS5_ALIASED_RESIDENT_SHADOWS a shadow captured with its other view was neither used nor refused by the write tracker");
-        std::printf("staging dirty blocks: %s: the shadow captured with its other view was %s\n", what.c_str(), used ? "used" : "refused by the write tracker");
-    } else {
-        check(!used, what + ": a resident shadow was used although the memory has another view");
-    }
+    check(after.fromResident + after.keptResident == captured.fromResident + captured.keptResident, what + ": a resident shadow was used although the memory has another view");
     Dispatch(StoreCode.data(), other, Lanes * 4u);
     Dispatch(IncrementCode.data(), data, RegionBytes);
     Expect(data, 8, what + ": a use after a GPU store through the other view");
