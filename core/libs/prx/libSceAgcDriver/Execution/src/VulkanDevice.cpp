@@ -6863,6 +6863,10 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     const bool overlapCapable = !split && overlapQueue != 0 && Graphics::Recorder::DispatchOverlapEnabled() && arguments == 0 && argumentImport == nullptr && record.threadGroup == std::array<std::uint32_t, 3>{} && record.shader->program->workgroupMemoryDwords == 0 && state->checkpointMarker == nullptr && state->bufferMarker == nullptr && record.x <= groupLimit[0] && record.y <= groupLimit[1] && record.z <= groupLimit[2] && !resources.HasHostGpuCopies();
     std::vector<Graphics::Recorder::RunAccess> runAccesses;
     if (overlapCapable) resources.RunAccesses(runAccesses, record.dataRefresh != RecordedDispatch::DataRefresh::None);
+    if (overlapCapable && pool != nullptr && Graphics::Recorder::ExactBarriers()) {
+        const auto handle = reinterpret_cast<std::uint64_t>(pool->buffer->Handle());
+        runAccesses.push_back({handle, handle + 1, Graphics::Recorder::RunAccessBuffer | Graphics::Recorder::RunAccessWritten});
+    }
     VkAccessFlags covered = 0;
     bool overlapped = false;
     const std::array<const void*, 2> runOwners{record.resources.get(), resources.MemoryOwner()};
