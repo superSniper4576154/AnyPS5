@@ -764,3 +764,76 @@ void RunBdaFaultSlotExecutionTests(const Context& context) {
     };
     Require(reports(first, "address=0x7fff11110000") && reports(second, "address=0x7fff22220000"), "two dispatches of one batch faulting into neighbouring report-only fault slots did not each report their own address");
 }
+
+void RunBdaLeanVariantTests(const Context& context) {
+    namespace Abi = ShaderRecompiler::BdaAbi;
+    Buffer first(context, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    Buffer second(context, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    for (std::size_t index = 0; index < 4; ++index) {
+        first.Bytes()[index] = static_cast<std::byte>(0x10 + index);
+        second.Bytes()[index] = static_cast<std::byte>(0x40 + index);
+    }
+    constexpr std::uint64_t guest = 0x7fff56780000ULL;
+    std::array<Abi::Range, 3> ranges{{{guest, guest + 4, first.DeviceAddress(), Abi::Read, 0}, {guest + 4, guest + 8, second.DeviceAddress(), Abi::Read, 0}, {guest + 16, guest + 20, second.DeviceAddress(), Abi::Write, 0}}};
+    Buffer table(context, sizeof(Abi::Header) + sizeof(ranges), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    Buffer fault(context, sizeof(Abi::Fault), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    Buffer output(context, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    struct Outcome {
+        std::uint32_t value = 0;
+        Abi::Fault report{};
+    };
+    const auto run = [&](std::uint64_t address, std::uint32_t bits, std::int64_t offset, std::uint32_t lean, const Abi::Header& header) {
+        std::memcpy(table.Bytes().data(), &header, sizeof(header));
+        std::memcpy(table.Bytes().data() + sizeof(header), ranges.data(), sizeof(ranges));
+        std::memset(fault.Bytes().data(), 0, fault.Bytes().size());
+        const std::uint32_t sentinel = 0xdeadbeef;
+        std::memcpy(output.Bytes().data(), &sentinel, sizeof(sentinel));
+        Pipeline pipeline(context, MakeBdaTestShader(address, bits, offset, lean), {&table, &fault, &output});
+        pipeline.Run(1);
+        Outcome outcome;
+        std::memcpy(&outcome.report, fault.Bytes().data(), sizeof(outcome.report));
+        std::memcpy(&outcome.value, output.Bytes().data(), sizeof(outcome.value));
+        return outcome;
+    };
+    const Abi::Header valid{Abi::Version, static_cast<std::uint32_t>(ranges.size()), sizeof(Abi::Range), 0};
+    struct Case {
+        const char* name;
+        std::uint64_t address;
+        std::uint32_t bits;
+        std::int64_t offset;
+        std::uint32_t count;
+    };
+    const std::array<Case, 10> cases{{
+        {"byte inside the first range", guest + 1, 8, 0, 3},
+        {"dword inside the second range", guest + 4, 32, 0, 3},
+        {"short inside the second range", guest + 6, 16, 0, 3},
+        {"dword over the end of the first range", guest + 2, 32, 0, 3},
+        {"byte in the gap between ranges", guest + 9, 8, 0, 3},
+        {"byte below every range", guest - 1, 8, 0, 3},
+        {"byte in a write-only range", guest + 16, 8, 0, 3},
+        {"dword wrapping the address space", std::numeric_limits<std::uint64_t>::max() - 1, 32, 0, 3},
+        {"offset past the address space", std::numeric_limits<std::uint64_t>::max() - 2, 8, 4, 3},
+        {"entry count longer than the table", guest + 1, 8, 0, 4},
+    }};
+    for (const auto& item : cases) {
+        Abi::Header header = valid;
+        header.count = item.count;
+        const auto normal = run(item.address, item.bits, item.offset, 0, header);
+        const auto lean = run(item.address, item.bits, item.offset, Abi::LeanAll, header);
+        Require(normal.value == lean.value, std::string("lean BDA read of the ") + item.name + " returned " + Hex(lean.value) + " where the normal build returned " + Hex(normal.value));
+        if (normal.report.state == Abi::FaultState::Empty) {
+            Require(lean.report.state == Abi::FaultState::Empty, std::string("lean BDA read of the ") + item.name + " reported a fault the normal build did not");
+        } else {
+            Require(normal.value == 0xdeadbeefu, std::string("normal BDA read of the ") + item.name + " faulted but stored a value");
+            Require(lean.report.state == Abi::FaultState::Empty, std::string("lean BDA read of the ") + item.name + " still recorded its report-only fault");
+        }
+        const auto records = run(item.address, item.bits, item.offset, Abi::LeanHeaderChecks | Abi::LeanLoopGuards, header);
+        Require(records.value == normal.value && records.report.state == normal.report.state && records.report.reason == normal.report.reason, std::string("a lean build that keeps fault records did not report the ") + item.name + " as the normal build does");
+    }
+    Abi::Header versioned = valid;
+    versioned.version = Abi::Version + 1u;
+    const auto normal = run(guest + 1, 8, 0, 0, versioned);
+    const auto lean = run(guest + 1, 8, 0, Abi::LeanHeaderChecks, versioned);
+    Require(normal.report.state == Abi::FaultState::Ready && normal.report.reason == Abi::FaultReason::InvalidTable && normal.value == 0xdeadbeefu, "the normal build did not refuse a table with another version");
+    Require(lean.report.state == Abi::FaultState::Empty && lean.value == 0x11u, "the lean build still re-checked the table header version");
+}
