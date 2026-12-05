@@ -1331,6 +1331,10 @@ Commitment DescribeCommitted(std::uint64_t address, std::size_t bytes, bool writ
     return result;
 }
 
+std::uint64_t PageStateSerial() {
+    return Pages().accessSerial.load(std::memory_order_acquire) + forgetSerial.load(std::memory_order_acquire);
+}
+
 std::vector<std::pair<std::uint64_t, std::uint64_t>> CommittedRanges(std::uint64_t address, std::size_t bytes, bool writable) {
     return DescribeCommitted(address, bytes, writable).ranges;
 }

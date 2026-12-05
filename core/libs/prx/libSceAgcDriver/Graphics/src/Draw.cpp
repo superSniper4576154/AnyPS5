@@ -1861,6 +1861,12 @@ bool KeyForDevice(const std::vector<std::uint32_t>& key, VkDevice device) {
     return key.size() >= 3 && key[0] == 0xffffffffu && key[1] == static_cast<std::uint32_t>(handle) && key[2] == static_cast<std::uint32_t>(handle >> 32u);
 }
 
+bool cacheableStages(std::span<const CompiledShader> shaders) {
+    static const bool noDrawResourceCache = std::getenv("APS5_NO_DRAW_RESOURCE_CACHE") != nullptr;
+    static const bool noTextureCache = std::getenv("APS5_NO_TEXTURE_CACHE") != nullptr;
+    return !noDrawResourceCache && !noTextureCache && std::all_of(shaders.begin(), shaders.end(), [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->PipelineVariantId() != 0; });
+}
+
 DrawPlan planDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, const DrawRecipe* recipe, DrawOutcome& outcome, DrawTimer& timer, const std::vector<std::uint32_t>* earlyKey = nullptr, ResourceCache::Key* scratchKey = nullptr) {
     DrawPlan plan;
     APS5_LOG_OUT_DEBUG("Draw indices=%u instances=%u indexSize=%u flags=%u indexAddress=0x%llx", draw.indexCount, draw.instanceCount, draw.indexSize, draw.flags, static_cast<unsigned long long>(draw.indexAddress));
@@ -1942,10 +1948,8 @@ DrawPlan planDraw(const Context& context, const State& state, const Pm4::DrawPar
         if (plan.retainedVertexInput == nullptr) plan.vertexInput = BuildVertexInputLayout(context, attributes);
     }
     timer.charge(PhaseVertex, layoutStart);
-    static const bool noDrawResourceCache = std::getenv("APS5_NO_DRAW_RESOURCE_CACHE") != nullptr;
-    static const bool noTextureCache = std::getenv("APS5_NO_TEXTURE_CACHE") != nullptr;
     static const bool trimKey = std::getenv("APS5_NO_DRAW_KEY_TRIM") == nullptr;
-    plan.candidate = recipe == nullptr && !noDrawResourceCache && !noTextureCache && std::all_of(shaders.begin(), shaders.end(), [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->PipelineVariantId() != 0; });
+    plan.candidate = recipe == nullptr && cacheableStages(shaders);
     plan.keyed = plan.candidate && !ShaderResources::NeverReusable(shaders);
     if (plan.keyed) {
         const auto keyStart = timer.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -2465,7 +2469,35 @@ bool drawStagingEnabled() {
     return !disabled;
 }
 
-ResolvedResources resolveDrawResources(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, std::uint64_t indexBytes, bool recordable, const DrawPlan& plan, DrawOutcome& outcome, DrawTimer& timer) {
+DrawAheadInputs drawAheadInputs(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, std::uint64_t indexBytes) {
+    return {&state, shaders.data(), shaders.size(), snapshots.data(), snapshots.size(), context.device, context.borderColorTable, draw.indexAddress, indexBytes};
+}
+
+std::shared_ptr<ShaderResources> commitDrawAhead(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, std::uint64_t indexBytes, bool recordable, DrawAhead& ahead) {
+    if (ahead.settled || ahead.resources == nullptr) return nullptr;
+    ahead.settled = true;
+    const auto start = std::chrono::steady_clock::now();
+    std::optional<DrawAheadMiss> miss;
+    if (!recordable) miss = DrawAheadMiss::Unrecorded;
+    else if (ahead.inputs != drawAheadInputs(context, state, draw, shaders, snapshots, indexBytes)) miss = DrawAheadMiss::Inputs;
+    else miss = ahead.resources->CommitDraw(shaders);
+    if (miss.has_value()) {
+        NoteDrawAheadMiss(*miss, ahead.prepareUs);
+        return nullptr;
+    }
+    NoteDrawAheadUsed(ahead.prepareUs, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count());
+    auto resources = std::move(ahead.resources);
+    if (!DrawAheadVerify()) return resources;
+    auto locked = std::make_shared<ShaderResources>(context, shaders, state.color, static_cast<std::uint32_t>(state.colors.size()), draw.indexAddress, static_cast<std::size_t>(indexBytes), snapshots, drawStagingEnabled());
+    if (auto* recorder = Recorder::Active(); recorder != nullptr) recorder->Keep(locked);
+    bool comparable = false;
+    const auto* difference = resources->DifferenceFromLocked(*locked, comparable);
+    NoteDrawAheadVerified(comparable);
+    if (difference != nullptr) throw std::runtime_error(std::string("APS5_DRAW_PREPARE=verify: a draw prepared off the GPU mutex differs from its locked build in its ") + difference);
+    return resources;
+}
+
+ResolvedResources resolveDrawResources(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, std::uint64_t indexBytes, bool recordable, const DrawPlan& plan, DrawOutcome& outcome, DrawTimer& timer, DrawAhead* ahead) {
     const GuestMemory::GpuWaitScope waitScope("draw resources");
     ResolvedResources resolved;
     APS5_LOG_CHARS_OUT_DEBUG("Creating ShaderResources");
@@ -2548,7 +2580,8 @@ ResolvedResources resolveDrawResources(const Context& context, const State& stat
     }
     timer.phase(PhaseLookup);
     if (resolved.resources == nullptr) {
-        resolved.resources = std::make_shared<ShaderResources>(context, shaders, state.color, static_cast<std::uint32_t>(state.colors.size()), draw.indexAddress, static_cast<std::size_t>(indexBytes), snapshots, recordable && drawStagingEnabled());
+        if (ahead != nullptr) resolved.resources = commitDrawAhead(context, state, draw, shaders, snapshots, indexBytes, recordable, *ahead);
+        if (resolved.resources == nullptr) resolved.resources = std::make_shared<ShaderResources>(context, shaders, state.color, static_cast<std::uint32_t>(state.colors.size()), draw.indexAddress, static_cast<std::size_t>(indexBytes), snapshots, recordable && drawStagingEnabled());
         resolved.built = &resolved.resources->Timing();
         outcome.addressBased = resolved.resources->HoldsLease();
         outcome.kind = outcome.addressBased ? KindBda : KindBuild;
@@ -3710,6 +3743,7 @@ struct PreparedDraw {
     const DrawTraceContext* trace = nullptr;
     std::uint64_t shape = 0;
     const std::vector<std::uint32_t>* contentKey = nullptr;
+    DrawAhead* ahead = nullptr;
     bool passAttachments = false;
     bool attachmentsFromMemo = false;
     std::vector<std::uint32_t> stencilReferences;
@@ -4644,7 +4678,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     auto* recorder = prepared.recorder = Recorder::Active();
     bool recordable = recordDraws && recorder != nullptr && dumpLimit == 0 && std::all_of(targets.begin(), targets.end(), [](const TargetBinding& binding) { return binding.resident != nullptr || binding.multisampled; });
     auto& resolved = prepared.resolved;
-    resolved = resolveDrawResources(context, state, draw, shaders, snapshots, indexBytes, recordable, plan, outcome, timer);
+    resolved = resolveDrawResources(context, state, draw, shaders, snapshots, indexBytes, recordable, plan, outcome, timer, prepared.ahead);
     if (stopAfterResolve.load(std::memory_order_relaxed) != 0) {
         const auto stop = stopAfterResolve.exchange(0, std::memory_order_relaxed);
         if (stop == 1) return false;
@@ -5408,7 +5442,40 @@ std::vector<std::uint32_t> DrawResourceContentKey(const Context& context, const 
     return DrawResourceKey(context, shaders, state.color, static_cast<std::uint32_t>(state.colors.size()), draw.indexAddress, indexBytes, !trimKey);
 }
 
-DrawResult Draw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, std::shared_ptr<const DrawRecipe>* recipeOut, const DrawTraceContext* trace, std::uint64_t shape, const std::vector<std::uint32_t>* contentKey) {
+namespace {
+
+bool drawsLayerWindows(const Context& context, const State& state) {
+    return state.stages.mesh && state.layerExports != 0u && state.renderLayers > context.meshLimits.maxMeshOutputLayers;
+}
+
+}
+
+std::unique_ptr<DrawAhead> PrepareDrawAhead(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots) {
+    const auto refuse = [](DrawAheadMiss miss) {
+        NoteDrawAheadMiss(miss);
+        return nullptr;
+    };
+    const bool missing = std::any_of(shaders.begin(), shaders.end(), [](const CompiledShader& shader) { return shader.program == nullptr; });
+    const bool empty = !draw.indirect && (draw.indexCount == 0 || draw.instanceCount == 0);
+    if (shaders.empty() || missing || empty || state.stages.tessellationGeometry || drawsLayerWindows(context, state) || !RecordDraws() || DumpTargetLimit() != 0) return refuse(DrawAheadMiss::Unsuited);
+    if (cacheableStages(shaders) && !ShaderResources::NeverReusable(shaders)) return refuse(DrawAheadMiss::Keyed);
+    const auto start = std::chrono::steady_clock::now();
+    const auto indexBytes = static_cast<std::uint64_t>(draw.indexCount) * draw.indexSize;
+    if (indexBytes > std::numeric_limits<std::size_t>::max()) return refuse(DrawAheadMiss::Unsuited);
+    auto made = std::make_unique<DrawAhead>();
+    auto miss = DrawAheadMiss::Threw;
+    made->inputs = drawAheadInputs(context, state, draw, shaders, snapshots, indexBytes);
+    made->resources = ShaderResources::PrepareDraw(context, shaders, state.color, static_cast<std::uint32_t>(state.colors.size()), draw.indexAddress, static_cast<std::size_t>(indexBytes), snapshots, drawStagingEnabled(), miss);
+    made->prepareUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+    if (made->resources == nullptr) {
+        NoteDrawAheadMiss(miss, made->prepareUs);
+        return nullptr;
+    }
+    NoteDrawAheadPrepared(made->prepareUs);
+    return made;
+}
+
+DrawResult Draw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, std::shared_ptr<const DrawRecipe>* recipeOut, const DrawTraceContext* trace, std::uint64_t shape, const std::vector<std::uint32_t>* contentKey, DrawAhead* ahead) {
     const DepthCopySourceScope depthCopySource(state.depthCopySource);
     if (draw.indirect && draw.indirect->capturedRecords) {
         const auto& args = *draw.indirect;
@@ -5422,7 +5489,7 @@ DrawResult Draw(const Context& context, const State& state, const Pm4::DrawParam
         drawTessellationGeometry(context, state, draw, shaders, snapshots, trace);
         return DrawResult::Handled;
     }
-    if (state.stages.mesh && state.layerExports != 0u && state.renderLayers > context.meshLimits.maxMeshOutputLayers && (draw.indirect || (draw.indexCount != 0u && draw.instanceCount != 0u))) {
+    if (drawsLayerWindows(context, state) && (draw.indirect || (draw.indexCount != 0u && draw.instanceCount != 0u))) {
         const auto limit = context.meshLimits.maxMeshOutputLayers;
         Require(limit != 0u && !state.depth, "mesh layer windows require a nonzero output limit and color-only layered rendering");
         Require(std::ranges::all_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->layerReplaySafe; }), "mesh layer windows refuse shaders with guest memory writes, clocks or unproven side effects");
@@ -5518,6 +5585,7 @@ DrawResult Draw(const Context& context, const State& state, const Pm4::DrawParam
     prepared.trace = trace;
     prepared.shape = shape;
     prepared.contentKey = contentKey;
+    prepared.ahead = ahead;
     prepared.passAttachments = PassAttachmentMemoEnabled();
     const struct HeldSpace {
         PreparedDraw& prepared;
