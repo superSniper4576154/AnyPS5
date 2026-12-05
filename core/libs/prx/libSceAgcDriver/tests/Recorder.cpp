@@ -14646,8 +14646,16 @@ void keyWaitWriterTests(Recorder& recorder) {
         }
         return count;
     };
+    const auto allWriters = [] {
+        std::uint64_t count = 0;
+        for (const auto& writer : KeyWaitWriters()) count += writer.count;
+        return count;
+    };
+    const bool profiled = std::getenv("APS5_PROFILE_DRAW") != nullptr && std::getenv("APS5_NO_HOOKSYNC_PROFILE") == nullptr;
+    const std::uint64_t named = profiled ? 1u : 0u;
     recorder.Sync();
     const auto copiesBefore = writersOf(Recorder::NoteOrigin::Copy);
+    const auto allBefore = allWriters();
     const auto waitsBefore = KeyWaitCounts();
     {
         const Recorder::NoteOriginScope origin(Recorder::NoteOrigin::Copy);
@@ -14657,14 +14665,18 @@ void keyWaitWriterTests(Recorder& recorder) {
     Require(!WaitForKeyWriters(resource, surfaceBytes).has_value(), "the key writers over a copy of unknown bytes named keys");
     const auto waitsAfter = KeyWaitCounts();
     Require(waitsAfter.synced == waitsBefore.synced + 1, "the key writers over a copy of unknown bytes did not sync");
-    Require(writersOf(Recorder::NoteOrigin::Copy) == copiesBefore + 1, "the sync for a copy of unknown bytes over the keys was not counted against the copy");
-    Require(KeyWaitWritersText(64).find("copy ") != std::string::npos, "the key wait writers text does not name the copy");
+    if (profiled) {
+        Require(writersOf(Recorder::NoteOrigin::Copy) == copiesBefore + 1, "the sync for a copy of unknown bytes over the keys was not counted against the copy");
+        Require(KeyWaitWritersText(64).find("copy ") != std::string::npos, "the key wait writers text does not name the copy");
+    } else {
+        Require(allWriters() == allBefore, "a key writer sync was sampled without APS5_PROFILE_DRAW");
+    }
     recorder.Sync();
     const auto knownBefore = KeyWaitCounts();
     recorder.NotePendingFill(address, keyCount, 0x00);
     static_cast<void>(WaitForKeyWriters(resource, surfaceBytes));
     const auto knownAfter = KeyWaitCounts();
-    Require(knownAfter.synced == knownBefore.synced && writersOf(Recorder::NoteOrigin::Copy) == copiesBefore + 1, "a pending fill of known keys was synced or counted as an unknown key writer");
+    Require(knownAfter.synced == knownBefore.synced && writersOf(Recorder::NoteOrigin::Copy) == copiesBefore + named, "a pending fill of known keys was synced or counted as an unknown key writer");
     recorder.Sync();
 }
 

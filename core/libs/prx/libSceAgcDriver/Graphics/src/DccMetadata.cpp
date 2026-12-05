@@ -1309,7 +1309,7 @@ std::optional<DccKeys> WaitForKeyWriters(const GuestTextureResource& resource, s
         return DccKeys::Uncompressed;
     }
     waits.synced.fetch_add(1, std::memory_order_relaxed);
-    noteSyncedKeyWriter(waits, *recorder, metaAddress, count);
+    if (ScanProfileEnabled()) noteSyncedKeyWriter(waits, *recorder, metaAddress, count);
     Recorder::CountSync(2);
     recorder->SyncThrough(metaAddress, count);
     return std::nullopt;
