@@ -17,6 +17,10 @@
 #include <utility>
 #include <vector>
 
+namespace AgcDriver::GuestMemory {
+struct Commitment;
+}
+
 namespace AgcDriver::Graphics {
 
 void ShutdownGuestBufferWorkers();
@@ -599,6 +603,8 @@ public:
     // guest memory by that copy alone. Call before Upload.
     void AllowDeviceStaging() { stagingAllowed = true; }
     void AllowPassStaging() { passStaging = true; }
+    void PrepareAhead();
+    bool AheadPagesCurrent() const;
     void DisallowAddressStaging() { addressStaging = false; }
     void AllowAdjustedRegions() { adjustedRegions = true; }
     bool HoldsMirror(const std::shared_ptr<ImageMirror>& mirror) const;
@@ -974,6 +980,16 @@ private:
     std::uint64_t importFloor = 0;
     bool unordered = false;
     std::uint64_t unorderedSerial = 0;
+    struct AheadPages {
+        std::uint64_t begin;
+        std::uint64_t end;
+        bool whole;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    };
+    GuestMemory::Commitment describePages(std::uint64_t begin, std::size_t bytes);
+    bool ahead = false;
+    std::uint64_t aheadSerial = 0;
+    std::vector<AheadPages> aheadPages;
     std::vector<Region> regions;
     // Whether `regions` is in ascending address order (true right after AcquireRegistered, whose
     // regions follow the registry's order), so AddSnapshot can search instead of scanning.

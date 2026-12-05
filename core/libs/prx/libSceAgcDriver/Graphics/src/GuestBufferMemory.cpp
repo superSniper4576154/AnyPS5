@@ -8765,6 +8765,27 @@ void GuestBufferMemory::validate(std::uint64_t address, std::size_t bytes) const
     Require(bytes <= std::numeric_limits<std::uint64_t>::max() - address, "guest memory range overflow");
 }
 
+void GuestBufferMemory::PrepareAhead() {
+    Require(!prepared && !uploaded && regions.empty(), "guest memory was already registered");
+    ahead = true;
+    aheadSerial = GuestMemory::PageStateSerial();
+}
+
+GuestMemory::Commitment GuestBufferMemory::describePages(std::uint64_t begin, std::size_t bytes) {
+    auto committed = GuestMemory::DescribeCommitted(begin, bytes);
+    if (ahead) aheadPages.push_back({begin, begin + bytes, committed.whole, committed.whole ? std::vector<std::pair<std::uint64_t, std::uint64_t>>{} : committed.ranges});
+    return committed;
+}
+
+bool GuestBufferMemory::AheadPagesCurrent() const {
+    const bool moved = GuestMemory::PageStateSerial() != aheadSerial;
+    return std::ranges::all_of(aheadPages, [&](const AheadPages& pages) {
+        if (pages.whole && !moved) return true;
+        const auto now = GuestMemory::DescribeCommitted(pages.begin, static_cast<std::size_t>(pages.end - pages.begin));
+        return now.whole == pages.whole && (now.whole || now.ranges == pages.ranges);
+    });
+}
+
 void GuestBufferMemory::addCopiedRange(const CopiedRange& range) {
     validate(range.begin, range.end - range.begin);
     Region region{range.begin, range.end, range.writable, {}, nullptr};
@@ -8772,7 +8793,7 @@ void GuestBufferMemory::addCopiedRange(const CopiedRange& range) {
     // cannot write them, so that equals a snapshot taken now without the extra copy. Reserved heaps
     // are registered whole while the guest commits pages on demand: committed pages only.
     region.hostBacked = !range.writable;
-    auto committed = GuestMemory::DescribeCommitted(range.begin, range.end - range.begin);
+    auto committed = describePages(range.begin, range.end - range.begin);
     if (!committed.whole) {
         region.sparse = true;
         region.backed = std::move(committed.ranges);
@@ -8876,7 +8897,7 @@ void GuestBufferMemory::addDescriptorRegion(std::uint64_t address, std::size_t b
                 dissolveSpace(false);
                 break;
             }
-            if (overlayCandidate(*inside, readOnly) && GuestMemory::DescribeCommitted(begin, static_cast<std::size_t>(end - begin)).whole) {
+            if (overlayCandidate(*inside, readOnly) && describePages(begin, static_cast<std::size_t>(end - begin)).whole) {
                 if (!implied || !persistentGuestMemoryEnabled()) {
                     overlay = true;
                     break;
@@ -8904,7 +8925,7 @@ void GuestBufferMemory::addDescriptorRegion(std::uint64_t address, std::size_t b
     region.lastView = begin;
     region.overlay = overlay;
     region.implied = overlay && implied;
-    auto committed = GuestMemory::DescribeCommitted(begin, static_cast<std::size_t>(end - begin));
+    auto committed = describePages(begin, static_cast<std::size_t>(end - begin));
     if (!committed.whole) {
         // A GPU heap bound whole while the guest commits its pages on demand, or a descriptor left
         region.sparse = true;
@@ -9907,7 +9928,7 @@ void GuestBufferMemory::UploadPrepare(bool addressable) {
     // GuestMemory::Read stores pending GPU results first (the flush hook locks for itself).
     for (auto& region : regions) {
         if (region.pending || region.mirror != nullptr || region.direct != nullptr) continue;
-        if (sparseHeapCandidate(region) || (unordered && (region.hostBacked || region.writable)) || (region.writable && WritesOverlap(region.begin, static_cast<std::size_t>(region.end - region.begin)))) {
+        if (sparseHeapCandidate(region) || ((unordered || ahead) && (region.hostBacked || region.writable)) || (region.writable && WritesOverlap(region.begin, static_cast<std::size_t>(region.end - region.begin)))) {
             region.pending = true;
             continue;
         }

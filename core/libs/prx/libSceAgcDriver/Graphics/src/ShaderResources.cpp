@@ -2599,6 +2599,106 @@ ShaderResources::ShaderResources(const Context& context, std::span<const Compile
 
 ShaderResources::ShaderResources(const Context& context, const CompiledShader& compute, std::span<const GuestMemorySnapshot> snapshots) : ShaderResources(context, compute, snapshots, false) {}
 
+ShaderResources::ShaderResources(const Context& context, std::span<const CompiledShader> shaders, bool deviceStaging, DrawAheadBuild) : context(context), guestMemory(context) {
+    drawBuild = true;
+    drawAhead = true;
+    aheadGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    const auto* recorder = Recorder::Active();
+    aheadRecorder = recorder != nullptr ? recorder->Id() : 0;
+    guestMemory.PrepareAhead();
+    checkAddressBindings(shaders);
+    if (!deviceStaging || usesBda) return;
+    guestMemory.AllowDeviceStaging();
+    guestMemory.AllowPassStaging();
+}
+
+namespace {
+
+struct BorderColorRead : std::runtime_error {
+    BorderColorRead() : std::runtime_error("a draw prepared ahead reads the border color table") {}
+};
+
+}
+
+std::shared_ptr<ShaderResources> ShaderResources::PrepareDraw(const Context& context, std::span<const CompiledShader> shaders, const ColorTarget& target, std::uint32_t colorAttachments, std::uint64_t indexAddress, std::size_t indexBytes, std::span<const GuestMemorySnapshot> snapshots, bool deviceStaging, DrawAheadMiss& miss) {
+    try {
+        GuestMemory::ReadLog reads;
+        const GuestMemory::ReadLogScope logged(reads);
+        auto resources = std::make_shared<ShaderResources>(context, shaders, deviceStaging, DrawAheadBuild{});
+        if (resources->usesBda) {
+            Require(context.bufferDeviceAddress, "buffer device address is not enabled");
+            if (resources->guestMemory.AcquireRegisteredUnordered().has_value()) {
+                miss = DrawAheadMiss::NoSpace;
+                return nullptr;
+            }
+            if (!resources->bdaReadOnly) resources->guestMemory.AllowAddressStores();
+            for (const auto& snapshot : snapshots) resources->guestMemory.AddSnapshot(snapshot);
+        }
+        resources->buildPrepare(shaders, &target, colorAttachments, indexAddress, indexBytes);
+        if (reads.overflowed) {
+            miss = DrawAheadMiss::Unbounded;
+            return nullptr;
+        }
+        resources->aheadReads = std::move(reads);
+        if (!resources->usesBda || resources->guestMemory.UnorderedIntact()) return resources;
+        miss = DrawAheadMiss::Dissolved;
+    } catch (const BorderColorRead&) {
+        miss = DrawAheadMiss::BorderColor;
+    } catch (const std::exception&) {
+        miss = DrawAheadMiss::Threw;
+    }
+    return nullptr;
+}
+
+std::optional<DrawAheadMiss> ShaderResources::CommitDraw(std::span<const CompiledShader> shaders) {
+    GuestMemory::AssertGpuLockHeld("ShaderResources::CommitDraw");
+    Require(drawAhead && !completed, "no draw prepared ahead to commit");
+    const auto* recorder = Recorder::Active();
+    if ((recorder != nullptr ? recorder->Id() : 0) != aheadRecorder) return DrawAheadMiss::Recorder;
+    if (GuestAllocations::GuestAllocationsGeneration_nid_postfix() != aheadGeneration) return DrawAheadMiss::Registry;
+    if (!guestMemory.AheadPagesCurrent()) return DrawAheadMiss::Pages;
+    for (const auto& [address, bytes] : aheadReads.reads) {
+        static_cast<void>(Recorder::RecordQueuedLabelsOver(address, bytes.size()));
+        if (recorder != nullptr && (recorder->PendingWriteOverlaps(address, bytes.size()) || recorder->PendingStoreOverlaps(address, bytes.size()) || recorder->PendingReachOverlaps(address, bytes.size()))) return DrawAheadMiss::WrittenSince;
+        if (!Recorder::NoUnlandedStore(address, bytes.size())) return DrawAheadMiss::WrittenSince;
+    }
+    if (!GuestMemory::ReadLogCurrent(aheadReads)) return DrawAheadMiss::WrittenSince;
+    if (usesBda && guestMemory.CommitUnordered().has_value()) return DrawAheadMiss::SpaceMoved;
+    timing = {};
+    requireGuestBuffers();
+    buildComplete();
+    if (GuestMemory::WriteIndexEnabled()) {
+        countIndex(IndexBuilds);
+        subscribeBuilt(shaders);
+    }
+    return std::nullopt;
+}
+
+const char* ShaderResources::DifferenceFromLocked(const ShaderResources& locked, bool& comparable) const {
+    const auto mine = splitSignature();
+    const auto theirs = locked.splitSignature();
+    comparable = !mine.empty() && !theirs.empty() && mine.front() == theirs.front() && (!usesBda || mine.front() != 0);
+    if (!comparable) return nullptr;
+    if (mine != theirs) return "guest ranges, bindings or layout";
+    if (layoutBindingFlags != locked.layoutBindingFlags || fragmentLayoutKey != locked.fragmentLayoutKey || fragmentBindingFlags != locked.fragmentBindingFlags || updateAfterBind != locked.updateAfterBind || splitSets != locked.splitSets) return "descriptor layout";
+    if (writeOnlyRanges != locked.writeOnlyRanges) return "write-only ranges";
+    if (samplerSources.size() != locked.samplerSources.size() || !std::equal(samplers.begin(), samplers.end(), locked.samplers.begin(), locked.samplers.end(), [](const auto& a, const auto& b) { return a == b || (a != nullptr && b != nullptr && a->Handle() == b->Handle()); })) return "samplers";
+    if (textures.size() != locked.textures.size()) return "sampled texture count";
+    for (std::size_t index = 0; index < textures.size(); ++index) {
+        const auto& a = textures[index];
+        const auto& b = locked.textures[index];
+        if (a != b && a != nullptr && b != nullptr && !a->RefreshedPerUse() && !a->IsDepthCopy()) return "sampled textures";
+    }
+    if (storageTextures != locked.storageTextures) return "storage images";
+    for (std::size_t index = 0; index < allocations.size(); ++index) {
+        const auto& a = allocations[index];
+        const auto& b = locked.allocations[index];
+        if (a.pushByte != b.pushByte || a.dataAllocation != b.dataAllocation || a.dataByte != b.dataByte || a.oversized != b.oversized || (a.buffer == nullptr) != (b.buffer == nullptr)) return "data buffer layout";
+        if (a.buffer != nullptr && a.size == b.size && std::memcmp(a.buffer->Bytes().data(), b.buffer->Bytes().data(), a.size) != 0) return "data buffer contents";
+    }
+    return nullptr;
+}
+
 namespace {
 
 // Whether a compute stage maps registered guest memory through BDA tables (see prepareAddressBindings).
@@ -3417,7 +3517,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
         // collects cost the same wherever they run.
         if (precollectImages()) phase(BuildPhase::Precollect);
         if (drawBuild && !usesBda && std::all_of(allocations.begin(), allocations.end(), [&](const Allocation& allocation) { return !allocation.guest || allocation.pushByte >= 0 || (allocation.dataAllocation >= 0 && allocation.dataByte < allocations[static_cast<std::size_t>(allocation.dataAllocation)].size); })) guestMemory.AllowAdjustedRegions();
-        requireGuestBuffers();
+        if (!drawAhead) requireGuestBuffers();
         guestMemory.UploadPrepare(usesBda);
         timing.uploadMs = phase(BuildPhase::Upload);
         splitSets = SplitsSets(context, shaders);
@@ -3900,6 +4000,7 @@ std::optional<BorderColor> ShaderResources::readBorderColor(std::span<const std:
     const auto index = BorderColorTableIndex(words);
     if (!index.has_value()) return std::nullopt;
     Require(context.borderColorTable.has_value(), "a sampler reads border color table entry " + std::to_string(*index) + ", but the table base register was never written");
+    if (drawAhead) throw BorderColorRead();
     BorderColor color{};
     const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::Capture);
     GuestMemory::Read(BorderColorTableEntry(*context.borderColorTable, *index), std::as_writable_bytes(std::span(color)), 4);
@@ -6835,9 +6936,11 @@ bool ShaderResources::precollectImages() {
                 if (record.sampled && !noRecords && words.size() == 8 && (binding.imageDepthCompare.empty() || !binding.imageDepthCompare.at(element))) {
                     std::copy(words.begin(), words.end(), record.words.begin());
                     record.components = memo->components;
-                    const auto keyState = TextureClearKeyState(record.resource, record.guestBytes);
-                    record.keys = keyState.keys;
-                    record.mixedSignature = keyState.mixedSignature;
+                    if (!drawAhead || record.resource.dccAddress == 0) {
+                        const auto keyState = TextureClearKeyState(record.resource, record.guestBytes);
+                        record.keys = keyState.keys;
+                        record.mixedSignature = keyState.mixedSignature;
+                    }
                     auto& cache = Textures();
                     std::lock_guard lock(cache.mutex);
                     if (const auto it = findSampledEntry(cache, context.device, record.words, record.components); it != cache.entries.end()) {

@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPreparer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "VulkanTestDevice.hpp"
@@ -274,9 +275,35 @@ int main() {
         Registered(VertexHeader, VertexCode.data(), sizeof(VertexCode), 2);
         Registered(PixelHeader, PixelCode.data(), sizeof(PixelCode), 1);
         DrawDirectReference();
+        const auto before = AgcDriver::Graphics::DrawAheadCounts();
         IndirectDrawsQueueBehindTheCommitter();
         IndirectDrawWaitsForItsQueuedRecordWrite();
+        const auto after = AgcDriver::Graphics::DrawAheadCounts();
+        const bool preparing = AgcDriver::Graphics::DrawAheadThreads() != 0;
+        Require(!preparing || after.prepared > before.prepared, "with APS5_DRAW_PREPARE no queued draw was prepared off the GPU mutex (" + std::to_string(after.posted - before.posted) + " posted, " + std::to_string(after.prepared - before.prepared) + " prepared, built under the mutex:" + [&] {
+            std::string text;
+            for (std::size_t index = 0; index < after.misses.size(); ++index) {
+                if (after.misses[index] != before.misses[index]) text += std::string(" ") + AgcDriver::Graphics::DrawAheadMissName(static_cast<AgcDriver::Graphics::DrawAheadMiss>(index)) + " " + std::to_string(after.misses[index] - before.misses[index]);
+            }
+            return text;
+        }() + ")");
+        Require(preparing || after.posted == before.posted, "without APS5_DRAW_PREPARE a draw was posted for preparation");
+        std::vector<std::uint32_t> commands;
+        AppendState(commands);
+        AppendRecords(commands, Records.data());
+        AppendTarget(commands, FirstMemory, Clipped);
+        AppendIndirect(commands);
+        AppendTarget(commands, SecondMemory, Clipped);
+        AppendIndirect(commands);
+        Blocker blocker;
+        SubmitBehind(blocker, commands, 3);
+        auto release = std::async(std::launch::async, [&blocker] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            blocker.Release();
+        });
         AgcDriverShutdown_nid_postfix();
+        release.get();
+        Require(AgcDriver::DriverDetail::DrawPreparer::Get().Post([] { return std::unique_ptr<AgcDriver::Graphics::DrawAhead>{}; }) == nullptr, "the draw preparation pool took work after the driver shut down");
         std::puts("pipelined indirect draw tests passed");
         return 0;
     } catch (const std::exception& error) {

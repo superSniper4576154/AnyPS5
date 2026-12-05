@@ -30,6 +30,24 @@ struct Commitment {
     bool whole = false;
 };
 Commitment DescribeCommitted(std::uint64_t address, std::size_t bytes, bool writable = false);
+std::uint64_t PageStateSerial();
+struct ReadLog {
+    static constexpr std::size_t MaxBytes = 262144;
+    std::vector<std::pair<std::uint64_t, std::vector<std::byte>>> reads;
+    std::size_t bytes = 0;
+    bool overflowed = false;
+};
+class ReadLogScope {
+public:
+    explicit ReadLogScope(ReadLog& log);
+    ~ReadLogScope();
+    ReadLogScope(const ReadLogScope&) = delete;
+    ReadLogScope& operator=(const ReadLogScope&) = delete;
+
+private:
+    ReadLog* previous;
+};
+bool ReadLogCurrent(const ReadLog& log);
 void CopyGuestBytes(void* destination, const void* source, std::size_t bytes);
 void Read(std::uint64_t address, std::span<std::byte> destination, std::size_t alignment = 1);
 std::uint64_t ReadLabel(std::uint64_t address, std::size_t bytes);

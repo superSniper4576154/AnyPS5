@@ -34,6 +34,7 @@
 #include <atomic>
 #include <exception>
 #include <mutex>
+#include <shared_mutex>
 #include <set>
 #include <string>
 #include <string_view>
@@ -43,6 +44,27 @@
 namespace AgcDriver::DriverDetail {
 
 namespace {
+
+struct DrawStep {
+    DrawPreparer::Job* job = nullptr;
+    std::unique_ptr<Graphics::DrawAhead>* made = nullptr;
+};
+
+template<typename TCommit>
+std::shared_ptr<DrawPreparer::Job> postDrawPreparation(const std::shared_ptr<TCommit>& held) {
+    if (Graphics::DrawAheadThreads() == 0) return nullptr;
+    return DrawPreparer::Get().Post([held] {
+        std::unique_ptr<Graphics::DrawAhead> made;
+        (*held)({nullptr, &made});
+        return made;
+    });
+}
+
+template<typename TCommit>
+DrawPipeline::Commit drawCommit(const std::shared_ptr<TCommit>& held, const std::shared_ptr<DrawPreparer::Job>& job) {
+    if (job == nullptr) return [held] { (*held)({}); };
+    return [held, job] { (*held)({job.get()}); };
+}
 
 bool TraceShaderCorrelation() {
     static const bool enabled = std::getenv("APS5_TRACE_SHADER_CORRELATION") != nullptr;
@@ -1532,14 +1554,19 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                 const auto commitPacket = tail.packetOpcode;
                 const auto epoch = DrawPipeline::EpochToken().load(std::memory_order_relaxed);
                 const auto readOrder = Graphics::Recorder::ThreadReadOrder();
-                auto commit = [this, readOrder, localDevice = std::move(localDevice), decode = std::move(decode), direct, stages = std::move(stages), snapshots = std::move(snapshots), commitQueue, commitPacket, epoch, borderColorTable, writablePrograms = std::move(writablePrograms), results = std::move(results), memory = std::move(memory), linked = std::move(linked), stageCaptures = std::move(stageCaptures), matched = std::move(matched), matchedRegions = std::move(matchedRegions), fresh = std::move(fresh), decodeReads = std::move(decodeReads), shaderMemory = std::move(shaderMemory), entry = std::move(entry), dataEntry = std::move(dataEntry), compiledStages = std::move(compiledStages), stageData = std::move(stageData)] {
+                auto commit = [this, readOrder, localDevice = std::move(localDevice), decode = std::move(decode), direct, stages = std::move(stages), snapshots = std::move(snapshots), commitQueue, commitPacket, epoch, borderColorTable, writablePrograms = std::move(writablePrograms), results = std::move(results), memory = std::move(memory), linked = std::move(linked), stageCaptures = std::move(stageCaptures), matched = std::move(matched), matchedRegions = std::move(matchedRegions), fresh = std::move(fresh), decodeReads = std::move(decodeReads), shaderMemory = std::move(shaderMemory), entry = std::move(entry), dataEntry = std::move(dataEntry), compiledStages = std::move(compiledStages), stageData = std::move(stageData)](const DrawStep& step) {
                     DrawPipeline::FollowEpoch(epoch);
                     GuestMemory::SetCurrentPacket(commitPacket, commitQueue);
                     const Graphics::Recorder::ReadOrderScope order(readOrder);
-                    commitDraw(localDevice, commitQueue, decode->state, direct, stages, snapshots, nullptr, {}, 0, nullptr, {}, 0, nullptr, borderColorTable);
+                    if (step.made != nullptr) {
+                        *step.made = prepareDraw(localDevice, decode->state, direct, stages, snapshots, borderColorTable);
+                        return;
+                    }
+                    commitDraw(localDevice, commitQueue, decode->state, direct, stages, snapshots, nullptr, {}, 0, nullptr, {}, 0, nullptr, borderColorTable, step.job);
                 };
                 auto held = std::make_shared<decltype(commit)>(std::move(commit));
-                DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::IndirectDraw, [held] { (*held)(); }, std::move(writes));
+                const auto job = postDrawPreparation(held);
+                DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::IndirectDraw, drawCommit(held, job), std::move(writes));
                 phaseTiming.Phase(DrawRowLockWait);
                 countRecordWords();
                 timing.Mark("draw_enqueued");
@@ -1609,14 +1636,20 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         auto reads = QueuedDrawReadRanges(drawParameters, stages);
         const auto readOrder = DrawFinisher::OnFinisherThread() ? tail.readOrder : Graphics::Recorder::ThreadReadOrder();
         auto contentKey = recipe == nullptr && DrawFinisher::OnFinisherThread() ? localDevice->DrawContentKey(decode->state, drawParameters, stages) : std::vector<std::uint32_t>{};
-        auto commit = [this, readOrder, contentKey = std::move(contentKey), localDevice = std::move(localDevice), decode = std::move(decode), drawParameters, stages = std::move(stages), snapshots = std::move(snapshots), recipe = std::move(recipe), recipeStages = std::move(recipeStages), drawKey, recipeDonor, shape = tail.shapeKey, commitQueue, commitPacket, epoch, borderColorTable, trace = trace, writablePrograms = std::move(writablePrograms), results = std::move(results), memory = std::move(memory), linked = std::move(linked), stageCaptures = std::move(stageCaptures), matched = std::move(matched), matchedRegions = std::move(matchedRegions), fresh = std::move(fresh), decodeReads = std::move(decodeReads), shaderMemory = std::move(shaderMemory), entry = std::move(entry), dataEntry = std::move(dataEntry), compiledStages = std::move(compiledStages), stageData = std::move(stageData)]() mutable {
+        const bool recipePending = recipe != nullptr;
+        auto commit = [this, readOrder, contentKey = std::move(contentKey), localDevice = std::move(localDevice), decode = std::move(decode), drawParameters, stages = std::move(stages), snapshots = std::move(snapshots), recipe = std::move(recipe), recipeStages = std::move(recipeStages), drawKey, recipeDonor, shape = tail.shapeKey, commitQueue, commitPacket, epoch, borderColorTable, trace = trace, writablePrograms = std::move(writablePrograms), results = std::move(results), memory = std::move(memory), linked = std::move(linked), stageCaptures = std::move(stageCaptures), matched = std::move(matched), matchedRegions = std::move(matchedRegions), fresh = std::move(fresh), decodeReads = std::move(decodeReads), shaderMemory = std::move(shaderMemory), entry = std::move(entry), dataEntry = std::move(dataEntry), compiledStages = std::move(compiledStages), stageData = std::move(stageData)](const DrawStep& step) {
             DrawPipeline::FollowEpoch(epoch);
             GuestMemory::SetCurrentPacket(commitPacket, commitQueue);
             const Graphics::Recorder::ReadOrderScope order(readOrder);
-            commitDraw(localDevice, commitQueue, decode->state, drawParameters, stages, snapshots, recipe, recipeStages, drawKey, recipeDonor, trace, shape, contentKey.empty() ? nullptr : &contentKey, borderColorTable);
+            if (step.made != nullptr) {
+                *step.made = prepareDraw(localDevice, decode->state, drawParameters, stages, snapshots, borderColorTable);
+                return;
+            }
+            commitDraw(localDevice, commitQueue, decode->state, drawParameters, stages, snapshots, recipe, recipeStages, drawKey, recipeDonor, trace, shape, contentKey.empty() ? nullptr : &contentKey, borderColorTable, step.job);
         };
         auto held = std::make_shared<decltype(commit)>(std::move(commit));
-        DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Draw, [held] { (*held)(); }, std::move(writes), 0, {}, std::move(reads), true);
+        const auto job = recipePending ? nullptr : postDrawPreparation(held);
+        DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Draw, drawCommit(held, job), std::move(writes), 0, {}, std::move(reads), true);
         phaseTiming.Phase(DrawRowLockWait);
         timing.Mark("draw_enqueued");
         return drawn();
@@ -1721,13 +1754,37 @@ void Driver::restartFinishedDraw(DrawTail& tail) {
     tail.shaderMemory = std::make_unique<ShaderMemory>(tail.memory, &queryPendingWrite, &observePendingWrite, hookWaitCounter(), &QueryPendingSpan);
 }
 
-void Driver::commitDraw(std::shared_ptr<VulkanDevice> localDevice, std::uint32_t queue, const Graphics::State& graphics, const Pm4::DrawParameters& drawParameters, std::span<const Graphics::CompiledShader> stages, std::span<const Graphics::GuestMemorySnapshot> snapshots, const std::shared_ptr<const DrawRecipe>& recipe, const std::vector<std::shared_ptr<DispatchVariant>>& recipeStages, std::uint64_t drawKey, const std::shared_ptr<DrawEntry>& recipeDonor, VulkanDevice::DrawTraceContext trace, std::uint64_t shape, const std::vector<std::uint32_t>* contentKey, std::optional<std::uint64_t> borderColorTable) {
+std::unique_ptr<Graphics::DrawAhead> Driver::prepareDraw(const std::shared_ptr<VulkanDevice>& localDevice, const Graphics::State& graphics, const Pm4::DrawParameters& drawParameters, std::span<const Graphics::CompiledShader> stages, std::span<const Graphics::GuestMemorySnapshot> snapshots, std::optional<std::uint64_t> borderColorTable) {
+    const std::shared_lock deviceUse(deviceReplacement);
+    if (localDevice == nullptr || device.Load() != localDevice) {
+        Graphics::NoteDrawAheadMiss(Graphics::DrawAheadMiss::Device);
+        return nullptr;
+    }
+    return localDevice->PrepareDraw(graphics, drawParameters, stages, snapshots, borderColorTable);
+}
+
+void Driver::commitDraw(std::shared_ptr<VulkanDevice> localDevice, std::uint32_t queue, const Graphics::State& graphics, const Pm4::DrawParameters& drawParameters, std::span<const Graphics::CompiledShader> stages, std::span<const Graphics::GuestMemorySnapshot> snapshots, const std::shared_ptr<const DrawRecipe>& recipe, const std::vector<std::shared_ptr<DispatchVariant>>& recipeStages, std::uint64_t drawKey, const std::shared_ptr<DrawEntry>& recipeDonor, VulkanDevice::DrawTraceContext trace, std::uint64_t shape, const std::vector<std::uint32_t>* contentKey, std::optional<std::uint64_t> borderColorTable, DrawPreparer::Job* preparing) {
     const auto* tracePtr = trace.token != 0 ? &trace : nullptr;
     if (localDevice != nullptr) localDevice->PrebuildGraphicsLibrariesOnFirstVisit(graphics.stages, stages);
     if (localDevice != nullptr && recipe == nullptr) localDevice->SettleDrawTargetsUnlocked(graphics);
+    const auto ahead = preparing != nullptr ? DrawPreparer::Claim(*preparing) : nullptr;
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Draw);
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    struct HoldTime {
+        std::chrono::steady_clock::time_point start{};
+        ~HoldTime() {
+            if (start != std::chrono::steady_clock::time_point{}) Graphics::NoteDrawHold(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count());
+        }
+    } held;
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
-    if (auto current = device.Load(); current != nullptr && current != localDevice) localDevice = std::move(current);
+    if (profile) held.start = std::chrono::steady_clock::now();
+    if (auto current = device.Load(); current != nullptr && current != localDevice) {
+        localDevice = std::move(current);
+        if (ahead != nullptr && !ahead->settled) {
+            ahead->settled = true;
+            Graphics::NoteDrawAheadMiss(Graphics::DrawAheadMiss::Device, ahead->prepareUs);
+        }
+    }
     struct SubmitDue {
         Driver& driver;
         const std::shared_ptr<VulkanDevice>& device;
@@ -1742,7 +1799,7 @@ void Driver::commitDraw(std::shared_ptr<VulkanDevice> localDevice, std::uint32_t
         VulkanDevice::NoteRecipe(VulkanDevice::RecipeEvent::Restart, VulkanDevice::RecipeKind::Draw);
     }
     std::shared_ptr<const DrawRecipe> built;
-    localDevice->Draw(graphics, drawParameters, stages, snapshots, recipeStages.empty() ? nullptr : &built, tracePtr, shape, contentKey, borderColorTable);
+    localDevice->Draw(graphics, drawParameters, stages, snapshots, recipeStages.empty() ? nullptr : &built, tracePtr, shape, contentKey, borderColorTable, ahead.get());
     if (built != nullptr) attachDrawRecipe(drawKey, recipeStages, std::move(built), recipeDonor);
 }
 

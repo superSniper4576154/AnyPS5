@@ -3,8 +3,10 @@
 
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DrawAhead.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Sampler.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "Recompiler.hpp"
 #include "IntermediateRepresentation/IrMetadata/ResourcePlan.hpp"
@@ -257,6 +259,11 @@ public:
     ShaderResources(const Context& context, const CompiledShader& compute, std::span<const GuestMemorySnapshot> snapshots, bool deferred, std::uint64_t dispatchThreads = 0, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear = std::nullopt, bool splitCommit = true);
     void Complete();
     static void CompleteDeferred(std::shared_ptr<ShaderResources>& resources);
+    struct DrawAheadBuild {};
+    ShaderResources(const Context& context, std::span<const CompiledShader> shaders, bool deviceStaging, DrawAheadBuild);
+    static std::shared_ptr<ShaderResources> PrepareDraw(const Context& context, std::span<const CompiledShader> shaders, const ColorTarget& target, std::uint32_t colorAttachments, std::uint64_t indexAddress, std::size_t indexBytes, std::span<const GuestMemorySnapshot> snapshots, bool deviceStaging, DrawAheadMiss& miss);
+    std::optional<DrawAheadMiss> CommitDraw(std::span<const CompiledShader> shaders);
+    const char* DifferenceFromLocked(const ShaderResources& locked, bool& comparable) const;
     bool Completed() const { return completed; }
     ~ShaderResources();
     ShaderResources(const ShaderResources&) = delete;
@@ -913,6 +920,10 @@ private:
     enum class SplitState : std::uint8_t { None, Prepared, Abandoned, Committed };
     SplitState splitState = SplitState::None;
     double splitPrepareUs = 0;
+    bool drawAhead = false;
+    std::uint64_t aheadGeneration = 0;
+    std::uint64_t aheadRecorder = 0;
+    GuestMemory::ReadLog aheadReads;
     bool completed = false;
     std::chrono::steady_clock::time_point phaseStart;
 };
