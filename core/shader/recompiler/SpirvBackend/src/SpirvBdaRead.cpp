@@ -449,6 +449,21 @@ const IrValue* BdaReadHandle(const SpirvEmitterState& state, const IrValue& inst
     return handle;
 }
 
+std::optional<std::array<const IrValue*, 2>> BdaSplitHalves(const SpirvEmitterState& state, const IrValue& inst) {
+    if (AddressOpcodeInfoOf(inst.Opcode()).access != AddressAccess::Read) return std::nullopt;
+    const auto index = inst.Flags<MemoryFlags>().index;
+    const auto& memory = state.program.Resources().memoryInfo;
+    if (index >= memory.size()) return std::nullopt;
+    const auto& info = memory[index];
+    if (!info.addressIsFull) {
+        const IrValue* handle = BdaReadHandle(state, inst, true);
+        if (handle == nullptr) return std::nullopt;
+        return std::array<const IrValue*, 2>{handle->Argument(0), handle->Argument(1)};
+    }
+    if (info.planningOnly || (info.kind != ResourceKind::Flat && info.kind != ResourceKind::Global) || inst.ArgumentCount() < 3u || inst.Argument(1) == nullptr || inst.Argument(2) == nullptr) return std::nullopt;
+    return std::array<const IrValue*, 2>{inst.Argument(1), inst.Argument(2)};
+}
+
 std::optional<std::pair<std::uint32_t, std::uint32_t>> UserDataBase(const SpirvEmitterState& state, const IrValue& inst) {
     const IrValue* handle = BdaReadHandle(state, inst);
     if (handle == nullptr) return std::nullopt;
@@ -554,9 +569,9 @@ void CollectBdaSplitBases(SpirvEmitterState& state) {
         found->reads.emplace_back(inst, split);
     };
     for (const IrValue* inst : BdaReadSites(state, true)) {
-        const IrValue* handle = BdaReadHandle(state, *inst, true);
-        if (handle == nullptr) continue;
-        const auto split = MatchBdaSplitAddress(handle->Argument(0), handle->Argument(1));
+        const auto halves = BdaSplitHalves(state, *inst);
+        if (!halves) continue;
+        const auto split = MatchBdaSplitAddress((*halves)[0], (*halves)[1]);
         if (split) add(split->baseLow, split->baseHigh, false, inst, *split);
     }
     if (state.instructions.counts[static_cast<std::size_t>(IrOpcode::ImageBvhIntersectRay)] != 0u) {

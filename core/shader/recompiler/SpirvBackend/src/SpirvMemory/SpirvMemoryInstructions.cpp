@@ -208,6 +208,7 @@ std::uint32_t GuestAddress(SpirvValueEmitContext& ctx, const IrValue& inst, cons
 }
 
 std::uint32_t GuestAddressLow(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& mem) {
+    if (mem.addressIsFull) return ConstantU32(ctx.state, 0u);
     const auto low = ctx.Arg(inst, 1);
     if (mem.kind != ResourceKind::ScalarAddress) return low;
     return Binary(ctx.state, spv::OpBitwiseAnd, TypeU32(ctx.state), low, ConstantU32(ctx.state, ~3u));
