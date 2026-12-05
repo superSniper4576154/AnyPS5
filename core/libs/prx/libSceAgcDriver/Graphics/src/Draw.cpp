@@ -3228,7 +3228,7 @@ bool ParallelAtlasEnabled() {
 
 struct ServedHeap {
     bool heap = false;
-    std::optional<std::vector<VkImage>> images;
+    std::optional<std::vector<PassSampled>> images;
 };
 
 ServedHeap serveBindlessTables(const Context& context, Recorder& recorder, std::span<const CompiledShader> shaders) {
@@ -3415,13 +3415,8 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         }
     }
     for (const auto image : record.multisampleImages) passAttachments.EmplaceBack(PassAttachment{image, true, 0u, 0u, 0u});
-    bool heapReadsTarget = false;
-    if (keepHeapPass) {
-        for (const auto image : *served.images) {
-            passImages.emplace_back(image, false);
-            if (std::any_of(passAttachments.Span().begin(), passAttachments.Span().end(), [&](const PassAttachment& attachment) { return attachment.image == image; })) heapReadsTarget = true;
-        }
-    }
+    const std::span<const PassSampled> heapSampled = keepHeapPass ? std::span<const PassSampled>(*served.images) : std::span<const PassSampled>{};
+    const bool heapReadsTarget = std::any_of(heapSampled.begin(), heapSampled.end(), [&](const PassSampled& sampled) { return std::any_of(passAttachments.Span().begin(), passAttachments.Span().end(), [&](const PassAttachment& attachment) { return SampledOverlaps(sampled, attachment); }); });
     const bool heap = served.heap && (!keepHeapPass || heapReadsTarget);
     const bool unknownMemory = addressBased || resources.UsesAddressTable() || resources.HasCopiedWrites();
     static_cast<void>(StorageTexture::StoreDrawnLinearTouching("draw access", [&](std::uint64_t begin, std::uint64_t end) { return std::any_of(passReads.begin(), passReads.end(), [&](const auto& read) { return read.first < end && begin < read.second; }) || resources.WritesOverlap(begin, static_cast<std::size_t>(end - begin)); }, unknownMemory));
@@ -3453,7 +3448,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         passWrites = hazardWrites;
         passWriteOnly = writeOnly;
     }
-    const PassAccess passAccess{passReads, passWrites, passImages, passAttachments.Span(), unknownMemory, unknownWrites, passWriteOnly};
+    const PassAccess passAccess{passReads, passWrites, passImages, passAttachments.Span(), unknownMemory, unknownWrites, passWriteOnly, heapSampled};
     const bool fenced = state.depth.has_value() || !record.proxies.empty();
     resources.RequireGuestBuffers();
     if (UsesMeshWindow(shaders)) PrepareMeshWindow(context);

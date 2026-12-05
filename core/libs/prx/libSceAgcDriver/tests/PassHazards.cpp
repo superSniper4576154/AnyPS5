@@ -35,8 +35,9 @@ struct Use {
     bool anyReads = false;
     bool anyWrites = false;
     Ranges writeOnly;
+    std::vector<PassSampled> sampled;
 
-    PassAccess View() const { return {reads, writes, images, attachments, anyReads, anyWrites, writeOnly}; }
+    PassAccess View() const { return {reads, writes, images, attachments, anyReads, anyWrites, writeOnly, sampled}; }
 };
 
 void testRangeSet() {
@@ -274,6 +275,85 @@ void testAttachmentSlices() {
     Expect(hazards.Check(whole.View(), false) == PassHazard::Image, "whole-image attachment overlaps a slice write across passes");
 }
 
+void testSampledSubresources() {
+    PassHazards hazards;
+    hazards.BeginPass();
+    Use downsample;
+    downsample.attachments = {{image(40), true, 1u, 0u, 1u}};
+    hazards.Add(downsample.View());
+    Use readMip0;
+    readMip0.sampled = {{image(40), 0u, 1u, 0u, 1u}};
+    Expect(hazards.Check(readMip0.View(), true) == PassHazard::None, "sampling mip 0 while the pass renders mip 1 of the same image");
+    hazards.Add(readMip0.View());
+    Expect(!hazards.Empty(), "a sampled subresource is held");
+    Use readMip1;
+    readMip1.sampled = {{image(40), 1u, 1u, 0u, 1u}};
+    Expect(hazards.Check(readMip1.View(), true) == PassHazard::Image, "sampling the mip the pass renders");
+    Use readAllMips;
+    readAllMips.sampled = {{image(40), 0u, 0u, 0u, 0u}};
+    Expect(hazards.Check(readAllMips.View(), true) == PassHazard::Image, "sampling every mip of an image the pass renders");
+    Use readMips01;
+    readMips01.sampled = {{image(40), 0u, 2u, 0u, 1u}};
+    Expect(hazards.Check(readMips01.View(), true) == PassHazard::Image, "sampling a mip range that holds the rendered mip");
+    Use readMip2;
+    readMip2.sampled = {{image(40), 2u, 3u, 0u, 1u}};
+    Expect(hazards.Check(readMip2.View(), true) == PassHazard::None, "sampling the mips below the rendered one");
+    hazards.BeginPass();
+    Use renderMip0;
+    renderMip0.attachments = {{image(40), true, 0u, 0u, 1u}};
+    Expect(hazards.Check(renderMip0.View(), false) == PassHazard::Image, "rendering into a mip an earlier draw sampled");
+    Use renderMip3;
+    renderMip3.attachments = {{image(40), true, 3u, 0u, 1u}};
+    Expect(hazards.Check(renderMip3.View(), false) == PassHazard::None, "rendering into a mip no draw sampled or rendered");
+    Use readMip0Again;
+    readMip0Again.sampled = readMip0.sampled;
+    readMip0Again.attachments = renderMip3.attachments;
+    Expect(hazards.Check(readMip0Again.View(), false) == PassHazard::None, "two samplings of the same mip");
+    hazards.Clear();
+    Expect(hazards.Empty(), "cleared sampled subresources");
+    hazards.BeginPass();
+    Use layer2;
+    layer2.attachments = {{image(41), true, 0u, 2u, 1u}};
+    hazards.Add(layer2.View());
+    Use readLayers01;
+    readLayers01.sampled = {{image(41), 0u, 1u, 0u, 2u}};
+    Expect(hazards.Check(readLayers01.View(), true) == PassHazard::None, "sampling layers beside the rendered layer");
+    Use readLayers12;
+    readLayers12.sampled = {{image(41), 0u, 1u, 1u, 2u}};
+    Expect(hazards.Check(readLayers12.View(), true) == PassHazard::Image, "sampling a layer range that holds the rendered layer");
+    Use readVolume;
+    readVolume.sampled = {{image(41), 0u, 1u, 0u, 0u}};
+    Expect(hazards.Check(readVolume.View(), true) == PassHazard::Image, "sampling every layer or depth slice of the rendered mip");
+    Use whole;
+    whole.attachments = {{image(42), true, 0u, 0u, 0u}};
+    hazards.Add(whole.View());
+    Use readFar;
+    readFar.sampled = {{image(42), 3u, 1u, 5u, 1u}};
+    Expect(hazards.Check(readFar.View(), true) == PassHazard::Image, "sampling any subresource of an attachment with no slice range");
+    Use readOnlyDepth;
+    readOnlyDepth.attachments = {{image(43), false, 0u, 0u, 1u}};
+    hazards.Add(readOnlyDepth.View());
+    Use readDepth;
+    readDepth.sampled = {{image(43), 0u, 1u, 0u, 1u}};
+    Expect(hazards.Check(readDepth.View(), true) == PassHazard::None, "sampling an attachment the pass only reads");
+    Use stored;
+    stored.images = {{image(44), true}};
+    hazards.Add(stored.View());
+    Use readStored;
+    readStored.sampled = {{image(44), 1u, 1u, 0u, 1u}};
+    Expect(hazards.Check(readStored.View(), true) == PassHazard::Image, "sampling an image a draw stored to");
+    Use readThenStore;
+    readThenStore.sampled = {{image(45), 1u, 1u, 0u, 1u}};
+    hazards.Add(readThenStore.View());
+    Use storeSampled;
+    storeSampled.images = {{image(45), true}};
+    Expect(hazards.Check(storeSampled.View(), true) == PassHazard::Image, "storing to an image a draw sampled");
+    Use loadSampled;
+    loadSampled.images = {{image(45), false}};
+    Expect(hazards.Check(loadSampled.View(), true) == PassHazard::None, "loading from an image a draw sampled");
+    Expect(SampledOverlaps({image(46), 2u, 2u, 0u, 1u}, {image(46), true, 3u, 0u, 1u}) && !SampledOverlaps({image(46), 2u, 2u, 0u, 1u}, {image(46), true, 4u, 0u, 1u}) && !SampledOverlaps({image(46), 2u, 2u, 0u, 1u}, {image(47), true, 3u, 0u, 1u}), "the sampled mip range is [base, base + count) of the same image");
+}
+
 int main() {
     testRangeSet();
     testRanges();
@@ -282,6 +362,7 @@ int main() {
     testAttachments();
     testAttachmentSlices();
     testWriteOnly();
+    testSampledSubresources();
     if (failures != 0) {
         std::fprintf(stderr, "%d pass hazard checks failed\n", failures);
         return 1;

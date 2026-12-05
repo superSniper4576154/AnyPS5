@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DeviceImageKeys.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PassHazards.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PresentCompares.hpp"
 #include "BindlessImageAbi.hpp"
 #include "DeviceImageTableAbi.hpp"
@@ -88,7 +89,7 @@ public:
         static_cast<void>(resolution);
         return 0u;
     }
-    virtual std::optional<VkImage> ViewedImage(const BindlessResolution& resolution) {
+    virtual std::optional<PassSampled> ViewedImage(const BindlessResolution& resolution) {
         static_cast<void>(resolution);
         return std::nullopt;
     }
@@ -216,7 +217,7 @@ public:
     std::vector<BindlessTableRegistration> Registrations() const;
     bool WaitPrimed(std::uint64_t id, std::uint32_t milliseconds);
     void Serve(std::span<const std::uint64_t> ids, Recorder& recorder);
-    std::optional<std::vector<VkImage>> ServedImages(std::span<const std::uint64_t> ids);
+    std::optional<std::vector<PassSampled>> ServedImages(std::span<const std::uint64_t> ids);
     void Publish(Recorder& recorder) { Serve({}, recorder); }
     std::uint64_t PresentSerial(Recorder& recorder);
     void AfterPresentWait(Recorder& recorder, std::uint64_t waitedNanoseconds);
@@ -367,7 +368,7 @@ private:
 
 std::vector<std::pair<std::uint64_t, std::uint64_t>> BindlessReadableRanges(const ShaderRecompiler::RecompileResult& program);
 void PrimeBindlessTables(const Context& context, std::span<const BindlessTableRegistration> tables);
-std::optional<std::vector<VkImage>> ServeBindlessTables(const Context& context, Recorder& recorder, std::span<const BindlessTableRegistration> tables);
+std::optional<std::vector<PassSampled>> ServeBindlessTables(const Context& context, Recorder& recorder, std::span<const BindlessTableRegistration> tables);
 std::uint64_t BindlessOldPathNanoseconds();
 void AddBindlessOldPathNanoseconds(std::uint64_t nanoseconds);
 bool BindlessStatsRequested();
