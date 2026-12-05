@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -1085,6 +1086,13 @@ extern "C" {
 
 bool APS5_VABI DirectMemoryAliased_nid_postfix(std::uintptr_t address, std::size_t bytes) {
     return DirectMemoryAliased(address, bytes);
+}
+
+std::size_t APS5_VABI DirectMemoryOtherViews_nid_postfix(std::uintptr_t address, std::size_t bytes, DirectMemoryAlias* aliases, std::size_t capacity) {
+    const auto views = DirectMemoryOtherViews(address, bytes);
+    if (views.size() > capacity) return std::numeric_limits<std::size_t>::max();
+    for (std::size_t index = 0; index < views.size(); ++index) aliases[index] = DirectMemoryAlias{views[index][0], views[index][1], views[index][2]};
+    return views.size();
 }
 
 int APS5_VABI sceKernelMlock_nid_postfix(void* address, std::uint64_t length) {

@@ -2119,6 +2119,33 @@ bool DirectMemoryAliased(std::uintptr_t address, std::size_t bytes) {
     return false;
 }
 
+std::vector<std::array<std::uintptr_t, 3>> DirectMemoryOtherViews(std::uintptr_t address, std::size_t bytes) {
+    const auto end = address + bytes;
+    std::vector<std::array<std::uintptr_t, 3>> found;
+    std::lock_guard lock(g_directLock);
+    auto it = g_directMappings.upper_bound(address);
+    if (it != g_directMappings.begin()) --it;
+    for (; it != g_directMappings.end() && it->first < end; ++it) {
+        if (it->second.end <= address) continue;
+        const auto first = std::max<std::uintptr_t>(address, it->first);
+        const auto last = std::min<std::uintptr_t>(end, it->second.end);
+        const auto phys = it->second.phys + (first - it->first);
+        const auto physEnd = phys + (last - first);
+        for (const auto base : MappingsSharingPhys(phys, physEnd)) {
+            if (base == it->first) continue;
+            const auto other = g_directMappings.find(base);
+            if (other == g_directMappings.end()) throw std::logic_error("a physical span lists a direct mapping that does not exist");
+            const auto otherPhys = other->second.phys;
+            const auto otherPhysEnd = otherPhys + (other->second.end - base);
+            const auto from = std::max<std::uint64_t>(phys, otherPhys);
+            const auto to = std::min<std::uint64_t>(physEnd, otherPhysEnd);
+            if (from >= to) continue;
+            found.push_back({static_cast<std::uintptr_t>(base + (from - otherPhys)), static_cast<std::uintptr_t>(base + (to - otherPhys)), static_cast<std::uintptr_t>(first + (from - phys))});
+        }
+    }
+    return found;
+}
+
 std::optional<DirectMemoryView> FirstPhysicalView(std::uint64_t first, std::uint64_t last) {
     std::lock_guard lock(g_directLock);
     auto span = g_physicalSpans.lower_bound(first);
