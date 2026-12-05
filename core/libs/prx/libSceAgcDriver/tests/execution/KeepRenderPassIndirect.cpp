@@ -221,7 +221,10 @@ int main() {
                 std::optional<Outcome> read;
                 std::optional<Outcome> scratch;
                 std::optional<Outcome> written;
+                std::optional<Outcome> afterSplit;
                 std::uint64_t hoisted = 0;
+                std::uint64_t splits = 0;
+                std::uint64_t slotted = 0;
                 if (countDraws) {
                     read = Measure(context, *device, shaders, recorder, inPlace);
                     const auto prologuesBefore = Recorder::PrologueUses();
@@ -229,13 +232,21 @@ int main() {
                     hoisted = Recorder::PrologueUses() - prologuesBefore;
                     recorder.NotePendingWrite(block.Address(), 16u);
                     written = Measure(context, *device, shaders, recorder, rewritten);
-                    Expect(read->gpu && scratch->gpu && written->gpu, "a count-indirect draw did not take the GPU path" + at);
+                    static_cast<void>(recorder.Commands());
+                    recorder.NotePendingWrite(block.Address(), 16u);
+                    const auto splitsBefore = Recorder::WriterSplits();
+                    recorder.SplitAfterWriter();
+                    splits = Recorder::WriterSplits() - splitsBefore;
+                    const auto slotsBefore = Recorder::PrologueUses();
+                    afterSplit = Measure(context, *device, shaders, recorder, rewritten);
+                    slotted = Recorder::PrologueUses() - slotsBefore;
+                    Expect(read->gpu && scratch->gpu && written->gpu && afterSplit->gpu, "a count-indirect draw did not take the GPU path" + at);
                 }
                 recorder.Submit();
                 recorder.Sync();
                 if (!keep) {
                     Expect(!copied.continued && copied.forced, "with the switch off the indirect draw with copied records did not force a new pass" + at);
-                    if (countDraws) Expect(!read->continued && read->forced && !scratch->continued && scratch->forced && !written->continued && written->forced && hoisted == 0u, "with the switch off a count-indirect draw did not force a new pass, or its rewrite was recorded ahead of the batch" + at);
+                    if (countDraws) Expect(!read->continued && read->forced && !scratch->continued && scratch->forced && !written->continued && written->forced && !afterSplit->continued && afterSplit->forced && hoisted == 0u && splits == 0u && slotted == 0u, "with the switch off a count-indirect draw did not force a new pass, or its rewrite was recorded ahead of the batch" + at);
                     continue;
                 }
                 Expect(copied.continued, "with the switch on the indirect draw whose records the host copied did not continue the open pass" + at);
@@ -243,6 +254,8 @@ int main() {
                     Expect(read->continued, "with the switch on the count-indirect draw that reads its records in place did not continue the open pass" + at);
                     Expect(scratch->continued && hoisted == 1u, "with the switch on the count-indirect draw whose records no earlier work of the batch writes was not rewritten ahead of the batch and kept in the open pass" + at);
                     Expect(!written->continued && written->forced, "with the switch on the count-indirect draw whose records an earlier command of the batch writes did not force a new pass for its rewrite" + at);
+                    Expect(splits == 1u, "with the switch on a write of the batch over records an indirect draw read did not split the batch's command buffer after it" + at);
+                    Expect(afterSplit->continued && slotted == 1u, "with the switch on the count-indirect draw whose records were written before the split was not rewritten in the split's slot and kept in the open pass" + at);
                 }
             }
         }

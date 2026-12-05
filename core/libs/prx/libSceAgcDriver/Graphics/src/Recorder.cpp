@@ -4051,32 +4051,89 @@ bool Recorder::DumpSamples(VkDeviceAddress target, std::uint64_t address, std::u
 
 namespace {
 std::atomic<std::uint64_t> prologueUses{0};
+std::atomic<std::uint64_t> prologueRefusals{0};
+std::atomic<std::uint64_t> writerSplits{0};
+constexpr std::size_t ArgumentRangeLimit = 64;
+
+bool rangesOverlap(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uint64_t begin, std::uint64_t end) {
+    return std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) { return range.first < end && begin < range.second; });
+}
 }
 
 std::uint64_t Recorder::PrologueUses() {
     return prologueUses.load(std::memory_order_relaxed);
 }
 
+std::uint64_t Recorder::PrologueRefusals() {
+    return prologueRefusals.load(std::memory_order_relaxed);
+}
+
+std::uint64_t Recorder::WriterSplits() {
+    return writerSplits.load(std::memory_order_relaxed);
+}
+
+VkCommandBuffer Recorder::beginExtraCommands(const char* what) {
+    VkCommandBuffer commands = VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo allocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    allocation.commandPool = context.pool;
+    allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    allocation.commandBufferCount = 1;
+    Check(context.Function<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(context.device, &allocation, &commands), what);
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    const auto result = function(beginCommandBuffer, "vkBeginCommandBuffer")(commands, &begin);
+    if (result != VK_SUCCESS) {
+        context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, 1, &commands);
+        Check(result, what);
+    }
+    return commands;
+}
+
 VkCommandBuffer Recorder::PrologueCommands(std::span<const std::pair<std::uint64_t, std::uint64_t>> reads) {
     ensureOpen();
-    if (std::any_of(reads.begin(), reads.end(), [&](const auto& range) { return range.first < range.second && overlaps(*open, range.first, range.second); })) return VK_NULL_HANDLE;
-    if (open->prologue == VK_NULL_HANDLE) {
-        VkCommandBufferAllocateInfo allocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        allocation.commandPool = context.pool;
-        allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        allocation.commandBufferCount = 1;
-        Check(context.Function<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(context.device, &allocation, &open->prologue), "vkAllocateCommandBuffers recorder prologue");
-        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        const auto result = function(beginCommandBuffer, "vkBeginCommandBuffer")(open->prologue, &begin);
-        if (result != VK_SUCCESS) {
-            context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, 1, &open->prologue);
-            open->prologue = VK_NULL_HANDLE;
-            Check(result, "vkBeginCommandBuffer recorder prologue");
-        }
+    for (const auto& range : reads) {
+        if (range.first >= range.second || rangesOverlap(argumentRanges, range.first, range.second)) continue;
+        if (argumentRanges.size() == ArgumentRangeLimit) argumentRanges.erase(argumentRanges.begin());
+        argumentRanges.push_back(range);
     }
+    const std::size_t writesFrom = open->writerSplits.empty() ? 0u : open->writerSplits.back().writes;
+    const std::size_t reachesFrom = open->writerSplits.empty() ? 0u : open->writerSplits.back().reaches;
+    const auto writtenSince = [&](std::uint64_t begin, std::uint64_t end) {
+        for (std::size_t index = writesFrom; index < open->writes.size(); ++index) {
+            if (open->writes[index].first < end && begin < open->writes[index].second) return true;
+        }
+        for (std::size_t index = reachesFrom; index < open->reachLists.size(); ++index) {
+            if (ReachesInto(*open->reachLists[index].ranges, begin, end)) return true;
+        }
+        return false;
+    };
+    if (std::any_of(reads.begin(), reads.end(), [&](const auto& range) { return range.first < range.second && writtenSince(range.first, range.second); })) {
+        prologueRefusals.fetch_add(1, std::memory_order_relaxed);
+        return VK_NULL_HANDLE;
+    }
+    auto& slot = open->writerSplits.empty() ? open->prologue : open->writerSplits.back().slot;
+    if (slot == VK_NULL_HANDLE) slot = beginExtraCommands("vkAllocateCommandBuffers recorder prologue");
     prologueUses.fetch_add(1, std::memory_order_relaxed);
-    return open->prologue;
+    return slot;
+}
+
+void Recorder::SplitAfterWriter() {
+    if (!KeepRenderPass() || open == nullptr || argumentRanges.empty() || open->renderPass.open || countingSamples || open->segmentActive || open->run.open || HasQueuedStores() || HasQueuedKeyStores()) return;
+    const std::size_t writesFrom = open->writerSplits.empty() ? 0u : open->writerSplits.back().writes;
+    bool wanted = false;
+    for (std::size_t index = writesFrom; index < open->writes.size() && !wanted; ++index) wanted = rangesOverlap(argumentRanges, open->writes[index].first, open->writes[index].second);
+    if (!wanted) return;
+    const auto next = beginExtraCommands("vkAllocateCommandBuffers recorder writer split");
+    const auto ended = function(endCommandBuffer, "vkEndCommandBuffer")(open->commands);
+    if (ended != VK_SUCCESS) {
+        context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, 1, &next);
+        Check(ended, "vkEndCommandBuffer recorder writer split");
+    }
+    open->writerSplits.push_back({open->commands, VK_NULL_HANDLE, open->writes.size(), open->reachLists.size()});
+    open->commands = next;
+    static const bool suppress = std::getenv("APS5_NO_STATE_SUPPRESSION") == nullptr;
+    open->graphicsState.Begin(next, suppress);
+    writerSplits.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool Recorder::RecordMeshArguments(VkCommandBuffer commands, VkDeviceAddress record, VkDeviceAddress arguments, std::span<const std::uint32_t, 8> rules) {
@@ -6351,12 +6408,24 @@ void Recorder::Submit() {
         }
     } discardUnsubmitted{*this, batch};
     if (batch->prologue != VK_NULL_HANDLE) Check(function(endCommandBuffer, "vkEndCommandBuffer")(batch->prologue), "vkEndCommandBuffer recorder prologue");
+    for (const auto& split : batch->writerSplits) {
+        if (split.slot != VK_NULL_HANDLE) Check(function(endCommandBuffer, "vkEndCommandBuffer")(split.slot), "vkEndCommandBuffer recorder writer slot");
+    }
     Check(function(endCommandBuffer, "vkEndCommandBuffer")(batch->commands), "vkEndCommandBuffer recorder");
     if (injectedSubmitFailures.load(std::memory_order_relaxed) != 0 && injectedSubmitFailures.fetch_sub(1, std::memory_order_relaxed) != 0) throw std::runtime_error("vkQueueSubmit recorder: injected failure");
     VkSubmitInfo submission{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    const std::array<VkCommandBuffer, 2> submitted{batch->prologue, batch->commands};
-    submission.commandBufferCount = batch->prologue != VK_NULL_HANDLE ? 2u : 1u;
-    submission.pCommandBuffers = batch->prologue != VK_NULL_HANDLE ? submitted.data() : &batch->commands;
+    std::vector<VkCommandBuffer> submitted;
+    if (batch->prologue != VK_NULL_HANDLE || !batch->writerSplits.empty()) {
+        submitted.reserve(2u + batch->writerSplits.size() * 2u);
+        if (batch->prologue != VK_NULL_HANDLE) submitted.push_back(batch->prologue);
+        for (const auto& split : batch->writerSplits) {
+            submitted.push_back(split.body);
+            if (split.slot != VK_NULL_HANDLE) submitted.push_back(split.slot);
+        }
+        submitted.push_back(batch->commands);
+    }
+    submission.commandBufferCount = submitted.empty() ? 1u : static_cast<std::uint32_t>(submitted.size());
+    submission.pCommandBuffers = submitted.empty() ? &batch->commands : submitted.data();
     // The timeline reaches this batch's serial when it completes (see WaitSerial).
     const std::uint64_t serial = submissions + 1;
     if (CheckpointMarkersEnabled() && batch->queue == 0 && batch->predictedSerial != 0) {
@@ -7104,6 +7173,11 @@ void Recorder::release(Batch& batch) noexcept {
     batch.commands = VK_NULL_HANDLE;
     if (batch.prologue != VK_NULL_HANDLE) context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, 1, &batch.prologue);
     batch.prologue = VK_NULL_HANDLE;
+    for (auto& split : batch.writerSplits) {
+        if (split.body != VK_NULL_HANDLE) context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, 1, &split.body);
+        if (split.slot != VK_NULL_HANDLE) context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, 1, &split.slot);
+    }
+    batch.writerSplits.clear();
     if (batch.fence != VK_NULL_HANDLE && spare.size() < 64 && function(resetFences, "vkResetFences")(context.device, 1, &batch.fence) == VK_SUCCESS) {
         try {
             spare.push_back(batch.fence);

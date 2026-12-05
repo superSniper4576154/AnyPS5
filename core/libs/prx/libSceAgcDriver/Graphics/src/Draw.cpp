@@ -1008,6 +1008,10 @@ void reportDraw(const std::array<double, PhaseCount>& us, const ShaderResources:
         n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "%s%s %llu", forcedListed ? ", " : "; forced by ", ForcedPassNames[i], static_cast<unsigned long long>(count));
         forcedListed = true;
     }
+    static std::array<std::uint64_t, 3> reportedPrologue{};
+    const std::array<std::uint64_t, 3> prologue{Recorder::PrologueUses(), Recorder::PrologueRefusals(), Recorder::WriterSplits()};
+    if (prologue != reportedPrologue && room()) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "; indirect rewrites ahead of the pass %llu, refused %llu, writer splits %llu", static_cast<unsigned long long>(prologue[0] - reportedPrologue[0]), static_cast<unsigned long long>(prologue[1] - reportedPrologue[1]), static_cast<unsigned long long>(prologue[2] - reportedPrologue[2]));
+    reportedPrologue = prologue;
     if (room()) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "%s, %llu draws continued one; waited or synchronous because:", listed ? ")" : "", static_cast<unsigned long long>(profile.passesContinued));
     for (std::size_t i = SyncNone + 1; i < SyncCount && room(); ++i) {
         if (profile.reasons[i] != 0) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), " %s %llu", SyncReasonNames[i], static_cast<unsigned long long>(profile.reasons[i]));

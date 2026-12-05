@@ -533,6 +533,9 @@ public:
     bool RecordMeshArguments(VkCommandBuffer commands, VkDeviceAddress record, VkDeviceAddress arguments, std::span<const std::uint32_t, 8> rules);
     VkCommandBuffer PrologueCommands(std::span<const std::pair<std::uint64_t, std::uint64_t>> reads);
     static std::uint64_t PrologueUses();
+    static std::uint64_t PrologueRefusals();
+    static std::uint64_t WriterSplits();
+    void SplitAfterWriter();
     bool RecordChangedCopy(VkCommandBuffer commands, VkDeviceAddress result, VkDeviceAddress snapshot, VkDeviceAddress target, std::uint32_t dwords, VkDeviceAddress counter = 0);
     struct BoundWords {
         VkBuffer buffer = VK_NULL_HANDLE;
@@ -958,6 +961,13 @@ private:
         std::vector<SampleSegment> foldedSamples;
         VkCommandBuffer commands = VK_NULL_HANDLE;
         VkCommandBuffer prologue = VK_NULL_HANDLE;
+        struct WriterSplit {
+            VkCommandBuffer body = VK_NULL_HANDLE;
+            VkCommandBuffer slot = VK_NULL_HANDLE;
+            std::size_t writes = 0;
+            std::size_t reaches = 0;
+        };
+        std::vector<WriterSplit> writerSplits;
         CommandState graphicsState;
         VkFence fence = VK_NULL_HANDLE;
         std::vector<std::shared_ptr<void>> kept;
@@ -1187,6 +1197,8 @@ private:
     // BeginGpuTiming on the open batch without Commands() (RecordStore times its own run, which
     // Commands() would close).
     std::uint32_t beginTiming(std::uint64_t key);
+    VkCommandBuffer beginExtraCommands(const char* what);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> argumentRanges;
     static std::optional<std::uint32_t> timingIndex(const Batch& batch, std::uint32_t handle);
     // Vulkan entry points resolved once (constructor): the loader's vkGetDeviceProcAddr is a name
     // lookup per call, paid by every reap, store and submit otherwise. APS5_NO_PROC_TABLE=1 leaves
