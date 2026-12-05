@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
@@ -6153,6 +6154,61 @@ void RunHostImportValidityTests(const Context& context, const BdaTestAccess& acc
     std::cout << "host imports stay while their ranges are unchanged and retire when their backing changes\n";
 }
 
+void retainedTableTests(const Context& context) {
+    if (!AddressSpaceCounters().enabled) return;
+    constexpr std::size_t piece = 65536;
+    void* block = ::operator new(piece, std::align_val_t{piece});
+    std::memset(block, 0x5a, piece);
+    auto importing = context;
+    importing.hostImportAlignment = piece;
+    const auto change = [&](bool add) {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        if (add) GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, block, piece, true, true, true);
+        else GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, block);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    };
+    change(true);
+    alignas(256) static std::array<std::byte, 512> source{};
+    std::array<std::byte, 512> bytes{};
+    bytes.fill(std::byte{0x6b});
+    const auto address = reinterpret_cast<std::uint64_t>(source.data());
+    const auto upload = [&] {
+        auto memory = std::make_unique<GuestBufferMemory>(importing);
+        memory->AcquireRegistered();
+        memory->AddSnapshot({address, bytes});
+        memory->Upload(true);
+        return memory;
+    };
+    for (const bool retain : {false, true}) {
+        const std::string mode = retain ? "with APS5_RETAIN_BDA_TABLES: " : "without APS5_RETAIN_BDA_TABLES: ";
+        RuntimeSwitches::Assign(RuntimeSwitch::RetainBdaTables, retain);
+        BdaResources::ClearTables(importing.device);
+        auto firstMemory = upload();
+        auto first = std::make_unique<BdaResources>(importing, *firstMemory);
+        const std::vector<std::byte> firstTable(first->TableBytes().begin(), first->TableBytes().end());
+        first.reset();
+        const auto before = BdaResources::TableCacheCounters();
+        auto secondMemory = upload();
+        auto second = std::make_unique<BdaResources>(importing, *secondMemory);
+        const auto after = BdaResources::TableCacheCounters();
+        Require(std::ranges::equal(firstTable, second->TableBytes()), mode + "a build of the same space and snapshot got a BDA table with other contents");
+        if (retain) {
+            Require(after.misses == before.misses && after.retainedHits == before.retainedHits + 1, mode + "a BDA table whose builds were all gone was rebuilt instead of served from the cache (misses " + std::to_string(after.misses - before.misses) + ", retained hits " + std::to_string(after.retainedHits - before.retainedHits) + ")");
+        } else {
+            Require(after.misses == before.misses + 1 && after.missesExpired == before.missesExpired + 1 && after.retainedHits == before.retainedHits, mode + "a BDA table whose builds were all gone was not rebuilt as an expired miss");
+        }
+        second.reset();
+        secondMemory->WriteBack();
+        firstMemory->WriteBack();
+    }
+    RuntimeSwitches::Assign(RuntimeSwitch::RetainBdaTables, false);
+    BdaResources::ClearTables(importing.device);
+    ClearSnapshotCopies(importing.device);
+    ClearUploadCopies(importing.device);
+    change(false);
+    ::operator delete(block, std::align_val_t{piece});
+}
+
 void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     const SpaceGenerationBumpOff cachePolicy;
     faultSlotTests(context, access);
@@ -6383,6 +6439,7 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     fixedReadOnlyRangeMirrorTests(context, access);
     addressTableKeyTests();
     snapshotTableTests(context, access);
+    retainedTableTests(context);
     importSpanTests(context);
     importRunGrowthTests(context);
     importRunReplacedTests(context);

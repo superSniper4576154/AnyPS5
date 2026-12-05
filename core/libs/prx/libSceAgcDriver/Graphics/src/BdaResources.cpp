@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/LeanShaderVariant.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/SpirvStoreProof.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
@@ -170,6 +171,7 @@ struct TableEntry {
     std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>> ranges;
     std::weak_ptr<BdaTable> buffer;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> spaceKeys;
+    std::shared_ptr<BdaTable> retained;
 };
 
 struct TableCache {
@@ -212,6 +214,22 @@ void classifyFirstEntry(TableCache& cache, std::uint64_t hash, const std::vector
 TableCache& Tables() {
     static TableCache cache;
     return cache;
+}
+
+void releaseEntries(TableCache& cache, std::vector<std::shared_ptr<BdaTable>>& released) {
+    for (auto& entry : cache.entries) {
+        if (entry.retained != nullptr) released.push_back(std::move(entry.retained));
+    }
+    cache.entries.clear();
+}
+
+void retainEntry(TableCache& cache, TableEntry& entry, const std::shared_ptr<BdaTable>& table, bool retain, std::vector<std::shared_ptr<BdaTable>>& released) {
+    if (!retain) {
+        if (entry.retained != nullptr) released.push_back(std::move(entry.retained));
+        return;
+    }
+    if (entry.retained != nullptr && table.use_count() <= 2) ++cache.classes.retainedHits;
+    entry.retained = table;
 }
 
 bool tableCacheEnabled() {
@@ -517,11 +535,14 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
     const auto& addressRanges = cached.has_value() ? *cached->ranges : built;
     const auto serial = cached.has_value() ? cached->serial : 0;
     auto guardSerial = MultisampleTargetRangeGeneration();
+    const bool retain = RuntimeSwitches::Set(RuntimeSwitch::RetainBdaTables);
+    std::vector<std::shared_ptr<BdaTable>> released;
+    bool expiredMatch = false;
     if (tableCacheEnabled() && serial != 0) {
         auto& cache = Tables();
         std::lock_guard lock(cache.mutex);
         if (cache.device != context.device) {
-            cache.entries.clear();
+            releaseEntries(cache, released);
             cache.device = context.device;
         }
         for (auto it = cache.entries.begin(); it != cache.entries.end(); ++it) {
@@ -532,14 +553,17 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
                 tableGuardSerial = guardSerial;
                 ++cache.hits;
                 ++cache.classes.spaceTables;
+                retainEntry(cache, *it, shared, retain, released);
                 table = std::move(shared);
                 cache.entries.splice(cache.entries.begin(), cache.entries, it);
                 return;
             }
+            expiredMatch = true;
             cache.entries.erase(it);
             break;
         }
     }
+    const auto missStart = std::chrono::steady_clock::now();
     auto filtered = ExcludeMultisampleTargetRanges(context.device, addressRanges, guardSerial);
     tableGuardSerial = guardSerial;
     const auto& ranges = filtered.has_value() ? *filtered : addressRanges;
@@ -554,7 +578,7 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
         std::lock_guard lock(cache.mutex);
         // Another device's tables are not this one's (their buffers are dead or foreign).
         if (cache.device != context.device) {
-            cache.entries.clear();
+            releaseEntries(cache, released);
             cache.device = context.device;
         }
         if (!cheap) hash = hashRanges(ranges);
@@ -574,6 +598,7 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
             auto shared = it->buffer.lock();
             if (shared == nullptr) {
                 // Every build that owned the table is gone, and its buffer with it.
+                expiredMatch = expiredMatch || sameRanges(it->ranges, ranges);
                 it = cache.entries.erase(it);
                 continue;
             }
@@ -586,10 +611,12 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
                     it->spaceKeys.push_back(key);
                     if (it->spaceKeys.size() > tableCacheEntries()) it->spaceKeys.erase(it->spaceKeys.begin());
                 }
+                retainEntry(cache, *it, shared, retain, released);
                 table = std::move(shared);
                 cache.entries.splice(cache.entries.begin(), cache.entries, it);
                 return;
             }
+            released.push_back(std::move(shared));
             ++it;
         }
     }
@@ -609,8 +636,9 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
     if (tableCacheEnabled()) {
         std::lock_guard lock(cache.mutex);
         ++cache.misses;
+        ++(expiredMatch ? cache.classes.missesExpired : cache.classes.missesAbsent);
         if (cache.device != context.device) {
-            cache.entries.clear();
+            releaseEntries(cache, released);
             cache.device = context.device;
         }
         auto cachedRanges = std::move(kept);
@@ -618,9 +646,13 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
             if (!filtered.has_value() && cached.has_value()) cache.classes.entryCopyBytes += cached->ranges->size() * sizeof(ShaderRecompiler::BdaAbi::Range);
             cachedRanges = std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(filtered.has_value() ? std::move(*filtered) : cached.has_value() ? *cached->ranges : std::move(built));
         }
-        cache.entries.push_front({hash, std::move(cachedRanges), table, {}});
+        cache.entries.push_front({hash, std::move(cachedRanges), table, {}, retain ? table : nullptr});
         if (serial != 0) cache.entries.front().spaceKeys.emplace_back(serial, guardSerial);
-        while (cache.entries.size() > tableCacheEntries()) cache.entries.pop_back();
+        while (cache.entries.size() > tableCacheEntries()) {
+            if (cache.entries.back().retained != nullptr) released.push_back(std::move(cache.entries.back().retained));
+            cache.entries.pop_back();
+        }
+        cache.classes.missNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - missStart).count());
     }
 }
 
@@ -632,6 +664,15 @@ BdaResources::TableCacheStats BdaResources::TableCacheCounters() {
     stats.misses = cache.misses;
     stats.held = cache.entries.size();
     return stats;
+}
+
+void BdaResources::ClearTables(VkDevice device) {
+    std::vector<std::shared_ptr<BdaTable>> released;
+    auto& cache = Tables();
+    std::lock_guard lock(cache.mutex);
+    if (cache.device != device) return;
+    releaseEntries(cache, released);
+    cache.device = VK_NULL_HANDLE;
 }
 
 BdaResources::TableMemoryStats BdaResources::TableMemoryCounters() {
@@ -650,6 +691,11 @@ void BdaResources::ReportTableMemory() {
     if (const auto found = TableMemoryTallies().type.load(std::memory_order_relaxed); found != 0) type = std::to_string((found & 0xffu) - 1) + " in heap " + std::to_string(found >> 8u & 0xffu) + " of " + std::to_string(found >> 16u) + " MiB";
     AgcDriver::ProfilePrint_nid_no_patch("[bda-table] memory (10 s, APS5_BDA_TABLE_DEVICE_LOCAL=%d, device-local host-visible type used %s): made device-local %llu, in host memory %llu, %.1f MiB written; host fallbacks: no such type %llu, no headroom %llu, allocation failed %llu; live device-local %llu (%.1f MiB), host %llu (%.1f MiB)\n", deviceTablesEnabled() ? 1 : 0, type.c_str(), delta(&TableMemoryStats::deviceMade), delta(&TableMemoryStats::hostMade), static_cast<double>(now.madeBytes - seen.madeBytes) / 1048576.0, delta(&TableMemoryStats::unavailable), delta(&TableMemoryStats::refused), delta(&TableMemoryStats::failed), static_cast<unsigned long long>(now.deviceTables), static_cast<double>(now.deviceBytes) / 1048576.0, static_cast<unsigned long long>(now.hostTables), static_cast<double>(now.hostBytes) / 1048576.0);
     seen = now;
+    static TableCacheStats tablesSeen;
+    const auto tables = TableCacheCounters();
+    const auto misses = tables.misses - tablesSeen.misses;
+    AgcDriver::ProfilePrint_nid_no_patch("[bda-table] cache (10 s): %llu hits, %llu misses (%llu rebuilt a table whose owners were gone, %llu found none) at %.1f us each; APS5_RETAIN_BDA_TABLES %s: %llu hits on tables only the cache held\n", static_cast<unsigned long long>(tables.hits - tablesSeen.hits), static_cast<unsigned long long>(misses), static_cast<unsigned long long>(tables.missesExpired - tablesSeen.missesExpired), static_cast<unsigned long long>(tables.missesAbsent - tablesSeen.missesAbsent), misses != 0 ? static_cast<double>(tables.missNs - tablesSeen.missNs) / 1000.0 / static_cast<double>(misses) : 0.0, RuntimeSwitches::Set(RuntimeSwitch::RetainBdaTables) ? "on" : "off", static_cast<unsigned long long>(tables.retainedHits - tablesSeen.retainedHits));
+    tablesSeen = tables;
 }
 
 void BdaResources::SetTableMemoryFault(TableMemoryFault fault) {

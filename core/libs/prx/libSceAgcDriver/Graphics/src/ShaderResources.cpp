@@ -4008,7 +4008,32 @@ std::optional<BorderColor> ShaderResources::readBorderColor(std::span<const std:
     return color;
 }
 
+namespace {
+
+constexpr std::array<const char*, 11> SpaceRefusalNames{"reusable", "stores through addresses", "htile clear", "APS5_NO_ADDRESS_DRAW_REUSE", "regions outside the space", "copied writes", "multisample sources", "loop guard", "border color table", "per-use textures", "large data refresh"};
+
+std::array<std::atomic<std::uint64_t>, SpaceRefusalNames.size()>& SpaceRefusals() {
+    static std::array<std::atomic<std::uint64_t>, SpaceRefusalNames.size()> counts{};
+    return counts;
+}
+
+}
+
 void ShaderResources::noteReusable() {
+    if (drawBuild && usesBda && BuildProfiled()) {
+        std::size_t reason = 0;
+        if (!bdaReadOnly) reason = 1;
+        else if (htileClear.has_value()) reason = 2;
+        else if (SpaceReuseDisabled()) reason = 3;
+        else if (!guestMemory.SpaceOnly()) reason = 4;
+        else if (guestMemory.HasCopiedWrites()) reason = 5;
+        else if (!multisampleSources.empty()) reason = 6;
+        else if (bda != nullptr && LoopGuardEnabled()) reason = 7;
+        else if (readsBorderColorTable) reason = 8;
+        else if (std::any_of(textures.begin(), textures.end(), [](const std::shared_ptr<Texture>& texture) { return texture != nullptr && texture->RefreshedPerUse(); })) reason = 9;
+        else if (TemplateDataRefresh() && std::any_of(allocations.begin(), allocations.end(), [](const Allocation& allocation) { return allocation.buffer != nullptr && !allocation.guest && allocation.role != ShaderRecompiler::DescriptorRole::ImageTableMap && allocation.size > MaxRefreshBytes; })) reason = 10;
+        SpaceRefusals()[reason].fetch_add(1, std::memory_order_relaxed);
+    }
     const bool spaceReusable = !htileClear.has_value() && drawBuild && usesBda && bdaReadOnly && !SpaceReuseDisabled() && guestMemory.SpaceOnly() && !guestMemory.HasCopiedWrites() && multisampleSources.empty() && !(bda != nullptr && LoopGuardEnabled());
     // Taken whether or not the object turns out reusable: the lookups' records are this build's.
     captureValidation(spaceReusable);
@@ -4085,6 +4110,9 @@ void ShaderResources::reportDescriptorCaches() const {
     const auto samplerHits = context.samplerCache != nullptr ? context.samplerCache->Hits() : 0;
     const auto samplerMisses = context.samplerCache != nullptr ? context.samplerCache->Misses() : 0;
     AgcDriver::ProfilePrint_nid_no_patch("[descriptors] layouts %llu hits / %llu created, sets %llu from %llu pools and %llu dedicated pools, samplers %llu hits / %llu created\n", static_cast<unsigned long long>(descriptors.layoutHits), static_cast<unsigned long long>(descriptors.layoutMisses), static_cast<unsigned long long>(descriptors.sets), static_cast<unsigned long long>(descriptors.pools), static_cast<unsigned long long>(descriptors.dedicatedPools), static_cast<unsigned long long>(samplerHits), static_cast<unsigned long long>(samplerMisses));
+    std::string refusals;
+    for (std::size_t reason = 0; reason < SpaceRefusalNames.size(); ++reason) refusals += std::string(reason == 0 ? " " : ", ") + SpaceRefusalNames[reason] + " " + std::to_string(SpaceRefusals()[reason].exchange(0, std::memory_order_relaxed));
+    AgcDriver::ProfilePrint_nid_no_patch("[space-reuse] address-based draw builds (10 s) by the first reason their space is not reused:%s\n", refusals.c_str());
 }
 
 constexpr std::size_t CompactTableKeyWords = 8192;
