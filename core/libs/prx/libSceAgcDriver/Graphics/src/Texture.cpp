@@ -2863,6 +2863,8 @@ std::atomic<std::uint64_t> orderedFlushSkips{0};
 std::atomic<std::uint64_t> orderedRefreshSkips{0};
 std::atomic<std::uint64_t> dccOrderedRefreshSkips{0};
 std::atomic<std::uint64_t> dccOrderedFallbacks{0};
+std::atomic<std::uint64_t> dccRefreshAttempts{0};
+std::atomic<std::uint64_t> dccCreationFlushes{0};
 std::atomic<bool> flushFailureForTest{false};
 std::atomic<int> flushFailureFiredForTest{0};
 
@@ -2938,6 +2940,7 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) 
     }
     static const bool refreshOrdered = std::getenv("APS5_NO_REFRESH_GPU_ORDERED") == nullptr;
     const bool dccOrdered = descriptor.dccAddress != 0 && RuntimeSwitches::Set(RuntimeSwitch::DccOrderedRefresh) && uploadedKeys == DccKeys::Uncompressed && GuestMemory::GpuMutex().HeldByThisThread();
+    if (descriptor.dccAddress != 0 && RuntimeSwitches::Set(RuntimeSwitch::DccOrderedRefresh)) dccRefreshAttempts.fetch_add(1, std::memory_order_relaxed);
     const bool orderedEligible = refreshOrdered && !scoped && alias == nullptr && !handOverKeys.has_value() && (descriptor.dccAddress == 0 || dccOrdered) && !layerPending.Any() && HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes)) != nullptr;
     static const bool traceEligible = std::getenv("APS5_TRACE_FLUSH") != nullptr;
     if (traceEligible && !orderedEligible) {
@@ -7427,7 +7430,7 @@ void StorageTexture::NoteRefreshWork() {
 }
 
 StorageTexture::OrderedSkipCounts StorageTexture::TakeOrderedSkipCounts() {
-    return {orderedFlushSkips.exchange(0, std::memory_order_relaxed), orderedRefreshSkips.exchange(0, std::memory_order_relaxed), dccOrderedRefreshSkips.exchange(0, std::memory_order_relaxed), dccOrderedFallbacks.exchange(0, std::memory_order_relaxed)};
+    return {orderedFlushSkips.exchange(0, std::memory_order_relaxed), orderedRefreshSkips.exchange(0, std::memory_order_relaxed), dccOrderedRefreshSkips.exchange(0, std::memory_order_relaxed), dccOrderedFallbacks.exchange(0, std::memory_order_relaxed), dccRefreshAttempts.exchange(0, std::memory_order_relaxed), dccCreationFlushes.exchange(0, std::memory_order_relaxed)};
 }
 
 void StorageTexture::SetFlushFailureForTest(bool fail) {
@@ -8457,7 +8460,9 @@ StorageTexture::CreationHandOver StorageTexture::PrepareCreation(const Context& 
     const auto storeFirst = [&] {
         const bool dirty = detached != nullptr && detached->Dirty();
         if (detached != nullptr) detached->Flush();
-        flushed = FlushPending(descriptor.baseAddress, static_cast<std::size_t>(guestBytes), nullptr, "storage image creation", PublishScope::None) || dirty;
+        const bool pendingFlushed = FlushPending(descriptor.baseAddress, static_cast<std::size_t>(guestBytes), nullptr, "storage image creation", PublishScope::None);
+        if (pendingFlushed && descriptor.dccAddress != 0 && RuntimeSwitches::Set(RuntimeSwitch::DccOrderedRefresh)) dccCreationFlushes.fetch_add(1, std::memory_order_relaxed);
+        flushed = pendingFlushed || dirty;
         return CreationHandOver();
     };
     if (const auto* claim = ClaimedOverwrite(); claim != nullptr && claim->baseAddress == descriptor.baseAddress && claim->width == descriptor.width && claim->height == descriptor.height && !DepthSurfaceOverlaps(context.device, descriptor.baseAddress, static_cast<std::size_t>(guestBytes))) {

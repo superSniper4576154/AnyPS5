@@ -145,11 +145,11 @@ void Dispatch(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> co
     device.Dispatch(result, 1, rows, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
 }
 
-void StoreAll(AgcDriver::VulkanDevice& device, const std::uint8_t* texels) {
+void StoreAll(AgcDriver::VulkanDevice& device, const std::uint8_t* texels, std::uint32_t value) {
     std::vector<std::uint32_t> userData(16, 0u);
     const auto texture = TextureDescriptor(texels, StoreSide, StoreSide, nullptr);
     std::copy(texture.begin(), texture.end(), userData.begin() + 4);
-    userData[12] = Stored;
+    userData[12] = value;
     Dispatch(device, StoreRowsCode, userData, StoreSide, StoreSide);
 }
 
@@ -186,11 +186,13 @@ int main() {
         StorageTexture::OrderedSkipCounts counts{};
         {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            StoreAll(*device, texels, Initial);
+            Require(StorageTexture::FindPending(surface, SurfaceBytes) != nullptr, "dcc ordered refresh: the first tiled store left no pending image");
             LoadRow(*device, texels, keys);
             StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test");
             device->WaitIdle();
-            Require(std::all_of(Output.begin(), Output.end(), [](std::uint32_t value) { return value == Initial; }), "dcc ordered refresh: the DCC view did not read the initial guest bytes");
-            StoreAll(*device, texels);
+            Require(std::all_of(Output.begin(), Output.end(), [](std::uint32_t value) { return value == Initial; }), "dcc ordered refresh: the DCC view did not read the first store");
+            StoreAll(*device, texels, Stored);
             Require(StorageTexture::FindPending(surface, SurfaceBytes) != nullptr, "dcc ordered refresh: the tiled store left no pending image");
             static_cast<void>(StorageTexture::TakeOrderedSkipCounts());
             LoadRow(*device, texels, keys);
@@ -199,6 +201,7 @@ int main() {
         }
         for (std::uint32_t index = 0; index < RowThreads; ++index) Require(Output[index] == Stored, "dcc ordered refresh: the refreshed DCC view reads " + std::to_string(Output[index]) + " at texel " + std::to_string(index) + " instead of the pending tiled store");
         if (ordered) {
+            Require(counts.dccRefreshAttempts != 0u, "dcc ordered refresh: the DCC view over the pending store was not refreshed but created again, its creation flushing the store " + std::to_string(counts.dccCreationFlushes) + " times");
             Require(counts.dccRefreshes == 1u, "dcc ordered refresh: with APS5_DCC_REFRESH_GPU_ORDERED the refresh of the DCC view over the pending store waited for it instead of ordering its upload on the GPU");
             Require(counts.dccFallbacks == 0u, "dcc ordered refresh: the refresh of uncompressed DCC keys fell back to a wait");
         } else {

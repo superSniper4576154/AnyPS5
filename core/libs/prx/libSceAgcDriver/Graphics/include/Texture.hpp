@@ -503,6 +503,8 @@ public:
         std::uint64_t refreshes;
         std::uint64_t dccRefreshes;
         std::uint64_t dccFallbacks;
+        std::uint64_t dccRefreshAttempts;
+        std::uint64_t dccCreationFlushes;
     };
     static OrderedSkipCounts TakeOrderedSkipCounts();
     static void SetFlushFailureForTest(bool fail);
