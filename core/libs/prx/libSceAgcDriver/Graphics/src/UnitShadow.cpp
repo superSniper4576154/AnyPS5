@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PublishRanges.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/SlimMutex.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
@@ -391,19 +392,10 @@ void verifyPublished(const UnitShadow& shadow, const std::vector<SlabCopies>& co
     }
 }
 
-std::atomic<std::uint64_t> publishesInProgress{0};
-
-class PublishInProgress {
-public:
-    PublishInProgress() { publishesInProgress.fetch_add(1, std::memory_order_seq_cst); }
-    ~PublishInProgress() { publishesInProgress.fetch_sub(1, std::memory_order_seq_cst); }
-    PublishInProgress(const PublishInProgress&) = delete;
-    PublishInProgress& operator=(const PublishInProgress&) = delete;
-};
 
 // The publish of one shadow: `selected[k]` (k = unit - first) names the units the scope chose.
 std::size_t publishUnits(const std::shared_ptr<UnitShadow>& shadow, std::uint64_t first, std::uint64_t last, const std::vector<std::uint8_t>& selected, PublishReason reason) {
-    const PublishInProgress inProgress;
+    const PublishRangeScope inProgress(shadow->UnitBegin(first), shadow->UnitBegin(last + 1));
     auto& registry = Registry();
     std::vector<SlabCopies> copies;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
@@ -691,7 +683,7 @@ bool LiveUnitsClear(std::uint64_t address, std::size_t bytes) {
 }
 
 bool AnyPublishInProgress() {
-    return publishesInProgress.load(std::memory_order_seq_cst) != 0;
+    return AnyPublishRangeInProgress();
 }
 
 bool AnyShadowedOverlaps(std::uint64_t address, std::size_t bytes) {
