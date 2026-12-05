@@ -1,5 +1,6 @@
 #include "BdaTests.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
@@ -6126,8 +6127,10 @@ void retainedTableTests(const Context& context) {
     ::operator delete(block, std::align_val_t{piece});
 }
 
-void pooledKeepSizeTests(const Context& context) {
+void pooledKeepSizeTests(const Context& shared) {
     if (std::getenv("APS5_NO_BUFFER_CLASSES") != nullptr) return;
+    auto context = shared;
+    context.bufferPool = std::make_shared<BufferPool>(context);
     constexpr VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     const bool initial = RuntimeSwitches::Set(RuntimeSwitch::PooledBufferKeepSize);
     for (const bool keep : {false, true}) {
