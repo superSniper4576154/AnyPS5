@@ -870,13 +870,19 @@ std::span<const std::pair<std::uint64_t, std::uint64_t>> ReachedPart(const Recor
     const auto first = std::partition_point(ranges.begin(), ranges.end(), [&](const auto& range) { return range.second <= address; });
     auto last = first;
     while (last != ranges.end() && last->first < end) ++last;
+    if (Recorder::VerifiesReachNotes()) {
+        const auto part = std::count_if(ranges.begin(), ranges.end(), [&](const auto& range) { return address < range.second && range.first < end; });
+        Require(part == last - first, "APS5_SHARED_REACH_NOTES=verify: a shared list reports other ranges than its entries one by one");
+    }
     return {first, last};
 }
 
 bool ReachesInto(const Recorder::ReadList& ranges, std::uint64_t address, std::uint64_t end) {
     if (ranges.empty() || end <= ranges.front().first || ranges.back().second <= address) return false;
     const auto first = std::partition_point(ranges.begin(), ranges.end(), [&](const auto& range) { return range.second <= address; });
-    return first != ranges.end() && first->first < end;
+    const bool reached = first != ranges.end() && first->first < end;
+    if (Recorder::VerifiesReachNotes()) Require(reached == std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) { return address < range.second && range.first < end; }), "APS5_SHARED_REACH_NOTES=verify: a shared list answers an overlap differently from its entries one by one");
+    return reached;
 }
 
 bool SnapshotCovers(std::uint64_t address, std::uint64_t end) {
@@ -5072,6 +5078,14 @@ bool Recorder::SharedReachNotes() {
     return enabled;
 }
 
+bool Recorder::VerifiesReachNotes() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_SHARED_REACH_NOTES");
+        return value != nullptr && std::string_view(value) == "verify";
+    }();
+    return enabled;
+}
+
 void Recorder::NotePendingReachList(std::shared_ptr<const ReadList> ranges) {
     if (ranges == nullptr || ranges->empty()) return;
     if (CaptureTrace::Enabled()) {
@@ -5094,10 +5108,11 @@ void Recorder::NotePendingReachList(std::shared_ptr<const ReadList> ranges) {
     if (activeRecorder == this) writeGeneration.fetch_add(1, std::memory_order_release);
     if (SnapshotCoversAll(pendingWrites.load(std::memory_order_acquire).get(), *ranges)) {
         snapshotCovered += ranges->size();
-        return;
+    } else {
+        publishPendingWrites(*ranges);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
     }
-    publishPendingWrites(*ranges);
-    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (VerifiesReachNotes() && activeRecorder == this) Require(std::all_of(ranges->begin(), ranges->end(), [](const auto& range) { return SnapshotCovers(range.first, range.second); }), "APS5_SHARED_REACH_NOTES=verify: the published pending writes miss a range of a shared list");
 }
 
 void Recorder::markOverwritten(const ReadList& ranges) {

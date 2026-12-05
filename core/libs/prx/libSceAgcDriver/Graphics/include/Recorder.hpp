@@ -326,6 +326,7 @@ public:
     void NotePendingReach(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     using ReadList = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
     static bool SharedReachNotes();
+    static bool VerifiesReachNotes();
     void NotePendingReachList(std::shared_ptr<const ReadList> ranges);
     static bool CountsTableStores();
     static std::array<std::uint64_t, 7> TableStoreCountsForTest(std::uint64_t program);

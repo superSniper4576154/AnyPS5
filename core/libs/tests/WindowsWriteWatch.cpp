@@ -6,6 +6,8 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace {
 using Mappings = GuestArena::WindowsMappings;
@@ -1084,6 +1086,37 @@ void CheckKnownZeroFirstReads() {
     VirtualFree(memory, 0, MEM_RELEASE);
 }
 
+void CheckKnownZeroRangeList() {
+    auto& mappings = Mappings::Get();
+    const auto remaining = [&](const std::vector<std::pair<std::size_t, std::size_t>>& offsets, bool list) {
+        auto* memory = static_cast<unsigned char*>(mappings.Reserve(nullptr, Bytes));
+        Require(memory != nullptr, "known zero range list reservation failed");
+        mappings.Commit(memory, Bytes, PAGE_READWRITE, Bytes, true);
+        const auto address = reinterpret_cast<std::uintptr_t>(memory);
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+        for (const auto& [begin, end] : offsets) ranges.emplace_back(address + begin, address + end);
+        if (list) {
+            mappings.ForgetKnownZero(ranges);
+        } else {
+            for (const auto& [begin, end] : ranges) mappings.ForgetKnownZero(begin, end - begin);
+        }
+        auto pages = KnownZeroPages(memory, Bytes);
+        mappings.Reset(memory, Bytes);
+        VirtualFree(memory, 0, MEM_RELEASE);
+        return pages;
+    };
+    const std::vector<std::pair<std::size_t, std::size_t>> few{{Small + 8, Small + 16}};
+    std::vector<std::pair<std::size_t, std::size_t>> many;
+    for (std::size_t page = 0; page + 1 < Bytes / Small; page += 2) {
+        for (std::size_t part = 0; part < 64; ++part) many.emplace_back(page * Small + part * 64, page * Small + part * 64 + 4);
+    }
+    for (const auto& offsets : {few, many}) {
+        const auto single = remaining(offsets, false);
+        Require(!single.empty() && single.size() < Bytes / Small, "single forgets left every page or none known zero");
+        Require(remaining(offsets, true) == single, "a list of ranges forgot other known zero pages than the ranges one by one");
+    }
+}
+
 void CheckKnownZeroShared() {
     Region region;
     Require(KnownZeroPages(region.first, Bytes).empty(), "shared memory is known zero");
@@ -1228,6 +1261,7 @@ int main(int argc, char** argv) {
         CheckCommitResetsEveryPageOfARunView();
         CheckKnownZeroPrivate();
         CheckKnownZeroResident();
+        CheckKnownZeroRangeList();
         CheckKnownZeroShared();
         CheckKnownZeroFirstReads();
         CheckKnownZeroMarks();

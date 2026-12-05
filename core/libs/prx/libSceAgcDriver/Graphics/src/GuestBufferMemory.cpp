@@ -4513,6 +4513,12 @@ void dropEpochUploadsOver(std::span<const std::pair<std::uint64_t, std::uint64_t
         entry = uploads.Erase(entry, released);
         uploads.dropped.fetch_add(1, std::memory_order_relaxed);
     }
+    if (!Recorder::VerifiesReachNotes()) return;
+    for (const auto& [key, entry] : uploads.entries) {
+        const auto begin = std::get<0>(key);
+        const auto end = begin + std::get<1>(key);
+        Require(std::none_of(ranges.begin(), ranges.end(), [&](const auto& range) { return begin < range.second && range.first < end; }), "APS5_SHARED_REACH_NOTES=verify: an epoch upload outlived a store range over it");
+    }
 }
 
 bool epochUploadCurrent(const UploadCopies::Key& key, const UploadCopies::Pieces& pieces, bool sparse, Buffer& buffer) {
@@ -11588,6 +11594,15 @@ void GuestBufferMemory::NoteGpuReach(std::span<const std::pair<std::uint64_t, st
                 for (++range; range != ranges.end() && range->first == end && end < shadowEnd; ++range) end = range->second;
                 addGpuDirty(entry->second.gpuDirty, std::max(begin, shadowBegin), std::min(end, shadowEnd));
                 ++touched;
+            }
+        }
+        if (Recorder::VerifiesReachNotes()) {
+            for (const auto& [key, shadow] : shadows.entries) {
+                for (const auto& range : ranges) {
+                    const auto begin = std::max(range.first, key.first);
+                    const auto end = std::min(range.second, key.second);
+                    Require(begin >= end || std::any_of(shadow.gpuDirty.begin(), shadow.gpuDirty.end(), [&](const auto& dirty) { return dirty.first <= begin && end <= dirty.second; }), "APS5_SHARED_REACH_NOTES=verify: a resident shadow misses a store range over it");
+                }
             }
         }
     }
