@@ -17,6 +17,7 @@
 #include <bit>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <optional>
 
@@ -593,6 +594,11 @@ void Driver::submitDueAfterCommit(VulkanDevice* localDevice) {
     const bool due = pending.has_value() && age >= labelFlushDeadline() && (age >= labelFlushBusyDeadline() || !localDevice->SubmittedWorkRunning());
     const bool capped = batchCap() != 0 && Graphics::Recorder::RecordedWorkSinceSubmit() >= batchCap();
     if (due || capped) localDevice->SubmitRecorded(true);
+    else localDevice->SubmitRecordedWhenIdle();
+}
+
+Driver::IdleSubmitAtRelease::~IdleSubmitAtRelease() noexcept(false) {
+    if (device != nullptr && std::uncaught_exceptions() == 0) device->SubmitRecordedWhenIdle();
 }
 
 }

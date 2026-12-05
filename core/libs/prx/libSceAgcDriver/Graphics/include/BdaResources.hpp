@@ -86,8 +86,13 @@ public:
         std::uint64_t firstDiffersHeap = 0;
         std::uint64_t firstSameHash = 0;
         std::uint64_t firstEmpty = 0;
+        std::uint64_t missesExpired = 0;
+        std::uint64_t missesAbsent = 0;
+        std::uint64_t retainedHits = 0;
+        std::uint64_t missNs = 0;
     };
     static TableCacheStats TableCacheCounters();
+    static void ClearTables(VkDevice device);
     struct TableMemoryStats {
         std::uint64_t deviceTables = 0;
         std::uint64_t deviceBytes = 0;

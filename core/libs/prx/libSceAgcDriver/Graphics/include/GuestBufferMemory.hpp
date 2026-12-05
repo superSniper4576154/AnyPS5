@@ -274,6 +274,12 @@ struct ResidentShadowCounts {
     std::uint64_t keptResident = 0;
     std::uint64_t refreshed = 0;
     std::uint64_t refreshedBytes = 0;
+    std::uint64_t refreshedPages = 0;
+    std::uint64_t adopted = 0;
+    std::uint64_t adoptHeld = 0;
+    std::uint64_t aliasCaptures = 0;
+    std::array<std::uint64_t, 8> aliasRefusedWhy{};
+    std::array<std::uint64_t, 7> aliasRefusedSelf{};
     std::uint64_t trackerMisses = 0;
     std::uint64_t absentMisses = 0;
     std::uint64_t importMisses = 0;
@@ -741,6 +747,8 @@ public:
     // build's own lease, or by the cached address space it holds.
     bool HoldsLease() const { return !lease.empty() || space != nullptr || leaseSource != nullptr; }
     bool SpaceOnly() const;
+    enum class SpaceOutside : std::uint8_t { None, NoSpace, Lease, LeaseSource, SparseMirrors, CopiedRanges, Writes, SnapshotCopies, LiveCopies, Staged, Mirrors, InPlace, Count };
+    SpaceOutside OutsideSpace() const;
     std::shared_ptr<const void> ReleaseSpace();
     bool RetakeSpace();
     bool SpaceHeld() const;
@@ -756,7 +764,7 @@ public:
     // Every uploaded region as [begin, end) when all of them are served by host imports, in place or
     // through a device-local staging copy of the import (nothing was copied through the CPU, so the
     // upload can serve a later identical build), else nothing.
-    std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> DirectRegions() const;
+    std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> DirectRegions(bool own = false) const;
     struct CutRegion {
         std::uint64_t begin;
         std::uint64_t end;
@@ -919,7 +927,7 @@ private:
     bool bindableInPlace(std::uint64_t offset, bool addressable) const;
     // Records the import-to-buffer copies of the given gpuCopy regions into the open batch, with
     // the barriers that order them after earlier recorded writes and before the shaders reading them.
-    void recordGpuCopies(std::span<Region* const> copies, bool addressable);
+    void recordGpuCopies(std::span<Region* const> copies, bool addressable, bool fresh = false);
     struct CoherentRead {
         std::uint64_t begin = 0;
         std::uint64_t end = 0;

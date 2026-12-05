@@ -51,6 +51,13 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_VERIFY_PENDING_WRITE_BLOCKS",
     "APS5_NO_SNAPSHOT_DIGEST",
     "APS5_SHORT_GPU_LOCK",
+    "APS5_SUBMIT_WHEN_IDLE",
+    "APS5_SUBMIT_UNLOCKED",
+    "APS5_REACH_NOTE_DEDUP",
+    "APS5_LAZY_READ_NOTES",
+    "APS5_RETAIN_BDA_TABLES",
+    "APS5_POOLED_BUFFER_KEEP_SIZE",
+    "APS5_SPACE_IN_PLACE_REGIONS",
 };
 
 struct SwitchValues {
@@ -86,6 +93,13 @@ struct SwitchValues {
             std::getenv("APS5_VERIFY_PENDING_WRITE_BLOCKS") != nullptr,
             std::getenv("APS5_NO_SNAPSHOT_DIGEST") != nullptr,
             std::getenv("APS5_SHORT_GPU_LOCK") != nullptr,
+            std::getenv("APS5_SUBMIT_WHEN_IDLE") != nullptr,
+            std::getenv("APS5_SUBMIT_UNLOCKED") != nullptr,
+            std::getenv("APS5_REACH_NOTE_DEDUP") != nullptr,
+            std::getenv("APS5_LAZY_READ_NOTES") != nullptr,
+            std::getenv("APS5_RETAIN_BDA_TABLES") != nullptr,
+            std::getenv("APS5_POOLED_BUFFER_KEEP_SIZE") != nullptr,
+            std::getenv("APS5_SPACE_IN_PLACE_REGIONS") != nullptr,
         };
         for (std::size_t index = 0; index < SwitchCount; ++index) set[index].store(environment[index], std::memory_order_relaxed);
     }

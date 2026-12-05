@@ -1,7 +1,9 @@
 #include "BdaTests.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
@@ -6069,6 +6071,119 @@ void RunHostImportValidityTests(const Context& context, const BdaTestAccess& acc
     std::cout << "host imports stay while their ranges are unchanged and retire when their backing changes\n";
 }
 
+void retainedTableTests(const Context& context) {
+    if (!AddressSpaceCounters().enabled) return;
+    const bool initial = RuntimeSwitches::Set(RuntimeSwitch::RetainBdaTables);
+    constexpr std::size_t piece = 65536;
+    void* block = ::operator new(piece, std::align_val_t{piece});
+    std::memset(block, 0x5a, piece);
+    auto importing = context;
+    importing.hostImportAlignment = piece;
+    const auto change = [&](bool add) {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        if (add) GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, block, piece, true, true, true);
+        else GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, block);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    };
+    change(true);
+    alignas(256) static std::array<std::byte, 512> source{};
+    std::array<std::byte, 512> bytes{};
+    bytes.fill(std::byte{0x6b});
+    const auto address = reinterpret_cast<std::uint64_t>(source.data());
+    const auto upload = [&] {
+        auto memory = std::make_unique<GuestBufferMemory>(importing);
+        memory->AcquireRegistered();
+        memory->AddSnapshot({address, bytes});
+        memory->Upload(true);
+        return memory;
+    };
+    for (const bool retain : {false, true}) {
+        const std::string mode = retain ? "with APS5_RETAIN_BDA_TABLES: " : "without APS5_RETAIN_BDA_TABLES: ";
+        RuntimeSwitches::Assign(RuntimeSwitch::RetainBdaTables, retain);
+        BdaResources::ClearTables(importing.device);
+        auto firstMemory = upload();
+        auto first = std::make_unique<BdaResources>(importing, *firstMemory);
+        const std::vector<std::byte> firstTable(first->TableBytes().begin(), first->TableBytes().end());
+        first.reset();
+        const auto before = BdaResources::TableCacheCounters();
+        auto secondMemory = upload();
+        auto second = std::make_unique<BdaResources>(importing, *secondMemory);
+        const auto after = BdaResources::TableCacheCounters();
+        Require(std::ranges::equal(firstTable, second->TableBytes()), mode + "a build of the same space and snapshot got a BDA table with other contents");
+        if (retain) {
+            Require(after.misses == before.misses && after.retainedHits == before.retainedHits + 1, mode + "a BDA table whose builds were all gone was rebuilt instead of served from the cache (misses " + std::to_string(after.misses - before.misses) + ", retained hits " + std::to_string(after.retainedHits - before.retainedHits) + ")");
+        } else {
+            Require(after.misses == before.misses + 1 && after.missesExpired == before.missesExpired + 1 && after.retainedHits == before.retainedHits, mode + "a BDA table whose builds were all gone was not rebuilt as an expired miss");
+        }
+        second.reset();
+        secondMemory->WriteBack();
+        firstMemory->WriteBack();
+    }
+    RuntimeSwitches::Assign(RuntimeSwitch::RetainBdaTables, initial);
+    BdaResources::ClearTables(importing.device);
+    ClearSnapshotCopies(importing.device);
+    ClearUploadCopies(importing.device);
+    change(false);
+    ::operator delete(block, std::align_val_t{piece});
+}
+
+void pooledKeepSizeTests(const Context& shared) {
+    if (std::getenv("APS5_NO_BUFFER_CLASSES") != nullptr) return;
+    auto context = shared;
+    context.bufferPool = std::make_shared<BufferPool>(context);
+    constexpr VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    const bool initial = RuntimeSwitches::Set(RuntimeSwitch::PooledBufferKeepSize);
+    for (const bool keep : {false, true}) {
+        const std::string mode = keep ? "with APS5_POOLED_BUFFER_KEEP_SIZE: " : "without APS5_POOLED_BUFFER_KEEP_SIZE: ";
+        RuntimeSwitches::Assign(RuntimeSwitch::PooledBufferKeepSize, keep);
+        { const Buffer first(context, 236, usage, Buffer::RangedUse{}); }
+        const auto rebinds = Buffer::ExactRebinds();
+        const auto kept = Buffer::KeptLargerBuffers();
+        Buffer second(context, 148, usage, Buffer::RangedUse{});
+        Require(second.Bytes().size() == 148, mode + "a pooled buffer's host bytes are not its requested size");
+        std::memset(second.Bytes().data(), 0x5c, second.Bytes().size());
+        Require(std::all_of(second.Bytes().begin(), second.Bytes().end(), [](std::byte value) { return value == std::byte{0x5c}; }), mode + "a pooled buffer did not hold its bytes");
+        if (keep) {
+            Require(Buffer::ExactRebinds() == rebinds && Buffer::KeptLargerBuffers() == kept + 1, mode + "a ranged pooled buffer was rebound to its exact size (rebinds " + std::to_string(Buffer::ExactRebinds() - rebinds) + ", kept " + std::to_string(Buffer::KeptLargerBuffers() - kept) + ")");
+        } else {
+            Require(Buffer::KeptLargerBuffers() == kept && Buffer::ExactRebinds() == rebinds + 1, mode + "a ranged pooled buffer of another size was not rebound to its exact size");
+        }
+        { const Buffer plain(context, 100, usage); }
+        const auto plainRebinds = Buffer::ExactRebinds();
+        const auto plainKept = Buffer::KeptLargerBuffers();
+        { const Buffer exact(context, 92, usage); }
+        Require(Buffer::KeptLargerBuffers() == plainKept && Buffer::ExactRebinds() == plainRebinds + 1, mode + "a pooled buffer without explicit-range consumers kept a larger VkBuffer");
+    }
+    for (const bool keep : {false, true}) {
+        const std::string mode = keep ? "with APS5_POOLED_BUFFER_KEEP_SIZE: " : "without APS5_POOLED_BUFFER_KEEP_SIZE: ";
+        RuntimeSwitches::Assign(RuntimeSwitch::PooledBufferKeepSize, keep);
+        auto fresh = shared;
+        fresh.limits.maxMemoryAllocationCount = std::max<std::uint32_t>(fresh.limits.maxMemoryAllocationCount, 64);
+        fresh.bufferPool = std::make_shared<BufferPool>(fresh);
+        auto larger = std::make_unique<Buffer>(fresh, 236, usage, Buffer::RangedUse{});
+        auto smaller = std::make_unique<Buffer>(fresh, 140, usage, Buffer::RangedUse{});
+        larger.reset();
+        smaller.reset();
+        const auto rebinds = Buffer::ExactRebinds();
+        const auto kept = Buffer::KeptLargerBuffers();
+        const auto fits = BufferPool::LargerFits();
+        const auto misses = BufferPool::LargerFitMisses();
+        Buffer taken(fresh, 148, usage, Buffer::RangedUse{});
+        Require(taken.Bytes().size() == 148, mode + "a buffer taken over a larger free pooled buffer does not show its requested size");
+        std::memset(taken.Bytes().data(), 0x6d, taken.Bytes().size());
+        Require(std::all_of(taken.Bytes().begin(), taken.Bytes().end(), [](std::byte value) { return value == std::byte{0x6d}; }), mode + "a buffer taken over a larger free pooled buffer did not hold its bytes");
+        if (keep) {
+            Require(BufferPool::LargerFits() == fits + 1 && Buffer::KeptLargerBuffers() == kept + 1 && Buffer::ExactRebinds() == rebinds, mode + "a ranged buffer whose newest free pooled buffer is smaller did not take the larger free one (larger fits " + std::to_string(BufferPool::LargerFits() - fits) + ", kept " + std::to_string(Buffer::KeptLargerBuffers() - kept) + ", rebinds " + std::to_string(Buffer::ExactRebinds() - rebinds) + ")");
+        } else {
+            Require(BufferPool::LargerFits() == fits && Buffer::ExactRebinds() == rebinds + 1, mode + "a ranged buffer took a larger free pooled buffer over the newest one");
+        }
+        Buffer wider(fresh, 200, usage, Buffer::RangedUse{});
+        Require(wider.Bytes().size() == 200, mode + "a buffer with no larger free pooled buffer does not show its requested size");
+        Require(BufferPool::LargerFitMisses() == misses + (keep ? 1u : 0u) && BufferPool::LargerFits() == fits + (keep ? 1u : 0u) && Buffer::ExactRebinds() == rebinds + (keep ? 1u : 2u), mode + "a ranged buffer with no larger free pooled buffer was not rebound and counted as a miss (misses " + std::to_string(BufferPool::LargerFitMisses() - misses) + ", rebinds " + std::to_string(Buffer::ExactRebinds() - rebinds) + ")");
+    }
+    RuntimeSwitches::Assign(RuntimeSwitch::PooledBufferKeepSize, initial);
+}
+
 void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     const SpaceGenerationBumpOff cachePolicy;
     faultSlotTests(context, access);
@@ -6299,6 +6414,8 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     fixedReadOnlyRangeMirrorTests(context, access);
     addressTableKeyTests();
     snapshotTableTests(context, access);
+    retainedTableTests(context);
+    pooledKeepSizeTests(context);
     importSpanTests(context);
     importRunGrowthTests(context);
     importRunReplacedTests(context);

@@ -40,6 +40,13 @@ enum class RuntimeSwitch : std::size_t {
     VerifyPendingWriteBlocks,
     NoSnapshotDigest,
     ShortGpuLock,
+    SubmitWhenIdle,
+    SubmitUnlocked,
+    ReachNoteDedup,
+    LazyReadNotes,
+    RetainBdaTables,
+    PooledBufferKeepSize,
+    SpaceInPlaceRegions,
     Count,
 };
 

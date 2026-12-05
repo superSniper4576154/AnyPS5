@@ -3312,6 +3312,39 @@ void ValidatePushedImageData(const CompiledShader& shader) {
     ValidateRuntimeResources(shader, std::as_bytes(std::span(program.pushConstants)).first(size));
 }
 
+enum class BindSplit : std::size_t { GuestBuffers, DataBuffers, Images, Tables, RequiredBuffers, UploadPrepare, Count };
+constexpr std::array<const char*, static_cast<std::size_t>(BindSplit::Count)> BindSplitNames{"guest buffers", "data buffers", "images and samplers", "image tables", "required guest buffers", "upload prepare"};
+
+struct BindSplitTotals {
+    std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(BindSplit::Count)> ns{};
+    std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(BindSplit::Count)> calls{};
+    std::atomic<std::uint64_t> builds{0};
+    std::atomic<std::uint64_t> bindingsNs{0};
+    std::atomic<std::uint64_t> uploadNs{0};
+};
+
+BindSplitTotals& BindSplits() {
+    static BindSplitTotals totals;
+    return totals;
+}
+
+class BindSplitScope {
+public:
+    BindSplitScope(bool on, BindSplit part) : part(part), start(on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
+    ~BindSplitScope() {
+        if (start == std::chrono::steady_clock::time_point{}) return;
+        auto& totals = BindSplits();
+        totals.ns[static_cast<std::size_t>(part)].fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed);
+        totals.calls[static_cast<std::size_t>(part)].fetch_add(1, std::memory_order_relaxed);
+    }
+    BindSplitScope(const BindSplitScope&) = delete;
+    BindSplitScope& operator=(const BindSplitScope&) = delete;
+
+private:
+    BindSplit part;
+    std::chrono::steady_clock::time_point start;
+};
+
 }
 
 void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, const ColorTarget* target, std::uint32_t colorAttachments, std::uint64_t indexAddress, std::size_t indexBytes) {
@@ -3326,6 +3359,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
         auto& profile = ThreadBuilds();
         if (++profile.builds % 1000 == 0) profile.merge();
     }
+    const bool split = drawBuild && BuildProfiled();
     try {
         Require(!shaders.empty() && context.limits.maxBoundDescriptorSets >= 1, "shader descriptor set exceeds device limits");
         if (shaders.size() == 1u) refreshResourceKey = ContentKey(shaders.front(), false, true);
@@ -3373,6 +3407,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                 if (binding.role == ShaderRecompiler::DescriptorRole::ImageTable || binding.role == ShaderRecompiler::DescriptorRole::ImageStorageTable) {
                     const bool storage = binding.role == ShaderRecompiler::DescriptorRole::ImageStorageTable;
                     Require(binding.binding == (storage ? ShaderRecompiler::RuntimeAbi::ImageStorageTableBinding : ShaderRecompiler::RuntimeAbi::ImageTableBinding) && binding.kind == (storage ? ShaderRecompiler::DescriptorKind::StorageImage : ShaderRecompiler::DescriptorKind::SampledImage) && binding.guestDescriptor.size() == static_cast<std::size_t>(binding.count) * 8u && binding.imageShapes.size() == binding.count && binding.imageDepthCompare.size() == binding.count && binding.imageSamplers.size() == binding.count, "image table binding is malformed");
+                    const BindSplitScope timed(split, BindSplit::Tables);
                     auto& table = tableStage(shader);
                     Require(storage ? !table.storage : !table.sampled, "a stage binds two image tables");
                     Require(table.images == nullptr || table.images->count == binding.count, "a stage's image tables disagree on their elements");
@@ -3384,10 +3419,12 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                 Require(std::find(occupied.begin(), occupied.end(), binding.binding) == occupied.end(), "duplicate shader binding");
                 occupied.push_back(binding.binding);
                 if (binding.role == ShaderRecompiler::DescriptorRole::SamplerTable) {
+                    const BindSplitScope timed(split, BindSplit::Tables);
                     addSamplerTable(binding, flags, tableStage(shader));
                     continue;
                 }
                 if (binding.role == ShaderRecompiler::DescriptorRole::ImageTableMap) {
+                    const BindSplitScope timed(split, BindSplit::Tables);
                     Require(binding.kind == ShaderRecompiler::DescriptorKind::StorageBuffer && binding.count == 1 && binding.guestDescriptor.size() >= ShaderRecompiler::ImageTableAbi::HeaderWords && !binding.readOnly && binding.guestDescriptor[ShaderRecompiler::ImageTableAbi::HeaderVersion] == ShaderRecompiler::ImageTableAbi::Version, "image table map binding is malformed");
                     const auto size = binding.guestDescriptor.size() * sizeof(std::uint32_t);
                     Require(size <= context.limits.maxStorageBufferRange, "image table map exceeds the storage buffer range limit");
@@ -3398,7 +3435,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                     auto& table = tableStage(shader);
                     Require(table.mapAllocation == std::numeric_limits<std::size_t>::max(), "a stage binds two image table maps");
                     table.map = binding.guestDescriptor;
-                    allocations.push_back({0, size, false, std::make_unique<Buffer>(context, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), ShaderRecompiler::DescriptorRole::ImageTableMap});
+                    allocations.push_back({0, size, false, std::make_unique<Buffer>(context, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Buffer::RangedUse{}), ShaderRecompiler::DescriptorRole::ImageTableMap});
                     table.mapAllocation = allocations.size() - 1u;
                     bindings.push_back({{binding.binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, flags, nullptr}, {allocations.size() - 1u}});
                     continue;
@@ -3409,6 +3446,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                 if (imageRole) {
                     if (binding.kind == ShaderRecompiler::DescriptorKind::SampledImage || binding.kind == ShaderRecompiler::DescriptorKind::StorageImage) stageResources += binding.count;
                     requireStageLimits();
+                    const BindSplitScope timed(split, BindSplit::Images);
                     addImageBinding(binding, flags);
                     continue;
                 }
@@ -3422,6 +3460,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                 requireStageLimits();
                 Binding item{{binding.binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, binding.count, flags, nullptr}, {}};
                 if (binding.role == ShaderRecompiler::DescriptorRole::GuestBuffers) {
+                    const BindSplitScope timed(split, BindSplit::GuestBuffers);
                     Require(binding.guestDescriptor.size() == static_cast<std::uint64_t>(binding.count) * 4, "guest buffer descriptor must contain four DWORDs per array element");
                     for (std::uint32_t element = 0; element < binding.count; ++element) {
                         // An element the recompiler did not classify (a producer without the
@@ -3456,6 +3495,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                     item.allocations.push_back(allocations.size());
                     allocations.push_back({gds, Pm4::GdsBytes, true, nullptr, ShaderRecompiler::DescriptorRole::ShaderData, true});
                 } else {
+                    const BindSplitScope timed(split, BindSplit::DataBuffers);
                     Require(binding.count == 1, "shader data and flattened SRT descriptors must not be arrays");
                     Require(!binding.guestDescriptor.empty(), "empty shader data descriptor");
                     if (binding.role == ShaderRecompiler::DescriptorRole::ShaderData) {
@@ -3513,13 +3553,24 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
             updateAfterBind = true;
         }
         timing.bindingsMs = phase(BuildPhase::Bindings);
+        if (split) {
+            BindSplits().builds.fetch_add(1, std::memory_order_relaxed);
+            BindSplits().bindingsNs.fetch_add(static_cast<std::uint64_t>(timing.bindingsMs * 1e6), std::memory_order_relaxed);
+        }
         // For every build, locked ones included: their stage B then takes the fast path too, and the
         // collects cost the same wherever they run.
         if (precollectImages()) phase(BuildPhase::Precollect);
         if (drawBuild && !usesBda && std::all_of(allocations.begin(), allocations.end(), [&](const Allocation& allocation) { return !allocation.guest || allocation.pushByte >= 0 || (allocation.dataAllocation >= 0 && allocation.dataByte < allocations[static_cast<std::size_t>(allocation.dataAllocation)].size); })) guestMemory.AllowAdjustedRegions();
-        if (!drawAhead) requireGuestBuffers();
-        guestMemory.UploadPrepare(usesBda);
+        if (!drawAhead) {
+            const BindSplitScope timed(split, BindSplit::RequiredBuffers);
+            requireGuestBuffers();
+        }
+        {
+            const BindSplitScope timed(split, BindSplit::UploadPrepare);
+            guestMemory.UploadPrepare(usesBda);
+        }
         timing.uploadMs = phase(BuildPhase::Upload);
+        if (split) BindSplits().uploadNs.fetch_add(static_cast<std::uint64_t>(timing.uploadMs * 1e6), std::memory_order_relaxed);
         splitSets = SplitsSets(context, shaders);
         std::array<std::vector<VkDescriptorSetLayoutBinding>, 2> descriptions;
         bool tablesUpdateAfterBind = false;
@@ -4008,8 +4059,49 @@ std::optional<BorderColor> ShaderResources::readBorderColor(std::span<const std:
     return color;
 }
 
+namespace {
+
+constexpr std::array<const char*, 11> SpaceRefusalNames{"reusable", "stores through addresses", "htile clear", "APS5_NO_ADDRESS_DRAW_REUSE", "regions outside the space", "copied writes", "multisample sources", "loop guard", "border color table", "per-use textures", "large data refresh"};
+
+std::array<std::atomic<std::uint64_t>, SpaceRefusalNames.size()>& SpaceRefusals() {
+    static std::array<std::atomic<std::uint64_t>, SpaceRefusalNames.size()> counts{};
+    return counts;
+}
+
+constexpr std::array<const char*, static_cast<std::size_t>(GuestBufferMemory::SpaceOutside::Count)> SpaceOutsideNames{"none", "no space", "own lease", "incremental lease", "sparse mirrors", "copied ranges", "descriptor writes", "snapshot copies", "live copies", "copied from imports", "heap or writable mirrors", "in place"};
+
+std::array<std::atomic<std::uint64_t>, SpaceOutsideNames.size()>& SpaceOutsideCounts() {
+    static std::array<std::atomic<std::uint64_t>, SpaceOutsideNames.size()> counts{};
+    return counts;
+}
+
+}
+
 void ShaderResources::noteReusable() {
-    const bool spaceReusable = !htileClear.has_value() && drawBuild && usesBda && bdaReadOnly && !SpaceReuseDisabled() && guestMemory.SpaceOnly() && !guestMemory.HasCopiedWrites() && multisampleSources.empty() && !(bda != nullptr && LoopGuardEnabled());
+    const bool spaceOnly = guestMemory.SpaceOnly();
+    const bool inPlaceSwitch = RuntimeSwitches::Set(RuntimeSwitch::SpaceInPlaceRegions);
+    const auto outside = drawBuild && usesBda && !spaceOnly && (inPlaceSwitch || BuildProfiled()) ? guestMemory.OutsideSpace() : GuestBufferMemory::SpaceOutside::None;
+    std::vector<DirectRegion> ownRegions;
+    bool ownReconcilable = false;
+    const bool inPlaceRegions = inPlaceSwitch && outside == GuestBufferMemory::SpaceOutside::InPlace && collectDirectRegions(guestMemory.DirectRegions(true), ownRegions, ownReconcilable);
+    const bool spaceServed = spaceOnly || inPlaceRegions;
+    if (drawBuild && usesBda && BuildProfiled()) {
+        std::size_t reason = 0;
+        if (!bdaReadOnly) reason = 1;
+        else if (htileClear.has_value()) reason = 2;
+        else if (SpaceReuseDisabled()) reason = 3;
+        else if (!spaceServed) {
+            reason = 4;
+            SpaceOutsideCounts()[static_cast<std::size_t>(outside)].fetch_add(1, std::memory_order_relaxed);
+        } else if (guestMemory.HasCopiedWrites()) reason = 5;
+        else if (!multisampleSources.empty()) reason = 6;
+        else if (bda != nullptr && LoopGuardEnabled()) reason = 7;
+        else if (readsBorderColorTable) reason = 8;
+        else if (std::any_of(textures.begin(), textures.end(), [](const std::shared_ptr<Texture>& texture) { return texture != nullptr && texture->RefreshedPerUse(); })) reason = 9;
+        else if (TemplateDataRefresh() && std::any_of(allocations.begin(), allocations.end(), [](const Allocation& allocation) { return allocation.buffer != nullptr && !allocation.guest && allocation.role != ShaderRecompiler::DescriptorRole::ImageTableMap && allocation.size > MaxRefreshBytes; })) reason = 10;
+        SpaceRefusals()[reason].fetch_add(1, std::memory_order_relaxed);
+    }
+    const bool spaceReusable = !htileClear.has_value() && drawBuild && usesBda && bdaReadOnly && !SpaceReuseDisabled() && spaceServed && !guestMemory.HasCopiedWrites() && multisampleSources.empty() && !(bda != nullptr && LoopGuardEnabled());
     // Taken whether or not the object turns out reusable: the lookups' records are this build's.
     captureValidation(spaceReusable);
     reusable = false;
@@ -4027,10 +4119,20 @@ void ShaderResources::noteReusable() {
     if (spaceReusable) {
         spaceReuse = true;
         reusable = true;
+        directRegions = std::move(ownRegions);
         return;
     }
-    const auto regions = guestMemory.DirectRegions();
-    if (!regions.has_value()) return;
+    if (!collectDirectRegions(guestMemory.DirectRegions(), directRegions, importsReconcilable)) {
+        directRegions.clear();
+        return;
+    }
+    reusable = true;
+}
+
+bool ShaderResources::collectDirectRegions(const std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>>& regions, std::vector<DirectRegion>& out, bool& reconcilable) const {
+    out.clear();
+    reconcilable = false;
+    if (!regions.has_value()) return false;
     bool mirrored = false;
     for (const auto& [begin, end] : *regions) {
         // No reconcile here: the upload just took these imports, and the set is about to be recorded
@@ -4040,21 +4142,21 @@ void ShaderResources::noteReusable() {
         // bit set, so the two spaces never collide.
         const bool imported = serial != 0;
         if (serial == 0) serial = ImageMirrorSerial(context, begin, static_cast<std::size_t>(end - begin));
-        if (serial == 0) return;
-        directRegions.push_back({begin, end, serial});
+        if (serial == 0) return false;
+        out.push_back({begin, end, serial});
         mirrored = mirrored || !imported;
     }
     bool bounded = false;
     for (const auto& cut : guestMemory.CutRegions()) {
-        for (auto& region : directRegions) {
+        for (auto& region : out) {
             if (region.begin != cut.begin) continue;
             region.regionEnd = cut.end;
             region.committedEnd = cut.committedEnd;
             bounded = true;
         }
     }
-    importsReconcilable = !mirrored && !bounded;
-    reusable = true;
+    reconcilable = !mirrored && !bounded;
+    return true;
 }
 
 std::uint64_t ShaderResources::DepthGuardRefusals() {
@@ -4085,6 +4187,25 @@ void ShaderResources::reportDescriptorCaches() const {
     const auto samplerHits = context.samplerCache != nullptr ? context.samplerCache->Hits() : 0;
     const auto samplerMisses = context.samplerCache != nullptr ? context.samplerCache->Misses() : 0;
     AgcDriver::ProfilePrint_nid_no_patch("[descriptors] layouts %llu hits / %llu created, sets %llu from %llu pools and %llu dedicated pools, samplers %llu hits / %llu created\n", static_cast<unsigned long long>(descriptors.layoutHits), static_cast<unsigned long long>(descriptors.layoutMisses), static_cast<unsigned long long>(descriptors.sets), static_cast<unsigned long long>(descriptors.pools), static_cast<unsigned long long>(descriptors.dedicatedPools), static_cast<unsigned long long>(samplerHits), static_cast<unsigned long long>(samplerMisses));
+    std::string refusals;
+    for (std::size_t reason = 0; reason < SpaceRefusalNames.size(); ++reason) refusals += std::string(reason == 0 ? " " : ", ") + SpaceRefusalNames[reason] + " " + std::to_string(SpaceRefusals()[reason].exchange(0, std::memory_order_relaxed));
+    std::string outsides;
+    for (std::size_t kind = 1; kind < SpaceOutsideNames.size(); ++kind) outsides += std::string(kind == 1 ? " " : ", ") + SpaceOutsideNames[kind] + " " + std::to_string(SpaceOutsideCounts()[kind].exchange(0, std::memory_order_relaxed));
+    AgcDriver::ProfilePrint_nid_no_patch("[space-reuse] address-based draw builds (10 s) by the first reason their space is not reused:%s; regions outside the space by the first kind:%s%s\n", refusals.c_str(), outsides.c_str(), RuntimeSwitches::Set(RuntimeSwitch::SpaceInPlaceRegions) ? " (APS5_SPACE_IN_PLACE_REGIONS reuses in place)" : "");
+    auto& totals = BindSplits();
+    const auto builds = totals.builds.exchange(0, std::memory_order_relaxed);
+    std::string parts;
+    for (std::size_t part = 0; part < BindSplitNames.size(); ++part) {
+        const auto ns = totals.ns[part].exchange(0, std::memory_order_relaxed);
+        const auto calls = totals.calls[part].exchange(0, std::memory_order_relaxed);
+        char text[160];
+        std::snprintf(text, sizeof(text), "%s%s %.1f ms in %llu calls", part == 0 ? " " : ", ", BindSplitNames[part], static_cast<double>(ns) / 1e6, static_cast<unsigned long long>(calls));
+        parts += text;
+    }
+    const std::array<std::uint64_t, 4> pooled{Buffer::ExactRebinds(), Buffer::KeptLargerBuffers(), BufferPool::LargerFits(), BufferPool::LargerFitMisses()};
+    static std::array<std::uint64_t, 4> pooledSeen{};
+    AgcDriver::ProfilePrint_nid_no_patch("[bindings-split] draw builds (10 s): %llu, bindings %.1f ms, upload %.1f ms; by part:%s; pooled buffers rebound to their exact size %llu, kept larger %llu, larger free buffers taken %llu, none larger free %llu\n", static_cast<unsigned long long>(builds), static_cast<double>(totals.bindingsNs.exchange(0, std::memory_order_relaxed)) / 1e6, static_cast<double>(totals.uploadNs.exchange(0, std::memory_order_relaxed)) / 1e6, parts.c_str(), static_cast<unsigned long long>(pooled[0] - pooledSeen[0]), static_cast<unsigned long long>(pooled[1] - pooledSeen[1]), static_cast<unsigned long long>(pooled[2] - pooledSeen[2]), static_cast<unsigned long long>(pooled[3] - pooledSeen[3]));
+    pooledSeen = pooled;
 }
 
 constexpr std::size_t CompactTableKeyWords = 8192;
@@ -6563,7 +6684,9 @@ bool ShaderResources::StoredThroughAddresses(std::uint64_t address, std::uint64_
     static const bool enabled = std::getenv("APS5_NO_ADDRESS_STORE_WRITTEN") == nullptr;
     if (!enabled || !usesBda || bdaReadOnly || address == 0 || bytes == 0) return false;
     if (target != nullptr && overlap(address, static_cast<std::size_t>(bytes), target->MemoryAddress(), target->bytes)) return false;
-    return !overlap(address, static_cast<std::size_t>(bytes), indexAddress, indexBytes);
+    if (overlap(address, static_cast<std::size_t>(bytes), indexAddress, indexBytes)) return false;
+    const auto owner = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(address), false);
+    return owner == nullptr || owner->address > address || address + bytes > owner->address + owner->bytes || owner->HostWritable();
 }
 
 std::size_t ShaderResources::addGuestBuffer(std::span<const std::uint32_t> words, const ColorTarget* target, std::uint64_t indexAddress, std::size_t indexBytes, bool written, bool atomic, bool read, std::uint32_t extent, std::uint32_t readBound) {
@@ -6671,7 +6794,7 @@ std::size_t ShaderResources::addDataBuffer(std::span<const std::uint32_t> words)
     const auto size = words.size() * sizeof(std::uint32_t);
     Require(size <= context.limits.maxStorageBufferRange, "shader data buffer exceeds descriptor range limit");
     const bool refreshable = TemplateDataRefresh() && size <= MaxRefreshBytes;
-    auto buffer = std::make_unique<Buffer>(context, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    auto buffer = std::make_unique<Buffer>(context, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, Buffer::RangedUse{});
     std::memcpy(buffer->Bytes().data(), words.data(), size);
     Allocation allocation{0, size, false, std::move(buffer)};
     if (refreshable && keepsTemplateRecords()) allocation.dataWords.assign(words.begin(), words.end());
@@ -8768,7 +8891,49 @@ void countReachNotes(std::size_t ranges, bool shared, std::chrono::steady_clock:
 
 }
 
+namespace {
+
+enum MarkSection : std::size_t { MarkReads, MarkImages, MarkCopyBacks, MarkWrites, MarkReach, MarkDirect, MarkSectionCount };
+
+struct MarkSectionTotals {
+    std::array<std::atomic<std::uint64_t>, MarkSectionCount> ns{};
+    std::atomic<std::uint64_t> uses{0};
+    std::atomic<std::int64_t> lastReport{0};
+};
+
+MarkSectionTotals& MarkTotals() {
+    static MarkSectionTotals totals;
+    return totals;
+}
+
+struct MarkSplit {
+    bool enabled;
+    std::chrono::steady_clock::time_point last;
+    explicit MarkSplit(bool profiled) : enabled(profiled), last(profiled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
+    MarkSplit(const MarkSplit&) = delete;
+    MarkSplit& operator=(const MarkSplit&) = delete;
+    void Section(MarkSection which) {
+        if (!enabled) return;
+        const auto now = std::chrono::steady_clock::now();
+        MarkTotals().ns[which].fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - last).count()), std::memory_order_relaxed);
+        last = now;
+    }
+    ~MarkSplit() {
+        if (!enabled) return;
+        auto& totals = MarkTotals();
+        const auto uses = totals.uses.fetch_add(1, std::memory_order_relaxed) + 1;
+        const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        auto previous = totals.lastReport.load(std::memory_order_relaxed);
+        if (nowMs - previous < 10000 || !totals.lastReport.compare_exchange_strong(previous, nowMs)) return;
+        const auto us = [&](MarkSection which) { return static_cast<double>(totals.ns[which].load(std::memory_order_relaxed)) / 1e3 / static_cast<double>(uses); };
+        AgcDriver::ProfilePrint_nid_no_patch("[marks] (cumulative) %llu MarkGpuWrites calls, us per call: in-place read notes %.2f, storage images %.2f, copy-backs %.2f, write notes %.2f, reach notes %.2f, direct writes and shadows %.2f\n", static_cast<unsigned long long>(uses), us(MarkReads), us(MarkImages), us(MarkCopyBacks), us(MarkWrites), us(MarkReach), us(MarkDirect));
+    }
+};
+
+}
+
 void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
+    MarkSplit sections(BuildProfiled());
     if (bda != nullptr && program != 0) bda->NameProgram(program);
     if (bda != nullptr && recorder.Device() == context.device) bda->NoteUse(recorder.OpenSerial());
     // The ranges this use reads in place through their host imports (read-only and written elements
@@ -8778,11 +8943,12 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
     const auto kind = !guestMemory.HoldsLease() ? Recorder::ReadKind::DispatchElement : readOnlyLeaseSkip && usesBda && bdaReadOnly ? Recorder::ReadKind::AddressBasedReadOnly : Recorder::ReadKind::AddressBased;
     if (auto split = guestMemory.SplitInPlaceReads()) {
         recorder.NotePendingReadList(std::move(split->space), kind);
-        recorder.NotePendingReads(split->own, kind);
+        recorder.NotePendingReadsOwned(std::move(split->own), kind);
     } else {
-        recorder.NotePendingReads(guestMemory.InPlaceReads(), kind);
+        recorder.NotePendingReadsOwned(guestMemory.InPlaceReads(), kind);
     }
     GuestBufferMemory::DropCarriedShadowsOver(guestMemory.DescriptorReads());
+    sections.Section(MarkReads);
     const auto inRun = std::exchange(afterRunSelf, nullptr);
     if (SkipWriteBack()) return;
     for (std::size_t index = 0; index < storageTextures.size(); ++index) {
@@ -8798,6 +8964,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
         }
         static_cast<void>(DepthSurfaceStoreBack(context, *storageTextures[index]));
     }
+    sections.Section(MarkImages);
     // Written sub-ranges of buffers the GPU copied out of a host import go back into it by the GPU,
     // recorded here after the work: those regions then need no CPU write-back (HasCopiedWrites),
     // and the note and mark below cover them like direct writes.
@@ -8812,6 +8979,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
         guestMemory.RecordCopyBacks(recorder);
     }
     if (bda) bda->RecordStorePageGather(recorder);
+    sections.Section(MarkCopyBacks);
     // Only the written elements' ranges (AddWritable): a read-only element is neither noted here
     // nor marked as a direct write, so CPU reads of its memory never wait for this work.
     {
@@ -8833,6 +9001,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
         }
         if (usesBda && !bdaReadOnly && Recorder::CountsTableStores()) recorder.NoteStoreTables(program, descriptorTables);
         recorder.NotePendingWrites(guestMemory.Writes());
+        sections.Section(MarkWrites);
         if (usesBda && !bdaReadOnly) {
             const auto started = BuildProfiled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             std::size_t noted = 0;
@@ -8860,9 +9029,11 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
             if (BuildProfiled()) countReachNotes(noted, split.has_value(), started);
         }
     }
+    sections.Section(MarkReach);
     guestMemory.MarkDirectWrites();
     guestMemory.NoteCarriedShadows(recorder);
     guestMemory.NotePassShadows(recorder);
+    sections.Section(MarkDirect);
     if (!BuildProfiled()) return;
     auto& counters = BufferWrites();
     // Recorded uses only (dispatches and recorded draws): a synchronous draw writes back in

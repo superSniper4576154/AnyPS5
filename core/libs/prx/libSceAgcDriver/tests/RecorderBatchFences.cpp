@@ -40,7 +40,7 @@ void Expect(Mode mode, bool condition, const std::string& what) {
 struct Entry {
     VkFence fence = VK_NULL_HANDLE;
     std::uint64_t signal = 0;
-    bool held = false;
+    std::uint64_t waitValue = 0;
     bool done = false;
 };
 
@@ -62,6 +62,8 @@ struct MockDevice {
     std::uint64_t allocatedCommands = 0;
     std::uint64_t freedCommands = 0;
     std::uint64_t idleWaits = 0;
+    std::uint64_t holdsRequested = 0;
+    std::uint64_t holdsReleased = 0;
     VkResult submitResult = VK_SUCCESS;
     VkResult createSemaphoreResult = VK_SUCCESS;
     VkResult waitResult = VK_SUCCESS;
@@ -94,7 +96,7 @@ void Finish(Entry& entry) {
 void CompleteUntil(const std::function<bool(const Entry&)>& reached) {
     for (auto& entry : mock.queue) {
         if (entry.done) continue;
-        if (entry.held) return;
+        if (entry.waitValue > mock.holdsReleased) return;
         Finish(entry);
         if (reached(entry)) return;
     }
@@ -112,7 +114,7 @@ void CompleteAll() {
 
 void ReleaseHeld() {
     std::lock_guard lock(mockLock);
-    for (auto& entry : mock.queue) entry.held = false;
+    mock.holdsReleased = mock.holdsRequested;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL mockAllocateCommandBuffers(VkDevice, const VkCommandBufferAllocateInfo*, VkCommandBuffer* commands) {
@@ -214,11 +216,9 @@ VKAPI_ATTR VkResult VKAPI_CALL mockQueueSubmit(VkQueue, std::uint32_t, const VkS
     if (mock.submitResult != VK_SUCCESS) return mock.submitResult;
     Entry entry;
     entry.fence = fence;
-    entry.held = submissions[0].waitSemaphoreCount != 0;
-    if (submissions[0].signalSemaphoreCount != 0) {
-        const auto* timeline = static_cast<const VkTimelineSemaphoreSubmitInfoKHR*>(submissions[0].pNext);
-        entry.signal = timeline->pSignalSemaphoreValues[0];
-    }
+    const auto* timeline = static_cast<const VkTimelineSemaphoreSubmitInfoKHR*>(submissions[0].pNext);
+    if (submissions[0].waitSemaphoreCount != 0) entry.waitValue = timeline->pWaitSemaphoreValues[0];
+    if (submissions[0].signalSemaphoreCount != 0) entry.signal = timeline->pSignalSemaphoreValues[0];
     ++mock.submits;
     if (fence != VK_NULL_HANDLE) ++mock.submitsWithFence;
     mock.queue.push_back(entry);
@@ -298,8 +298,13 @@ constexpr std::size_t Length = 0x100;
 
 void Batch(Recorder& recorder, int index, bool hold = false) {
     recorder.NotePendingWrite(Address(index), Length);
-    if (hold) recorder.HoldNextSubmit(reinterpret_cast<VkSemaphore>(std::uintptr_t{0xfeed}), 1);
+    if (hold) recorder.HoldNextSubmit(reinterpret_cast<VkSemaphore>(std::uintptr_t{0xfeed}), ++mock.holdsRequested);
     recorder.Submit();
+    if (Recorder::SubmitsUnlocked()) Recorder::FlushUnlockedSubmits();
+}
+
+bool Deferred(Mode mode) {
+    return mode != Mode::NoTimeline && Recorder::SubmitsUnlocked();
 }
 
 bool Settled(const Recorder& recorder, int index) {
@@ -475,17 +480,19 @@ void SubmitFailure(Mode mode) {
         const auto recorder = Make(mode);
         Batch(*recorder, 0);
         mock.submitResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+        const bool deferred = Deferred(mode);
         bool failed = false;
         try {
             Batch(*recorder, 1);
+            if (deferred) recorder->SettleUnlockedSubmits();
         } catch (const std::exception& error) {
             failed = std::string_view(error.what()).find("vkQueueSubmit recorder") != std::string_view::npos;
         }
         Expect(mode, failed, "a failed submission did not report its Vulkan failure");
-        Expect(mode, !recorder->Recording() && recorder->Submissions() == 1 && recorder->InFlightBatches() == 1 && mock.submits == 1, "a failed submission changed the batches in flight");
+        Expect(mode, !recorder->Recording() && recorder->Submissions() == (deferred ? 2u : 1u) && recorder->InFlightBatches() == 1 && mock.submits == 1, "a failed submission changed the batches in flight");
         mock.submitResult = VK_SUCCESS;
         Batch(*recorder, 2);
-        if (mode != Mode::NoTimeline) Expect(mode, mock.queue.size() == 2 && mock.queue.back().signal == 2, "the submission after a failed one did not take the next serial");
+        if (mode != Mode::NoTimeline) Expect(mode, mock.queue.size() == 2 && mock.queue.back().signal == (deferred ? 3u : 2u), "the submission after a failed one did not take the next serial");
         CompleteAll();
         Expect(mode, Settled(*recorder, 0) && Settled(*recorder, 2) && recorder->Reap() && recorder->Idle(), "the batches around a failed submission did not complete");
         if (mode == Mode::Fenceless) Expect(mode, mock.fenceCreates == 0, "a failed submission made a fence");

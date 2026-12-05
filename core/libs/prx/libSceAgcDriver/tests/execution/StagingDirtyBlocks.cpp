@@ -86,8 +86,23 @@ std::uint64_t ResidentUses() {
     return counts.fromResident + counts.keptResident;
 }
 
+std::string AliasRefusals(const AgcDriver::Graphics::ResidentShadowCounts& after, const AgcDriver::Graphics::ResidentShadowCounts& before) {
+    constexpr std::array<const char*, 8> names{"watched by then", "outside the tracker", "a host region", "unwatched", "an import", "an import walk", "a store walk", "too many views"};
+    std::string text = "; refused because another view was";
+    for (std::size_t index = 0; index < names.size(); ++index) {
+        if (after.aliasRefusedWhy[index] != before.aliasRefusedWhy[index]) text += std::string(" ") + names[index] + " " + std::to_string(after.aliasRefusedWhy[index] - before.aliasRefusedWhy[index]);
+    }
+    text += ", while the region itself was";
+    for (std::size_t index = 0; index < after.aliasRefusedSelf.size(); ++index) {
+        if (after.aliasRefusedSelf[index] != before.aliasRefusedSelf[index]) text += std::string(" ") + names[index] + " " + std::to_string(after.aliasRefusedSelf[index] - before.aliasRefusedSelf[index]);
+    }
+    return text;
+}
+
 void AliasTest(bool later) {
     const std::string what = later ? "a view mapped after the capture" : "a view mapped before the capture";
+    const char* aliasValue = std::getenv("APS5_ALIASED_RESIDENT_SHADOWS");
+    const bool aliasShadows = aliasValue != nullptr && aliasValue[0] != '\0' && aliasValue[0] != '0';
     std::int64_t physical = 0;
     check(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, RegionBytes, 65536, 0, &physical) == 0, "cannot allocate direct memory");
     void* first = nullptr;
@@ -102,13 +117,25 @@ void AliasTest(bool later) {
     Expect(data, 1, what + ": first use");
     if (later) mapSecond();
     const auto captured = AgcDriver::Graphics::ResidentShadowCountsForTests();
-    check((captured.captures > before.captures) == later && (captured.refusedAliased > before.refusedAliased) == !later, what + ": a region with two views was captured, or one with a single view was not");
+    if (aliasShadows) {
+        check(captured.captures > before.captures && captured.refusedAliased == before.refusedAliased && (captured.aliasCaptures > before.aliasCaptures) == !later, what + ": with APS5_ALIASED_RESIDENT_SHADOWS a region was not captured, or captured without its other view (captures " + std::to_string(captured.captures - before.captures) + ", with other views " + std::to_string(captured.aliasCaptures - before.aliasCaptures) + ", refused for another view " + std::to_string(captured.refusedAliased - before.refusedAliased) + ")" + AliasRefusals(captured, before));
+    } else {
+        check((captured.captures > before.captures) == later && (captured.refusedAliased > before.refusedAliased) == !later, what + ": a region with two views was captured, or one with a single view was not");
+    }
     auto* other = static_cast<std::uint32_t*>(second);
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) std::atomic_ref<std::uint32_t>(other[lane]).store(500u + lane, std::memory_order_release);
     Dispatch(IncrementCode.data(), data, RegionBytes);
     Expect(data, 501, what + ": a use after CPU stores through the other view");
     const auto after = AgcDriver::Graphics::ResidentShadowCountsForTests();
-    check(after.fromResident + after.keptResident == captured.fromResident + captured.keptResident, what + ": a resident shadow was used although the memory has another view");
+    const bool used = after.fromResident + after.keptResident != captured.fromResident + captured.keptResident;
+    if (aliasShadows && later) {
+        check(!used && after.aliasedMisses > captured.aliasedMisses, what + ": with APS5_ALIASED_RESIDENT_SHADOWS a shadow captured before another view was mapped was used");
+    } else if (aliasShadows) {
+        check(used || after.trackerMisses > captured.trackerMisses, what + ": with APS5_ALIASED_RESIDENT_SHADOWS a shadow captured with its other view was neither used nor refused by the write tracker");
+        std::printf("staging dirty blocks: %s: the shadow captured with its other view was %s\n", what.c_str(), used ? "used" : "refused by the write tracker");
+    } else {
+        check(!used, what + ": a resident shadow was used although the memory has another view");
+    }
     Dispatch(StoreCode.data(), other, Lanes * 4u);
     Dispatch(IncrementCode.data(), data, RegionBytes);
     Expect(data, 8, what + ": a use after a GPU store through the other view");
@@ -124,6 +151,10 @@ int main() {
     setVariable("APS5_WRITTEN_SHADOW_MIN_KIB", "0");
     setVariable("APS5_STAGING_DIRTY_BLOCKS", "1");
     setVariable("APS5_VERIFY_PERSISTENT_GUEST_MEMORY", "1");
+    const char* pagesValue = std::getenv("APS5_STAGING_DIRTY_PAGES");
+    const bool pages = pagesValue != nullptr && pagesValue[0] != '\0' && pagesValue[0] != '0';
+    const char* adoptValue = std::getenv("APS5_ADOPT_RESIDENT_SHADOWS");
+    const bool adopt = adoptValue != nullptr && adoptValue[0] != '\0' && adoptValue[0] != '0';
     void* block = nullptr;
     try {
         {
@@ -147,10 +178,16 @@ int main() {
         Dispatch(IncrementCode.data(), data, RegionBytes);
         Expect(data, 1, "first use");
         const auto before = ResidentUses();
-        const auto quietBefore = AgcDriver::Graphics::ResidentShadowCountsForTests().refreshedBytes;
+        const auto beforeCounts = AgcDriver::Graphics::ResidentShadowCountsForTests();
+        const auto quietBefore = beforeCounts.refreshedBytes;
         Dispatch(IncrementCode.data(), data, RegionBytes);
         Expect(data, 2, "second use");
         const auto counts = AgcDriver::Graphics::ResidentShadowCountsForTests();
+        if (adopt) {
+            check(counts.adopted > beforeCounts.adopted, "with APS5_ADOPT_RESIDENT_SHADOWS a new build adopted no resident shadow (held elsewhere " + std::to_string(counts.adoptHeld - beforeCounts.adoptHeld) + ", copied from shadows " + std::to_string(counts.fromResident - beforeCounts.fromResident) + ")");
+            check(counts.fromResident == beforeCounts.fromResident, "with APS5_ADOPT_RESIDENT_SHADOWS a new build still copied " + std::to_string(counts.fromResident - beforeCounts.fromResident) + " resident shadows into its own buffer");
+            std::puts("staging dirty blocks: a new build bound the resident shadow without copying it");
+        }
         check(ResidentUses() > before, "the second use of an unchanged written region did not take its resident shadow (captures " + std::to_string(counts.captures) + ", refusals " + std::to_string(counts.captureRefusals) + ", absent " + std::to_string(counts.absentMisses) + ", import " + std::to_string(counts.importMisses) + ", tracker " + std::to_string(counts.trackerMisses) + ")");
         const auto quiet = AgcDriver::Graphics::ResidentShadowCountsForTests().refreshedBytes - quietBefore;
         check(quiet == 0, "the second use of an unchanged written region copied " + std::to_string(quiet) + " bytes from its import");
@@ -161,11 +198,27 @@ int main() {
         Dispatch(IncrementCode.data(), data, RegionBytes);
         Expect(data, 101, "a use after CPU stores into the first block");
         const auto refreshAfter = AgcDriver::Graphics::ResidentShadowCountsForTests();
+        if (adopt) check(refreshAfter.adopted > refreshBefore.adopted && refreshAfter.fromResident == refreshBefore.fromResident, "with APS5_ADOPT_RESIDENT_SHADOWS an adopted shadow refreshed after a CPU store was copied instead");
         check(refreshAfter.refreshed > refreshBefore.refreshed, "the use after a CPU store refreshed no resident shadow");
         const auto copied = refreshAfter.refreshedBytes - refreshBefore.refreshedBytes;
         check(copied != 0 && copied < RegionBytes, "the refresh after a CPU store into one block copied " + std::to_string(copied) + " bytes of a " + std::to_string(RegionBytes) + "-byte region");
         check(Read(data, FarDword) == 0xabcu, "a byte the shader never touched changed");
         std::printf("staging dirty blocks: a CPU store into one block refreshed %llu of %zu bytes\n", static_cast<unsigned long long>(copied), RegionBytes);
+        if (pages) {
+            check(copied <= 4096u, "with APS5_STAGING_DIRTY_PAGES a CPU store of " + std::to_string(Lanes * 4u) + " bytes into one 4 KiB page refreshed " + std::to_string(copied) + " bytes");
+            check(refreshAfter.refreshedPages > refreshBefore.refreshedPages, "with APS5_STAGING_DIRTY_PAGES the refresh counted no 4 KiB page");
+            const auto pageBefore = AgcDriver::Graphics::ResidentShadowCountsForTests();
+            data[1024u + 3u] = 0x5a5au;
+            data[FarDword] = 0x1234u;
+            Dispatch(IncrementCode.data(), data, RegionBytes);
+            Expect(data, 102, "a use after CPU stores into two pages of two blocks");
+            const auto pageAfter = AgcDriver::Graphics::ResidentShadowCountsForTests();
+            const auto pageCopied = pageAfter.refreshedBytes - pageBefore.refreshedBytes;
+            check(Read(data, 1024u + 3u) == 0x5a5au && Read(data, FarDword) == 0x1234u, "a CPU store into a page outside the shader's range was lost");
+            check(pageCopied >= 2u * 4096u && pageCopied <= 3u * 4096u, "with APS5_STAGING_DIRTY_PAGES CPU stores into two pages and the shader's page refreshed " + std::to_string(pageCopied) + " bytes");
+            for (std::uint32_t lane = 0; lane < Lanes; ++lane) data[lane] = 101u + lane;
+            std::printf("staging dirty blocks: with 4 KiB pages two stored pages refreshed %llu bytes\n", static_cast<unsigned long long>(pageCopied));
+        }
 
         data[FarDword] = 0xdefu;
         Dispatch(IncrementCode.data(), data, RegionBytes);

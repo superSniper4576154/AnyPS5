@@ -11,8 +11,10 @@ if(BUILD_TESTING)
     set_tests_properties(agc_recorder_batch_fences_locked_kept_bytes PROPERTIES ENVIRONMENT "APS5_LOCKED_KEPT_BYTES_WAIT=1")
     add_test(NAME agc_recorder_batch_fences_early_kept_bytes COMMAND agc_recorder_batch_fences_tests)
     set_tests_properties(agc_recorder_batch_fences_early_kept_bytes PROPERTIES ENVIRONMENT "APS5_EARLY_KEPT_BYTES_SETTLE=1")
+    add_test(NAME agc_recorder_batch_fences_unlocked_submits COMMAND agc_recorder_batch_fences_tests)
+    set_tests_properties(agc_recorder_batch_fences_unlocked_submits PROPERTIES ENVIRONMENT "APS5_SUBMIT_UNLOCKED=1" TIMEOUT 120)
     if(WIN32)
-        set_tests_properties(agc_recorder_batch_fences agc_recorder_batch_fences_locked_kept_bytes agc_recorder_batch_fences_early_kept_bytes PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_recorder_batch_fences agc_recorder_batch_fences_locked_kept_bytes agc_recorder_batch_fences_early_kept_bytes agc_recorder_batch_fences_unlocked_submits PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()
