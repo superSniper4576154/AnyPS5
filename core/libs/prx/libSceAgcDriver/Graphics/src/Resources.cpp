@@ -3,6 +3,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DeferredDestruction.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileCounter.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestWorkMark.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
@@ -59,19 +61,37 @@ VkBuffer BindExactBuffer(const Context& context, std::size_t size, VkBufferUsage
 
 }
 
-Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties) : Buffer(context, size, usage, properties, false) {}
+Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties) : Buffer(context, size, usage, properties, false, false) {}
+
+Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, RangedUse) : Buffer(context, size, usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, false, true) {}
+
+namespace {
+
+ProfileCounter exactRebinds;
+ProfileCounter keptLarger;
+
+}
+
+std::uint64_t Buffer::ExactRebinds() {
+    return exactRebinds.Sum();
+}
+
+std::uint64_t Buffer::KeptLargerBuffers() {
+    return keptLarger.Sum();
+}
 
 std::shared_ptr<Buffer> Buffer::WithinDeviceLocalHeadroom(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties) {
-    std::shared_ptr<Buffer> buffer(new Buffer(context, size, usage, properties, true));
+    std::shared_ptr<Buffer> buffer(new Buffer(context, size, usage, properties, true, false));
     return buffer->ready ? buffer : nullptr;
 }
 
-Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, bool headroom) : context(context), size(size), capacity(BufferPool::Capacity(size)), usage(BufferPool::Usage(usage, properties)), properties(properties) {
+Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, bool headroom, bool ranged) : context(context), size(size), bufferBytes(size), capacity(BufferPool::Capacity(size)), usage(BufferPool::Usage(usage, properties)), properties(properties) {
     Require(size != 0, "zero-sized GPU buffer");
     const bool addressable = (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0;
     Require(!addressable || context.bufferDeviceAddress, "buffer device address is not enabled");
     cache = GetBufferPool(context);
-    if (const auto allocation = cache->Take(size, this->usage, properties, "vkAllocateMemory buffer")) {
+    const bool keepLarger = ranged && !addressable && RuntimeSwitches::Set(RuntimeSwitch::PooledBufferKeepSize);
+    if (const auto allocation = cache->Take(size, this->usage, properties, "vkAllocateMemory buffer", false, keepLarger)) {
         buffer = allocation->buffer;
         memory = allocation->memory;
         mapping = allocation->mapping;
@@ -83,7 +103,11 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
 #ifdef __APPLE__
         ClearPooledTail(mapping, size, std::min<VkDeviceSize>(capacity, allocationBytes), properties);
 #endif
-        if (allocation->bufferBytes != size) {
+        if (keepLarger && allocation->bufferBytes > size) {
+            keptLarger.Add();
+            bufferBytes = static_cast<std::size_t>(allocation->bufferBytes);
+        } else if (allocation->bufferBytes != size) {
+            exactRebinds.Add();
             context.Resolved(&DeviceFunctions::destroyBuffer, "vkDestroyBuffer")(context.device, buffer, nullptr);
             buffer = VK_NULL_HANDLE;
             deviceAddress = 0;
@@ -152,7 +176,7 @@ Buffer::~Buffer() {
 
 void Buffer::release() noexcept {
     if (ready && cache) {
-        cache->Put({buffer, memory, mapping, deviceAddress, allocationBytes, capacity, usage, properties, offset, slab, size});
+        cache->Put({buffer, memory, mapping, deviceAddress, allocationBytes, capacity, usage, properties, offset, slab, bufferBytes});
         return;
     }
     if (slab) {

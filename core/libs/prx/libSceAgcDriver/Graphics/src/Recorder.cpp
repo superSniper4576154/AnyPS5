@@ -2436,7 +2436,7 @@ void Recorder::NoteQueuedLabel(std::uint64_t address, std::span<const std::byte>
         std::memcpy(&value, bytes.data() + offset, 4);
         if (const auto found = recorded.find(address + offset); found != recorded.end() && found->second.batch != nullptr) queuedLabelsOverRecorded.fetch_add(1, std::memory_order_relaxed);
         table.insert_or_assign(address + offset, LabelEntry{value, queue, stamp, nullptr});
-        labelTableOwner->labelInsertions.fetch_add(1, std::memory_order_release);
+        labelTableOwner->labelInsertions.store(labelTableOwner->labelInsertions.load(std::memory_order_relaxed) + 1, std::memory_order_release);
     }
     labelTableOwner->recordedLabels.store(recorded.size(), std::memory_order_relaxed);
 }
@@ -5561,10 +5561,15 @@ void Recorder::NotePendingReachList(std::shared_ptr<const ReadList> ranges) {
     }
     GuestMemory::ForgetKnownZero(*ranges);
     GuestBufferMemory::NoteGpuReach(*ranges);
-    const bool repeat = RuntimeSwitches::Set(RuntimeSwitch::ReachNoteDedup) && activeRecorder == this && reachNoteActivation == activations && open != nullptr && !open->reachLists.empty() && open->reachLists.back().ranges == ranges && open->reachLists.back().note == writeNoteCount && open->reachLists.back().position == open->writes.size() && reachNoteLabelInsertions == labelInsertions.load(std::memory_order_acquire) && reachNotePublish == publishGeneration.load(std::memory_order_acquire);
+    const bool dedup = RuntimeSwitches::Set(RuntimeSwitch::ReachNoteDedup);
+    const bool repeat = dedup && activeRecorder == this && reachNoteActivation == activations && open != nullptr && !open->reachLists.empty() && open->reachLists.back().ranges == ranges && open->reachLists.back().note == writeNoteCount && open->reachLists.back().position == open->writes.size() && reachNoteLabelInsertions == labelInsertions.load(std::memory_order_acquire) && reachNotePublish == publishGeneration.load(std::memory_order_acquire);
     ensureOpen();
-    reachNoteLabelInsertions = labelInsertions.load(std::memory_order_acquire);
-    reachNoteActivation = activations;
+    if (dedup) {
+        reachNoteLabelInsertions = labelInsertions.load(std::memory_order_acquire);
+        reachNoteActivation = activations;
+    } else {
+        reachNoteActivation = 0;
+    }
     open->reachLists.push_back({ranges, open->writes.size(), writeNoteCount + 1, writerQueue, writerSource});
     ++writeNoteCount;
     if (!repeat && published != nullptr && !SnapshotCoversAll(published.get(), *ranges)) published = nullptr;
@@ -5588,7 +5593,7 @@ void Recorder::NotePendingReachList(std::shared_ptr<const ReadList> ranges) {
             std::atomic_thread_fence(std::memory_order_seq_cst);
         }
     }
-    reachNotePublish = publishGeneration.load(std::memory_order_acquire);
+    if (dedup) reachNotePublish = publishGeneration.load(std::memory_order_acquire);
     if (VerifiesReachNotes() && activeRecorder == this) Require(std::all_of(ranges->begin(), ranges->end(), [](const auto& range) { return SnapshotCovers(range.first, range.second); }), "APS5_SHARED_REACH_NOTES=verify: the published pending writes miss a range of a shared list");
 }
 
@@ -6308,7 +6313,7 @@ void Recorder::noteLabelOn(Batch& batch, std::uint64_t address, std::span<const 
             overPending = previous == labels.end() || previous->second.batch == nullptr || previous->second.overwritten || previous->second.overPending;
         }
         labels.insert_or_assign(dword, LabelEntry{value, queue, stamp, &batch, 0, false, behindCompletion, overPending});
-        labelInsertions.fetch_add(1, std::memory_order_release);
+        labelInsertions.store(labelInsertions.load(std::memory_order_relaxed) + 1, std::memory_order_release);
         batch.labelDwords.push_back(dword);
         LabelGroupDwords().emplace_back(dword, stamp);
     }
@@ -6335,7 +6340,7 @@ void Recorder::NoteLabel(std::uint64_t address, std::span<const std::byte> bytes
         recordedLabels.store(labels.size(), std::memory_order_relaxed);
         open->wideLabels.push_back(wideLabels.emplace(address, WideLabel{address + bytes.size(), {bytes.begin(), bytes.end()}, ++wideLabelSequence, false, open.get()}));
         wideLabelBytes = std::max<std::uint64_t>(wideLabelBytes, bytes.size());
-        labelInsertions.fetch_add(1, std::memory_order_release);
+        labelInsertions.store(labelInsertions.load(std::memory_order_relaxed) + 1, std::memory_order_release);
         recordedWideLabels.store(wideLabels.size(), std::memory_order_relaxed);
     }
     if (activeRecorder == this && pendingLabelSince.load(std::memory_order_relaxed) == NoPendingLabel) {

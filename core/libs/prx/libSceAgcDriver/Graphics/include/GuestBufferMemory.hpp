@@ -744,6 +744,8 @@ public:
     // build's own lease, or by the cached address space it holds.
     bool HoldsLease() const { return !lease.empty() || space != nullptr || leaseSource != nullptr; }
     bool SpaceOnly() const;
+    enum class SpaceOutside : std::uint8_t { None, NoSpace, Lease, LeaseSource, SparseMirrors, CopiedRanges, Writes, SnapshotCopies, LiveCopies, Staged, Mirrors, InPlace, Count };
+    SpaceOutside OutsideSpace() const;
     std::shared_ptr<const void> ReleaseSpace();
     bool RetakeSpace();
     bool SpaceHeld() const;
@@ -759,7 +761,7 @@ public:
     // Every uploaded region as [begin, end) when all of them are served by host imports, in place or
     // through a device-local staging copy of the import (nothing was copied through the CPU, so the
     // upload can serve a later identical build), else nothing.
-    std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> DirectRegions() const;
+    std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> DirectRegions(bool own = false) const;
     struct CutRegion {
         std::uint64_t begin;
         std::uint64_t end;

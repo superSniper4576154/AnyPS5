@@ -425,7 +425,22 @@ BufferPool::Tier& BufferPool::tierFor(std::size_t capacity, VkMemoryPropertyFlag
     return !sharedTiers() && capacity < classLimit ? smallTier : largeTier;
 }
 
-std::optional<BufferAllocation> BufferPool::Take(std::size_t bytes, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, const char* category, bool hostPlaced) {
+namespace {
+
+std::atomic<std::uint64_t> largerFits{0};
+std::atomic<std::uint64_t> largerFitMisses{0};
+
+}
+
+std::uint64_t BufferPool::LargerFits() {
+    return largerFits.load(std::memory_order_relaxed);
+}
+
+std::uint64_t BufferPool::LargerFitMisses() {
+    return largerFitMisses.load(std::memory_order_relaxed);
+}
+
+std::optional<BufferAllocation> BufferPool::Take(std::size_t bytes, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, const char* category, bool hostPlaced, bool largerFit) {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto capacity = Capacity(bytes);
     std::lock_guard lock(mutex);
@@ -450,7 +465,24 @@ std::optional<BufferAllocation> BufferPool::Take(std::size_t bytes, VkBufferUsag
     const auto newest = std::prev(slots.end());
     auto chosen = newest;
     for (std::size_t scanned = 1; chosen->allocation.bufferBytes != bytes && scanned < exactSizeScan && chosen != slots.begin(); ++scanned) --chosen;
-    if (chosen->allocation.bufferBytes != bytes) chosen = newest;
+    if (chosen->allocation.bufferBytes != bytes) {
+        chosen = newest;
+        if (largerFit && newest->allocation.bufferBytes < bytes) {
+            auto fit = slots.end();
+            auto slot = newest;
+            for (std::size_t scanned = 0; scanned < exactSizeScan; ++scanned) {
+                if (slot->allocation.bufferBytes >= bytes && (fit == slots.end() || slot->allocation.bufferBytes < fit->allocation.bufferBytes)) fit = slot;
+                if (slot == slots.begin()) break;
+                --slot;
+            }
+            if (fit != slots.end()) {
+                chosen = fit;
+                largerFits.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                largerFitMisses.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
     auto result = chosen->allocation;
     slots.erase(chosen);
     if (slots.empty()) tier.free.erase(found);

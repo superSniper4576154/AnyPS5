@@ -112,7 +112,7 @@ struct BdaTable {
         const ShaderRecompiler::BdaAbi::Header header{ShaderRecompiler::BdaAbi::Version, static_cast<std::uint32_t>(ranges.size()), sizeof(ShaderRecompiler::BdaAbi::Range), 0};
         const bool direct = deviceLocal && kept != nullptr && kept->data() == ranges.data() && kept->size() == ranges.size();
         if (deviceLocal && !direct) copy.resize(bytes);
-        else if (!deviceLocal) buffer = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        else if (!deviceLocal) buffer = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Buffer::RangedUse{});
         auto* words = deviceLocal && !direct ? copy.data() : buffer->Bytes().data();
         std::memcpy(words, &header, sizeof(header));
         if (!ranges.empty()) std::memcpy(words + sizeof(header), ranges.data(), ranges.size_bytes());
@@ -563,7 +563,8 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
             break;
         }
     }
-    const auto missStart = std::chrono::steady_clock::now();
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    const auto missStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto filtered = ExcludeMultisampleTargetRanges(context.device, addressRanges, guardSerial);
     tableGuardSerial = guardSerial;
     const auto& ranges = filtered.has_value() ? *filtered : addressRanges;
@@ -576,7 +577,6 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
     std::uint64_t hash = cheap && tableCacheEnabled() ? hashRangesWide(ranges) : 0;
     if (tableCacheEnabled()) {
         std::lock_guard lock(cache.mutex);
-        // Another device's tables are not this one's (their buffers are dead or foreign).
         if (cache.device != context.device) {
             releaseEntries(cache, released);
             cache.device = context.device;
@@ -584,9 +584,6 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
         if (!cheap) hash = hashRanges(ranges);
         classifyFirstEntry(cache, hash, ranges);
         for (auto it = cache.entries.begin(); it != cache.entries.end();) {
-            // Compare the hash before taking a strong reference: locking a non-matching entry's
-            // buffer could make this thread its last owner (a concurrent reap releasing it) and
-            // run the pool release under the cache mutex; expired() takes no reference.
             if (it->hash != hash) {
                 if (it->buffer.expired()) {
                     it = cache.entries.erase(it);
@@ -597,7 +594,6 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
             }
             auto shared = it->buffer.lock();
             if (shared == nullptr) {
-                // Every build that owned the table is gone, and its buffer with it.
                 expiredMatch = expiredMatch || sameRanges(*it->ranges, ranges);
                 it = cache.entries.erase(it);
                 continue;
@@ -652,7 +648,7 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
             if (cache.entries.back().retained != nullptr) released.push_back(std::move(cache.entries.back().retained));
             cache.entries.pop_back();
         }
-        cache.classes.missNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - missStart).count());
+        if (profile) cache.classes.missNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - missStart).count());
     }
 }
 

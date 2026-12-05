@@ -674,6 +674,7 @@ private:
     VkDescriptorBufferInfo descriptor(Allocation& allocation);
     VkDescriptorBufferInfo wholeDwordRange(VkDescriptorBufferInfo info) const;
     void noteReusable();
+    bool collectDirectRegions(const std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>>& found, std::vector<DirectRegion>& out, bool& reconcilable) const;
     std::optional<BorderColor> readBorderColor(std::span<const std::uint32_t> words);
     void reportDescriptorCaches() const;
     // What a sampled texture was proved current against when the build (or the last full Revalidate)
