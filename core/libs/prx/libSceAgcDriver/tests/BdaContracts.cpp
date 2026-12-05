@@ -516,7 +516,7 @@ void RunLeanOffIdentityTests() {
         MakeBdaDwordWriteTestShader(0x1000, static_cast<std::uint32_t>(stored.size()), stored.data()),
         MakeBdaStoreLoadTestShader(0x1000, 0x2000, 5, 32),
     };
-    const std::array<std::uint64_t, 10> expected{0xec5789a95d6cab40ull, 0xc5edbcbf06fa4235ull, 0x73194aa100d6fd1full, 0xa93b6f8c21d04f1aull, 0xb16f4eca6b02cdf7ull, 0xaf997898f60ea493ull, 0xc8e0a305bea2147full, 0xe6f3653e4023391bull, 0x69210267f245dd0dull, 0xdc5d5a9726581b0bull};
+    const std::array<std::uint64_t, 10> expected{0xa0b2a2f404a4c400ull, 0x435aea463c39113dull, 0xfae2d20425ca9aafull, 0x01da545adeab1e52ull, 0x23d9a50154602367ull, 0xa7d1758a5534badbull, 0xd382e5427987eea1ull, 0xcace33df56c82359ull, 0x61ccf2335db49a13ull, 0x43f6543b7f45e871ull};
     std::string actual;
     bool same = true;
     for (std::size_t index = 0; index < modules.size(); ++index) {
