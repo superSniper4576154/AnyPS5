@@ -403,7 +403,8 @@ static void RunBdaAnchorTests(const Context& context) {
     cachedLoads(2, limit - 0x10, 0xc, {dword(top, 0xc)});
     cachedLoads(2, highest, 0, {dword(above, 0)});
     cachedLoads(8, guest + 0x108, 0, {dword(words, 0xc)});
-    cachedLoads(20, guest + 0x108, 0, {dword(words, 4)});
+    cachedLoads(20, guest + 0x108, 0, {dword(words, 0)});
+    cachedLoads(20, guest + 0x108, 4, {dword(words, 4)});
     cachedMisses(2, guest + 0x100, 0xd);
     cachedMisses(3, guest + 0x100, 4);
     cachedMisses(2, guest + 0x200, 0);
