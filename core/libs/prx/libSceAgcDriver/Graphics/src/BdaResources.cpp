@@ -598,7 +598,7 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
             auto shared = it->buffer.lock();
             if (shared == nullptr) {
                 // Every build that owned the table is gone, and its buffer with it.
-                expiredMatch = expiredMatch || sameRanges(it->ranges, ranges);
+                expiredMatch = expiredMatch || sameRanges(*it->ranges, ranges);
                 it = cache.entries.erase(it);
                 continue;
             }
