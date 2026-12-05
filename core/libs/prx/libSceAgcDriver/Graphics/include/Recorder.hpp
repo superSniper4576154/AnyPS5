@@ -201,7 +201,7 @@ public:
         PassBreak reason = PassBreak::Continued;
         bool covered = false;
     };
-    static constexpr VkAccessFlags PassStartAccess = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    static constexpr VkAccessFlags PassStartAccess = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
     static VkAccessFlags ExactCovering(VkAccessFlags access) { return ExactBarriers() ? access | PassStartAccess : access; }
     DrawPassStart StartDrawPass(std::uint64_t key, bool forced, bool fenced, const PassAccess& access, bool secondaryContents = false);
     void LeaveRenderPassOpen(std::uint64_t key, std::uint32_t timing, bool fenced, const PassAccess& access, std::function<void(CommandState&)> afterPass = {}, bool secondaryContents = false);
@@ -567,6 +567,11 @@ public:
     void CountSamples();
     bool CountingSamples() const { return countingSamples; }
     bool RecordMeshArguments(VkCommandBuffer commands, VkDeviceAddress record, VkDeviceAddress arguments, std::span<const std::uint32_t, 8> rules);
+    VkCommandBuffer PrologueCommands(std::span<const std::pair<std::uint64_t, std::uint64_t>> reads);
+    static std::uint64_t PrologueUses();
+    static std::uint64_t PrologueRefusals();
+    static std::uint64_t WriterSplits();
+    void SplitAfterWriter();
     bool RecordChangedCopy(VkCommandBuffer commands, VkDeviceAddress result, VkDeviceAddress snapshot, VkDeviceAddress target, std::uint32_t dwords, VkDeviceAddress counter = 0);
     struct BoundWords {
         VkBuffer buffer = VK_NULL_HANDLE;
@@ -992,6 +997,14 @@ private:
         std::uint64_t sampleBatch = 0;
         std::vector<SampleSegment> foldedSamples;
         VkCommandBuffer commands = VK_NULL_HANDLE;
+        VkCommandBuffer prologue = VK_NULL_HANDLE;
+        struct WriterSplit {
+            VkCommandBuffer body = VK_NULL_HANDLE;
+            VkCommandBuffer slot = VK_NULL_HANDLE;
+            std::size_t writes = 0;
+            std::size_t reaches = 0;
+        };
+        std::vector<WriterSplit> writerSplits;
         CommandState graphicsState;
         VkFence fence = VK_NULL_HANDLE;
         std::vector<std::shared_ptr<void>> kept;
@@ -1223,6 +1236,8 @@ private:
     // BeginGpuTiming on the open batch without Commands() (RecordStore times its own run, which
     // Commands() would close).
     std::uint32_t beginTiming(std::uint64_t key);
+    VkCommandBuffer beginExtraCommands(const char* what);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> argumentRanges;
     static std::optional<std::uint32_t> timingIndex(const Batch& batch, std::uint32_t handle);
     // Vulkan entry points resolved once (constructor): the loader's vkGetDeviceProcAddr is a name
     // lookup per call, paid by every reap, store and submit otherwise. APS5_NO_PROC_TABLE=1 leaves
