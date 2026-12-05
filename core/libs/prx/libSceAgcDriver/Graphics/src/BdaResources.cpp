@@ -103,11 +103,30 @@ std::shared_ptr<Buffer> deviceTableBuffer(const Context& context, std::size_t by
     }
 }
 
+bool arenaEnabled() {
+    const char* text = std::getenv("APS5_BDA_ARENA");
+    return text != nullptr && std::strtoul(text, nullptr, 0) != 0u;
+}
+
+std::uint32_t arenaEntry(std::span<const ShaderRecompiler::BdaAbi::Range> ranges, bool arena) {
+    if (!arena) return 0u;
+    std::uint32_t entry = 0u;
+    std::uint64_t largest = 0u;
+    for (std::size_t index = 0; index < ranges.size(); ++index) {
+        const auto& range = ranges[index];
+        if ((range.permissions & (ShaderRecompiler::BdaAbi::Read | ShaderRecompiler::BdaAbi::Spill)) != ShaderRecompiler::BdaAbi::Read) continue;
+        if (range.end <= range.begin || range.deviceAddress == 0u || range.end > (~std::uint64_t{0} << 32u) || range.end - range.begin > (std::uint64_t{1} << 62u) || range.end - range.begin <= largest) continue;
+        largest = range.end - range.begin;
+        entry = static_cast<std::uint32_t>(index + 1u);
+    }
+    return entry;
+}
+
 }
 
 struct BdaTable {
-    BdaTable(const Context& context, std::span<const ShaderRecompiler::BdaAbi::Range> ranges) : bytes(sizeof(ShaderRecompiler::BdaAbi::Header) + ranges.size_bytes()), buffer(deviceTableBuffer(context, bytes)), deviceLocal(buffer != nullptr) {
-        const ShaderRecompiler::BdaAbi::Header header{ShaderRecompiler::BdaAbi::Version, static_cast<std::uint32_t>(ranges.size()), sizeof(ShaderRecompiler::BdaAbi::Range), 0};
+    BdaTable(const Context& context, std::span<const ShaderRecompiler::BdaAbi::Range> ranges) : bytes(sizeof(ShaderRecompiler::BdaAbi::Header) + ranges.size_bytes()), buffer(deviceTableBuffer(context, bytes)), deviceLocal(buffer != nullptr), arena(arenaEnabled()) {
+        const ShaderRecompiler::BdaAbi::Header header{ShaderRecompiler::BdaAbi::Version, static_cast<std::uint32_t>(ranges.size()), sizeof(ShaderRecompiler::BdaAbi::Range), arenaEntry(ranges, arena)};
         if (deviceLocal) copy.resize(bytes);
         else buffer = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         auto* words = deviceLocal ? copy.data() : buffer->Bytes().data();
@@ -142,6 +161,7 @@ struct BdaTable {
     std::size_t bytes;
     std::shared_ptr<Buffer> buffer;
     bool deviceLocal;
+    bool arena;
     std::vector<std::byte> copy;
 };
 
@@ -488,7 +508,7 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
         for (auto it = cache.entries.begin(); it != cache.entries.end(); ++it) {
             const auto key = std::pair{serial, guardSerial};
             if (std::find(it->spaceKeys.begin(), it->spaceKeys.end(), key) == it->spaceKeys.end()) continue;
-            if (auto shared = it->buffer.lock(); shared != nullptr) {
+            if (auto shared = it->buffer.lock(); shared != nullptr && shared->arena == arenaEnabled()) {
                 tableBytes = shared->bytes;
                 tableGuardSerial = guardSerial;
                 ++cache.hits;
@@ -517,7 +537,7 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
             cache.entries.clear();
             cache.device = context.device;
         }
-        hash = hashRanges(ranges);
+        hash = hashRanges(ranges) ^ (arenaEnabled() ? 0xa5e4a0b1c2d3e4f5ull : 0ull);
         classifyFirstEntry(cache, hash, ranges);
         for (auto it = cache.entries.begin(); it != cache.entries.end();) {
             // Compare the hash before taking a strong reference: locking a non-matching entry's

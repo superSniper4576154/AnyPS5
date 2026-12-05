@@ -220,12 +220,34 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
     } else failFirst({
         {binary(spv::OpINotEqual, boolean, BdaLoadWord(state, constant(0)), constant(BdaAbi::Version)), BdaAbi::FaultReason::InvalidTable},
         {binary(spv::OpINotEqual, boolean, BdaLoadWord(state, constant(2)), constant(sizeof(BdaAbi::Range))), BdaAbi::FaultReason::InvalidTable},
-        {binary(spv::OpINotEqual, boolean, BdaLoadWord(state, constant(3)), constant(0)), BdaAbi::FaultReason::InvalidTable},
+        {state.bdaArenaVariable != 0u ? binary(spv::OpUGreaterThan, boolean, BdaLoadWord(state, constant(3)), count) : binary(spv::OpINotEqual, boolean, BdaLoadWord(state, constant(3)), constant(0)), BdaAbi::FaultReason::InvalidTable},
         {binary(spv::OpINotEqual, boolean, binary(spv::OpBitwiseAnd, u32, available, constant(7)), constant(0)), BdaAbi::FaultReason::InvalidTable},
         {binary(spv::OpINotEqual, boolean, count, binary(spv::OpShiftRightLogical, u32, available, constant(3))), BdaAbi::FaultReason::InvalidTable},
         {binary(spv::OpIEqual, boolean, bytes, constant(0)), BdaAbi::FaultReason::Overflow},
         {binary(spv::OpULessThanEqual, boolean, end, address), BdaAbi::FaultReason::Overflow},
     });
+    if (state.bdaArenaVariable != 0u && permission == BdaAbi::Read && !rangeResult) {
+        const auto arena = state.module.AllocateId();
+        state.module.AddFunction(spv::OpLoad, state.module.Type(spv::OpTypeVector, u64, 3u), arena, state.bdaArenaVariable);
+        const auto part = [&](std::uint32_t component) {
+            const auto value = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, u64, value, arena, component);
+            return value;
+        };
+        const auto arenaBegin = part(0u);
+        const auto arenaSize = part(1u);
+        const auto arenaDevice = part(2u);
+        const auto width = Unary(state, spv::OpUConvert, u64, bytes);
+        const auto arenaOffset = binary(spv::OpISub, u64, address, arenaBegin);
+        const auto inside = binary(spv::OpLogicalAnd, boolean, binary(spv::OpUGreaterThanEqual, boolean, arenaSize, width), binary(spv::OpULessThanEqual, boolean, arenaOffset, binary(spv::OpISub, u64, arenaSize, width)));
+        const auto hit = state.module.AllocateId();
+        const auto next = state.module.AllocateId();
+        state.module.AddFunction(spv::OpSelectionMerge, next, spv::SelectionControlMaskNone);
+        state.module.AddFunction(spv::OpBranchConditional, inside, hit, next);
+        EmitLabel(state, hit);
+        leave(binary(spv::OpIAdd, u64, arenaDevice, arenaOffset));
+        EmitLabel(state, next);
+    }
     const auto header = state.module.AllocateId();
     const auto body = state.module.AllocateId();
     const auto continuation = state.module.AllocateId();
@@ -408,6 +430,7 @@ void DefineGetBdaPointer(SpirvEmitterState& state) {
         state.bdaStorePageFunction = DefineBdaStorePagePointer(state);
         if (StageOf(state) == IrShaderStage::Compute) state.bdaStorePageSpecialization = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::StorePages, 0u);
     }
+    if (BdaArenaEnabled()) DefineBdaArena(state);
     state.bdaPointerFunction = DefineBdaLookup(state, "get_bda_pointer", true);
     if (!BdaByteReadsForced()) state.bdaProbeFunction = DefineBdaLookup(state, "probe_bda_pointer", false);
     DefineBdaDwordReadFunctions(state);

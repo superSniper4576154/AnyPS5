@@ -700,6 +700,46 @@ void RunBdaPairBaseStaticTests() {
     }
 }
 
+void SetBdaArena(bool arena) {
+    const char* text = arena ? "1" : "0";
+#ifdef _WIN32
+    AgcDriver::Graphics::Require(_putenv_s("APS5_BDA_ARENA", text) == 0, "cannot set APS5_BDA_ARENA");
+#else
+    AgcDriver::Graphics::Require(setenv("APS5_BDA_ARENA", text, 1) == 0, "cannot set APS5_BDA_ARENA");
+#endif
+}
+
+std::vector<std::uint32_t> ArenaModule(bool arena, std::uint32_t wave) {
+    SetBdaArena(arena);
+    try {
+        auto words = PairBaseModule(0u, wave);
+        SetBdaArena(false);
+        return words;
+    } catch (...) {
+        SetBdaArena(false);
+        throw;
+    }
+}
+
+void RunBdaArenaStaticTests() {
+    using AgcDriver::Graphics::Require;
+    const auto lookup = [](const EntryCall& call) { return call.callee.starts_with("read_bda_") || call.callee == "get_bda_pointer" || call.callee == "probe_bda_pointer"; };
+    for (const std::uint32_t wave : {32u, 64u}) {
+        const auto label = "a wave" + std::to_string(wave) + " program of three reads through one loaded base pair";
+        const auto offModule = ArenaModule(false, wave);
+        const auto onModule = ArenaModule(true, wave);
+        Require(NamedObjects(offModule, "bda_arena") == 0u, label + " keeps an arena range without APS5_BDA_ARENA");
+        Require(NamedObjects(onModule, "bda_arena") == 1u, label + " keeps no arena range with APS5_BDA_ARENA");
+        std::vector<EntryCall> off;
+        std::vector<EntryCall> on;
+        std::ranges::copy_if(EntryCalls(offModule), std::back_inserter(off), lookup);
+        std::ranges::copy_if(EntryCalls(onModule), std::back_inserter(on), lookup);
+        Require(off.size() == 3u && on.size() == 3u, label + " changed the number of lookups under APS5_BDA_ARENA: " + std::to_string(off.size()) + " and " + std::to_string(on.size()));
+        const auto shallowest = [](const std::vector<EntryCall>& calls) { return std::ranges::min_element(calls, {}, &EntryCall::selections)->selections; };
+        Require(shallowest(on) == shallowest(off) + 1u, label + " with APS5_BDA_ARENA still looks up a read outside the arena range check");
+    }
+}
+
 void RunBdaSplitBaseStaticTests() {
     using AgcDriver::Graphics::Require;
     const auto lookup = [](const EntryCall& call) { return call.callee.starts_with("read_bda_") || call.callee == "get_bda_pointer" || call.callee == "probe_bda_pointer"; };
@@ -789,6 +829,7 @@ void RunLeanVariantStaticTests() {
     RunBdaSplitBaseStaticTests();
     RunBvhSplitBaseStaticTests();
     RunBdaPairBaseStaticTests();
+    RunBdaArenaStaticTests();
     const auto normal = CensusOf(MakeBdaTestShader(0x1000, 32));
     const auto lean = CensusOf(MakeBdaTestShader(0x1000, 32, 0, Abi::LeanAll));
     const auto records = CensusOf(MakeBdaTestShader(0x1000, 32, 0, Abi::LeanHeaderChecks));

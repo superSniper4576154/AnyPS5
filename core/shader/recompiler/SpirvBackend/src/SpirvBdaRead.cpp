@@ -672,6 +672,74 @@ void CollectBdaAnchors(SpirvEmitterState& state) {
     CollectBdaSplitBases(state);
 }
 
+bool BdaArenaEnabled() {
+    const char* text = std::getenv("APS5_BDA_ARENA");
+    return text != nullptr && std::strtoul(text, nullptr, 0) != 0u;
+}
+
+void DefineBdaArena(SpirvEmitterState& state) {
+    const auto u64 = TypeScalarU64(state);
+    const auto rangeType = state.module.Type(spv::OpTypeVector, u64, 3u);
+    const auto zero = BdaConstant(state, 0u);
+    const auto empty = state.module.Constant(spv::OpConstantComposite, rangeType, zero, zero, zero);
+    state.bdaArenaVariable = state.module.DefineInitializedGlobalVariable(TypePointer(state, spv::StorageClassPrivate, rangeType), spv::StorageClassPrivate, empty);
+    state.module.AddName(state.bdaArenaVariable, "bda_arena");
+}
+
+void EmitBdaArena(SpirvEmitterState& state) {
+    const auto u32 = TypeU32(state);
+    const auto u64 = TypeScalarU64(state);
+    const auto boolean = TypeBool(state);
+    const auto rangeType = state.module.Type(spv::OpTypeVector, u64, 3u);
+    const auto zero = BdaConstant(state, 0u);
+    const auto empty = state.module.Constant(spv::OpConstantComposite, rangeType, zero, zero, zero);
+    const auto length = state.module.AllocateId();
+    state.module.AddFunction(spv::OpArrayLength, u32, length, state.bdaPagetableVariable, 0u);
+    const auto arena = EmitValueOrDefaultIfCondition(state, Binary(state, spv::OpUGreaterThanEqual, boolean, length, ConstantU32(state, 4u)), rangeType, empty, [&] {
+        const auto reserved = BdaLoadWord(state, ConstantU32(state, 3u));
+        const auto count = BdaLoadWord(state, ConstantU32(state, 1u));
+        auto valid = Binary(state, spv::OpLogicalAnd, boolean, Binary(state, spv::OpINotEqual, boolean, reserved, ConstantU32(state, 0u)), Binary(state, spv::OpULessThanEqual, boolean, reserved, count));
+        valid = Binary(state, spv::OpLogicalAnd, boolean, valid, Binary(state, spv::OpIEqual, boolean, BdaLoadWord(state, ConstantU32(state, 0u)), ConstantU32(state, BdaAbi::Version)));
+        valid = Binary(state, spv::OpLogicalAnd, boolean, valid, Binary(state, spv::OpIEqual, boolean, BdaLoadWord(state, ConstantU32(state, 2u)), ConstantU32(state, sizeof(BdaAbi::Range))));
+        valid = Binary(state, spv::OpLogicalAnd, boolean, valid, Binary(state, spv::OpULessThanEqual, boolean, count, Binary(state, spv::OpShiftRightLogical, u32, Binary(state, spv::OpISub, u32, length, ConstantU32(state, 4u)), ConstantU32(state, 3u))));
+        return EmitValueOrDefaultIfCondition(state, valid, rangeType, empty, [&] {
+            const auto entry = Binary(state, spv::OpIAdd, u32, ConstantU32(state, 4u), Binary(state, spv::OpIMul, u32, Binary(state, spv::OpISub, u32, reserved, ConstantU32(state, 1u)), ConstantU32(state, 8u)));
+            const auto at = [&](std::uint32_t offset) { return Binary(state, spv::OpIAdd, u32, entry, ConstantU32(state, offset)); };
+            const auto begin = BdaLoadAddress(state, entry);
+            const auto end = BdaLoadAddress(state, at(2u));
+            const auto device = BdaLoadAddress(state, at(4u));
+            const auto permissions = BdaLoadWord(state, at(6u));
+            const auto span = Binary(state, spv::OpISub, u64, end, begin);
+            auto usable = Binary(state, spv::OpLogicalAnd, boolean, Binary(state, spv::OpUGreaterThan, boolean, end, begin), Binary(state, spv::OpINotEqual, boolean, device, zero));
+            usable = Binary(state, spv::OpLogicalAnd, boolean, usable, Binary(state, spv::OpUGreaterThan, boolean, Binary(state, spv::OpIAdd, u64, device, span), device));
+            usable = Binary(state, spv::OpLogicalAnd, boolean, usable, Binary(state, spv::OpULessThanEqual, boolean, end, BdaConstant(state, BdaAnchorAddressLimit)));
+            usable = Binary(state, spv::OpLogicalAnd, boolean, usable, Binary(state, spv::OpULessThanEqual, boolean, span, BdaConstant(state, BdaAnchorSpanLimit)));
+            usable = Binary(state, spv::OpLogicalAnd, boolean, usable, Binary(state, spv::OpIEqual, boolean, Binary(state, spv::OpBitwiseAnd, u32, permissions, ConstantU32(state, BdaAbi::Read | BdaAbi::Spill)), ConstantU32(state, BdaAbi::Read)));
+            const auto range = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeConstruct, rangeType, range, Select(state, u64, usable, begin, zero), Select(state, u64, usable, span, zero), Select(state, u64, usable, device, zero));
+            return range;
+        });
+    });
+    state.module.AddFunction(spv::OpStore, state.bdaArenaVariable, arena);
+}
+
+std::optional<SpirvEmitterState::BdaAnchor> BdaArenaAnchor(SpirvEmitterState& state, std::uint32_t address) {
+    if (state.bdaArenaVariable == 0u) return std::nullopt;
+    const auto u64 = TypeScalarU64(state);
+    const auto arena = state.module.AllocateId();
+    state.module.AddFunction(spv::OpLoad, state.module.Type(spv::OpTypeVector, u64, 3u), arena, state.bdaArenaVariable);
+    const auto part = [&](std::uint32_t component) {
+        const auto value = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, u64, value, arena, component);
+        return value;
+    };
+    SpirvEmitterState::BdaAnchor anchor;
+    anchor.offset = Binary(state, spv::OpISub, u64, address, part(0u));
+    anchor.size = part(1u);
+    anchor.device = part(2u);
+    return anchor;
+}
+
 bool BdaSplitBasesEnabled() {
     return BdaSplitBaseMode() != 0u;
 }
@@ -757,6 +825,7 @@ void EmitBdaAnchorRange(SpirvEmitterState& state, SpirvEmitterState::BdaAnchor& 
 }
 
 void EmitBdaAnchors(SpirvEmitterState& state) {
+    if (state.bdaArenaVariable != 0u) EmitBdaArena(state);
     if (state.bdaAnchors.empty()) return;
     const auto u64 = TypeScalarU64(state);
     for (auto& anchor : state.bdaAnchors) {

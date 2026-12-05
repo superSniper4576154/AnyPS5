@@ -338,6 +338,7 @@ struct SpirvEmitterState {
     std::unordered_map<const IrValue*, BdaSplitRead> bdaSplitReads;
     std::size_t bdaSplitPending = 0;
     std::uint32_t bdaAnchorFunction = 0;
+    std::uint32_t bdaArenaVariable = 0;
     std::uint32_t bdaRangeCacheEntries = 0;
     std::uint32_t bdaRangeCacheFunction = 0;
     std::vector<std::uint32_t> bdaRangeCacheVariables;
