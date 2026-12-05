@@ -34,6 +34,8 @@ struct Options {
     std::filesystem::path output;
     std::filesystem::path spirvDirectory;
     std::set<std::uint64_t> programs;
+    unsigned perProgram = 0;
+    unsigned deadlineSeconds = 0;
     unsigned threads = 0;
     unsigned seed = 0;
     bool pipelines = true;
@@ -58,6 +60,8 @@ Options Parse(int argc, char** argv) {
             return static_cast<unsigned>(parsed);
         };
         if (argument == "--threads") result.threads = count(1);
+        else if (argument == "--per-program") result.perProgram = count(1);
+        else if (argument == "--deadline-s") result.deadlineSeconds = count(1);
         else if (argument == "--seed") result.seed = count(0);
         else if (argument == "--output") result.output = std::string(value());
         else if (argument == "--write-spirv") result.spirvDirectory = std::string(value());
@@ -107,14 +111,17 @@ std::vector<std::byte> ReadFile(const std::filesystem::path& path) {
     return bytes;
 }
 
-std::vector<std::filesystem::path> SelectPrograms(const std::vector<std::filesystem::path>& recipes, const std::set<std::uint64_t>& programs, std::set<std::uint64_t>& missing) {
+std::vector<std::filesystem::path> SelectPrograms(const std::vector<std::filesystem::path>& recipes, const std::set<std::uint64_t>& programs, unsigned perProgram, std::set<std::uint64_t>& missing) {
     missing = programs;
-    if (programs.empty()) return recipes;
+    if (programs.empty() && perProgram == 0) return recipes;
+    std::map<std::uint64_t, unsigned> kept;
     std::vector<std::filesystem::path> result;
     for (const auto& path : recipes) {
         AgcDriver::ComputeAhead::RecipeHeader header;
-        if (!AgcDriver::ComputeAhead::DecodeRecipeHeader(ReadFile(path), header) || !programs.contains(header.address)) continue;
+        if (!AgcDriver::ComputeAhead::DecodeRecipeHeader(ReadFile(path), header)) continue;
+        if (!programs.empty() && !programs.contains(header.address)) continue;
         missing.erase(header.address);
+        if (perProgram != 0 && kept[header.address]++ >= perProgram) continue;
         result.push_back(path);
     }
     return result;
@@ -342,7 +349,7 @@ Row ReplayOne(const AgcDriver::VulkanDevice& targetDevice, AgcDriver::VulkanDevi
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
-        std::cout << "agc_recipe_replay [--threads N] [--seed S] [--output FILE.jsonl] [--write-spirv DIR] [--program ADDRESS]... [--no-pipeline] [--no-validate] [--compile-only-target] RECIPE.ahead|DIRECTORY...\n"
+        std::cout << "agc_recipe_replay [--threads N] [--seed S] [--output FILE.jsonl] [--write-spirv DIR] [--program ADDRESS]... [--per-program N] [--deadline-s S] [--no-pipeline] [--no-validate] [--compile-only-target] RECIPE.ahead|DIRECTORY...\n"
                      "Recompiles compute-ahead recipes with this build's recompiler (no game), measures the SPIR-V\n"
                      "(words, functions, blocks of the entry point, DontInline BDA helpers), validates it with spirv-val\n"
                      "when the tool was built with SPIRV-Tools, and times vkCreateComputePipelines on a module made\n"
@@ -354,13 +361,17 @@ int main(int argc, char** argv) {
                      "the summary lists requested programs that have no recipe. With APS5_PIPELINE_STATS=1 each row\n"
                      "carries the driver's pipeline executable statistics (VK_KHR_pipeline_executable_properties), such\n"
                      "as register counts, spills and occupancy, as pipeline_stats. The summary echoes APS5_DIRECT_BDA,\n"
-                     "which the recompiler reads once per process, so compare its settings in separate runs.\n";
+                     "which the recompiler reads once per process, so compare its settings in separate runs.\n"
+                     "--per-program keeps at most N recipes of each program address (in file name order); a program's\n"
+                     "variants can be dozens of recipes whose driver compiles take tens of seconds each. --deadline-s\n"
+                     "starts no recipe after S seconds; the summary counts the recipes it skipped. A line on stderr\n"
+                     "names each recipe as it starts.\n";
         return 0;
     }
     try {
         const auto options = Parse(argc, argv);
         std::set<std::uint64_t> missing;
-        const auto recipes = SelectPrograms(Recipes(options.sources), options.programs, missing);
+        const auto recipes = SelectPrograms(Recipes(options.sources), options.programs, options.perProgram, missing);
         if (recipes.empty() && missing.empty()) throw std::runtime_error("no .ahead recipes found");
         const unsigned threads = options.threads != 0 ? options.threads : std::max(1u, std::min<unsigned>(static_cast<unsigned>(recipes.size()), std::max(1u, std::thread::hardware_concurrency() / 2u)));
         if (!options.spirvDirectory.empty()) std::filesystem::create_directories(options.spirvDirectory);
@@ -376,6 +387,7 @@ int main(int argc, char** argv) {
         std::mutex mutex;
         std::atomic<std::size_t> next{0};
         std::atomic<unsigned> failures{0};
+        std::atomic<std::size_t> skipped{0};
         const auto started = std::chrono::steady_clock::now();
         std::vector<std::thread> workers;
         for (unsigned index = 0; index < threads; ++index) {
@@ -383,6 +395,14 @@ int main(int argc, char** argv) {
                 for (;;) {
                     const auto job = next.fetch_add(1);
                     if (job >= recipes.size()) return;
+                    if (options.deadlineSeconds != 0 && std::chrono::steady_clock::now() - started >= std::chrono::seconds(options.deadlineSeconds)) {
+                        skipped.fetch_add(1);
+                        continue;
+                    }
+                    {
+                        std::lock_guard lock(mutex);
+                        std::cerr << "[recipe-replay] " << (job + 1u) << '/' << recipes.size() << ' ' << recipes[job].filename().string() << " at " << std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started).count() << " s\n" << std::flush;
+                    }
                     const auto row = ReplayOne(targetDevice, device, options, recipes[job], options.seed * 2654435761u + static_cast<std::uint32_t>(job) + 1u);
                     if (row.failed) failures.fetch_add(1);
                     std::lock_guard lock(mutex);
@@ -394,7 +414,7 @@ int main(int argc, char** argv) {
         for (auto& worker : workers) worker.join();
         const auto wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         std::ostringstream summary;
-        summary << std::fixed << std::setprecision(1) << "{\"summary\":true,\"recipes\":" << recipes.size() << ",\"failed\":" << failures.load() << ",\"threads\":" << threads << ",\"wall_s\":" << wall
+        summary << std::fixed << std::setprecision(1) << "{\"summary\":true,\"recipes\":" << recipes.size() << ",\"skipped\":" << skipped.load() << ",\"failed\":" << failures.load() << ",\"threads\":" << threads << ",\"wall_s\":" << wall
                 << ",\"target\":" << (options.probedTarget ? "\"probed\"" : "\"compile-only\"") << ",\"validator\":" << (ANYPS5_RECIPE_REPLAY_VALIDATOR ? "true" : "false") << ",\"source_version\":" << ShaderRecompiler::ShaderDiskCache::SourceVersion();
         const char* directBda = std::getenv("APS5_DIRECT_BDA");
         summary << ",\"direct_bda\":" << (directBda != nullptr ? Quote(directBda) : std::string("null")) << ",\"missing_programs\":[";
@@ -407,7 +427,7 @@ int main(int argc, char** argv) {
         summary << "]}";
         std::cout << summary.str() << '\n';
         if (output) output << summary.str() << '\n';
-        return failures.load() == 0 && missing.empty() ? 0 : 2;
+        return failures.load() == 0 && missing.empty() && skipped.load() == 0 ? 0 : 2;
     } catch (const std::exception& error) {
         std::cerr << "recipe replay: " << error.what() << '\n';
         return 1;
