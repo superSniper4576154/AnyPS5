@@ -4338,6 +4338,14 @@ bool UnlockedKeptBytesSettle() {
     return unlocked;
 }
 
+bool EarlyKeptBytesSettle() {
+    static const bool early = [] {
+        const char* value = std::getenv("APS5_EARLY_KEPT_BYTES_SETTLE");
+        return value != nullptr && *value != '\0' && std::string_view(value) != "0";
+    }();
+    return early;
+}
+
 struct KeptBytesCounters {
     std::uint64_t checks = 0;
     std::uint64_t boundWaits = 0;
@@ -4346,6 +4354,10 @@ struct KeptBytesCounters {
     std::uint64_t settles = 0;
     std::uint64_t settleTries = 0;
     double settleWaitMs = 0;
+    std::uint64_t submitWaits = 0;
+    double submitWaitMs = 0;
+    std::uint64_t earlySettles = 0;
+    double earlySettleWaitMs = 0;
     std::uint64_t overPerBatchOnly = 0;
     std::size_t maxShared = 0;
     std::size_t maxPerBatch = 0;
@@ -4361,7 +4373,7 @@ void ReportKeptBytes(KeptBytesCounters& counters) {
     const auto now = std::chrono::steady_clock::now();
     if (now - counters.lastReport < std::chrono::seconds(10)) return;
     constexpr double MiB = 1024.0 * 1024.0;
-    AgcDriver::ProfilePrint_nid_no_patch("[kept-bytes] (10 s): bound waits under the GPU mutex %llu / %.0f ms (%llu batches finished); settled without the mutex %llu / %.0f ms (%llu tries, APS5_LOCKED_KEPT_BYTES_WAIT); in flight max %.0f MiB counted once per owner, %.0f MiB counted per batch; %llu bound checks over twice the budget only by the per-batch count (APS5_KEPT_BYTES_PER_BATCH)\n", static_cast<unsigned long long>(counters.boundWaits), counters.boundWaitMs, static_cast<unsigned long long>(counters.boundBatches), static_cast<unsigned long long>(counters.settles), counters.settleWaitMs, static_cast<unsigned long long>(counters.settleTries), static_cast<double>(counters.maxShared) / MiB, static_cast<double>(counters.maxPerBatch) / MiB, static_cast<unsigned long long>(counters.overPerBatchOnly));
+    AgcDriver::ProfilePrint_nid_no_patch("[kept-bytes] (10 s): bound waits under the GPU mutex %llu / %.0f ms (%llu batches finished); settled without the mutex %llu / %.0f ms (%llu tries, APS5_LOCKED_KEPT_BYTES_WAIT); in flight max %.0f MiB counted once per owner, %.0f MiB counted per batch; %llu bound checks over twice the budget only by the per-batch count (APS5_KEPT_BYTES_PER_BATCH); %llu bound waits / %.0f ms came right after the bound submitted the open batch; %llu settles / %.0f ms counted the open batch (APS5_EARLY_KEPT_BYTES_SETTLE)\n", static_cast<unsigned long long>(counters.boundWaits), counters.boundWaitMs, static_cast<unsigned long long>(counters.boundBatches), static_cast<unsigned long long>(counters.settles), counters.settleWaitMs, static_cast<unsigned long long>(counters.settleTries), static_cast<double>(counters.maxShared) / MiB, static_cast<double>(counters.maxPerBatch) / MiB, static_cast<unsigned long long>(counters.overPerBatchOnly), static_cast<unsigned long long>(counters.submitWaits), counters.submitWaitMs, static_cast<unsigned long long>(counters.earlySettles), counters.earlySettleWaitMs);
     counters = KeptBytesCounters{};
     counters.lastReport = now;
 }
@@ -4424,10 +4436,22 @@ std::size_t Recorder::InFlightKeptBytesBound() {
     return bound;
 }
 
-std::uint64_t Recorder::keptBytesTarget() const {
-    if (inFlight.empty() || inFlightKeptBytes <= InFlightKeptBytesBound()) return 0;
+std::uint64_t Recorder::keptBytesTarget(bool withOpen) const {
+    const Batch* adding = withOpen && open != nullptr && open->keptBytes >= KeptBytesBudget / 2 && inFlightKeptBytes + open->keptBytes > InFlightKeptBytesBound() ? open.get() : nullptr;
+    std::size_t growth = 0;
+    if (adding != nullptr) {
+        std::size_t owned = 0;
+        for (const auto& [owner, bytes] : adding->keptOwners) {
+            owned += bytes;
+            const auto found = KeptBytesPerBatch() ? inFlightOwners.end() : inFlightOwners.find(owner);
+            if (found == inFlightOwners.end()) growth += bytes;
+            else if (bytes > found->second.bytes) growth += bytes - found->second.bytes;
+        }
+        growth += adding->keptBytes - owned;
+    }
+    if (inFlight.empty() || inFlightKeptBytes + growth <= InFlightKeptBytesBound()) return 0;
     std::unordered_map<const void*, std::size_t> finished;
-    auto remaining = inFlightKeptBytes;
+    auto remaining = inFlightKeptBytes + growth;
     for (const auto& batch : inFlight) {
         if (!batch->ownersShared) {
             remaining -= batch->keptBytes;
@@ -4436,7 +4460,13 @@ std::uint64_t Recorder::keptBytesTarget() const {
             for (const auto& [owner, bytes] : batch->keptOwners) {
                 owned += bytes;
                 const auto found = inFlightOwners.find(owner);
-                if (found != inFlightOwners.end() && ++finished[owner] == found->second.batches) remaining -= found->second.bytes;
+                if (found == inFlightOwners.end() || ++finished[owner] != found->second.batches) continue;
+                std::size_t stays = 0;
+                if (adding != nullptr) {
+                    const auto kept = adding->keptOwners.find(owner);
+                    if (kept != adding->keptOwners.end()) stays = std::min(kept->second, found->second.bytes);
+                }
+                remaining -= found->second.bytes - stays;
             }
             remaining -= batch->keptBytes - owned;
         }
@@ -4447,7 +4477,8 @@ std::uint64_t Recorder::keptBytesTarget() const {
 
 void Recorder::BoundKeptBytes() {
     if (!GuestMemory::GpuMutex().HeldByThisThread()) return;
-    if (open != nullptr && open->keptBytes >= KeptBytesBudget) Submit();
+    const bool submitted = open != nullptr && open->keptBytes >= KeptBytesBudget;
+    if (submitted) Submit();
     if (DeferredBytes() != 0 && inFlightKeptBytes + DeferredBytes() > InFlightKeptBytesBound()) DestroyDeferred(TakeDeferred(), false);
     auto* counters = DrawProfiled() ? &keptBytesCounters() : nullptr;
     if (counters != nullptr) {
@@ -4467,25 +4498,37 @@ void Recorder::BoundKeptBytes() {
     }
     if (counters == nullptr) return;
     if (waits) {
+        const auto waited = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waitStart).count();
         ++counters->boundWaits;
         counters->boundBatches += finished;
-        counters->boundWaitMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waitStart).count();
+        counters->boundWaitMs += waited;
+        if (submitted) {
+            ++counters->submitWaits;
+            counters->submitWaitMs += waited;
+        }
     }
     if ((counters->checks & 1023u) == 0 || finished != 0) ReportKeptBytes(*counters);
 }
 
 bool Recorder::SettleKeptBytesUnlocked(GuestMemory::GpuLockSite site) {
     if (!UnlockedKeptBytesSettle() || timeline == VK_NULL_HANDLE || GuestMemory::GpuMutex().DepthOnThisThread() != 1 || completionDepth() != 0) return false;
-    const auto target = keptBytesTarget();
+    const auto plain = keptBytesTarget();
+    const auto target = EarlyKeptBytesSettle() ? keptBytesTarget(true) : plain;
     if (target == 0 || !unsignaled(target)) return false;
+    const bool early = plain == 0 || !unsignaled(plain);
     const bool profile = DrawProfiled();
     if (profile) ++keptBytesCounters().settleTries;
     const auto start = std::chrono::steady_clock::now();
     const auto outcome = waitUnlocked(target, site);
     if (profile) {
         auto& counters = keptBytesCounters();
+        const auto waited = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         ++counters.settles;
-        counters.settleWaitMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        counters.settleWaitMs += waited;
+        if (early) {
+            ++counters.earlySettles;
+            counters.earlySettleWaitMs += waited;
+        }
     }
     return outcome.alive;
 }

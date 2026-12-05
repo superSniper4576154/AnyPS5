@@ -1226,7 +1226,7 @@ private:
     UnlockedFinish waitUnlocked(std::uint64_t target, GuestMemory::GpuLockSite site);
     void countInFlight(Batch& batch);
     void uncountInFlight(const Batch& batch);
-    std::uint64_t keptBytesTarget() const;
+    std::uint64_t keptBytesTarget(bool withOpen = false) const;
     // `source` is the CountSync source the wait is attributed to.
     void finish(std::unique_ptr<Batch> batch, bool wait, int source, bool releaseNow = false);
     void discard(std::unique_ptr<Batch> batch) noexcept;
