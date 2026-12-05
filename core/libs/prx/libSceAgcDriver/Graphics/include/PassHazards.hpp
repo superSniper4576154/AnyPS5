@@ -24,6 +24,23 @@ struct PassAttachment {
     std::uint32_t sliceCount = 0;
 };
 
+struct PassSampled {
+    VkImage image = VK_NULL_HANDLE;
+    std::uint32_t baseMip = 0;
+    std::uint32_t mipCount = 0;
+    std::uint32_t baseLayer = 0;
+    std::uint32_t layerCount = 0;
+    bool operator==(const PassSampled&) const = default;
+};
+
+constexpr bool SampledOverlaps(const PassSampled& sampled, const PassAttachment& attachment) {
+    if (sampled.image != attachment.image) return false;
+    if (attachment.sliceCount == 0u) return true;
+    if (sampled.mipCount != 0u && (attachment.mip < sampled.baseMip || attachment.mip - sampled.baseMip >= sampled.mipCount)) return false;
+    if (sampled.layerCount == 0u) return true;
+    return sampled.baseLayer < attachment.firstSlice + attachment.sliceCount && attachment.firstSlice < sampled.baseLayer + sampled.layerCount;
+}
+
 struct PassAccess {
     GuestRangeList reads;
     GuestRangeList writes;
@@ -32,6 +49,7 @@ struct PassAccess {
     bool anyReads = false;
     bool anyWrites = false;
     GuestRangeList writeOnly = {};
+    std::span<const PassSampled> sampled = {};
 };
 
 enum class PassHazard : std::uint8_t { None, ReadAfterWrite, WriteAfterWrite, WriteAfterRead, Image, UnknownRead, UnknownWrite };
@@ -91,6 +109,7 @@ private:
     GuestRangeSet writeOnly;
     std::vector<std::pair<VkImage, bool>> images;
     std::vector<Attachment> attachments;
+    std::vector<PassSampled> sampled;
     std::uint64_t pass = 0;
     bool anyReads = false;
     bool anyWrites = false;

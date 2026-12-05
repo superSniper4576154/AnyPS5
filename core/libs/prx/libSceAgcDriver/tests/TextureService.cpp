@@ -58,6 +58,7 @@ using AgcDriver::Graphics::BindlessTableRegistration;
 using AgcDriver::Graphics::BindlessUse;
 using AgcDriver::Graphics::Buffer;
 using AgcDriver::Graphics::Check;
+using AgcDriver::Graphics::PassSampled;
 using AgcDriver::Graphics::Context;
 using AgcDriver::Graphics::PresentCompareMode;
 using AgcDriver::Graphics::DescriptorHeap;
@@ -569,17 +570,17 @@ public:
         return resolution;
     }
     bool Current(const BindlessResolution&) override { return true; }
-    std::optional<VkImage> ViewedImage(const BindlessResolution& resolution) override {
+    std::optional<PassSampled> ViewedImage(const BindlessResolution& resolution) override {
         if (!reportImages) return std::nullopt;
         const auto owner = std::static_pointer_cast<std::uint32_t>(resolution.owner);
-        if (owner == nullptr) return VkImage{VK_NULL_HANDLE};
+        if (owner == nullptr) return PassSampled{};
         return FakeImage(*owner);
     }
-    static VkImage FakeImage(std::uint32_t image) {
+    static PassSampled FakeImage(std::uint32_t image) {
         const std::uint64_t id = 0x1000u + image;
         VkImage handle = VK_NULL_HANDLE;
         std::memcpy(&handle, &id, sizeof(handle));
-        return handle;
+        return {handle, image % 4u, 1u + image % 3u, image % 5u, 1u + image % 2u};
     }
     std::uint64_t SourceGeneration(const BindlessResolution& resolution) override {
         const auto owner = std::static_pointer_cast<std::uint32_t>(resolution.owner);
@@ -752,11 +753,16 @@ void serviceTests(const Device& device) {
     fixture.resolver->reportImages = true;
     const auto viewed = service.ServedImages(served);
     fixture.resolver->reportImages = false;
-    std::set<VkImage> expectedImages;
+    const auto subresource = [](const PassSampled& sampled) { return std::tuple{reinterpret_cast<std::uintptr_t>(sampled.image), sampled.baseMip, sampled.mipCount, sampled.baseLayer, sampled.layerCount}; };
+    std::set<decltype(subresource(PassSampled{}))> expectedImages;
     for (const auto& item : fixture.records) {
-        if (item.present && item.mode != RefusedMode && item.mode != PermanentMode) expectedImages.insert(TestResolver::FakeImage(item.image));
+        if (item.present && item.mode != RefusedMode && item.mode != PermanentMode) expectedImages.insert(subresource(TestResolver::FakeImage(item.image)));
     }
-    Require(viewed.has_value() && std::set<VkImage>(viewed->begin(), viewed->end()) == expectedImages && viewed->size() == expectedImages.size(), "the served images are not exactly the images the table's entries view: " + std::to_string(viewed.has_value() ? viewed->size() : 0u) + " named, " + std::to_string(expectedImages.size()) + " expected");
+    std::set<decltype(subresource(PassSampled{}))> viewedImages;
+    if (viewed.has_value()) {
+        for (const auto& sampled : *viewed) viewedImages.insert(subresource(sampled));
+    }
+    Require(viewed.has_value() && viewedImages == expectedImages && viewed->size() == expectedImages.size(), "the served images are not exactly the images the table's entries view: " + std::to_string(viewed.has_value() ? viewed->size() : 0u) + " named, " + std::to_string(expectedImages.size()) + " expected");
     std::cout << "served images: " << viewed->size() << " distinct images named for the table, none when the resolver cannot tell\n";
     Present(service, recorder);
     Require(service.Totals().misses == 0u, "a fully primed table missed");

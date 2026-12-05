@@ -54,11 +54,18 @@ PassHazard PassHazards::Check(const PassAccess& access, bool samePass) const {
         if (image == VK_NULL_HANDLE) continue;
         if (std::any_of(images.begin(), images.end(), [&](const auto& seen) { return seen.first == image && conflicts(seen.second, written); })) return PassHazard::Image;
         if (std::any_of(attachments.begin(), attachments.end(), [&](const Attachment& seen) { return seen.image == image && conflicts(seen.written, written); })) return PassHazard::Image;
+        if (written && std::any_of(sampled.begin(), sampled.end(), [&](const PassSampled& seen) { return seen.image == image; })) return PassHazard::Image;
+    }
+    for (const auto& incoming : access.sampled) {
+        if (incoming.image == VK_NULL_HANDLE) continue;
+        if (std::any_of(images.begin(), images.end(), [&](const auto& seen) { return seen.first == incoming.image && seen.second; })) return PassHazard::Image;
+        if (std::any_of(attachments.begin(), attachments.end(), [&](const Attachment& seen) { return seen.written && SampledOverlaps(incoming, PassAttachment{seen.image, seen.written, seen.mip, seen.firstSlice, seen.sliceCount}); })) return PassHazard::Image;
     }
     for (const auto& incoming : access.attachments) {
         if (incoming.image == VK_NULL_HANDLE) continue;
         if (std::any_of(images.begin(), images.end(), [&](const auto& seen) { return seen.first == incoming.image && conflicts(seen.second, incoming.written); })) return PassHazard::Image;
         if (std::any_of(attachments.begin(), attachments.end(), [&](const Attachment& seen) { return attachmentsOverlap(seen, incoming) && !(samePass && seen.pass == pass) && conflicts(seen.written, incoming.written); })) return PassHazard::Image;
+        if (incoming.written && std::any_of(sampled.begin(), sampled.end(), [&](const PassSampled& seen) { return SampledOverlaps(seen, incoming); })) return PassHazard::Image;
     }
     return PassHazard::None;
 }
@@ -79,6 +86,10 @@ void PassHazards::Add(const PassAccess& access) {
         if (it == attachments.end()) attachments.push_back({incoming.image, incoming.written, pass, incoming.mip, incoming.firstSlice, incoming.sliceCount});
         else it->written = it->written || incoming.written;
     }
+    for (const auto& incoming : access.sampled) {
+        if (incoming.image == VK_NULL_HANDLE || std::find(sampled.begin(), sampled.end(), incoming) != sampled.end()) continue;
+        sampled.push_back(incoming);
+    }
     anyReads = anyReads || access.anyReads;
     anyWrites = anyWrites || access.anyWrites;
 }
@@ -94,11 +105,12 @@ void PassHazards::Clear() {
     writeOnly.Clear();
     images.clear();
     attachments.clear();
+    sampled.clear();
     anyReads = anyWrites = false;
 }
 
 bool PassHazards::Empty() const {
-    return reads.Empty() && writes.Empty() && writeOnly.Empty() && images.empty() && attachments.empty() && !anyReads && !anyWrites;
+    return reads.Empty() && writes.Empty() && writeOnly.Empty() && images.empty() && attachments.empty() && sampled.empty() && !anyReads && !anyWrites;
 }
 
 }

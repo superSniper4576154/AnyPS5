@@ -31,7 +31,7 @@ public:
     BindlessPrepared Prepare(const DeviceImageKeys::Key& key) override;
     BindlessResolution Commit(const BindlessPrepared& prepared) override;
     bool Current(const BindlessResolution& resolution) override;
-    std::optional<VkImage> ViewedImage(const BindlessResolution& resolution) override;
+    std::optional<PassSampled> ViewedImage(const BindlessResolution& resolution) override;
     bool RefreshGeneration(BindlessPrepared& prepared) override;
     std::uint64_t SourceGeneration(const BindlessResolution& resolution) override;
 

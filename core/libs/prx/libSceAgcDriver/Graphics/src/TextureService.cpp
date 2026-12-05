@@ -119,7 +119,7 @@ void PrimeBindlessTables(const Context& context, std::span<const BindlessTableRe
     for (const auto& registration : tables) static_cast<void>(context.textureService->Register(registration));
 }
 
-std::optional<std::vector<VkImage>> ServeBindlessTables(const Context& context, Recorder& recorder, std::span<const BindlessTableRegistration> tables) {
+std::optional<std::vector<PassSampled>> ServeBindlessTables(const Context& context, Recorder& recorder, std::span<const BindlessTableRegistration> tables) {
     if (context.textureService == nullptr) return std::nullopt;
     std::vector<std::uint64_t> served;
     served.reserve(tables.size());
@@ -917,9 +917,9 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
     totals.serveNanoseconds += Elapsed(started);
 }
 
-std::optional<std::vector<VkImage>> TextureService::ServedImages(std::span<const std::uint64_t> ids) {
+std::optional<std::vector<PassSampled>> TextureService::ServedImages(std::span<const std::uint64_t> ids) {
     std::lock_guard lock(mutex);
-    std::vector<VkImage> images;
+    std::vector<PassSampled> images;
     for (const auto id : ids) {
         const auto found = tables.find(id);
         if (found == tables.end()) return std::nullopt;
@@ -930,7 +930,7 @@ std::optional<std::vector<VkImage>> TextureService::ServedImages(std::span<const
             if (entry == entries.end()) continue;
             const auto image = resolver->ViewedImage(entry->second.resolution);
             if (!image.has_value()) return std::nullopt;
-            if (*image != VK_NULL_HANDLE && std::find(images.begin(), images.end(), *image) == images.end()) images.push_back(*image);
+            if (image->image != VK_NULL_HANDLE && std::find(images.begin(), images.end(), *image) == images.end()) images.push_back(*image);
         }
     }
     return images;
