@@ -41,6 +41,32 @@ inline constexpr std::array<std::uint32_t, 28> BdaSplitBaseCode{
     0x80060804u, 0x82078005u, 0xdc308000u, 0x04060002u, 0xdc308100u, 0x05060002u, 0xf4000243u, 0xfa000008u, 0xbf8c0070u,
     0x4a020901u, 0x4a020305u, 0x4a020209u, 0x8008c008u, 0xbf0aff08u, 0x00000100u, 0xbf85fff0u,
     0xdc708000u, 0x00000103u, 0xbf810000u};
+inline constexpr std::uint32_t BvhRecordDwords = 16u;
+inline constexpr std::uint32_t BvhLoopCountRegister = 16u;
+template<bool Loop>
+constexpr std::array<std::uint32_t, Loop ? 86u : 82u> MakeBvhCode() {
+    std::array<std::uint32_t, Loop ? 86u : 82u> code{};
+    std::size_t at = 0;
+    code[at++] = 0x34020086u;
+    for (std::uint32_t dword = 0; dword < BvhRecordDwords; ++dword) {
+        code[at++] = 0xe0301000u | (dword * 4u);
+        code[at++] = 0x80000001u | ((4u + dword) << 8u);
+    }
+    code[at++] = 0xbf8c3f70u;
+    if (Loop) code[at++] = 0xbe940380u;
+    for (const std::uint32_t word : {0xf19c9f01u, 0x00031405u, 0xf1989f07u, 0x00021804u, 0x0a090807u, 0x0e0d0c0bu, 0x0000100fu, 0xf19c9f05u, 0x40031c05u, 0x09080706u, 0x1312110au, 0xf1989f05u, 0x40022004u, 0x0a090807u, 0x00131211u}) code[at++] = word;
+    if (Loop) {
+        code[at++] = 0x80148114u;
+        code[at++] = 0xbf071014u;
+        code[at++] = 0xbf85ffedu;
+    }
+    for (std::uint32_t dword = 0; dword < BvhRecordDwords; ++dword) {
+        code[at++] = 0xe0701000u | (dword * 4u);
+        code[at++] = 0x80010001u | ((20u + dword) << 8u);
+    }
+    code[at++] = 0xbf810000u;
+    return code;
+}
 std::vector<std::uint32_t> MakeBdaAnchoredReadTestShader(const BdaAnchoredReadProgram& reads, bool anchored);
 void RunBdaStoreExecutionTests(const AgcDriver::Graphics::Context& context);
 void RunBdaFaultSlotExecutionTests(const AgcDriver::Graphics::Context& context);

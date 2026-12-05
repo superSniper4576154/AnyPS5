@@ -600,14 +600,11 @@ void SetBdaSplitBase(bool enabled) {
 #endif
 }
 
-std::vector<std::uint32_t> SplitBaseModule(bool split, std::uint32_t wave) {
-    static constexpr std::array<std::uint32_t, 2> userData{0x10000000u, 0x00000002u};
-    static constexpr std::array<std::uint32_t, 2> pointer{0x10000000u + BdaSplitBasePointer, 0x00000002u};
-    static const std::array<ShaderRecompiler::MemoryRegion, 1> regions{{{0x210000000ull, std::as_bytes(std::span(pointer))}}};
+std::vector<std::uint32_t> SplitBaseModule(bool split, std::uint32_t wave, std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, std::span<const ShaderRecompiler::MemoryRegion> regions) {
     static constexpr std::array<std::uint32_t, 8> capabilities{spv::CapabilityShader, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformVote, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle};
     static constexpr std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
     ShaderRecompiler::RecompileRequest request{};
-    request.shader = {ShaderRecompiler::ShaderStage::Compute, 0x20000u, BdaSplitBaseCode, 0, {}};
+    request.shader = {ShaderRecompiler::ShaderStage::Compute, 0x20000u, code, 0, {}};
     request.context.waveSize = wave;
     request.context.userData = userData;
     request.context.compute = ShaderRecompiler::ShaderComputeStageInfo{{64u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
@@ -635,6 +632,41 @@ std::vector<std::uint32_t> SplitBaseModule(bool split, std::uint32_t wave) {
     }
     SetBdaSplitBase(false);
     return words;
+}
+
+std::vector<std::uint32_t> SplitBaseModule(bool split, std::uint32_t wave) {
+    static constexpr std::array<std::uint32_t, 2> userData{0x10000000u, 0x00000002u};
+    static constexpr std::array<std::uint32_t, 2> pointer{0x10000000u + BdaSplitBasePointer, 0x00000002u};
+    static const std::array<ShaderRecompiler::MemoryRegion, 1> regions{{{0x210000000ull, std::as_bytes(std::span(pointer))}}};
+    return SplitBaseModule(split, wave, BdaSplitBaseCode, userData, regions);
+}
+
+std::vector<std::uint32_t> BvhSplitBaseModule(bool split, std::uint32_t wave) {
+    static constexpr auto code = MakeBvhCode<true>();
+    static constexpr std::array<std::uint32_t, BvhLoopCountRegister + 1u> userData{0x30000000u, 0x2u, 0x400u, 0x31016facu, 0x30010000u, 0x2u, 0x400u, 0x31016facu, 0x00400000u, 0x80000002u, 0x6u, 0x0u, 0x00500000u, 0x80000002u, 0x6u, 0x0u, 0x2u};
+    return SplitBaseModule(split, wave, code, userData, {});
+}
+
+void RunBvhSplitBaseStaticTests() {
+    using AgcDriver::Graphics::Require;
+    const auto probe = [](const EntryCall& call) { return call.loop && call.callee == "probe_bda_pointer"; };
+    for (const std::uint32_t wave : {32u, 64u}) {
+        const auto label = "a wave" + std::to_string(wave) + " loop of BVH node reads through two descriptors";
+        const auto off = EntryCalls(BvhSplitBaseModule(false, wave));
+        const auto on = EntryCalls(BvhSplitBaseModule(true, wave));
+        std::vector<EntryCall> offLoop;
+        std::vector<EntryCall> onLoop;
+        std::ranges::copy_if(off, std::back_inserter(offLoop), probe);
+        std::ranges::copy_if(on, std::back_inserter(onLoop), probe);
+        const auto searches = [](const std::vector<EntryCall>& calls, bool loop) { return std::ranges::count_if(calls, [&](const EntryCall& call) { return call.callee == "bda_anchor_range" && call.loop == loop; }); };
+        Require(offLoop.size() >= 4u, label + " without APS5_BDA_SPLIT_BASE does not probe the nodes of its four intersections in the loop: " + std::to_string(offLoop.size()));
+        Require(searches(off, false) == 0 && searches(off, true) == 0, label + " without APS5_BDA_SPLIT_BASE searches a base range");
+        Require(searches(on, true) == 0, label + " with APS5_BDA_SPLIT_BASE searches a descriptor base range inside the loop");
+        Require(searches(on, false) == 2, label + " with APS5_BDA_SPLIT_BASE does not search each descriptor's base range once before the loop: " + std::to_string(searches(on, false)));
+        Require(onLoop.size() == offLoop.size(), label + " with APS5_BDA_SPLIT_BASE changed the number of node probes in the loop");
+        const auto shallowest = [](const std::vector<EntryCall>& calls) { return std::ranges::min_element(calls, {}, &EntryCall::selections)->selections; };
+        Require(shallowest(onLoop) == shallowest(offLoop) + 1u, label + " with APS5_BDA_SPLIT_BASE still probes a node in the loop outside the base range check");
+    }
 }
 
 void RunBdaSplitBaseStaticTests() {
@@ -723,6 +755,7 @@ void RunLeanVariantStaticTests() {
     RunDirectBdaOffIdentityTests();
     RunDirectBdaCacheStaticTests();
     RunBdaSplitBaseStaticTests();
+    RunBvhSplitBaseStaticTests();
     const auto normal = CensusOf(MakeBdaTestShader(0x1000, 32));
     const auto lean = CensusOf(MakeBdaTestShader(0x1000, 32, 0, Abi::LeanAll));
     const auto records = CensusOf(MakeBdaTestShader(0x1000, 32, 0, Abi::LeanHeaderChecks));

@@ -544,17 +544,29 @@ void CollectBdaSplitBases(SpirvEmitterState& state) {
     struct Candidate {
         const IrValue* low = nullptr;
         const IrValue* high = nullptr;
+        bool descriptor = false;
         std::vector<std::pair<const IrValue*, BdaSplitAddress>> reads;
     };
     std::vector<Candidate> candidates;
+    const auto add = [&](const IrValue* low, const IrValue* high, bool descriptor, const IrValue* inst, const BdaSplitAddress& split) {
+        auto found = std::find_if(candidates.begin(), candidates.end(), [&](const Candidate& candidate) { return candidate.low == low && candidate.high == high && candidate.descriptor == descriptor; });
+        if (found == candidates.end()) found = candidates.insert(candidates.end(), Candidate{low, high, descriptor, {}});
+        found->reads.emplace_back(inst, split);
+    };
     for (const IrValue* inst : BdaReadSites(state)) {
         const IrValue* handle = BdaReadHandle(state, *inst);
         if (handle == nullptr) continue;
         const auto split = MatchBdaSplitAddress(handle->Argument(0), handle->Argument(1));
-        if (!split) continue;
-        auto found = std::find_if(candidates.begin(), candidates.end(), [&](const Candidate& candidate) { return candidate.low == split->baseLow && candidate.high == split->baseHigh; });
-        if (found == candidates.end()) found = candidates.insert(candidates.end(), Candidate{split->baseLow, split->baseHigh, {}});
-        found->reads.emplace_back(inst, *split);
+        if (split) add(split->baseLow, split->baseHigh, false, inst, *split);
+    }
+    if (state.instructions.counts[static_cast<std::size_t>(IrOpcode::ImageBvhIntersectRay)] != 0u) {
+        for (std::size_t position = 0; position < state.instructions.values.size(); ++position) {
+            if (state.instructions.opcodes[position] != IrOpcode::ImageBvhIntersectRay) continue;
+            const IrValue* inst = state.instructions.values[position];
+            const IrValue* descriptor = inst->ArgumentCount() != 0u && inst->Argument(0) != nullptr ? inst->Argument(0)->Resolve() : nullptr;
+            if (descriptor == nullptr || descriptor->Opcode() != IrOpcode::CompositeConstructU32x4 || descriptor->ArgumentCount() < 2u || descriptor->Argument(0) == nullptr || descriptor->Argument(1) == nullptr) continue;
+            add(descriptor->Argument(0)->Resolve(), descriptor->Argument(1)->Resolve(), true, inst, {});
+        }
     }
     std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate& left, const Candidate& right) { return left.reads.size() > right.reads.size(); });
     for (const auto& candidate : candidates) {
@@ -562,7 +574,7 @@ void CollectBdaSplitBases(SpirvEmitterState& state) {
         const bool elsewhere = std::ranges::any_of(candidate.reads, [&](const auto& read) { return read.first->Parent() != candidate.low->Parent() && read.first->Parent() != candidate.high->Parent(); });
         if (candidate.reads.size() < 2u && !elsewhere) continue;
         const auto index = state.bdaSplitBases.size();
-        state.bdaSplitBases.push_back({candidate.low, candidate.high, {}, false});
+        state.bdaSplitBases.push_back({candidate.low, candidate.high, {}, false, candidate.descriptor});
         for (const auto& [read, split] : candidate.reads) state.bdaSplitReads[read] = {index, split.offsetLow, split.offsetHigh};
     }
     state.bdaSplitPending = state.bdaSplitBases.size();
@@ -646,9 +658,29 @@ void EmitBdaSplitBases(SpirvValueEmitContext& ctx) {
         split.emitted = true;
         --state.bdaSplitPending;
         const auto low = Unary(state, spv::OpUConvert, u64, ctx.Def(split.low));
-        const auto high = Unary(state, spv::OpUConvert, u64, ctx.Def(split.high));
-        EmitBdaAnchorRange(state, split.anchor, Binary(state, spv::OpBitwiseOr, u64, low, Binary(state, spv::OpShiftLeftLogical, u64, high, BdaConstant(state, 32u))), false);
+        const auto highWord = split.descriptor ? Binary(state, spv::OpBitwiseAnd, TypeU32(state), ctx.Def(split.high), ConstantU32(state, 0xffu)) : ctx.Def(split.high);
+        const auto high = Unary(state, spv::OpUConvert, u64, highWord);
+        auto base = Binary(state, spv::OpBitwiseOr, u64, low, Binary(state, spv::OpShiftLeftLogical, u64, high, BdaConstant(state, 32u)));
+        if (split.descriptor) base = Binary(state, spv::OpShiftLeftLogical, u64, base, BdaConstant(state, 8u));
+        EmitBdaAnchorRange(state, split.anchor, base, false);
     }
+}
+
+std::uint32_t EmitSplitBdaProbe(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t offset, std::uint32_t bytes, const std::function<std::uint32_t()>& probe) {
+    auto& state = ctx.state;
+    if (state.bdaSplitBases.empty()) return probe();
+    const auto found = state.bdaSplitReads.find(&inst);
+    if (found == state.bdaSplitReads.end()) return probe();
+    const auto& split = state.bdaSplitBases[found->second.base];
+    if (!split.emitted || !split.descriptor) return probe();
+    const auto u64 = TypeScalarU64(state);
+    const auto boolean = TypeBool(state);
+    const auto at = Binary(state, spv::OpIAdd, u64, split.anchor.offset, offset);
+    const auto width = BdaConstant(state, bytes);
+    const auto fits = Binary(state, spv::OpUGreaterThanEqual, boolean, split.anchor.size, width);
+    const auto inside = Binary(state, spv::OpULessThanEqual, boolean, at, Binary(state, spv::OpISub, u64, split.anchor.size, width));
+    const auto translated = Binary(state, spv::OpIAdd, u64, split.anchor.device, at);
+    return EmitValueIfElse(state, Binary(state, spv::OpLogicalAnd, boolean, fits, inside), u64, [&] { return translated; }, probe);
 }
 
 std::optional<SpirvEmitterState::BdaAnchor> FindBdaSplitAnchor(SpirvValueEmitContext& ctx, const IrValue& inst) {
@@ -657,7 +689,7 @@ std::optional<SpirvEmitterState::BdaAnchor> FindBdaSplitAnchor(SpirvValueEmitCon
     const auto found = state.bdaSplitReads.find(&inst);
     if (found == state.bdaSplitReads.end()) return std::nullopt;
     const auto& split = state.bdaSplitBases[found->second.base];
-    if (!split.emitted) return std::nullopt;
+    if (!split.emitted || split.descriptor) return std::nullopt;
     const auto u64 = TypeScalarU64(state);
     auto offset = Unary(state, spv::OpUConvert, u64, ctx.Def(found->second.offsetLow));
     if (found->second.offsetHigh != nullptr) offset = Binary(state, spv::OpBitwiseOr, u64, offset, Binary(state, spv::OpShiftLeftLogical, u64, Unary(state, spv::OpUConvert, u64, ctx.Def(found->second.offsetHigh)), BdaConstant(state, 32u)));

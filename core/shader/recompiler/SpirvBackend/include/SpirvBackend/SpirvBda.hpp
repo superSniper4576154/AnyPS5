@@ -54,6 +54,7 @@ const SpirvEmitterState::BdaAnchor* FindBdaAnchor(const SpirvEmitterState& state
 bool BdaSplitBasesEnabled();
 void EmitBdaSplitBases(SpirvValueEmitContext& ctx);
 std::optional<SpirvEmitterState::BdaAnchor> FindBdaSplitAnchor(SpirvValueEmitContext& ctx, const IrValue& inst);
+std::uint32_t EmitSplitBdaProbe(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t offset, std::uint32_t bytes, const std::function<std::uint32_t()>& probe);
 std::array<std::uint32_t, 4> EmitAnchoredBdaRead(SpirvEmitterState& state, const IrValue& inst, const SpirvEmitterState::BdaAnchor& anchor, std::uint32_t low, std::int32_t immediate, std::uint32_t bits, std::uint32_t dwords, std::uint32_t usedDwords, const std::function<std::array<std::uint32_t, 4>()>& lookup);
 std::uint32_t DirectBdaEntries();
 void DefineBdaRangeCache(SpirvEmitterState& state);

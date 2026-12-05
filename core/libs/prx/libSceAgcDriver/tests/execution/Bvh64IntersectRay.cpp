@@ -3,6 +3,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
+#include "../BdaShader.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -16,10 +17,13 @@
 #include <bit>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -28,7 +32,7 @@ using AgcDriver::Graphics::Require;
 using ShaderRecompiler::ShaderStage;
 
 constexpr std::uint32_t Threads = 32;
-constexpr std::uint32_t Record = 16;
+constexpr std::uint32_t Record = BvhRecordDwords;
 constexpr std::uint32_t Forms = 4;
 constexpr std::size_t BlockBytes = 65536;
 constexpr std::uint64_t NodeBytes = 64;
@@ -44,39 +48,9 @@ constexpr std::array<const char*, Forms> FormNames{"image_bvh64_intersect_ray", 
 alignas(256) std::array<std::uint32_t, Threads * Record> Input{};
 alignas(256) std::array<std::uint32_t, Threads * Record> Output{};
 
-constexpr std::array<std::uint32_t, 82> MakeCode() {
-    std::array<std::uint32_t, 82> code{};
-    std::size_t at = 0;
-    code[at++] = 0x34020086u;
-    for (std::uint32_t dword = 0; dword < Record; ++dword) {
-        code[at++] = 0xe0301000u | (dword * 4u);
-        code[at++] = 0x80000001u | ((4u + dword) << 8u);
-    }
-    code[at++] = 0xbf8c3f70u;
-    code[at++] = 0xf19c9f01u;
-    code[at++] = 0x00031405u;
-    code[at++] = 0xf1989f07u;
-    code[at++] = 0x00021804u;
-    code[at++] = 0x0a090807u;
-    code[at++] = 0x0e0d0c0bu;
-    code[at++] = 0x0000100fu;
-    code[at++] = 0xf19c9f05u;
-    code[at++] = 0x40031c05u;
-    code[at++] = 0x09080706u;
-    code[at++] = 0x1312110au;
-    code[at++] = 0xf1989f05u;
-    code[at++] = 0x40022004u;
-    code[at++] = 0x0a090807u;
-    code[at++] = 0x00131211u;
-    for (std::uint32_t dword = 0; dword < Record; ++dword) {
-        code[at++] = 0xe0701000u | (dword * 4u);
-        code[at++] = 0x80010001u | ((20u + dword) << 8u);
-    }
-    code[at++] = 0xbf810000u;
-    return code;
-}
-
-alignas(256) constexpr std::array<std::uint32_t, 82> Code = MakeCode();
+alignas(256) constexpr auto Code = MakeBvhCode<false>();
+alignas(256) constexpr auto LoopCode = MakeBvhCode<true>();
+constexpr std::uint32_t LoopPasses = 2;
 
 struct Ray {
     float extent;
@@ -242,11 +216,37 @@ std::array<std::uint32_t, 4> BvhDescriptor(std::uint64_t base, std::uint64_t las
     return {static_cast<std::uint32_t>(base >> 8u), static_cast<std::uint32_t>((base >> 40u) & 0xffu) | BoxSort, static_cast<std::uint32_t>(lastNode), static_cast<std::uint32_t>((lastNode >> 32u) & 0x3ffu) | (barycentric ? 1u << 24u : 0u)};
 }
 
-void Run(AgcDriver::VulkanDevice& device, const GuestBlock& guest, bool addressInPointer, bool barycentric) {
+void SetSplit(bool enabled) {
+#ifdef _WIN32
+    Require(_putenv_s("APS5_BDA_SPLIT_BASE", enabled ? "1" : "0") == 0, "bvh64 intersect ray: cannot set APS5_BDA_SPLIT_BASE");
+#else
+    Require(setenv("APS5_BDA_SPLIT_BASE", enabled ? "1" : "0", 1) == 0, "bvh64 intersect ray: cannot set APS5_BDA_SPLIT_BASE");
+#endif
+}
+
+ShaderRecompiler::RecompileResult Recompile(ShaderRecompiler::RecompileRequest& request, bool split) {
+    SetSplit(split);
+    try {
+        auto result = ShaderRecompiler::Recompile(request);
+        SetSplit(false);
+        return result;
+    } catch (...) {
+        SetSplit(false);
+        throw;
+    }
+}
+
+bool SearchesBaseRange(const ShaderRecompiler::SharedSpirv& spirv) {
+    const std::string_view text(reinterpret_cast<const char*>(spirv.data()), spirv.size() * sizeof(std::uint32_t));
+    return text.find("bda_anchor_range") != std::string_view::npos;
+}
+
+void Run(AgcDriver::VulkanDevice& device, const GuestBlock& guest, std::span<const std::uint32_t> code, bool split, bool addressInPointer, bool barycentric) {
     const auto address = guest.Address();
     FillInput(addressInPointer ? address >> 3u : 0u);
     Output.fill(0xdeadbeefu);
-    std::vector<std::uint32_t> userData(16, 0u);
+    std::vector<std::uint32_t> userData(BvhLoopCountRegister + 1u, 0u);
+    userData[BvhLoopCountRegister] = LoopPasses;
     const auto input = BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u));
     const auto output = BufferDescriptor(Output.data(), static_cast<std::uint32_t>(Output.size() * 4u));
     const auto narrow = BvhDescriptor(address, LastNode, barycentric);
@@ -255,7 +255,6 @@ void Run(AgcDriver::VulkanDevice& device, const GuestBlock& guest, bool addressI
     std::copy(output.begin(), output.end(), userData.begin() + 4);
     std::copy(narrow.begin(), narrow.end(), userData.begin() + 8);
     std::copy(wide.begin(), wide.end(), userData.begin() + 12);
-    const std::span<const std::uint32_t> code(Code);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
@@ -265,13 +264,14 @@ void Run(AgcDriver::VulkanDevice& device, const GuestBlock& guest, bool addressI
         {0, 0, 0, 128}
     };
     request.useCache = false;
-    const auto result = ShaderRecompiler::Recompile(request);
+    const auto result = Recompile(request, split);
+    if (device.Target().subgroupSize >= 32u) Require(SearchesBaseRange(result.spirv) == split, std::string("bvh64 intersect ray: ") + (split ? "APS5_BDA_SPLIT_BASE does not search the descriptor base range" : "a descriptor base range is searched without APS5_BDA_SPLIT_BASE"));
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
 }
 
-void Check(bool addressInPointer, bool barycentric) {
-    const std::string mode = std::string(addressInPointer ? "address in the node pointer" : "base in the descriptor") + (barycentric ? ", barycentrics" : ", triangle ids");
+void Check(const std::string& program, bool addressInPointer, bool barycentric) {
+    const std::string mode = program + ", " + (addressInPointer ? "address in the node pointer" : "base in the descriptor") + (barycentric ? ", barycentrics" : ", triangle ids");
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         const auto& test = Cases[tid % Cases.size()];
         const auto& expected = barycentric ? test.barycentric : test.expected;
@@ -297,10 +297,15 @@ int main() {
         GuestBlock guest;
         Require((guest.Address() >> 35u) != 0u, "bvh64 intersect ray: the guest block is not above 32 GiB, the node pointer would fit 32 bits");
         FillNodes(guest);
-        for (const bool barycentric : {false, true}) {
-            for (const bool addressInPointer : {true, false}) {
-                Run(*device, guest, addressInPointer, barycentric);
-                Check(addressInPointer, barycentric);
+        for (const bool loop : {false, true}) {
+            for (const bool split : {false, true}) {
+                const std::string program = std::string(loop ? "in a loop" : "straight") + (split ? " with split bases" : " without split bases");
+                for (const bool barycentric : {false, true}) {
+                    for (const bool addressInPointer : {true, false}) {
+                        Run(*device, guest, loop ? std::span<const std::uint32_t>(LoopCode) : std::span<const std::uint32_t>(Code), split, addressInPointer, barycentric);
+                        Check(program, addressInPointer, barycentric);
+                    }
+                }
             }
         }
         std::puts("bvh64 intersect ray tests passed");

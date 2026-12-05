@@ -327,6 +327,7 @@ struct SpirvEmitterState {
         const IrValue* high = nullptr;
         BdaAnchor anchor;
         bool emitted = false;
+        bool descriptor = false;
     };
     struct BdaSplitRead {
         std::size_t base = 0;
