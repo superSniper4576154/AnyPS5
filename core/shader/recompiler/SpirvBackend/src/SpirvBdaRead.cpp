@@ -436,6 +436,11 @@ constexpr std::uint64_t BdaAnchorSpanLimit = std::uint64_t{1} << 62u;
 
 constexpr std::size_t MaxBdaSplitBases = 16;
 
+std::uint32_t BdaSplitBaseMode() {
+    const char* text = std::getenv("APS5_BDA_SPLIT_BASE");
+    return text != nullptr ? static_cast<std::uint32_t>(std::strtoul(text, nullptr, 0)) : 0u;
+}
+
 const IrValue* BdaReadHandle(const SpirvEmitterState& state, const IrValue& inst, bool routed = false) {
     if (AddressOpcodeInfoOf(inst.Opcode()).access != AddressAccess::Read || inst.ArgumentCount() < 2u) return nullptr;
     const auto index = inst.Flags<MemoryFlags>().index;
@@ -560,19 +565,28 @@ void CollectBdaSplitBases(SpirvEmitterState& state) {
         const IrValue* low = nullptr;
         const IrValue* high = nullptr;
         bool descriptor = false;
+        bool pair = false;
         std::vector<std::pair<const IrValue*, BdaSplitAddress>> reads;
     };
     std::vector<Candidate> candidates;
-    const auto add = [&](const IrValue* low, const IrValue* high, bool descriptor, const IrValue* inst, const BdaSplitAddress& split) {
+    const bool pairs = BdaSplitBaseMode() >= 2u;
+    const auto add = [&](const IrValue* low, const IrValue* high, bool descriptor, bool pair, const IrValue* inst, const BdaSplitAddress& split) {
         auto found = std::find_if(candidates.begin(), candidates.end(), [&](const Candidate& candidate) { return candidate.low == low && candidate.high == high && candidate.descriptor == descriptor; });
-        if (found == candidates.end()) found = candidates.insert(candidates.end(), Candidate{low, high, descriptor, {}});
+        if (found == candidates.end()) found = candidates.insert(candidates.end(), Candidate{low, high, descriptor, pair, {}});
+        found->pair = found->pair && pair;
         found->reads.emplace_back(inst, split);
     };
     for (const IrValue* inst : BdaReadSites(state, true)) {
         const auto halves = BdaSplitHalves(state, *inst);
         if (!halves) continue;
         const auto split = MatchBdaSplitAddress((*halves)[0], (*halves)[1]);
-        if (split) add(split->baseLow, split->baseHigh, false, inst, *split);
+        if (split) {
+            add(split->baseLow, split->baseHigh, false, false, inst, *split);
+            continue;
+        }
+        const IrValue* low = (*halves)[0] != nullptr ? (*halves)[0]->Resolve() : nullptr;
+        const IrValue* high = (*halves)[1] != nullptr ? (*halves)[1]->Resolve() : nullptr;
+        if (pairs && low != nullptr && high != nullptr) add(low, high, false, true, inst, BdaSplitAddress{low, high, nullptr, nullptr});
     }
     if (state.instructions.counts[static_cast<std::size_t>(IrOpcode::ImageBvhIntersectRay)] != 0u) {
         for (std::size_t position = 0; position < state.instructions.values.size(); ++position) {
@@ -580,14 +594,14 @@ void CollectBdaSplitBases(SpirvEmitterState& state) {
             const IrValue* inst = state.instructions.values[position];
             const IrValue* descriptor = inst->ArgumentCount() != 0u && inst->Argument(0) != nullptr ? inst->Argument(0)->Resolve() : nullptr;
             if (descriptor == nullptr || descriptor->Opcode() != IrOpcode::CompositeConstructU32x4 || descriptor->ArgumentCount() < 2u || descriptor->Argument(0) == nullptr || descriptor->Argument(1) == nullptr) continue;
-            add(descriptor->Argument(0)->Resolve(), descriptor->Argument(1)->Resolve(), true, inst, {});
+            add(descriptor->Argument(0)->Resolve(), descriptor->Argument(1)->Resolve(), true, false, inst, {});
         }
     }
     std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate& left, const Candidate& right) { return left.reads.size() > right.reads.size(); });
     for (const auto& candidate : candidates) {
         if (state.bdaSplitBases.size() == MaxBdaSplitBases) break;
         const bool elsewhere = std::ranges::any_of(candidate.reads, [&](const auto& read) { return read.first->Parent() != candidate.low->Parent() && read.first->Parent() != candidate.high->Parent(); });
-        if (candidate.reads.size() < 2u && !elsewhere) continue;
+        if (candidate.reads.size() < 2u && (!elsewhere || candidate.pair)) continue;
         const auto index = state.bdaSplitBases.size();
         state.bdaSplitBases.push_back({candidate.low, candidate.high, {}, false, candidate.descriptor});
         for (const auto& [read, split] : candidate.reads) state.bdaSplitReads[read] = {index, split.offsetLow, split.offsetHigh};
@@ -659,8 +673,7 @@ void CollectBdaAnchors(SpirvEmitterState& state) {
 }
 
 bool BdaSplitBasesEnabled() {
-    const char* text = std::getenv("APS5_BDA_SPLIT_BASE");
-    return text != nullptr && std::strtoul(text, nullptr, 0) != 0u;
+    return BdaSplitBaseMode() != 0u;
 }
 
 void EmitBdaSplitBases(SpirvValueEmitContext& ctx) {
@@ -705,6 +718,7 @@ std::optional<SpirvEmitterState::BdaAnchor> FindBdaSplitAnchor(SpirvValueEmitCon
     if (found == state.bdaSplitReads.end()) return std::nullopt;
     const auto& split = state.bdaSplitBases[found->second.base];
     if (!split.emitted || split.descriptor) return std::nullopt;
+    if (found->second.offsetLow == nullptr) return split.anchor;
     const auto u64 = TypeScalarU64(state);
     auto offset = Unary(state, spv::OpUConvert, u64, ctx.Def(found->second.offsetLow));
     if (found->second.offsetHigh != nullptr) offset = Binary(state, spv::OpBitwiseOr, u64, offset, Binary(state, spv::OpShiftLeftLogical, u64, Unary(state, spv::OpUConvert, u64, ctx.Def(found->second.offsetHigh)), BdaConstant(state, 32u)));
