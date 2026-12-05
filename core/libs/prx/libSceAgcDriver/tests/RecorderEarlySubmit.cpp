@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -16,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace AgcDriver::Graphics;
@@ -63,6 +66,8 @@ struct MockDevice {
     std::atomic<bool> blockSubmits{false};
     std::atomic<bool> inSubmit{false};
     std::atomic<bool> releaseSubmit{false};
+    VkResult failNext = VK_SUCCESS;
+    std::uint64_t idleWaits = 0;
 };
 
 MockDevice* mock = nullptr;
@@ -181,6 +186,7 @@ VKAPI_ATTR VkResult VKAPI_CALL mockQueueSubmit(VkQueue, std::uint32_t, const VkS
         mock->inSubmit.store(false);
     }
     std::lock_guard lock(mockLock);
+    if (mock->failNext != VK_SUCCESS) return std::exchange(mock->failNext, VK_SUCCESS);
     Entry entry;
     entry.fence = fence;
     entry.underGpuMutex = AgcDriver::GuestMemory::GpuMutex().HeldByThisThread();
@@ -194,6 +200,8 @@ VKAPI_ATTR VkResult VKAPI_CALL mockQueueSubmit(VkQueue, std::uint32_t, const VkS
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL mockDeviceWaitIdle(VkDevice) {
+    std::lock_guard lock(mockLock);
+    ++mock->idleWaits;
     return VK_SUCCESS;
 }
 
@@ -272,7 +280,7 @@ std::unique_ptr<Recorder> Begin(Mode mode, bool whenIdle, bool unlocked) {
     return recorder;
 }
 
-void End(Mode mode, std::unique_ptr<Recorder> recorder) {
+void End(Mode mode, std::unique_ptr<Recorder> recorder, bool contiguous = true) {
     {
         std::lock_guard gpu(Gpu());
         recorder.reset();
@@ -280,7 +288,7 @@ void End(Mode mode, std::unique_ptr<Recorder> recorder) {
     Expect(mode, Recorder::UnlockedSubmitsPending() == 0, "a deferred submit outlived the recorder");
     std::lock_guard lock(mockLock);
     Expect(mode, mock->signaled.empty() && mock->allocatedCommands == mock->freedCommands, "a batch outlived the recorder");
-    for (std::size_t index = 0; index < mock->queue.size(); ++index) Expect(mode, mock->queue[index].signal == index + 1, "submission " + Count(index) + " signaled the timeline with " + Count(mock->queue[index].signal) + ", not its serial " + Count(index + 1));
+    for (std::size_t index = 0; contiguous && index < mock->queue.size(); ++index) Expect(mode, mock->queue[index].signal == index + 1, "submission " + Count(index) + " signaled the timeline with " + Count(mock->queue[index].signal) + ", not its serial " + Count(index + 1));
     RuntimeSwitches::Assign(RuntimeSwitch::SubmitWhenIdle, false);
     RuntimeSwitches::Assign(RuntimeSwitch::SubmitUnlocked, false);
 }
@@ -500,9 +508,121 @@ void IdleSubmitWithUnlockedSubmits(Mode mode) {
     End(mode, std::move(recorder));
 }
 
+void UnlockedWaitSubmitsOnlyThrough(Mode mode) {
+    auto recorder = Begin(mode, false, true);
+    {
+        std::lock_guard gpu(Gpu());
+        for (int index = 0; index < 3; ++index) {
+            Record(*recorder, 1);
+            recorder->Submit();
+        }
+        const auto before = Recorder::UnlockedSubmitCounts();
+        recorder->WaitSerial(1);
+        Expect(mode, Submitted() == 1, "a wait for the first deferred batch under the GPU mutex submitted " + Count(Submitted()) + " batches, not only the one it waits for");
+        recorder->FinishUpTo(1);
+        Expect(mode, Submitted() == 1 && Recorder::UnlockedSubmitsPending() == 2, "finishing the first batch submitted the deferred batches behind it under the GPU mutex");
+        Record(*recorder, 1);
+        recorder->Submit();
+        CompleteAll();
+        recorder->Reap();
+        Expect(mode, Submitted() == 1, "a reap submitted deferred batches under the GPU mutex");
+        const auto after = Recorder::UnlockedSubmitCounts();
+        Expect(mode, after.underWait == before.underWait + 1 && after.underQueueUse == before.underQueueUse, "the submits under the GPU mutex were not counted by the wait that made them");
+    }
+    {
+        std::lock_guard lock(mockLock);
+        Expect(mode, mock->queue.size() == 4, "the release left " + Count(4 - mock->queue.size()) + " deferred submits unmade");
+        Expect(mode, mock->queue.size() == 4 && mock->queue[0].underGpuMutex && !mock->queue[1].underGpuMutex && !mock->queue[2].underGpuMutex && !mock->queue[3].underGpuMutex, "a batch other than the waited-for one was submitted under the GPU mutex");
+    }
+    {
+        std::lock_guard gpu(Gpu());
+        recorder->Sync();
+    }
+    End(mode, std::move(recorder));
+}
+
+bool ReportsSubmitFailure(const std::function<void()>& action) {
+    try {
+        action();
+    } catch (const std::exception& error) {
+        const std::string_view what(error.what());
+        return what.find("vkQueueSubmit recorder") != std::string_view::npos && what.find(std::to_string(VK_ERROR_DEVICE_LOST)) != std::string_view::npos;
+    }
+    return false;
+}
+
+int deviceLostReports = 0;
+
+void UnlockedSubmitFailureReported(Mode mode) {
+    auto recorder = Begin(mode, false, true);
+    {
+        std::lock_guard gpu(Gpu());
+        Record(*recorder, 1);
+        recorder->Submit();
+    }
+    const auto before = Recorder::UnlockedSubmitCounts();
+    {
+        std::lock_guard lock(mockLock);
+        mock->failNext = VK_ERROR_DEVICE_LOST;
+    }
+    {
+        std::lock_guard gpu(Gpu());
+        for (int index = 0; index < 2; ++index) {
+            Record(*recorder, 1);
+            recorder->Submit();
+        }
+    }
+    const auto after = Recorder::UnlockedSubmitCounts();
+    Expect(mode, Submitted() == 1 && Recorder::UnlockedSubmitsPending() == 0, "the deferred submits after a failed one were made or left pending");
+    Expect(mode, after.failed == before.failed + 1 && after.dropped == before.dropped + 1, "the failed deferred submit and the one dropped behind it were not counted");
+    Expect(mode, deviceLostReports == 1, "a deferred submit that lost the device was not reported to the device-lost hook");
+    {
+        std::lock_guard lock(mockLock);
+        Expect(mode, mock->idleWaits == 1, "a deferred submit that lost the device did not wait for the device to go idle");
+    }
+    Expect(mode, ReportsSubmitFailure([&] { recorder->WaitSerial(3); }), "a wait without the GPU mutex for a batch behind a failed deferred submit did not report the failure");
+    {
+        std::lock_guard gpu(Gpu());
+        Record(*recorder, 1);
+        Expect(mode, ReportsSubmitFailure([&] { recorder->Submit(); }), "the next submit did not report the failed deferred submit");
+        Expect(mode, recorder->Recording() && recorder->InFlightBatches() == 1 && recorder->Submissions() == 3, "the failed deferred submit left " + Count(recorder->InFlightBatches()) + " batches in flight, not the one submitted before it");
+        Expect(mode, !ReportsSubmitFailure([&] { recorder->Submit(); }), "a failed deferred submit was reported twice");
+        recorder->Sync();
+        Expect(mode, recorder->Idle() && Submitted() == 2, "the batch after a reported failure was not submitted and finished");
+    }
+    {
+        std::lock_guard lock(mockLock);
+        Expect(mode, mock->queue.back().signal == 4, "the batch after a failed deferred submit signaled " + Count(mock->queue.back().signal) + ", not the next serial 4");
+    }
+    End(mode, std::move(recorder), false);
+}
+
+void UnlockedSubmitFailureAtWait(Mode mode) {
+    auto recorder = Begin(mode, false, true);
+    {
+        std::lock_guard lock(mockLock);
+        mock->failNext = VK_ERROR_DEVICE_LOST;
+    }
+    {
+        std::lock_guard gpu(Gpu());
+        Record(*recorder, 1);
+        recorder->Submit();
+        Record(*recorder, 1);
+        recorder->Submit();
+        Expect(mode, ReportsSubmitFailure([&] { recorder->Sync(); }), "a sync did not report the failure of its deferred submit");
+        Expect(mode, recorder->Idle() && Submitted() == 0 && Recorder::UnlockedSubmitsPending() == 0, "the batches of a failed deferred submit stayed in flight or pending");
+        Record(*recorder, 1);
+        recorder->Submit();
+        recorder->Sync();
+        Expect(mode, recorder->Idle() && Submitted() == 1, "the batch after a failed deferred submit was not submitted and finished");
+    }
+    End(mode, std::move(recorder), false);
+}
+
 }
 
 int main() {
+    DeviceLostHook() = [] { ++deviceLostReports; };
     try {
         for (const auto mode : Modes) {
             IdleSubmitWaitsForMinimumAndDryGpu(mode);
@@ -515,6 +635,9 @@ int main() {
             UnlockedSubmitLeavesMutexFree(mode);
             UnlockedSubmitsKeepOrderAcrossThreads(mode);
             IdleSubmitWithUnlockedSubmits(mode);
+            UnlockedWaitSubmitsOnlyThrough(mode);
+            UnlockedSubmitFailureReported(mode);
+            UnlockedSubmitFailureAtWait(mode);
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

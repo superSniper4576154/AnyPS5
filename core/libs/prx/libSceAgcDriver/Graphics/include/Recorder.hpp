@@ -503,11 +503,15 @@ public:
     static IdleSubmitStatistics IdleSubmitCounts();
     static bool SubmitsUnlocked();
     static void FlushUnlockedSubmits();
+    void SettleUnlockedSubmits();
     static std::size_t UnlockedSubmitsPending();
     struct UnlockedSubmitStatistics {
         std::uint64_t deferred;
         std::uint64_t outsideMutex;
-        std::uint64_t underMutex;
+        std::uint64_t underWait;
+        std::uint64_t underQueueUse;
+        std::uint64_t failed;
+        std::uint64_t dropped;
         double outsideUs;
         double maxUs;
     };
@@ -1256,6 +1260,7 @@ private:
     UnlockedFinish waitUnlocked(std::uint64_t target, GuestMemory::GpuLockSite site);
     void countInFlight(Batch& batch);
     void uncountInFlight(const Batch& batch);
+    void settleUnlockedSubmitFailure();
     std::uint64_t keptBytesTarget(bool withOpen = false) const;
     // `source` is the CountSync source the wait is attributed to.
     void finish(std::unique_ptr<Batch> batch, bool wait, int source, bool releaseNow = false);
