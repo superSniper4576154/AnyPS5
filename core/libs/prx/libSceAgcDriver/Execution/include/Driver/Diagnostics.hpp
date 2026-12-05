@@ -35,6 +35,7 @@ std::chrono::milliseconds AsyncDispatchWait();
 std::chrono::milliseconds AsyncDispatchShortWait();
 bool AsyncDrawWait();
 std::chrono::milliseconds AsyncDrawWaitLimit();
+bool DispatchPipelineWait();
 
 enum class BackgroundWaitKind : std::uint8_t { Dispatch, Draw };
 
@@ -55,6 +56,10 @@ struct BackgroundWaitCounts {
     std::uint64_t dispatchesShortWaited = 0;
     double dispatchShortWaitMs = 0;
     std::uint64_t dispatchesSharedWaits = 0;
+    std::uint64_t pipelinesWaited = 0;
+    double pipelineWaitMs = 0;
+    std::uint64_t pipelineSkips = 0;
+    std::uint64_t pipelineSkipsLocked = 0;
 };
 
 class BackgroundWaitScope {
@@ -78,6 +83,8 @@ void NoteBackgroundJobFinished();
 bool BackgroundWaitDemanded();
 BackgroundWaitCounts BackgroundWaitTotals();
 void NoteDrawDropped();
+void NotePipelineWaited(std::chrono::microseconds waited);
+void NotePipelineSkipped(bool locked);
 void NoteDispatchDropped(std::uint64_t address);
 void NoteDispatchRecorded(std::uint64_t address);
 

@@ -100,8 +100,13 @@ int main() {
         Require(async || attempts == 1, "a dispatch without APS5_ASYNC_DRAW_COMPILE needed more than one attempt");
         const bool waits = async && (AgcDriver::DriverDetail::AsyncDrawWait() || AgcDriver::DriverDetail::AsyncDispatchWait().count() > 0) && AgcDriver::DriverDetail::AsyncComputePipelineWords() != 0;
         Require(!waits || attempts == 1, "a dispatch whose shader was prepared and specialized in the background within APS5_ASYNC_DISPATCH_WAIT_MS was dropped (" + std::to_string(attempts) + " attempts)");
-        const bool waitsForPipeline = async && (AgcDriver::DriverDetail::AsyncDrawWait() || std::getenv("APS5_ASYNC_COMPUTE_WAIT") != nullptr) && AgcDriver::DriverDetail::AsyncComputePipelineWords() == 0;
+        const bool waitsForPipeline = async && AgcDriver::DriverDetail::AsyncDrawWait() && (AgcDriver::DriverDetail::DispatchPipelineWait() || std::getenv("APS5_ASYNC_COMPUTE_WAIT") != nullptr) && AgcDriver::DriverDetail::AsyncComputePipelineWords() == 0;
         Require(!waitsForPipeline || attempts == 1, "a dispatch whose compute pipeline was building on the library prebuild pool was skipped instead of waiting for it (" + std::to_string(attempts) + " attempts)");
+        if (waitsForPipeline && AgcDriver::DriverDetail::DispatchPipelineWait()) {
+            const auto waits = AgcDriver::DriverDetail::BackgroundWaitTotals();
+            Require(waits.pipelineSkips == 0, "APS5_DISPATCH_PIPELINE_WAIT counted " + std::to_string(waits.pipelineSkips) + " dispatches skipped while their pipeline built");
+            Require(waits.pipelinesWaited >= 1, "APS5_DISPATCH_PIPELINE_WAIT ran the dispatch without counting the wait for its pipeline");
+        }
         const auto after = AgcDriver::VulkanDevice::ComputePipelineCounts();
         Require(after.created > before.created, "the dispatch stored without creating a compute pipeline");
         const bool ahead = async && AgcDriver::DriverDetail::AsyncComputePipelineWords() == 0;

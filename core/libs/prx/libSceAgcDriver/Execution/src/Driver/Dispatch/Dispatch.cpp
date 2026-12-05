@@ -1294,7 +1294,8 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         static const bool waitInstead = std::getenv("APS5_ASYNC_COMPUTE_WAIT") != nullptr;
         auto state = ahead;
         const bool unfinished = state == VulkanDevice::PipelineAhead::Start || state == VulkanDevice::PipelineAhead::Building;
-        if (unfinished && !waitInstead && AsyncDrawWait()) {
+        if (unfinished && !waitInstead && DispatchPipelineWait() && !GuestMemory::GpuMutex().HeldByThisThread()) {
+            const auto waitStart = std::chrono::steady_clock::now();
             const auto deadline = PipelineWaitDeadline(compiledResult->spirv.ContentHash());
             bool boosted = false;
             while (state != VulkanDevice::PipelineAhead::Built && state != VulkanDevice::PipelineAhead::Unavailable && std::chrono::steady_clock::now() < deadline) {
@@ -1307,6 +1308,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                     state = VulkanDevice::PipelineAhead::Unavailable;
                 }
             }
+            NotePipelineWaited(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - waitStart));
             if (state == VulkanDevice::PipelineAhead::Built || state == VulkanDevice::PipelineAhead::Unavailable) ForgetPipelineWait(compiledResult->spirv.ContentHash());
         }
         if (waitInstead) {
@@ -1341,6 +1343,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             }
         }
         if (state == VulkanDevice::PipelineAhead::Start || state == VulkanDevice::PipelineAhead::Building) {
+            NotePipelineSkipped(GuestMemory::GpuMutex().HeldByThisThread());
             if (profile) NotePipelineSkip(address, compiledResult->spirv.size());
             return;
         }
