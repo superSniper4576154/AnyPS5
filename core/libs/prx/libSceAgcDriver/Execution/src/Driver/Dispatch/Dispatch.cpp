@@ -796,7 +796,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     ShaderRecompiler::RecompileRequest request{
         {ShaderRecompiler::ShaderStage::Compute, address, std::span(snapshot.code).subspan(codeOffset), snapshot.headerAddress, snapshot.header},
         {(packet[4] & 0x8000u) != 0 ? 32u : 64u, 0, userData, compute, std::nullopt, std::nullopt, memory, DispatchFloatMode(snapshot, queue.shader)},
-        localDevice->ComputeTarget((packet[4] & 0x8000u) != 0 ? 32u : 64u, address),
+        localDevice->ComputeTarget((packet[4] & 0x8000u) != 0 ? 32u : 64u),
         {0, 0, 0, threadGroup != std::array<std::uint32_t, 3>{} ? 0u : 128u}
     };
     if (const auto rsrc1 = queue.shader.find(0x212); !fromAhead && rsrc1 != queue.shader.end()) {
@@ -870,7 +870,6 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     };
     mix(address);
     mix(packet[4] & 0x8000u);
-    if (request.target.leanOverhead != 0u) mix(0x1ea0000000000000ull | request.target.leanOverhead);
     for (const auto threads : compute.partialThreads) mix(threads);
     static const bool shapeKey = DispatchShapeKey() && (!stampValidate() || ShapeKeys());
     if (shapeKey) {

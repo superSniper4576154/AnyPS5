@@ -370,7 +370,7 @@ bool Driver::runGroupAhead(const Submission& submission, const QueueState& live,
                                                 ShaderRecompiler::RecompileRequest request{
                                                     {ShaderRecompiler::ShaderStage::Compute, address, std::span(registered->code).subspan(codeOffset), registered->headerAddress, registered->header},
                                                     {wave, 0, userData, compute, std::nullopt, std::nullopt, memory, DispatchFloatMode(*registered, state)},
-                                                    localDevice->ComputeTarget(wave, address),
+                                                    localDevice->ComputeTarget(wave),
                                                     {0, 0, 0, 128}
                                                 };
                                                 try { static_cast<void>(InvocationFor(*registered, codeOffset, request)); } catch (const std::exception&) {}

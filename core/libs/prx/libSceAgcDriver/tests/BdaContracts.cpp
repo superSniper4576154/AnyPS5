@@ -1,15 +1,10 @@
 #include "BdaShader.hpp"
-#include "prx/libSceAgcDriver/Graphics/include/LeanShaderVariant.hpp"
 #include "BindlessImageAbi.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "SpirvBackend/SpirvBda.hpp"
 #include <spirv/unified1/GLSL.std.450.h>
 #include <algorithm>
-#include <chrono>
-#include <map>
-#include <span>
-#include <stdexcept>
 #include <cstring>
 #include <functional>
 #include <initializer_list>
@@ -395,96 +390,5 @@ void RunBdaContractTests() {
         const auto lookups = CallSites(shader, "get_bda_write_pointer");
         const auto loops = CallSites(shader, "write_bda_bytes");
         AgcDriver::Graphics::Require(lookups == 2u && loops == 1u, "the dword-by-dword fallback of a " + std::to_string(dwords) + "-dword write has " + std::to_string(lookups) + " write lookups and " + std::to_string(loops) + " byte-loop calls, not one dword store looped over its dwords");
-    }
-}
-
-namespace {
-
-struct SpirvFunctionCensus {
-    std::map<std::string, std::size_t> instructions;
-    std::map<std::string, std::vector<std::uint32_t>> opcodes;
-    std::size_t faultCalls = 0;
-};
-
-SpirvFunctionCensus CensusOf(std::span<const std::uint32_t> words) {
-    std::map<std::uint32_t, std::string> names;
-    for (std::size_t index = 5; index < words.size() && (words[index] >> 16u) != 0u; index += words[index] >> 16u) {
-        if ((words[index] & 0xffffu) != spv::OpName) continue;
-        const auto* text = reinterpret_cast<const char*>(&words[index + 2]);
-        names[words[index + 1]] = std::string(text, strnlen(text, ((words[index] >> 16u) - 2u) * sizeof(std::uint32_t)));
-    }
-    SpirvFunctionCensus census;
-    std::string current;
-    std::size_t unnamed = 0;
-    for (std::size_t index = 5; index < words.size() && (words[index] >> 16u) != 0u; index += words[index] >> 16u) {
-        const auto opcode = words[index] & 0xffffu;
-        if (opcode == spv::OpFunction) {
-            const auto found = names.find(words[index + 2]);
-            current = found != names.end() ? found->second : "unnamed function " + std::to_string(unnamed++);
-            continue;
-        }
-        if (opcode == spv::OpFunctionEnd) {
-            current.clear();
-            continue;
-        }
-        if (current.empty()) continue;
-        ++census.instructions[current];
-        census.opcodes[current].push_back(opcode);
-        if (opcode == spv::OpFunctionCall) {
-            const auto found = names.find(words[index + 3]);
-            if (found != names.end() && found->second == "record_bda_fault") ++census.faultCalls;
-        }
-    }
-    return census;
-}
-
-void RunLeanSelectorTests() {
-    namespace Lean = AgcDriver::Graphics::LeanShaderVariant;
-    namespace Abi = ShaderRecompiler::BdaAbi;
-    using AgcDriver::Graphics::Require;
-    const auto refuses = [](const char* mode, const char* programs, const char* parts, const char* keep, const char* window) {
-        try {
-            static_cast<void>(Lean::Parse(mode, programs, parts, keep, window, false));
-        } catch (const std::runtime_error&) {
-            return true;
-        }
-        return false;
-    };
-    Require(Lean::Parse(nullptr, "all", nullptr, nullptr, nullptr, false).mode == Lean::Mode::Off && Lean::Parse("off", nullptr, nullptr, nullptr, nullptr, false).mode == Lean::Mode::Off, "an unset or off lean switch turned the lean variant on");
-    Require(refuses("sometimes", "all", nullptr, nullptr, nullptr) && refuses("on", nullptr, nullptr, nullptr, nullptr) && refuses("on", "0x10,zz", nullptr, nullptr, nullptr) && refuses("on", "all", "8", nullptr, nullptr) && refuses("on", "all", "0", nullptr, nullptr) && refuses("alternate", "all", nullptr, "all", nullptr) && refuses("alternate", "all", nullptr, nullptr, "0"), "an invalid lean switch value was accepted");
-    Require((Lean::Parse("on", "all", nullptr, nullptr, nullptr, true).parts & Abi::LeanFaultRecords) == 0u, "store proofs kept the lean variant without fault records");
-    const auto start = std::chrono::steady_clock::time_point{} + std::chrono::hours(1);
-    const auto at = [&](int seconds) { return start + std::chrono::seconds(seconds); };
-    Lean::Selector on(Lean::Parse("on", "0x1000,0x2000", nullptr, "0x2000", nullptr, false), start);
-    Require(on.Overhead(0x1000, at(0)) == Abi::LeanAll && on.Overhead(0x3000, at(0)) == 0u, "the lean variant did not follow the program list");
-    Require(on.Overhead(0x2000, at(0)) == (Abi::LeanFaultRecords | Abi::LeanHeaderChecks), "a program named to keep its loop guards lost them");
-    on.NoteLoopGuardTrip(0x1000);
-    Require(on.Overhead(0x1000, at(0)) == (Abi::LeanFaultRecords | Abi::LeanHeaderChecks), "a program that tripped its loop guard lost the guard in a later lean build");
-    Lean::Selector alternate(Lean::Parse("alternate", "all", "1", nullptr, "10", false), start);
-    Require(alternate.Overhead(0x1234, at(0)) == 0u && alternate.Overhead(0x1234, at(9)) == 0u && alternate.Overhead(0x1234, at(10)) == Abi::LeanFaultRecords && alternate.Overhead(0x1234, at(19)) == Abi::LeanFaultRecords && alternate.Overhead(0x1234, at(20)) == 0u, "alternate windows did not start normal and switch every window");
-    alternate.AddTiming(0x1234, false, 2.0);
-    alternate.AddTiming(0x1234, true, 1.0);
-    Require(alternate.Report().find("0x1234 x1 2000.0us / x1 1000.0us 50.0%") != std::string::npos, "the lean report did not compare the two variants: " + alternate.Report());
-}
-
-}
-
-void RunLeanVariantStaticTests() {
-    namespace Abi = ShaderRecompiler::BdaAbi;
-    using AgcDriver::Graphics::Require;
-    RunLeanSelectorTests();
-    const auto normal = CensusOf(MakeBdaTestShader(0x1000, 32));
-    const auto lean = CensusOf(MakeBdaTestShader(0x1000, 32, 0, Abi::LeanAll));
-    const auto records = CensusOf(MakeBdaTestShader(0x1000, 32, 0, Abi::LeanHeaderChecks));
-    Require(normal.faultCalls != 0u && lean.faultCalls == 0u, "the lean BDA read still records report-only faults");
-    Require(records.faultCalls == normal.faultCalls, "a lean build that keeps fault records dropped some");
-    Require(lean.instructions.at("get_bda_pointer") + 20u <= normal.instructions.at("get_bda_pointer") && records.instructions.at("get_bda_pointer") < normal.instructions.at("get_bda_pointer"), "the lean address lookup is not smaller than the normal one");
-    for (const auto& [name, opcodes] : normal.opcodes) {
-        const bool lookup = name != "bda_store_page_pointer" && name.ends_with("_pointer");
-        if (lookup) continue;
-        const auto kept = records.opcodes.find(name);
-        Require(kept != records.opcodes.end() && kept->second == opcodes, "a lean BDA read that keeps fault records changed function " + name + " outside the address lookup");
-        const auto found = lean.instructions.find(name);
-        Require(found != lean.instructions.end() && found->second <= normal.instructions.at(name), "the lean BDA read grew function " + name);
     }
 }
