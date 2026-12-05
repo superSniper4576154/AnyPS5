@@ -14605,6 +14605,69 @@ bool pendingKeyStoreTests(const Device& device, Recorder& recorder) {
     return true;
 }
 
+void keyWaitWriterTests(Recorder& recorder) {
+    constexpr std::size_t surfaceBytes = 65536;
+    constexpr std::size_t keyCount = surfaceBytes / 256;
+    constexpr std::size_t bytes = 65536;
+#ifdef _WIN32
+    void* block = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void* block = std::aligned_alloc(65536, bytes);
+#endif
+    Require(block != nullptr, "cannot allocate the key wait writer block");
+    std::memset(block, 0xff, bytes);
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, bytes, true, true, true);
+    }
+    struct Unregister {
+        void* block;
+        ~Unregister() {
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Remove(block);
+            }
+#ifdef _WIN32
+            VirtualFree(block, 0, MEM_RELEASE);
+#else
+            std::free(block);
+#endif
+        }
+    } unregister{block};
+    GuestTextureResource resource{};
+    resource.baseAddress = address + keyCount * 2;
+    resource.format = 56;
+    resource.dccAddress = address;
+    const auto writersOf = [](Recorder::NoteOrigin origin) {
+        std::uint64_t count = 0;
+        for (const auto& writer : KeyWaitWriters()) {
+            if (writer.cause == DccKeyWaitCause::UnknownWriter && !writer.shader && writer.origin == static_cast<std::uint8_t>(origin)) count += writer.count;
+        }
+        return count;
+    };
+    recorder.Sync();
+    const auto copiesBefore = writersOf(Recorder::NoteOrigin::Copy);
+    const auto waitsBefore = KeyWaitCounts();
+    {
+        const Recorder::NoteOriginScope origin(Recorder::NoteOrigin::Copy);
+        recorder.NotePendingWrite(address, keyCount);
+    }
+    Require(recorder.PendingWriteOverlaps(address, keyCount), "the copy over the keys is not pending");
+    Require(!WaitForKeyWriters(resource, surfaceBytes).has_value(), "the key writers over a copy of unknown bytes named keys");
+    const auto waitsAfter = KeyWaitCounts();
+    Require(waitsAfter.synced == waitsBefore.synced + 1, "the key writers over a copy of unknown bytes did not sync");
+    Require(writersOf(Recorder::NoteOrigin::Copy) == copiesBefore + 1, "the sync for a copy of unknown bytes over the keys was not counted against the copy");
+    Require(KeyWaitWritersText(64).find("copy ") != std::string::npos, "the key wait writers text does not name the copy");
+    recorder.Sync();
+    const auto knownBefore = KeyWaitCounts();
+    recorder.NotePendingFill(address, keyCount, 0x00);
+    static_cast<void>(WaitForKeyWriters(resource, surfaceBytes));
+    const auto knownAfter = KeyWaitCounts();
+    Require(knownAfter.synced == knownBefore.synced && writersOf(Recorder::NoteOrigin::Copy) == copiesBefore + 1, "a pending fill of known keys was synced or counted as an unknown key writer");
+    recorder.Sync();
+}
+
 bool shadowedKeyStoreTests(const Device& device, Recorder& recorder) {
     using namespace AgcDriver::GuestMemory;
     const auto& context = device.GetContext();
@@ -21431,6 +21494,11 @@ int main(int argc, char** argv) {
             std::cout << "Uncounted pass tests passed\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--key-wait-writers-only") {
+            keyWaitWriterTests(recorder);
+            std::cout << "Key wait writer tests passed\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--shadowed-key-stores-only") {
             if (!shadowedKeyStoreTests(device, recorder)) {
                 std::cout << "skipped, the device imports no watched host memory under a unit shadow\n";
@@ -21684,6 +21752,7 @@ int main(int argc, char** argv) {
         metadataPassTests(device, recorder);
         cmaskPassTests(device, recorder);
         pendingKeyStoreTests(device, recorder);
+        keyWaitWriterTests(recorder);
         shadowedKeyStoreTests(device, recorder);
         sampleDumpTests(device, recorder);
         discardActionTests(device);
