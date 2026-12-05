@@ -826,7 +826,6 @@ void RingRefusals(Scene& scene) {
 
 void StraddlingRead(Scene& scene) {
     using AgcDriver::Graphics::AddressDrawReuse;
-    const bool inPlace = AgcDriver::Graphics::RuntimeSwitches::Set(AgcDriver::Graphics::RuntimeSwitch::SpaceInPlaceRegions);
     constexpr std::size_t Offset = BlockBytes - 256;
     constexpr std::size_t Records = 32;
     Pages joined{2 * BlockBytes};
@@ -850,18 +849,14 @@ void StraddlingRead(Scene& scene) {
                 const auto color = scene.DrawnColor();
                 Require(color == 190, "address draw space reuse: a repeated draw whose vertex buffer spans two allocations read " + std::to_string(color) + " instead of 190");
             }
-            if (inPlace) {
-                Require(outcomes[AddressDrawReuse::Reused] == 2 && outcomes.Total() == 2 && Builds() == built, "address draw space reuse: with APS5_SPACE_IN_PLACE_REGIONS=1 repeated draws whose vertex buffer spans two allocations, read in place through their joined import, counted " + outcomes.Text() + " and " + std::to_string(Builds() - built) + " builds, expected both reused");
-            } else {
-                Require(outcomes[AddressDrawReuse::NotSpaceOnly] == 2 && outcomes.Total() == 2 && Builds() == built + 2, "address draw space reuse: repeated draws whose vertex buffer spans two allocations counted " + outcomes.Text() + " and " + std::to_string(Builds() - built) + " builds, expected both built for a region outside the space");
-            }
+            Require(outcomes[AddressDrawReuse::Reused] == 2 && outcomes.Total() == 2 && Builds() == built, "address draw space reuse: repeated draws whose vertex buffer spans two adjacent allocations, which the import window joins into one range of the space, counted " + outcomes.Text() + " and " + std::to_string(Builds() - built) + " builds, expected both reused");
         }
         scene.Store(scene.constants, 0, 95);
         {
             const auto built = Builds();
             const auto color = scene.DrawnColor();
             Require(color == 95, "address draw space reuse: a draw whose vertex buffer spans two allocations read " + std::to_string(color) + " after a CPU write into its constant instead of 95");
-            Require(!inPlace || Builds() == built, "address draw space reuse: with APS5_SPACE_IN_PLACE_REGIONS=1 a CPU write into the constant made a draw whose vertex buffer spans two allocations build again");
+            Require(Builds() == built, "address draw space reuse: a CPU write into the constant made a draw whose vertex buffer spans two adjacent allocations build again");
         }
         GuestAllocations::Mutation().Remove(joined.Data() + BlockBytes);
         second = false;

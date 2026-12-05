@@ -6158,6 +6158,7 @@ void pooledKeepSizeTests(const Context& shared) {
         const std::string mode = keep ? "with APS5_POOLED_BUFFER_KEEP_SIZE: " : "without APS5_POOLED_BUFFER_KEEP_SIZE: ";
         RuntimeSwitches::Assign(RuntimeSwitch::PooledBufferKeepSize, keep);
         auto fresh = shared;
+        fresh.limits.maxMemoryAllocationCount = std::max<std::uint32_t>(fresh.limits.maxMemoryAllocationCount, 64);
         fresh.bufferPool = std::make_shared<BufferPool>(fresh);
         auto larger = std::make_unique<Buffer>(fresh, 236, usage, Buffer::RangedUse{});
         auto smaller = std::make_unique<Buffer>(fresh, 140, usage, Buffer::RangedUse{});
