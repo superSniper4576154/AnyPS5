@@ -2579,7 +2579,7 @@ Recorder::DrawPassStart Recorder::StartDrawPass(std::uint64_t key, bool forced, 
     flushDeferredDispatch();
     auto& pass = open->renderPass;
     const bool contentsDiffer = pass.open && pass.secondaryContents != secondaryContents;
-    const auto coversPassStart = [&](VkAccessFlags covered, bool storeRunOpen) { return ExactBarriers() && !(storeRunOpen && !LabelRunsPerBatch()) && (covered & PassStartAccess) == PassStartAccess; };
+    const auto coversPassStart = [&](VkAccessFlags covered, bool storeRunOpen) { return ExactBarriers() && !(storeRunOpen && !LabelRunsPerBatch()) && (covered & PassStartReads()) == PassStartReads(); };
     if (!pass.open || forced || contentsDiffer || (countingSamples && segmentMode() && !segmentSlotReady(*open))) {
         const auto reason = !pass.open ? pass.closedBy : forced || contentsDiffer ? PassBreak::Forced : PassBreak::Segment;
         const bool storeRunOpen = open->run.open;
@@ -2647,7 +2647,7 @@ void Recorder::endOpenRenderPass(PassBreak by, bool barrier) {
     }
     if (pass.afterPass) pass.afterPass(open->graphicsState);
     EndGpuTiming(pass.timing);
-    open->coveredAccess = barrier ? VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | (passEndAccess & PassStartAccess) : 0;
+    open->coveredAccess = barrier ? VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | (passEndAccess & PassStartReads()) : 0;
     open->hostReadOwed = true;
     auto after = std::move(pass.afterEnd);
     pass = {};

@@ -112,7 +112,7 @@ Round Measure(const Context& context, AgcDriver::VulkanDevice& device, const Sha
     Draw(context, device, shaders);
     VkAccessFlags covered = 0;
     static_cast<void>(recorder.Commands(&covered));
-    round.passEndCovers = (covered & Recorder::PassStartAccess) == Recorder::PassStartAccess;
+    round.passEndCovers = (covered & Recorder::PassStartReads()) == Recorder::PassStartReads();
     recorder.MarkCovered(covered);
     round.coveredBarriers = BarriersOfFreshPass(context, device, shaders, mode + "a draw right after the pass-end barrier");
     static_cast<void>(recorder.Commands());

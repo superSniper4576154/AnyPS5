@@ -7178,7 +7178,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         recorder.NotePendingWrite(record.htileClear->first, record.htileClear->second);
     }
     recordStep(PhaseRecordMarks);
-    recorder.SplitAfterWriter();
+    if (Graphics::Recorder::KeepRenderPass()) recorder.SplitAfterWriter();
     // Only copied written buffers (and BDA fault checks) need work once the GPU is done; without them
     // the batch can signal its labels from the GPU.
     const bool completionNeeded = resources.NeedsCompletion() || record.htileClear.has_value();
