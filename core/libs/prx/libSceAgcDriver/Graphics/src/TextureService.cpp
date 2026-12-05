@@ -119,12 +119,13 @@ void PrimeBindlessTables(const Context& context, std::span<const BindlessTableRe
     for (const auto& registration : tables) static_cast<void>(context.textureService->Register(registration));
 }
 
-void ServeBindlessTables(const Context& context, Recorder& recorder, std::span<const BindlessTableRegistration> tables) {
-    if (context.textureService == nullptr) return;
+bool ServeBindlessTables(const Context& context, Recorder& recorder, std::span<const BindlessTableRegistration> tables) {
+    if (context.textureService == nullptr) return true;
     std::vector<std::uint64_t> served;
     served.reserve(tables.size());
     for (const auto& registration : tables) served.push_back(context.textureService->Register(registration));
     context.textureService->Serve(served, recorder);
+    return context.textureService->ServesSurfaces(served);
 }
 
 bool BindlessStatsRequested() {
@@ -914,6 +915,17 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
     table.Publish(recorder);
     std::lock_guard lock(mutex);
     totals.serveNanoseconds += Elapsed(started);
+}
+
+bool TextureService::ServesSurfaces(std::span<const std::uint64_t> ids) {
+    std::lock_guard lock(mutex);
+    for (const auto id : ids) {
+        const auto found = tables.find(id);
+        if (found == tables.end()) return true;
+        const auto& tracked = found->second;
+        if (tracked.state != TableState::Done || tracked.surfaceEpoch != surfaceEpoch || !tracked.surfaceKeys.empty() || !tracked.perUse.empty() || tracked.unmapped) return true;
+    }
+    return false;
 }
 
 std::uint64_t TextureService::PresentSerial(Recorder& recorder) {

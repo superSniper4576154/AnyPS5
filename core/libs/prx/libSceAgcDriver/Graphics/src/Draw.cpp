@@ -918,6 +918,16 @@ void completeSnapshotWrites(std::span<const GuestMemorySnapshot> snapshots) {
     }
 }
 
+constexpr std::size_t ForcedPassReasons = 10;
+constexpr std::array<const char*, ForcedPassReasons> ForcedPassNames{"index behind a GPU write", "capture", "reads its target", "GPU indirect", "mesh indirect", "tessellation capture", "bindless heap", "staged", "staged merge", "pixel LDS"};
+std::array<std::atomic<std::uint64_t>, ForcedPassReasons> forcedPasses{};
+
+void CountForcedPass(const std::array<bool, ForcedPassReasons>& forcedBy) {
+    for (std::size_t i = 0; i < ForcedPassReasons; ++i) {
+        if (forcedBy[i]) forcedPasses[i].fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 DrawProfile& Profile() {
     static DrawProfile profile;
     return profile;
@@ -990,6 +1000,13 @@ void reportDraw(const std::array<double, PhaseCount>& us, const ShaderResources:
         if (count == 0) continue;
         n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "%s%s %llu", listed ? ", " : " (", PassBreakNames[i], static_cast<unsigned long long>(count));
         listed = true;
+    }
+    bool forcedListed = false;
+    for (std::size_t i = 0; i < ForcedPassReasons && room(); ++i) {
+        const auto count = forcedPasses[i].exchange(0, std::memory_order_relaxed);
+        if (count == 0) continue;
+        n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "%s%s %llu", forcedListed ? ", " : "; forced by ", ForcedPassNames[i], static_cast<unsigned long long>(count));
+        forcedListed = true;
     }
     if (room()) n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "%s, %llu draws continued one; waited or synchronous because:", listed ? ")" : "", static_cast<unsigned long long>(profile.passesContinued));
     for (std::size_t i = SyncNone + 1; i < SyncCount && room(); ++i) {
@@ -3218,8 +3235,8 @@ bool serveBindlessTables(const Context& context, Recorder& recorder, std::span<c
     }
     std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
     if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
-    ServeBindlessTables(context, recorder, tables);
-    return true;
+    const bool surfaces = ServeBindlessTables(context, recorder, tables);
+    return surfaces || !Recorder::KeepRenderPass();
 }
 
 std::uint64_t timingVariant(std::span<const CompiledShader> shaders) {
@@ -3428,7 +3445,9 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     resources.RequireGuestBuffers();
     if (UsesMeshWindow(shaders)) PrepareMeshWindow(context);
     const bool parallelThis = ParallelAtlasEnabled() && !DrawFaultTokens() && state.depth.has_value() && !state.hasColorTarget && state.samples == 1u && !state.rasterizerDiscard && pipeline->DynamicRendering() && !pipeline->BindsColor() && !recorder->CountingSamples() && !gpuIndirect && !meshIndirect && !captured;
-    const auto start = recorder->StartDrawPass(passKey, inputs.indexInputBehindGpuWrite || capture || readsTarget || gpuIndirect || meshIndirect || captured || heap || !record.staged.empty() || mergePass == MergePass::Stage || PixelFunctionLdsSubgroup(shaders) != 0u, fenced, passAccess, parallelThis);
+    const std::array<bool, ForcedPassReasons> forcedBy{inputs.indexInputBehindGpuWrite, capture, readsTarget, gpuIndirect, meshIndirect, captured, heap, !record.staged.empty(), mergePass == MergePass::Stage, PixelFunctionLdsSubgroup(shaders) != 0u};
+    const auto start = recorder->StartDrawPass(passKey, std::ranges::any_of(forcedBy, [](bool forced) { return forced; }), fenced, passAccess, parallelThis);
+    if (start.reason == PassBreak::Forced) CountForcedPass(forcedBy);
     if (record.spaceKeep != nullptr) *record.spaceKeep = reserveSpaceKeep(*recorder, resources);
     for (const auto& target : record.multisampleTargets) KeepMultisampleTarget_nid_no_patch(target);
     const bool continued = start.continued;

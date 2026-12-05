@@ -2334,6 +2334,10 @@ bool Recorder::ExactBarriers() {
     return RuntimeSwitches::Set(RuntimeSwitch::ExactBarriers);
 }
 
+bool Recorder::KeepRenderPass() {
+    return RuntimeSwitches::Set(RuntimeSwitch::KeepRenderPass);
+}
+
 std::uint32_t Recorder::PeekUnorderedDispatch() {
     return nextDispatchOrder.unordered || ExactBarriers() ? nextDispatchOrder.queueKey : 0u;
 }
@@ -2548,8 +2552,13 @@ std::uint64_t Recorder::ReapsWithWork() {
     return holdCounters.reapsWithWork;
 }
 
-VkCommandBuffer Recorder::Commands(VkAccessFlags* coveredAccess) {
+namespace {
+void notePassClose(const void* site);
+}
+
+[[gnu::noinline]] VkCommandBuffer Recorder::Commands(VkAccessFlags* coveredAccess) {
     ensureOpen();
+    if (open->renderPass.open) notePassClose(__builtin_return_address(0));
     flushDeferredDispatch();
     // Work recorded after a draw's render pass or an inline store run must see their writes: the
     // pass's end and the run's trailing barrier go in first (a per-batch run waits for Submit, or
@@ -3061,6 +3070,7 @@ void countBarrierSite(const void* site, std::size_t which, std::uint32_t count) 
 }
 
 constexpr std::size_t BarrierCallSite = CommandClasses;
+constexpr std::size_t PassCloseSite = CommandClasses + 1u;
 std::atomic<std::uint64_t> barrierCalls{0}, barrierCallsTotal{0};
 std::atomic<PFN_vkGetDeviceProcAddr> realDeviceProc{nullptr};
 std::atomic<PFN_vkCmdPipelineBarrier> realPipelineBarrier{nullptr};
@@ -3092,7 +3102,7 @@ std::string barrierSiteReport(std::uint64_t presents, std::uint64_t& total) {
         const auto count = slot.count.exchange(0, std::memory_order_relaxed);
         if (count == 0) continue;
         const auto key = slot.key.load(std::memory_order_relaxed);
-        if (static_cast<std::size_t>(key >> 56u) - 1u != BarrierCallSite) total += count;
+        if (static_cast<std::size_t>(key >> 56u) - 1u < CommandClasses) total += count;
         entries.push_back({key, count});
     }
     std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.count > b.count; });
@@ -3102,7 +3112,7 @@ std::string barrierSiteReport(std::uint64_t presents, std::uint64_t& total) {
         char text[128];
         const auto which = static_cast<std::size_t>(entries[i].key >> 56u) - 1u;
         const auto* site = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(entries[i].key & BarrierSiteAddressMask));
-        std::snprintf(text, sizeof(text), " %s@+0x%llx %.0f", which < CommandClasses ? CommandClassNames[which] : which == BarrierCallSite ? "call" : "?",GuestMemory::CodeOffset(site), static_cast<double>(entries[i].count) / frames);
+        std::snprintf(text, sizeof(text), " %s@+0x%llx %.0f", which < CommandClasses ? CommandClassNames[which] : which == BarrierCallSite ? "call" : which == PassCloseSite ? "pass-close" : "?",GuestMemory::CodeOffset(site), static_cast<double>(entries[i].count) / frames);
         report += text;
     }
     return report;
@@ -3133,6 +3143,10 @@ std::uint64_t timingBatches = 0;
 bool DrawOrGpuProfiled() {
     static const bool profiled = std::getenv("APS5_PROFILE_DRAW") != nullptr || Recorder::GpuTimingEnabled();
     return profiled;
+}
+
+void notePassClose(const void* site) {
+    if (DrawOrGpuProfiled()) countBarrierSite(site, PassCloseSite, 1);
 }
 
 }
