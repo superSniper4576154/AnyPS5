@@ -86,6 +86,7 @@ public:
         std::uint64_t firstDiffersHeap = 0;
         std::uint64_t firstSameHash = 0;
         std::uint64_t firstEmpty = 0;
+        std::uint64_t entryCopyBytes = 0;
         std::uint64_t missesExpired = 0;
         std::uint64_t missesAbsent = 0;
         std::uint64_t retainedHits = 0;
@@ -104,6 +105,7 @@ public:
         std::uint64_t unavailable = 0;
         std::uint64_t refused = 0;
         std::uint64_t failed = 0;
+        std::uint64_t cpuCopyBytes = 0;
     };
     static TableMemoryStats TableMemoryCounters();
     static void ReportTableMemory();

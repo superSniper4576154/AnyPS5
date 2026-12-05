@@ -161,9 +161,18 @@ Built Build(const AgcDriver::Graphics::Context& context, bool expectDevice, cons
     Built built{std::make_unique<GuestBufferMemory>(context), nullptr};
     built.memory->AcquireRegistered();
     built.memory->Upload(true);
+    const auto before = BdaResources::TableMemoryCounters();
     built.bda = std::make_unique<BdaResources>(context, *built.memory);
+    const auto made = BdaResources::TableMemoryCounters();
     const auto ranges = built.memory->AddressRanges();
     const auto bytes = built.bda->TableBytes();
+    const auto read = BdaResources::TableMemoryCounters();
+    Require(built.bda->TableBytes().data() == bytes.data() && BdaResources::TableMemoryCounters().cpuCopyBytes == read.cpuCopyBytes, "BDA table memory: " + what + " copied its table again for a second read");
+    if (made.deviceMade != before.deviceMade) {
+        const bool cheap = AgcDriver::Graphics::CheapComputePrepare();
+        Require(made.cpuCopyBytes - before.cpuCopyBytes == (cheap ? 0u : bytes.size()), "BDA table memory: " + what + (cheap ? " made a CPU copy of a new device-local table with APS5_CHEAP_COMPUTE_PREPARE" : " made no CPU copy of a new device-local table"));
+        Require(read.cpuCopyBytes - made.cpuCopyBytes == (cheap ? bytes.size() : 0u), "BDA table memory: " + what + (cheap ? " did not copy its device-local table on the first read" : " copied its device-local table again on the first read"));
+    }
     const ShaderRecompiler::BdaAbi::Header header{ShaderRecompiler::BdaAbi::Version, static_cast<std::uint32_t>(ranges.size()), sizeof(Range), 0};
     Require(!ranges.empty() && bytes.size() == sizeof(header) + ranges.size() * sizeof(Range) && built.bda->Table().range == bytes.size(), "BDA table memory: " + what + " has a table of another size than its ranges");
     Require(std::memcmp(bytes.data(), &header, sizeof(header)) == 0 && std::memcmp(bytes.data() + sizeof(header), ranges.data(), ranges.size() * sizeof(Range)) == 0, "BDA table memory: " + what + " has a table other than its ranges");
@@ -263,7 +272,7 @@ int main() {
         Scenario(*device, context, pieces, 8, Fault::NoHeadroom, on, available, "a table without headroom");
         Scenario(*device, context, pieces, 9, Fault::AllocationFails, on, available, "a table whose allocation fails");
         Scenario(*device, context, pieces, 16, Fault::None, on, available, "a table after the failures");
-        std::printf("BDA table memory tests passed (switch %s, device-local host-visible memory %s)\n", on ? "on" : "off", available ? "available" : "missing");
+        std::printf("BDA table memory tests passed (switch %s, device-local host-visible memory %s, APS5_CHEAP_COMPUTE_PREPARE %s)\n", on ? "on" : "off", available ? "available" : "missing", AgcDriver::Graphics::CheapComputePrepare() ? "on" : "off");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

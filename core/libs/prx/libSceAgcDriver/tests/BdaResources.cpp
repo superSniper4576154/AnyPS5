@@ -5005,6 +5005,90 @@ bool RunSparseBufferHoleTests(const Context& context, const BdaTestAccess& acces
     return passed;
 }
 
+void RunCheapComputePrepareTableTests(const Context& context, const BdaTestAccess& access) {
+    const SpaceGenerationBumpOff cachePolicy;
+    using ShaderRecompiler::BdaAbi::Range;
+    constexpr std::size_t piece = 65536;
+    void* block = ::operator new(piece, std::align_val_t{piece});
+    std::memset(block, 0x5a, piece);
+    auto importing = context;
+    importing.hostImportAlignment = piece;
+    const auto change = [&](bool add) {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        if (add) GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, block, piece, true, true, true);
+        else GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, block);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    };
+    change(true);
+    alignas(256) static std::array<std::byte, 512> source{};
+    const auto address = reinterpret_cast<std::uint64_t>(source.data());
+    std::array<std::byte, 512> first{};
+    std::array<std::byte, 512> second{};
+    first.fill(std::byte{0x31});
+    second.fill(std::byte{0x32});
+    struct Build {
+        std::unique_ptr<GuestBufferMemory> memory;
+        std::unique_ptr<BdaResources> bda;
+        std::uint64_t device = 0;
+        std::vector<std::byte> table;
+    };
+    const auto check = [](const Build& built, const std::string& what) {
+        const auto ranges = built.memory->AddressRanges();
+        const auto bytes = built.bda->TableBytes();
+        const ShaderRecompiler::BdaAbi::Header header{ShaderRecompiler::BdaAbi::Version, static_cast<std::uint32_t>(ranges.size()), sizeof(Range), 0};
+        Require(bytes.size() == sizeof(header) + ranges.size() * sizeof(Range) && built.bda->Table().range == bytes.size(), "cheap compute prepare: " + what + " has a table of another size than its ranges");
+        Require(std::memcmp(bytes.data(), &header, sizeof(header)) == 0 && (ranges.empty() || std::memcmp(bytes.data() + sizeof(header), ranges.data(), ranges.size() * sizeof(Range)) == 0), "cheap compute prepare: " + what + " has a table other than its own ranges");
+        Require(std::vector<std::byte>(bytes.begin(), bytes.end()) == built.table, "cheap compute prepare: " + what + " has a table that changed after its build");
+    };
+    const auto build = [&](std::span<const std::byte> bytes, const std::string& what) {
+        Build result;
+        result.memory = std::make_unique<GuestBufferMemory>(importing);
+        result.memory->AcquireRegistered();
+        result.memory->AddSnapshot({address, bytes});
+        result.memory->Upload(true);
+        const auto ranges = result.memory->AddressRanges();
+        const auto found = std::find_if(ranges.begin(), ranges.end(), [&](const Range& range) { return range.begin == address; });
+        Require(found != ranges.end() && found->end == address + bytes.size(), "cheap compute prepare: " + what + " has no BDA table entry for its snapshot");
+        result.device = found->deviceAddress;
+        const auto held = access.addressBytes(result.device);
+        Require(held.size() >= bytes.size() && std::memcmp(held.data(), bytes.data(), bytes.size()) == 0, "cheap compute prepare: " + what + " has a device copy without its bytes");
+        result.bda = std::make_unique<BdaResources>(importing, *result.memory);
+        const auto table = result.bda->TableBytes();
+        result.table.assign(table.begin(), table.end());
+        check(result, what);
+        return result;
+    };
+    const bool spaces = AddressSpaceCounters().enabled;
+    for (const bool cheap : {false, true}) {
+        SetCheapComputePrepare(cheap);
+        const std::string mode = cheap ? " (switch on)" : " (switch off)";
+        const auto before = BdaResources::TableCacheCounters();
+        auto a = build(first, "a build" + mode);
+        auto b = build(first, "the same build again" + mode);
+        auto c = build(second, "a build with other snapshot bytes" + mode);
+        auto d = build(first, "the first bytes after the other ones" + mode);
+        const auto after = BdaResources::TableCacheCounters();
+        Require(a.device == b.device && c.device != a.device, "cheap compute prepare: snapshot device copies do not follow their bytes" + mode);
+        Require(b.bda->Table().buffer == a.bda->Table().buffer && (d.device != a.device || d.bda->Table().buffer == a.bda->Table().buffer), "cheap compute prepare: builds with the same ranges do not share their BDA table" + mode);
+        Require(c.bda->Table().buffer != a.bda->Table().buffer && (d.device == a.device || d.bda->Table().buffer != a.bda->Table().buffer), "cheap compute prepare: a build whose snapshot moved took the table of the old copy" + mode);
+        for (const auto* item : {&a, &b, &c, &d}) check(*item, "a build checked after the others" + mode);
+        if (spaces) {
+            Require(a.memory->CachedAddressTable().has_value() && c.memory->CachedAddressTable().has_value(), "cheap compute prepare: a build over the address space has no cached BDA table" + mode);
+            const auto copied = after.entryCopyBytes - before.entryCopyBytes;
+            Require(cheap ? copied == 0 : copied != 0, cheap ? "cheap compute prepare: the BDA table cache copied the ranges of a cached address table with the switch on" : "cheap compute prepare: the BDA table cache made no copy of a cached address table with the switch off");
+        }
+        for (auto* item : {&a, &b, &c, &d}) {
+            item->bda.reset();
+            item->memory->WriteBack();
+        }
+        ClearSnapshotCopies(importing.device);
+        ClearUploadCopies(importing.device);
+    }
+    SetCheapComputePrepare(false);
+    change(false);
+    ::operator delete(block, std::align_val_t{piece});
+}
+
 void RunHeapMirrorUnwatchTests(const Context& context, const BdaTestAccess& access, bool throughImport) {
     const SpaceGenerationBumpOff cachePolicy;
     constexpr std::size_t block = 65536;
