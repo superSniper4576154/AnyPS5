@@ -1662,7 +1662,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, R
         state->window = window->context;
         APS5_LOG_OUT("Vulkan surface created surface=%p window=%p", reinterpret_cast<void*>(state->surface), state->window);
     }
-    state->deviceProc = state->InstanceFunction<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr");
+    state->deviceProc = Graphics::Recorder::CountingDeviceProc(state->InstanceFunction<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr"));
     const auto enumerate = state->InstanceFunction<PFN_vkEnumeratePhysicalDevices>("vkEnumeratePhysicalDevices");
     std::uint32_t count = 0;
     check(enumerate(state->instance, &count, nullptr), "vkEnumeratePhysicalDevices");
@@ -6860,7 +6860,19 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     bool unordered = false;
     const auto overlapQueue = Graphics::Recorder::TakeDispatchOrder(unordered);
     const auto* groupLimit = state->properties.limits.maxComputeWorkGroupCount;
-    const bool overlapCapable = !split && overlapQueue != 0 && Graphics::Recorder::DispatchOverlapEnabled() && arguments == 0 && argumentImport == nullptr && record.threadGroup == std::array<std::uint32_t, 3>{} && record.shader->program->workgroupMemoryDwords == 0 && state->checkpointMarker == nullptr && state->bufferMarker == nullptr && record.x <= groupLimit[0] && record.y <= groupLimit[1] && record.z <= groupLimit[2] && !resources.HasHostGpuCopies();
+    using OverlapRefusal = Graphics::Recorder::OverlapRefusal;
+    const auto overlapRefusal = split ? OverlapRefusal::SplitLanes
+        : overlapQueue == 0 ? OverlapRefusal::NoOrder
+        : !Graphics::Recorder::DispatchOverlapEnabled() ? OverlapRefusal::Disabled
+        : arguments != 0 || argumentImport != nullptr ? OverlapRefusal::Indirect
+        : record.threadGroup != std::array<std::uint32_t, 3>{} ? OverlapRefusal::ThreadGroup
+        : record.shader->program->workgroupMemoryDwords != 0 ? OverlapRefusal::WorkgroupMemory
+        : state->checkpointMarker != nullptr || state->bufferMarker != nullptr ? OverlapRefusal::Markers
+        : record.x > groupLimit[0] || record.y > groupLimit[1] || record.z > groupLimit[2] ? OverlapRefusal::GroupLimit
+        : resources.HasHostGpuCopies() ? OverlapRefusal::HostCopies
+        : OverlapRefusal::Capable;
+    Graphics::Recorder::CountOverlapRefusal(overlapRefusal);
+    const bool overlapCapable = overlapRefusal == OverlapRefusal::Capable;
     std::vector<Graphics::Recorder::RunAccess> runAccesses;
     if (overlapCapable) resources.RunAccesses(runAccesses, record.dataRefresh != RecordedDispatch::DataRefresh::None);
     if (overlapCapable && pool != nullptr && Graphics::Recorder::ExactBarriers()) {

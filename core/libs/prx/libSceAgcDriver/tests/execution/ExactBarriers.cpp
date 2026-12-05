@@ -243,9 +243,17 @@ void DefaultRound(int round) {
 
 }
 
+void CountedRound(bool profiled) {
+    const auto before = Recorder::PipelineBarrierCalls();
+    static_cast<void>(DeclaredBuilds(ComputeQueue, true));
+    static_cast<void>(ReadAfterWrite(GraphicsQueue, true));
+    const auto calls = Recorder::PipelineBarrierCalls() - before;
+    if (profiled) check(calls != 0, "under APS5_PROFILE_DRAW the device's vkCmdPipelineBarrier calls were not counted");
+    else check(calls == 0, std::to_string(calls) + " vkCmdPipelineBarrier calls were counted without APS5_PROFILE_DRAW");
+}
+
 int main(int argc, char** argv) {
-    static_cast<void>(argc);
-    static_cast<void>(argv);
+    const bool counted = argc > 1 && std::strcmp(argv[1], "--counted") == 0;
     try {
         {
             const auto probe = OpenVulkanTestDevice();
@@ -259,6 +267,12 @@ int main(int argc, char** argv) {
         for (auto& target : Targets) target = NewBlock();
         Copied = NewBlock();
 
+        if (counted) {
+            CountedRound(std::getenv("APS5_PROFILE_DRAW") != nullptr);
+            LibcRunShutdown_nid_postfix();
+            std::puts("exact barriers: vkCmdPipelineBarrier calls counted");
+            return 0;
+        }
         for (int round = 0; round < 2; ++round) {
             Assign(RuntimeSwitch::ExactBarriers, false);
             DefaultRound(round);
