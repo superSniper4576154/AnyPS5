@@ -189,7 +189,7 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
     const auto fail = [&](std::uint32_t condition, BdaAbi::FaultReason reason) { leaveIf(condition, records(reason) ? constant(static_cast<std::uint32_t>(reason)) : 0u); };
     const auto failFirst = [&](std::initializer_list<std::pair<std::uint32_t, BdaAbi::FaultReason>> checks) {
         const bool record = std::ranges::any_of(checks, [&](const auto& check) { return records(check.second); });
-        if (!record) {
+        if (recordFaults && !record) {
             auto failed = ConstantBool(state, false);
             bool first = true;
             for (const auto& check : checks) {
@@ -203,7 +203,7 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
         for (auto check = std::rbegin(checks); check != std::rend(checks); ++check) {
             reason = Select(state, u32, check->first, constant(static_cast<std::uint32_t>(check->second)), reason);
         }
-        leaveIf(binary(spv::OpINotEqual, boolean, reason, constant(0u)), reason);
+        leaveIf(binary(spv::OpINotEqual, boolean, reason, constant(0u)), recordFaults ? reason : 0u);
     };
     const auto length = state.module.AllocateId();
     state.module.AddFunction(spv::OpArrayLength, u32, length, state.bdaPagetableVariable, 0u);

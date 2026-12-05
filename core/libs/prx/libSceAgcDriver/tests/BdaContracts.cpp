@@ -7,6 +7,7 @@
 #include <spirv/unified1/GLSL.std.450.h>
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <map>
 #include <span>
 #include <stdexcept>
@@ -438,6 +439,42 @@ SpirvFunctionCensus CensusOf(std::span<const std::uint32_t> words) {
     return census;
 }
 
+std::uint64_t WordsHash(std::span<const std::uint32_t> words) {
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    for (const auto word : words) {
+        hash ^= word;
+        hash *= 0x100000001b3ull;
+    }
+    return hash;
+}
+
+void RunLeanOffIdentityTests() {
+    const std::array<std::uint32_t, 2> stored{7u, 9u};
+    const std::array<std::vector<std::uint32_t>, 10> modules{
+        MakeBdaTestShader(0x1000, 32),
+        MakeBdaTestShader(0x1000, 8, -4),
+        MakeBdaDwordReadTestShader(0x1000, 4, false, true),
+        MakeBdaDwordReadTestShader(0x1000, 3, true, false),
+        MakeBdaSpanReadTestShader(0x1000, 4, 0xfu, false, true),
+        MakeBdaSpanReadTestShader(0x1000, 8, 0x5u, true, false),
+        MakeBdaStoreTestShader(0x1000, 7, 32, false),
+        MakeBdaWriteTestShader(0x1000, 7, 16, true),
+        MakeBdaDwordWriteTestShader(0x1000, static_cast<std::uint32_t>(stored.size()), stored.data()),
+        MakeBdaStoreLoadTestShader(0x1000, 0x2000, 5, 32),
+    };
+    const std::array<std::uint64_t, 10> expected{0xec5789a95d6cab40ull, 0xc5edbcbf06fa4235ull, 0x73194aa100d6fd1full, 0xa93b6f8c21d04f1aull, 0xb16f4eca6b02cdf7ull, 0xaf997898f60ea493ull, 0xc8e0a305bea2147full, 0xe6f3653e4023391bull, 0x69210267f245dd0dull, 0xdc5d5a9726581b0bull};
+    std::string actual;
+    bool same = true;
+    for (std::size_t index = 0; index < modules.size(); ++index) {
+        const auto hash = WordsHash(modules[index]);
+        char text[32];
+        std::snprintf(text, sizeof(text), "0x%016llxull, ", static_cast<unsigned long long>(hash));
+        actual += text;
+        same = same && hash == expected[index];
+    }
+    AgcDriver::Graphics::Require(same, "BDA modules built without a lean mask differ from the modules before the lean variant existed: " + actual);
+}
+
 void RunLeanSelectorTests() {
     namespace Lean = AgcDriver::Graphics::LeanShaderVariant;
     namespace Abi = ShaderRecompiler::BdaAbi;
@@ -473,6 +510,7 @@ void RunLeanVariantStaticTests() {
     namespace Abi = ShaderRecompiler::BdaAbi;
     using AgcDriver::Graphics::Require;
     RunLeanSelectorTests();
+    RunLeanOffIdentityTests();
     const auto normal = CensusOf(MakeBdaTestShader(0x1000, 32));
     const auto lean = CensusOf(MakeBdaTestShader(0x1000, 32, 0, Abi::LeanAll));
     const auto records = CensusOf(MakeBdaTestShader(0x1000, 32, 0, Abi::LeanHeaderChecks));
