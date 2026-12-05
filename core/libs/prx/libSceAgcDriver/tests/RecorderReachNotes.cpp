@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include <algorithm>
 #include <array>
@@ -164,6 +165,11 @@ void NoteReach(Recorder& recorder, const Ranges& ranges, bool shared) {
     else recorder.NotePendingReach(ranges);
 }
 
+void NoteReachList(Recorder& recorder, const std::shared_ptr<const Recorder::ReadList>& list, bool shared) {
+    if (shared) recorder.NotePendingReachList(list);
+    else recorder.NotePendingReach(*list);
+}
+
 std::string Merged(Ranges ranges) {
     std::sort(ranges.begin(), ranges.end());
     Ranges merged;
@@ -198,7 +204,7 @@ std::vector<std::string> Transcript(std::uint32_t seed, bool shared, std::array<
     std::vector<std::uint64_t> lastNoteOf{0};
     std::vector<std::pair<std::uint64_t, std::uint64_t>> labels;
     std::uint64_t stamp = 0;
-    const std::array lists{RandomList(random), RandomList(random), RandomList(random)};
+    const std::array lists{std::make_shared<const Recorder::ReadList>(RandomList(random)), std::make_shared<const Recorder::ReadList>(RandomList(random)), std::make_shared<const Recorder::ReadList>(RandomList(random))};
     for (std::size_t operation = 1; operation <= 60; ++operation) {
         const Recorder::WriterScope writer(Queues[random() % Queues.size()]);
         const auto address = Base + random() % (Span / 4) * 4;
@@ -210,7 +216,7 @@ std::vector<std::string> Transcript(std::uint32_t seed, bool shared, std::array<
             case 3:
             case 4:
             case 5:
-            case 6: NoteReach(recorder, lists[random() % lists.size()], shared); break;
+            case 6: NoteReachList(recorder, lists[random() % lists.size()], shared); break;
             case 7:
             case 8: {
                 const std::uint32_t value = random();
@@ -308,16 +314,26 @@ void SharedListsAnswerLikeEntries() {
     Recorder::SetOrderedReadModeForTest(Recorder::OrderedReads::On);
     static_cast<void>(StorageTexture::FlushPending(Base, Span, nullptr, "test start"));
     std::array<std::size_t, 3> answers{};
+    const auto skipped = Recorder::ReachNotesDeduplicated();
     for (std::uint32_t seed = 1; seed <= 150 && failures == 0; ++seed) {
         const auto entries = Transcript(seed, false, answers);
         const auto shared = Transcript(seed, true, answers);
+        RuntimeSwitches::Assign(RuntimeSwitch::ReachNoteDedup, true);
+        const auto deduplicated = Transcript(seed, true, answers);
+        RuntimeSwitches::Assign(RuntimeSwitch::ReachNoteDedup, false);
         for (std::size_t line = 0; line < entries.size(); ++line) {
             if (entries[line] == shared[line]) continue;
             Expect(false, "seed " + std::to_string(seed) + ": shared reach lists answer differently from reach noted range by range\nranges: " + entries[line] + "\nshared: " + shared[line]);
             break;
         }
+        for (std::size_t line = 0; line < entries.size(); ++line) {
+            if (entries[line] == deduplicated[line]) continue;
+            Expect(false, "seed " + std::to_string(seed) + ": deduplicated reach notes answer differently from reach noted range by range\nranges: " + entries[line] + "\ndeduplicated: " + deduplicated[line]);
+            break;
+        }
     }
     Expect(failures != 0 || (answers[0] != 0 && answers[1] != 0 && answers[2] != 0), "the random sequences overwrote " + std::to_string(answers[0]) + " labels, reached " + std::to_string(answers[1]) + " queries and left " + std::to_string(answers[2]) + " reached ones unordered; every count must be above zero");
+    Expect(failures != 0 || Recorder::ReachNotesDeduplicated() > skipped, "APS5_REACH_NOTE_DEDUP skipped no repeated reach note in the random sequences");
     Recorder::SetOrderedReadModeForTest(std::nullopt);
 }
 
@@ -378,6 +394,71 @@ void InactiveRecorderSeesItsList() {
     Expect(recorder.PendingReachOverlaps(Base + 0x1000, 4) && recorder.PendingWriteOverlaps(Base + 0x1000, 4), "a recorder that is no longer active missed the shared list noted after its last published pending writes");
 }
 
+void DedupSkipsOnlyRepeats() {
+    mock = MockDevice{};
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Recorder recorder(mockContext());
+    recorder.Activate();
+    RuntimeSwitches::Assign(RuntimeSwitch::ReachNoteDedup, true);
+    const auto list = std::make_shared<const Recorder::ReadList>(Ranges{{Base, Base + 64}, {Base + 0x100, Base + 0x140}});
+    const auto skipped = Recorder::ReachNotesDeduplicated();
+    const auto notes = recorder.WriteNoteCount();
+    recorder.NotePendingReachList(list);
+    recorder.NotePendingReachList(list);
+    Expect(Recorder::ReachNotesDeduplicated() == skipped + 1, "a shared list noted twice in a row was not deduplicated");
+    Expect(recorder.WriteNoteCount() == notes + 2 && recorder.NewestWriteNote(Base + 0x100, 4) == recorder.WriteNoteCount(), "a deduplicated reach note is not the newest writer of its ranges");
+    Expect(recorder.PendingReachOverlaps(Base + 0x100, 4) && recorder.PendingWriteOverlaps(Base + 0x13c, 4), "a deduplicated shared list is no longer pending");
+    const auto snapshot = Recorder::PendingWriteSnapshot();
+    Expect(Recorder::SnapshotOverlaps(snapshot.get(), Base + 0x13c, 4), "a deduplicated shared list left the published pending writes");
+    recorder.NotePendingWrite(Base + 0x1000, 4);
+    recorder.NotePendingReachList(list);
+    Expect(Recorder::ReachNotesDeduplicated() == skipped + 1, "a shared list noted again after a write was deduplicated");
+    Expect(recorder.WriteNoteCount() == notes + 4 && recorder.NewestWriteNote(Base, 4) == recorder.WriteNoteCount(), "a shared list noted again after a write is not the newest writer of its ranges");
+    {
+        const Recorder::WriterScope writer(Queues[1]);
+        recorder.NotePendingReachList(list);
+    }
+    Expect(Recorder::ReachNotesDeduplicated() == skipped + 2 && recorder.NewestWriteNote(Base + 0x100, 4) == recorder.WriteNoteCount(), "a shared list noted again by another queue is not its newest writer");
+    const std::uint32_t value = 7;
+    Recorder::NoteQueuedLabel(Base + 0x104, std::as_bytes(std::span(&value, 1)), 1, Queues[0]);
+    recorder.NotePendingReachList(list);
+    Recorder::ForgetQueuedLabels();
+    Expect(Recorder::ReachNotesDeduplicated() == skipped + 2, "a shared list noted again after a label entered the table was deduplicated");
+    RuntimeSwitches::Assign(RuntimeSwitch::ReachNoteDedup, false);
+    const auto before = recorder.WriteNoteCount();
+    recorder.NotePendingReachList(list);
+    recorder.NotePendingReachList(list);
+    Expect(Recorder::ReachNotesDeduplicated() == skipped + 2 && recorder.WriteNoteCount() == before + 2, "a repeated shared list was deduplicated with APS5_REACH_NOTE_DEDUP off");
+    recorder.Sync();
+    Expect(!recorder.PendingReachOverlaps(Base, 4), "a finished batch's deduplicated list is still pending");
+}
+
+void OwnedReadsAnswerQueries(bool lazy) {
+    mock = MockDevice{};
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Recorder recorder(mockContext());
+    recorder.Activate();
+    RuntimeSwitches::Assign(RuntimeSwitch::LazyReadNotes, lazy);
+    const auto owned = Recorder::ReadCounts().ownedLists;
+    const auto label = std::string(lazy ? "with" : "without") + " APS5_LAZY_READ_NOTES: ";
+    recorder.NotePendingReadsOwned(Ranges{{Base + 0x200, Base + 0x240}, {Base, Base + 0x40}, {Base + 0x20, Base + 0x80}}, Recorder::ReadKind::DispatchElement);
+    Expect(Recorder::ReadCounts().ownedLists == owned + (lazy ? 1 : 0), label + "the owned read list count moved by " + std::to_string(Recorder::ReadCounts().ownedLists - owned));
+    for (const auto at : {Base, Base + 0x3c, Base + 0x70, Base + 0x7f, Base + 0x200, Base + 0x23f}) {
+        Expect(recorder.PendingReadOverlaps(at, 1), label + "an owned read list missed the read at +" + std::to_string(at - Base));
+    }
+    for (const auto at : {Base + 0x80, Base + 0x100, Base + 0x1ff, Base + 0x240}) {
+        Expect(!recorder.PendingReadOverlaps(at, 1), label + "an owned read list reported a read at +" + std::to_string(at - Base));
+    }
+    Expect(recorder.PendingReadOverlaps(Base + 0x100, 0x101), label + "an owned read list missed a query spanning a gap into a read");
+    const auto read = recorder.DescribePendingRead(Base + 0x210, 4);
+    Expect(read.has_value() && read->kind == Recorder::ReadKind::DispatchElement && read->open, label + "an owned read list was not described as an open dispatch read");
+    recorder.Submit();
+    Expect(recorder.PendingReadOverlaps(Base + 0x20, 4), label + "an owned read list in flight is no longer pending");
+    recorder.Sync();
+    Expect(!recorder.PendingReadOverlaps(Base + 0x20, 4) && !recorder.DescribePendingRead(Base + 0x210, 4).has_value(), label + "a finished batch's owned read list is still pending");
+    RuntimeSwitches::Assign(RuntimeSwitch::LazyReadNotes, false);
+}
+
 }
 
 int main() {
@@ -391,6 +472,9 @@ int main() {
         ListIsPublishedBeforeItsSubmit();
         ListLivesWithItsBatch();
         InactiveRecorderSeesItsList();
+        DedupSkipsOnlyRepeats();
+        OwnedReadsAnswerQueries(true);
+        OwnedReadsAnswerQueries(false);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

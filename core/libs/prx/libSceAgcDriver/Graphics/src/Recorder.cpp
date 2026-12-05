@@ -71,6 +71,7 @@ namespace AgcDriver::Graphics {
 namespace {
 
 Recorder* activeRecorder = nullptr;
+std::uint64_t activations = 0;
 
 bool DrawProfiled() {
     static const bool profiled = std::getenv("APS5_PROFILE_DRAW") != nullptr;
@@ -869,7 +870,8 @@ bool KeyStoresEach() {
 std::atomic<std::uint64_t> queuedLabelsNoted{0}, queuedLabelsOverRecorded{0}, queuedLabelHits{0}, queuedLabelHookRecords{0}, queuedLabelHookInCompletion{0};
 // Read-tracking counters (Recorder::ReadCounts), relaxed: they are only reported.
 constexpr std::size_t ReadKinds = static_cast<std::size_t>(Recorder::ReadKind::Count);
-ProfileCounter readsNoted, readQueries, readStaleIgnored;
+ProfileCounter readsNoted, readQueries, readStaleIgnored, ownedReadLists;
+std::atomic<std::uint64_t> reachNotesDeduplicated{0};
 ProfileCounter readHits[ReadKinds];
 
 bool ReadTrackingEnabled() {
@@ -2241,6 +2243,7 @@ Recorder* Recorder::Active() {
 
 void Recorder::Activate() {
     activeRecorder = this;
+    ++activations;
     {
         std::lock_guard tableLock(labelTableMutex);
         labelTableOwner = this;
@@ -2432,6 +2435,7 @@ void Recorder::NoteQueuedLabel(std::uint64_t address, std::span<const std::byte>
         std::memcpy(&value, bytes.data() + offset, 4);
         if (const auto found = recorded.find(address + offset); found != recorded.end() && found->second.batch != nullptr) queuedLabelsOverRecorded.fetch_add(1, std::memory_order_relaxed);
         table.insert_or_assign(address + offset, LabelEntry{value, queue, stamp, nullptr});
+        labelTableOwner->labelInsertions.fetch_add(1, std::memory_order_release);
     }
     labelTableOwner->recordedLabels.store(recorded.size(), std::memory_order_relaxed);
 }
@@ -5284,6 +5288,10 @@ void Recorder::NotePendingReach(std::span<const std::pair<std::uint64_t, std::ui
     notePendingRanges(ranges, ReachValue);
 }
 
+std::uint64_t Recorder::ReachNotesDeduplicated() {
+    return reachNotesDeduplicated.load(std::memory_order_relaxed);
+}
+
 bool Recorder::SharedReachNotes() {
     static const bool enabled = [] {
         const char* value = std::getenv("APS5_SHARED_REACH_NOTES");
@@ -5308,24 +5316,34 @@ void Recorder::NotePendingReachList(std::shared_ptr<const ReadList> ranges) {
     }
     GuestMemory::ForgetKnownZero(*ranges);
     GuestBufferMemory::NoteGpuReach(*ranges);
+    const bool repeat = RuntimeSwitches::Set(RuntimeSwitch::ReachNoteDedup) && activeRecorder == this && reachNoteActivation == activations && open != nullptr && !open->reachLists.empty() && open->reachLists.back().ranges == ranges && open->reachLists.back().note == writeNoteCount && open->reachLists.back().position == open->writes.size() && reachNoteLabelInsertions == labelInsertions.load(std::memory_order_acquire) && reachNotePublish == publishGeneration.load(std::memory_order_acquire);
     ensureOpen();
+    reachNoteLabelInsertions = labelInsertions.load(std::memory_order_acquire);
+    reachNoteActivation = activations;
     open->reachLists.push_back({ranges, open->writes.size(), writeNoteCount + 1, writerQueue, writerSource});
     ++writeNoteCount;
-    if (published != nullptr && !SnapshotCoversAll(published.get(), *ranges)) published = nullptr;
+    if (!repeat && published != nullptr && !SnapshotCoversAll(published.get(), *ranges)) published = nullptr;
     if (activeRecorder == this) {
         if (OrderedReadMode() != OrderedReads::Off) {
             for (const auto& [begin, end] : *ranges) IndexOrderedWrite(open.get(), begin, end, writerQueue, writeNoteCount);
         }
         notedWrites.store(writeNoteCount, std::memory_order_release);
     }
-    markOverwritten(*ranges);
-    if (activeRecorder == this) writeGeneration.fetch_add(1, std::memory_order_release);
-    if (SnapshotCoversAll(pendingWrites.load(std::memory_order_acquire).get(), *ranges)) {
-        snapshotCovered += ranges->size();
+    if (repeat) {
+        reachNotesDeduplicated.fetch_add(1, std::memory_order_relaxed);
     } else {
-        publishPendingWrites(*ranges);
-        std::atomic_thread_fence(std::memory_order_seq_cst);
+        markOverwritten(*ranges);
     }
+    if (activeRecorder == this) writeGeneration.fetch_add(1, std::memory_order_release);
+    if (!repeat) {
+        if (SnapshotCoversAll(pendingWrites.load(std::memory_order_acquire).get(), *ranges)) {
+            snapshotCovered += ranges->size();
+        } else {
+            publishPendingWrites(*ranges);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        }
+    }
+    reachNotePublish = publishGeneration.load(std::memory_order_acquire);
     if (VerifiesReachNotes() && activeRecorder == this) Require(std::all_of(ranges->begin(), ranges->end(), [](const auto& range) { return SnapshotCovers(range.first, range.second); }), "APS5_SHARED_REACH_NOTES=verify: the published pending writes miss a range of a shared list");
 }
 
@@ -5842,6 +5860,18 @@ void Recorder::NotePendingReads(std::span<const std::pair<std::uint64_t, std::ui
     readsNoted.Add(ranges.size());
 }
 
+void Recorder::NotePendingReadsOwned(ReadList ranges, ReadKind kind) {
+    if (!RuntimeSwitches::Set(RuntimeSwitch::LazyReadNotes) || CaptureTrace::Enabled() || FlipReadCheck()) {
+        NotePendingReads(ranges, kind);
+        return;
+    }
+    if (ranges.empty() || !ReadTrackingEnabled()) return;
+    ensureOpen();
+    readsNoted.Add(ranges.size());
+    ownedReadLists.Add(1);
+    open->readLists.push_back({std::make_shared<const ReadList>(std::move(ranges)), open->reads.size(), kind, false});
+}
+
 bool Recorder::ValidReadList(const ReadList& ranges) {
     for (std::size_t index = 0; index < ranges.size(); ++index) {
         if (ranges[index].second <= ranges[index].first) return false;
@@ -5868,6 +5898,7 @@ std::optional<Recorder::ReadKind> Recorder::readOverlap(const Batch& batch, std:
     const auto listOverlaps = [&](const Batch::ReadListNote& note) {
         if (only.has_value() && note.kind != *only) return false;
         const auto& list = *note.ranges;
+        if (!note.ordered) return std::any_of(list.begin(), list.end(), [&](const auto& range) { return address < range.second && range.first < end; });
         const auto found = std::partition_point(list.begin(), list.end(), [&](const auto& range) { return range.second <= address; });
         return found != list.end() && found->first < end;
     };
@@ -5936,7 +5967,7 @@ std::optional<Recorder::PendingReadInfo> Recorder::DescribePendingRead(std::uint
 }
 
 Recorder::ReadStatistics Recorder::ReadCounts() {
-    ReadStatistics counts{readsNoted.Sum(), readQueries.Sum(), readStaleIgnored.Sum(), {}};
+    ReadStatistics counts{readsNoted.Sum(), readQueries.Sum(), readStaleIgnored.Sum(), ownedReadLists.Sum(), {}};
     for (std::size_t kind = 0; kind < ReadKinds; ++kind) counts.hits[kind] = readHits[kind].Sum();
     return counts;
 }
@@ -6032,6 +6063,7 @@ void Recorder::noteLabelOn(Batch& batch, std::uint64_t address, std::span<const 
             overPending = previous == labels.end() || previous->second.batch == nullptr || previous->second.overwritten || previous->second.overPending;
         }
         labels.insert_or_assign(dword, LabelEntry{value, queue, stamp, &batch, 0, false, behindCompletion, overPending});
+        labelInsertions.fetch_add(1, std::memory_order_release);
         batch.labelDwords.push_back(dword);
         LabelGroupDwords().emplace_back(dword, stamp);
     }
@@ -6058,6 +6090,7 @@ void Recorder::NoteLabel(std::uint64_t address, std::span<const std::byte> bytes
         recordedLabels.store(labels.size(), std::memory_order_relaxed);
         open->wideLabels.push_back(wideLabels.emplace(address, WideLabel{address + bytes.size(), {bytes.begin(), bytes.end()}, ++wideLabelSequence, false, open.get()}));
         wideLabelBytes = std::max<std::uint64_t>(wideLabelBytes, bytes.size());
+        labelInsertions.fetch_add(1, std::memory_order_release);
         recordedWideLabels.store(wideLabels.size(), std::memory_order_relaxed);
     }
     if (activeRecorder == this && pendingLabelSince.load(std::memory_order_relaxed) == NoPendingLabel) {
@@ -7042,7 +7075,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
                     const auto unlocked = Recorder::UnlockedSubmitCounts();
                     AgcDriver::ProfilePrint_nid_no_patch("[early-submit] (cumulative) APS5_SUBMIT_WHEN_IDLE %s: %llu batches submitted on a dry GPU after %.1f commands on average (minimum %u), %llu checks found the GPU busy; APS5_SUBMIT_UNLOCKED %s: %llu submits deferred past the GPU mutex, %llu made outside it (%.1f us mean, %.1f us max), %llu made under it by a wait for the batch, %llu by another queue use, %llu failed, %llu dropped behind a failure, %zu pending\n", Recorder::SubmitsWhenIdle() ? "on" : "off", static_cast<unsigned long long>(idle.submits), idle.submits != 0 ? static_cast<double>(idle.commands) / static_cast<double>(idle.submits) : 0.0, Recorder::IdleSubmitCommands(), static_cast<unsigned long long>(idle.busyChecks), Recorder::SubmitsUnlocked() ? "on" : "off", static_cast<unsigned long long>(unlocked.deferred), static_cast<unsigned long long>(unlocked.outsideMutex), unlocked.outsideMutex != 0 ? unlocked.outsideUs / static_cast<double>(unlocked.outsideMutex) : 0.0, unlocked.maxUs, static_cast<unsigned long long>(unlocked.underWait), static_cast<unsigned long long>(unlocked.underQueueUse), static_cast<unsigned long long>(unlocked.failed), static_cast<unsigned long long>(unlocked.dropped), Recorder::UnlockedSubmitsPending());
                     const auto reads = Recorder::ReadCounts();
-                    AgcDriver::ProfilePrint_nid_no_patch("[recorder] in-place reads: %llu noted, %llu queries, hits by reader: dispatch element %llu, gpu copy %llu, address-based %llu, indirect %llu, storage upload %llu, copy source %llu, draw input %llu, address-based read-only %llu; %llu hits on signaled batches ignored\n", static_cast<unsigned long long>(reads.noted), static_cast<unsigned long long>(reads.queries), static_cast<unsigned long long>(reads.hits[0]), static_cast<unsigned long long>(reads.hits[1]), static_cast<unsigned long long>(reads.hits[2]), static_cast<unsigned long long>(reads.hits[3]), static_cast<unsigned long long>(reads.hits[4]), static_cast<unsigned long long>(reads.hits[5]), static_cast<unsigned long long>(reads.hits[6]), static_cast<unsigned long long>(reads.hits[7]), static_cast<unsigned long long>(reads.staleIgnored));
+                    AgcDriver::ProfilePrint_nid_no_patch("[recorder] in-place reads: %llu noted, %llu queries, hits by reader: dispatch element %llu, gpu copy %llu, address-based %llu, indirect %llu, storage upload %llu, copy source %llu, draw input %llu, address-based read-only %llu; %llu hits on signaled batches ignored; APS5_LAZY_READ_NOTES %s: %llu owned read lists; APS5_REACH_NOTE_DEDUP %s: %llu repeated reach notes skipped\n", static_cast<unsigned long long>(reads.noted), static_cast<unsigned long long>(reads.queries), static_cast<unsigned long long>(reads.hits[0]), static_cast<unsigned long long>(reads.hits[1]), static_cast<unsigned long long>(reads.hits[2]), static_cast<unsigned long long>(reads.hits[3]), static_cast<unsigned long long>(reads.hits[4]), static_cast<unsigned long long>(reads.hits[5]), static_cast<unsigned long long>(reads.hits[6]), static_cast<unsigned long long>(reads.hits[7]), static_cast<unsigned long long>(reads.staleIgnored), RuntimeSwitches::Set(RuntimeSwitch::LazyReadNotes) ? "on" : "off", static_cast<unsigned long long>(reads.ownedLists), RuntimeSwitches::Set(RuntimeSwitch::ReachNoteDedup) ? "on" : "off", static_cast<unsigned long long>(Recorder::ReachNotesDeduplicated()));
                 }
             }
         } report{profile, source, waitStart, *this, signaledAtStart};

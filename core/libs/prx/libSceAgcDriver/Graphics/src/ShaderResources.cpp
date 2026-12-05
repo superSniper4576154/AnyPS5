@@ -8820,9 +8820,9 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
     const auto kind = !guestMemory.HoldsLease() ? Recorder::ReadKind::DispatchElement : readOnlyLeaseSkip && usesBda && bdaReadOnly ? Recorder::ReadKind::AddressBasedReadOnly : Recorder::ReadKind::AddressBased;
     if (auto split = guestMemory.SplitInPlaceReads()) {
         recorder.NotePendingReadList(std::move(split->space), kind);
-        recorder.NotePendingReads(split->own, kind);
+        recorder.NotePendingReadsOwned(std::move(split->own), kind);
     } else {
-        recorder.NotePendingReads(guestMemory.InPlaceReads(), kind);
+        recorder.NotePendingReadsOwned(guestMemory.InPlaceReads(), kind);
     }
     GuestBufferMemory::DropCarriedShadowsOver(guestMemory.DescriptorReads());
     sections.Section(MarkReads);

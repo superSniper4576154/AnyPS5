@@ -328,6 +328,7 @@ public:
     static bool SharedReachNotes();
     static bool VerifiesReachNotes();
     void NotePendingReachList(std::shared_ptr<const ReadList> ranges);
+    static std::uint64_t ReachNotesDeduplicated();
     static bool CountsTableStores();
     static std::array<std::uint64_t, 7> TableStoreCountsForTest(std::uint64_t program);
     void NoteStoreTables(std::uint64_t program, std::vector<std::pair<std::uint64_t, std::uint64_t>> tables) const;
@@ -439,6 +440,7 @@ public:
     void NotePendingRead(std::uint64_t address, std::size_t bytes, ReadKind kind);
     void NotePendingReads(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, ReadKind kind);
     void NotePendingReadList(std::shared_ptr<const ReadList> ranges, ReadKind kind);
+    void NotePendingReadsOwned(ReadList ranges, ReadKind kind);
     static bool ValidReadList(const ReadList& ranges);
     // Whether an unexecuted batch (open, or in flight with its fence unsignaled) reads the range in
     // place. A hit in an in-flight batch whose fence signaled meanwhile is a miss (one status
@@ -458,7 +460,7 @@ public:
     // Counters of the read tracking (cumulative, for the [recorder] line): ranges noted, overlap
     // queries, hits by reader kind, and hits ignored because the reader's fence had signaled.
     struct ReadStatistics {
-        std::uint64_t noted, queries, staleIgnored;
+        std::uint64_t noted, queries, staleIgnored, ownedLists;
         std::array<std::uint64_t, static_cast<std::size_t>(ReadKind::Count)> hits;
     };
     static ReadStatistics ReadCounts();
@@ -1013,6 +1015,7 @@ private:
             std::shared_ptr<const ReadList> ranges;
             std::size_t position;
             ReadKind kind;
+            bool ordered = true;
         };
         std::vector<ReadListNote> readLists;
         // Submission number (1-based): identifies a batch after its allocation may have been reused.
@@ -1334,6 +1337,10 @@ private:
     // labels.size(), readable without the table mutex: a noted write skips the mutex while the
     // table is empty (most of the time between label groups).
     std::atomic<std::size_t> recordedLabels{0};
+    std::atomic<std::uint64_t> labelInsertions{0};
+    std::uint64_t reachNoteLabelInsertions = 0;
+    std::uint64_t reachNoteActivation = 0;
+    std::uint64_t reachNotePublish = 0;
     std::unique_ptr<Batch> open;
     struct RetentionSlot {
         const void* object = nullptr;
