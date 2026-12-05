@@ -253,6 +253,16 @@ int main() {
             reference = ReportLines(text);
             Require(!reference.empty() && reference.front() == "[pipeline-source] stage=0x20 variant=0x1234 pipelineVariant=0x5678 identity=00000000000000000000000000000000", "the report lost its compiled stage or specialization identity");
             CheckShape(StatisticLines(text), ExecutableShape(context, pipeline.pipeline));
+            const auto structured = AgcDriver::Graphics::PipelineStatistics_nid_no_patch(context, pipeline.pipeline);
+            std::vector<std::string> lines;
+            for (std::size_t index = 0; index < structured.size(); ++index) {
+                const auto& executable = structured[index];
+                std::array<char, 1024> header{};
+                std::snprintf(header.data(), header.size(), "[pipeline-stats] executable=%zu stages=0x%x subgroup=%u name=%s", index, executable.stages, executable.subgroupSize, executable.name.c_str());
+                lines.emplace_back(header.data());
+                for (const auto& statistic : executable.statistics) lines.push_back("[pipeline-stats] executable=" + std::to_string(index) + " " + statistic.name + "=" + statistic.value + " (" + statistic.description + ")");
+            }
+            Require(lines == StatisticLines(text), "the queried pipeline statistics differ from the logged report");
         }
         const auto shape = ExecutableShape(context, pipeline.pipeline);
         constexpr unsigned threads = 8;

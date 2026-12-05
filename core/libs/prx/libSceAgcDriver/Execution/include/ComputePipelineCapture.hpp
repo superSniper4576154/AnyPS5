@@ -58,6 +58,19 @@ struct ComputePipelineCapture {
     std::string Identity() const;
 };
 
+struct PipelineStatistic {
+    std::string name;
+    std::string value;
+    std::string description;
+};
+
+struct PipelineExecutableStatistics {
+    VkShaderStageFlags stages = 0;
+    std::uint32_t subgroupSize = 0;
+    std::string name;
+    std::vector<PipelineStatistic> statistics;
+};
+
 struct ComputePipelineReplayResult {
     double moduleMilliseconds = 0;
     double layoutMilliseconds = 0;
@@ -72,6 +85,7 @@ struct ComputePipelineReplayResult {
     std::array<std::uint8_t, VK_UUID_SIZE> pipelineCacheUuid{};
     std::size_t initialCacheBytes = 0;
     std::vector<std::byte> cache;
+    std::vector<PipelineExecutableStatistics> statistics;
 };
 
 }
