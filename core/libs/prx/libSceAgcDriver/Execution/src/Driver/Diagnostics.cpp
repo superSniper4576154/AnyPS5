@@ -141,6 +141,14 @@ bool AsyncDrawWait() {
     return enabled;
 }
 
+bool DispatchPipelineWait() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_DISPATCH_PIPELINE_WAIT");
+        return text != nullptr && std::strcmp(text, "0") != 0;
+    }();
+    return enabled;
+}
+
 std::chrono::milliseconds AsyncDrawWaitLimit() {
     static const std::chrono::milliseconds limit = [] {
         const char* text = std::getenv("APS5_ASYNC_DRAW_WAIT_MS");
@@ -163,6 +171,10 @@ struct BackgroundWaitTotalsStorage {
     std::atomic<std::uint64_t> dispatchesShortWaited{0};
     std::atomic<std::uint64_t> dispatchShortWaitMicroseconds{0};
     std::atomic<std::uint64_t> dispatchesSharedWaits{0};
+    std::atomic<std::uint64_t> pipelinesWaited{0};
+    std::atomic<std::uint64_t> pipelineWaitMicroseconds{0};
+    std::atomic<std::uint64_t> pipelineSkips{0};
+    std::atomic<std::uint64_t> pipelineSkipsLocked{0};
 };
 
 BackgroundWaitTotalsStorage& backgroundWaitTotals() {
@@ -357,7 +369,23 @@ BackgroundWaitCounts BackgroundWaitTotals() {
     counts.dispatchesShortWaited = totals.dispatchesShortWaited.load(std::memory_order_relaxed);
     counts.dispatchShortWaitMs = static_cast<double>(totals.dispatchShortWaitMicroseconds.load(std::memory_order_relaxed)) / 1000.0;
     counts.dispatchesSharedWaits = totals.dispatchesSharedWaits.load(std::memory_order_relaxed);
+    counts.pipelinesWaited = totals.pipelinesWaited.load(std::memory_order_relaxed);
+    counts.pipelineWaitMs = static_cast<double>(totals.pipelineWaitMicroseconds.load(std::memory_order_relaxed)) / 1000.0;
+    counts.pipelineSkips = totals.pipelineSkips.load(std::memory_order_relaxed);
+    counts.pipelineSkipsLocked = totals.pipelineSkipsLocked.load(std::memory_order_relaxed);
     return counts;
+}
+
+void NotePipelineWaited(std::chrono::microseconds waited) {
+    auto& totals = backgroundWaitTotals();
+    totals.pipelinesWaited.fetch_add(1, std::memory_order_relaxed);
+    totals.pipelineWaitMicroseconds.fetch_add(static_cast<std::uint64_t>(waited.count()), std::memory_order_relaxed);
+}
+
+void NotePipelineSkipped(bool locked) {
+    auto& totals = backgroundWaitTotals();
+    totals.pipelineSkips.fetch_add(1, std::memory_order_relaxed);
+    if (locked) totals.pipelineSkipsLocked.fetch_add(1, std::memory_order_relaxed);
 }
 
 void NoteDrawDropped() {

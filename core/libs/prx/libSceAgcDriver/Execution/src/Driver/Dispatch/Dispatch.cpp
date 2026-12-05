@@ -106,6 +106,28 @@ void NotePipelineReady(std::uint64_t address) {
     skips.skipped.erase(found);
 }
 
+struct PipelineWaits {
+    std::mutex mutex;
+    std::map<std::pair<std::uint64_t, std::uint64_t>, std::chrono::steady_clock::time_point> deadlines;
+};
+
+PipelineWaits& pipelineWaits() {
+    static auto* waits = new PipelineWaits();
+    return *waits;
+}
+
+std::chrono::steady_clock::time_point PipelineWaitDeadline(const ShaderRecompiler::SpirvContentHash& content) {
+    auto& waits = pipelineWaits();
+    std::lock_guard lock(waits.mutex);
+    return waits.deadlines.try_emplace({content.low, content.high}, std::chrono::steady_clock::now() + AsyncDrawWaitLimit()).first->second;
+}
+
+void ForgetPipelineWait(const ShaderRecompiler::SpirvContentHash& content) {
+    auto& waits = pipelineWaits();
+    std::lock_guard lock(waits.mutex);
+    waits.deadlines.erase({content.low, content.high});
+}
+
 constexpr std::uint32_t computeStartX = 0x204;
 constexpr std::uint32_t computeStartY = 0x205;
 constexpr std::uint32_t computeStartZ = 0x206;
@@ -1270,12 +1292,26 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 throw;
             }
         }
-        // APS5_ASYNC_COMPUTE_WAIT=1: wait for the background build instead of skipping the dispatch. The
-        // build still runs on the prebuild pool, so the pipelines of dispatches resolved ahead compile in
-        // parallel, but no dispatch is dropped: a skipped producer can leave the indirect arguments or
-        // buffers a later dispatch reads unwritten (PPSA38500 lost the device that way).
         static const bool waitInstead = std::getenv("APS5_ASYNC_COMPUTE_WAIT") != nullptr;
         auto state = ahead;
+        const bool unfinished = state == VulkanDevice::PipelineAhead::Start || state == VulkanDevice::PipelineAhead::Building;
+        if (unfinished && !waitInstead && DispatchPipelineWait() && !GuestMemory::GpuMutex().HeldByThisThread()) {
+            const auto waitStart = std::chrono::steady_clock::now();
+            const auto deadline = PipelineWaitDeadline(compiledResult->spirv.ContentHash());
+            bool boosted = false;
+            while (state != VulkanDevice::PipelineAhead::Built && state != VulkanDevice::PipelineAhead::Unavailable && std::chrono::steady_clock::now() < deadline) {
+                if (!boosted) boosted = localDevice->BoostComputePipelineBuilder(*compiledResult);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                CheckFailure();
+                state = localDevice->ComputePipelineAhead(*compiledResult);
+                if (state == VulkanDevice::PipelineAhead::Start) {
+                    localDevice->AbandonComputePipelineAhead(*compiledResult);
+                    state = VulkanDevice::PipelineAhead::Unavailable;
+                }
+            }
+            NotePipelineWaited(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - waitStart));
+            if (state == VulkanDevice::PipelineAhead::Built || state == VulkanDevice::PipelineAhead::Unavailable) ForgetPipelineWait(compiledResult->spirv.ContentHash());
+        }
         if (waitInstead) {
             const auto waitStart = std::chrono::steady_clock::now();
             bool waited = false;
@@ -1308,6 +1344,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             }
         }
         if (state == VulkanDevice::PipelineAhead::Start || state == VulkanDevice::PipelineAhead::Building) {
+            NotePipelineSkipped(GuestMemory::GpuMutex().HeldByThisThread());
             if (profile) NotePipelineSkip(address, compiledResult->spirv.size());
             return;
         }
