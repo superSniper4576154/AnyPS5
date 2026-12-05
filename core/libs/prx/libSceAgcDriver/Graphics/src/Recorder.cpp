@@ -2454,7 +2454,8 @@ void Recorder::flushDeferredDispatch() {
     open->runAccess.clear();
     auto after = std::move(open->afterRun);
     open->afterRun.clear();
-    constexpr VkAccessFlags dispatchedAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+    constexpr VkAccessFlags runAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+    const VkAccessFlags dispatchedAccess = after.empty() ? ExactCovering(runAccess) : runAccess;
     recordBarrier(open->commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, dispatchedAccess);
     CountBarriers(CommandClass::DispatchTrailing);
     open->coveredAccess = dispatchedAccess;
@@ -2664,12 +2665,15 @@ Recorder::DrawPassStart Recorder::StartDrawPass(std::uint64_t key, bool forced, 
     flushDeferredDispatch();
     auto& pass = open->renderPass;
     const bool contentsDiffer = pass.open && pass.secondaryContents != secondaryContents;
+    const auto coversPassStart = [&](VkAccessFlags covered, bool storeRunOpen) { return ExactBarriers() && !(storeRunOpen && !LabelRunsPerBatch()) && (covered & PassStartAccess) == PassStartAccess; };
     if (!pass.open || forced || contentsDiffer || (countingSamples && segmentMode() && !segmentSlotReady(*open))) {
         const auto reason = !pass.open ? pass.closedBy : forced || contentsDiffer ? PassBreak::Forced : PassBreak::Segment;
-        const auto commands = Commands();
+        const bool storeRunOpen = open->run.open;
+        VkAccessFlags covered = 0;
+        const auto commands = Commands(&covered);
         open->passHazards.Clear();
         open->passHazards.BeginPass();
-        return {commands, false, true, reason};
+        return {commands, false, true, reason, coversPassStart(covered, storeRunOpen)};
     }
     const auto hazard = open->passHazards.Check(access, pass.key == key);
     if (hazard == PassHazard::None && pass.key == key) {
@@ -2680,10 +2684,12 @@ Recorder::DrawPassStart Recorder::StartDrawPass(std::uint64_t key, bool forced, 
     const bool merge = MergeBarriers() && !fenced && !pass.fenced && !pass.afterPass && pass.afterEnd.empty();
     const bool elide = merge && hazard == PassHazard::None;
     endOpenRenderPass(reason, !merge);
-    const auto commands = Commands();
+    const bool storeRunOpen = open->run.open;
+    VkAccessFlags covered = 0;
+    const auto commands = Commands(&covered);
     if (!elide) open->passHazards.Clear();
     open->passHazards.BeginPass();
-    return {commands, false, !elide, reason};
+    return {commands, false, !elide, reason, coversPassStart(covered, storeRunOpen)};
 }
 
 void Recorder::LeaveRenderPassOpen(std::uint64_t key, std::uint32_t timing, bool fenced, const PassAccess& access, std::function<void(CommandState&)> afterPass, bool secondaryContents) {
@@ -2720,13 +2726,14 @@ void Recorder::endOpenRenderPass(PassBreak by, bool barrier) {
     EndRenderPass(context, open->commands);
     // The pass's attachment and shader writes are visible to everything recorded after it (the
     // host sees them at the batch's fence).
+    const VkAccessFlags passEndAccess = pass.afterPass ? PassEndBarrier.dstAccess : ExactCovering(PassEndBarrier.dstAccess);
     if (barrier) {
-        recordBarrier(open->commands, PassEndBarrier.srcStage, PassEndBarrier.dstStage, PassEndBarrier.srcAccess, PassEndBarrier.dstAccess);
+        recordBarrier(open->commands, PassEndBarrier.srcStage, PassEndBarrier.dstStage, PassEndBarrier.srcAccess, passEndAccess);
         CountBarriers(CommandClass::Draw);
     }
     if (pass.afterPass) pass.afterPass(open->graphicsState);
     EndGpuTiming(pass.timing);
-    open->coveredAccess = barrier ? VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT : 0;
+    open->coveredAccess = barrier ? VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | (passEndAccess & PassStartAccess) : 0;
     open->hostReadOwed = true;
     auto after = std::move(pass.afterEnd);
     pass = {};
@@ -3129,6 +3136,8 @@ constexpr std::size_t BarrierSiteProbes = 16;
 BarrierSite barrierSites[BarrierSiteSlots];
 std::atomic<std::uint64_t> barrierSitesDropped{0};
 std::atomic<std::uint64_t> barrierSitePresents{0};
+std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(Recorder::OverlapRefusal::Count)> overlapRefusals{};
+constexpr std::array<const char*, static_cast<std::size_t>(Recorder::OverlapRefusal::Count)> OverlapRefusalNames{"capable", "split-lanes", "no-order", "disabled", "indirect", "thread-group", "workgroup-memory", "markers", "group-limit", "host-copies"};
 
 constexpr std::uint64_t BarrierSiteAddressMask = (std::uint64_t{1} << 56u) - 1u;
 
@@ -3146,6 +3155,27 @@ void countBarrierSite(const void* site, std::size_t which, std::uint32_t count) 
     barrierSitesDropped.fetch_add(count, std::memory_order_relaxed);
 }
 
+constexpr std::size_t BarrierCallSite = CommandClasses;
+std::atomic<std::uint64_t> barrierCalls{0}, barrierCallsTotal{0};
+std::atomic<PFN_vkGetDeviceProcAddr> realDeviceProc{nullptr};
+std::atomic<PFN_vkCmdPipelineBarrier> realPipelineBarrier{nullptr};
+
+[[gnu::noinline]] void VKAPI_CALL countedPipelineBarrier(VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkDependencyFlags dependency, std::uint32_t memoryCount, const VkMemoryBarrier* memory, std::uint32_t bufferCount, const VkBufferMemoryBarrier* buffers, std::uint32_t imageCount, const VkImageMemoryBarrier* images) {
+    barrierCalls.fetch_add(1, std::memory_order_relaxed);
+    barrierCallsTotal.fetch_add(1, std::memory_order_relaxed);
+    countBarrierSite(__builtin_return_address(0), BarrierCallSite, 1);
+    realPipelineBarrier.load(std::memory_order_acquire)(commands, sourceStage, destinationStage, dependency, memoryCount, memory, bufferCount, buffers, imageCount, images);
+}
+
+PFN_vkVoidFunction VKAPI_CALL countingDeviceProc(VkDevice device, const char* name) {
+    const auto function = realDeviceProc.load(std::memory_order_acquire)(device, name);
+    if (function == nullptr || std::strcmp(name, "vkCmdPipelineBarrier") != 0) return function;
+    const auto barrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(function);
+    PFN_vkCmdPipelineBarrier expected = nullptr;
+    if (realPipelineBarrier.compare_exchange_strong(expected, barrier, std::memory_order_acq_rel) || expected == barrier) return reinterpret_cast<PFN_vkVoidFunction>(&countedPipelineBarrier);
+    return function;
+}
+
 std::string barrierSiteReport(std::uint64_t presents, std::uint64_t& total) {
     struct Entry {
         std::uint64_t key;
@@ -3156,17 +3186,18 @@ std::string barrierSiteReport(std::uint64_t presents, std::uint64_t& total) {
     for (auto& slot : barrierSites) {
         const auto count = slot.count.exchange(0, std::memory_order_relaxed);
         if (count == 0) continue;
-        total += count;
-        entries.push_back({slot.key.load(std::memory_order_relaxed), count});
+        const auto key = slot.key.load(std::memory_order_relaxed);
+        if (static_cast<std::size_t>(key >> 56u) - 1u != BarrierCallSite) total += count;
+        entries.push_back({key, count});
     }
     std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.count > b.count; });
     std::string report;
     const double frames = presents != 0 ? static_cast<double>(presents) : 1.0;
-    for (std::size_t i = 0; i < entries.size() && i < 24; ++i) {
+    for (std::size_t i = 0; i < entries.size() && i < 40; ++i) {
         char text[128];
         const auto which = static_cast<std::size_t>(entries[i].key >> 56u) - 1u;
         const auto* site = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(entries[i].key & BarrierSiteAddressMask));
-        std::snprintf(text, sizeof(text), " %s@+0x%llx %.0f", which < CommandClasses ? CommandClassNames[which] : "?", GuestMemory::CodeOffset(site), static_cast<double>(entries[i].count) / frames);
+        std::snprintf(text, sizeof(text), " %s@+0x%llx %.0f", which < CommandClasses ? CommandClassNames[which] : which == BarrierCallSite ? "call" : "?",GuestMemory::CodeOffset(site), static_cast<double>(entries[i].count) / frames);
         report += text;
     }
     return report;
@@ -3198,6 +3229,25 @@ bool DrawOrGpuProfiled() {
     static const bool profiled = std::getenv("APS5_PROFILE_DRAW") != nullptr || Recorder::GpuTimingEnabled();
     return profiled;
 }
+
+}
+
+PFN_vkGetDeviceProcAddr Recorder::CountingDeviceProc(PFN_vkGetDeviceProcAddr real) {
+    if (real == nullptr || !DrawOrGpuProfiled()) return real;
+    PFN_vkGetDeviceProcAddr expected = nullptr;
+    if (!realDeviceProc.compare_exchange_strong(expected, real, std::memory_order_acq_rel) && expected != real) return real;
+    return &countingDeviceProc;
+}
+
+void Recorder::CountOverlapRefusal(OverlapRefusal reason) {
+    if (DrawOrGpuProfiled()) overlapRefusals[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
+}
+
+std::uint64_t Recorder::PipelineBarrierCalls() {
+    return barrierCallsTotal.load(std::memory_order_relaxed);
+}
+
+namespace {
 
 void reportBarriers() {
     if (!DrawOrGpuProfiled()) return;
@@ -3248,7 +3298,14 @@ void reportBarriers() {
         const auto sites = barrierSiteReport(presents, sited);
         const auto dropped = barrierSitesDropped.exchange(0, std::memory_order_relaxed);
         const double frames = presents != 0 ? static_cast<double>(presents) : 1.0;
-        AgcDriver::ProfilePrint_nid_no_patch("[barrier-sites] %llu presents (10 s): %.0f barriers per present, %.0f in sites beyond the table; dispatch runs (cumulative): %llu joined, %llu flushed, %llu hazard barriers; by class@site, per present:%s\n", static_cast<unsigned long long>(presents), static_cast<double>(sited + dropped) / frames, static_cast<double>(dropped) / frames, static_cast<unsigned long long>(overlapJoined.load(std::memory_order_relaxed)), static_cast<unsigned long long>(overlapFlushed.load(std::memory_order_relaxed)), static_cast<unsigned long long>(overlapHazards.load(std::memory_order_relaxed)), sites.c_str());
+        std::string refusals;
+        for (std::size_t i = 0; i < overlapRefusals.size(); ++i) {
+            char text[64];
+            std::snprintf(text, sizeof(text), " %s %.0f", OverlapRefusalNames[i], static_cast<double>(overlapRefusals[i].exchange(0, std::memory_order_relaxed)) / frames);
+            refusals += text;
+        }
+        AgcDriver::ProfilePrint_nid_no_patch("[overlap] dispatches per present by run capability:%s\n", refusals.c_str());
+        AgcDriver::ProfilePrint_nid_no_patch("[barrier-sites] %llu presents (10 s): %.0f vkCmdPipelineBarrier calls per present, %.0f class-counted barriers per present, %.0f in sites beyond the table; dispatch runs (cumulative): %llu joined, %llu flushed, %llu hazard barriers; by class@site, per present:%s\n", static_cast<unsigned long long>(presents), static_cast<double>(barrierCalls.exchange(0, std::memory_order_relaxed)) / frames, static_cast<double>(sited + dropped) / frames, static_cast<double>(dropped) / frames, static_cast<unsigned long long>(overlapJoined.load(std::memory_order_relaxed)), static_cast<unsigned long long>(overlapFlushed.load(std::memory_order_relaxed)), static_cast<unsigned long long>(overlapHazards.load(std::memory_order_relaxed)), sites.c_str());
     }
     AgcDriver::ProfilePrint_nid_no_patch("[samples] occlusion dumps (cumulative): %llu queued (%llu inside an open pass), %llu recorded at once; %llu segments closed; %llu folds of queued dumps, %llu at capacity\n", static_cast<unsigned long long>(dumpsQueued.load(std::memory_order_relaxed)), static_cast<unsigned long long>(dumpsQueuedInPass.load(std::memory_order_relaxed)), static_cast<unsigned long long>(dumpsAtOnce.load(std::memory_order_relaxed)), static_cast<unsigned long long>(segmentsClosed.load(std::memory_order_relaxed)), static_cast<unsigned long long>(dumpFolds.load(std::memory_order_relaxed)), static_cast<unsigned long long>(capacityFolds.load(std::memory_order_relaxed)));
 }

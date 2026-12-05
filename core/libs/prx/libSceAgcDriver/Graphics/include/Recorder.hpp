@@ -191,12 +191,17 @@ public:
         std::uint64_t deferred, overlapped, flushed, hazards;
     };
     static OverlapStatistics OverlapCounts();
+    enum class OverlapRefusal : std::uint8_t { Capable = 0, SplitLanes, NoOrder, Disabled, Indirect, ThreadGroup, WorkgroupMemory, Markers, GroupLimit, HostCopies, Count };
+    static void CountOverlapRefusal(OverlapRefusal reason);
     struct DrawPassStart {
         VkCommandBuffer commands = VK_NULL_HANDLE;
         bool continued = false;
         bool barrier = true;
         PassBreak reason = PassBreak::Continued;
+        bool covered = false;
     };
+    static constexpr VkAccessFlags PassStartAccess = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    static VkAccessFlags ExactCovering(VkAccessFlags access) { return ExactBarriers() ? access | PassStartAccess : access; }
     DrawPassStart StartDrawPass(std::uint64_t key, bool forced, bool fenced, const PassAccess& access, bool secondaryContents = false);
     void LeaveRenderPassOpen(std::uint64_t key, std::uint32_t timing, bool fenced, const PassAccess& access, std::function<void(CommandState&)> afterPass = {}, bool secondaryContents = false);
     void AfterRenderPass(std::function<void(Recorder&)> work);
@@ -888,6 +893,8 @@ public:
     static constexpr std::uint64_t ClassKey(CommandClass which) { return 0x10 + static_cast<std::uint64_t>(which); }
     std::uint32_t BeginGpuTiming(CommandClass which) { return BeginGpuTiming(ClassKey(which)); }
     static void CountBarriers(CommandClass which, std::uint32_t count = 1);
+    static PFN_vkGetDeviceProcAddr CountingDeviceProc(PFN_vkGetDeviceProcAddr real);
+    static std::uint64_t PipelineBarrierCalls();
     // A leading barrier a command left out because the previous trailing barrier covered its
     // accesses (see Commands), on the [barriers] line as 'merged'. Debug aid: APS5_FULL_BARRIERS=1
     // (or APS5_NO_BARRIER_ELISION=1) records every leading barrier, as before.
