@@ -643,7 +643,7 @@ std::vector<std::uint32_t> SplitBaseModule(bool split, std::uint32_t wave) {
 
 std::vector<std::uint32_t> BvhSplitBaseModule(bool split, std::uint32_t wave) {
     static constexpr auto code = MakeBvhCode<true>();
-    static constexpr std::array<std::uint32_t, BvhLoopCountRegister + 1u> userData{0x30000000u, 0x2u, 0x400u, 0x31016facu, 0x30010000u, 0x2u, 0x400u, 0x31016facu, 0x00400000u, 0x80000002u, 0x6u, 0x0u, 0x00500000u, 0x80000002u, 0x6u, 0x0u, 0x2u};
+    static constexpr std::array<std::uint32_t, 16> userData{0x30000000u, 0x2u, 0x400u, 0x31016facu, 0x30010000u, 0x2u, 0x400u, 0x31016facu, 0x00400000u, 0x80000002u, 0x6u, 0x0u, 0x00500000u, 0x80000002u, 0x6u, 0x0u};
     return SplitBaseModule(split, wave, code, userData, {});
 }
 

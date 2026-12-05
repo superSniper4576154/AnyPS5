@@ -50,7 +50,6 @@ alignas(256) std::array<std::uint32_t, Threads * Record> Output{};
 
 alignas(256) constexpr auto Code = MakeBvhCode<false>();
 alignas(256) constexpr auto LoopCode = MakeBvhCode<true>();
-constexpr std::uint32_t LoopPasses = 2;
 
 struct Ray {
     float extent;
@@ -245,8 +244,7 @@ void Run(AgcDriver::VulkanDevice& device, const GuestBlock& guest, std::span<con
     const auto address = guest.Address();
     FillInput(addressInPointer ? address >> 3u : 0u);
     Output.fill(0xdeadbeefu);
-    std::vector<std::uint32_t> userData(BvhLoopCountRegister + 1u, 0u);
-    userData[BvhLoopCountRegister] = LoopPasses;
+    std::vector<std::uint32_t> userData(16, 0u);
     const auto input = BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u));
     const auto output = BufferDescriptor(Output.data(), static_cast<std::uint32_t>(Output.size() * 4u));
     const auto narrow = BvhDescriptor(address, LastNode, barycentric);
