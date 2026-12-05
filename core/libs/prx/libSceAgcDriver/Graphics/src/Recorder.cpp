@@ -4351,8 +4351,18 @@ void Recorder::uncountInFlight(const Batch& batch) {
     inFlightKeptBytes -= batch.keptBytes - owned;
 }
 
+std::size_t Recorder::InFlightKeptBytesBound() {
+    static const std::size_t bound = [] {
+        const char* value = std::getenv("APS5_KEPT_BYTES_IN_FLIGHT_MIB");
+        const auto mib = value != nullptr ? std::strtoull(value, nullptr, 10) : 0ull;
+        if (mib == 0) return 2 * KeptBytesBudget;
+        return std::max(KeptBytesBudget, static_cast<std::size_t>(mib) << 20u);
+    }();
+    return bound;
+}
+
 std::uint64_t Recorder::keptBytesTarget() const {
-    if (inFlight.empty() || inFlightKeptBytes <= 2 * KeptBytesBudget) return 0;
+    if (inFlight.empty() || inFlightKeptBytes <= InFlightKeptBytesBound()) return 0;
     std::unordered_map<const void*, std::size_t> finished;
     auto remaining = inFlightKeptBytes;
     for (const auto& batch : inFlight) {
@@ -4367,7 +4377,7 @@ std::uint64_t Recorder::keptBytesTarget() const {
             }
             remaining -= batch->keptBytes - owned;
         }
-        if (remaining <= 2 * KeptBytesBudget) return batch->serial;
+        if (remaining <= InFlightKeptBytesBound()) return batch->serial;
     }
     return inFlight.back()->serial;
 }
@@ -4375,18 +4385,18 @@ std::uint64_t Recorder::keptBytesTarget() const {
 void Recorder::BoundKeptBytes() {
     if (!GuestMemory::GpuMutex().HeldByThisThread()) return;
     if (open != nullptr && open->keptBytes >= KeptBytesBudget) Submit();
-    if (DeferredBytes() != 0 && inFlightKeptBytes + DeferredBytes() > 2 * KeptBytesBudget) DestroyDeferred(TakeDeferred(), false);
+    if (DeferredBytes() != 0 && inFlightKeptBytes + DeferredBytes() > InFlightKeptBytesBound()) DestroyDeferred(TakeDeferred(), false);
     auto* counters = DrawProfiled() ? &keptBytesCounters() : nullptr;
     if (counters != nullptr) {
         ++counters->checks;
         counters->maxShared = std::max(counters->maxShared, inFlightKeptBytes);
         counters->maxPerBatch = std::max(counters->maxPerBatch, perBatchKeptBytes);
-        if (perBatchKeptBytes > 2 * KeptBytesBudget && inFlightKeptBytes <= 2 * KeptBytesBudget) ++counters->overPerBatchOnly;
+        if (perBatchKeptBytes > InFlightKeptBytesBound() && inFlightKeptBytes <= InFlightKeptBytesBound()) ++counters->overPerBatchOnly;
     }
-    const bool waits = counters != nullptr && !inFlight.empty() && inFlightKeptBytes > 2 * KeptBytesBudget && unsignaled(inFlight.front()->serial);
+    const bool waits = counters != nullptr && !inFlight.empty() && inFlightKeptBytes > InFlightKeptBytesBound() && unsignaled(inFlight.front()->serial);
     const auto waitStart = waits ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     std::uint64_t finished = 0;
-    while (!inFlight.empty() && inFlightKeptBytes > 2 * KeptBytesBudget) {
+    while (!inFlight.empty() && inFlightKeptBytes > InFlightKeptBytesBound()) {
         auto batch = std::move(inFlight.front());
         inFlight.pop_front();
         finish(std::move(batch), true, 4, true);

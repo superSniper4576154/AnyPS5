@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <iterator>
 #include <map>
@@ -483,8 +484,30 @@ void FailedSubmission(VkResult endResult, VkResult submitResult, VkResult idleRe
 
 }
 
+void InFlightFollowsTheBound() {
+    mock = MockDevice{};
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Recorder recorder(mockContext());
+    const auto bound = Recorder::InFlightKeptBytesBound();
+    const auto kept = bound / Budget;
+    Expect(kept >= 1, "the in-flight bound " + std::to_string(bound) + " is below one batch budget");
+    for (std::size_t batch = 0; batch < kept + 3; ++batch) {
+        recorder.Keep(std::make_shared<int>(static_cast<int>(batch)), Budget);
+        recorder.BoundKeptBytes();
+        Expect(recorder.InFlightKeptBytes() <= bound, "batch " + std::to_string(batch) + " left " + std::to_string(recorder.InFlightKeptBytes()) + " kept bytes in flight, more than the bound " + std::to_string(bound));
+    }
+    Expect(recorder.InFlightBatches() == kept, std::to_string(recorder.InFlightBatches()) + " batches stayed in flight under a bound of " + std::to_string(kept) + " budgets");
+    Expect(mock.fenceWaits == 3, "the bound waited for " + std::to_string(mock.fenceWaits) + " batches, not the three oldest");
+}
+
 int main() {
     try {
+        if (std::getenv("APS5_KEPT_BYTES_IN_FLIGHT_MIB") != nullptr) {
+            InFlightFollowsTheBound();
+            if (failures != 0) return 1;
+            std::printf("recorder kept bytes bound tests passed\n");
+            return 0;
+        }
         {
             mock = MockDevice{};
             Recorder recorder(mockContext());
@@ -511,6 +534,7 @@ int main() {
         }
         OpenBatchUnderBudget();
         InFlightWithinTwiceTheBudget();
+        InFlightFollowsTheBound();
         SyncedWithinTwiceTheBudget();
         CountFollowsEveryPath();
         SharedOwnerCountsOncePerBatch();

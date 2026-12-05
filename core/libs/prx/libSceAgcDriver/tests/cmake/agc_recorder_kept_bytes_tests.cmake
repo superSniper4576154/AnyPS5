@@ -9,8 +9,10 @@ if(BUILD_TESTING)
     add_test(NAME agc_recorder_kept_bytes COMMAND agc_recorder_kept_bytes_tests)
     add_test(NAME agc_recorder_kept_bytes_per_batch COMMAND agc_recorder_kept_bytes_tests)
     set_tests_properties(agc_recorder_kept_bytes_per_batch PROPERTIES ENVIRONMENT "APS5_KEPT_BYTES_PER_BATCH=1")
+    add_test(NAME agc_recorder_kept_bytes_in_flight_mib COMMAND agc_recorder_kept_bytes_tests)
+    set_tests_properties(agc_recorder_kept_bytes_in_flight_mib PROPERTIES ENVIRONMENT "APS5_KEPT_BYTES_IN_FLIGHT_MIB=2048")
     if(WIN32)
-        set_tests_properties(agc_recorder_kept_bytes agc_recorder_kept_bytes_per_batch PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_recorder_kept_bytes agc_recorder_kept_bytes_per_batch agc_recorder_kept_bytes_in_flight_mib PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()

@@ -247,6 +247,7 @@ public:
     std::size_t OpenKeptBytes() const { return open != nullptr ? open->keptBytes : 0; }
     void FlushDeferredReleases();
     static constexpr std::size_t KeptBytesBudget = std::size_t{512} << 20u;
+    static std::size_t InFlightKeptBytesBound();
     void BoundKeptBytes();
     bool SettleKeptBytesUnlocked(GuestMemory::GpuLockSite site);
     std::size_t InFlightKeptBytes() const { return inFlightKeptBytes; }
