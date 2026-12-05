@@ -45,7 +45,7 @@ bool BdaByteReadsForced();
 std::uint32_t AddBdaAddress(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t address, std::uint32_t offset, bool subtract);
 bool RoutesApertures(const SpirvEmitterState& state, const MemoryInfo& mem);
 std::uint32_t UsedBdaDwords(const IrValue& inst, std::uint32_t dwords);
-std::vector<const IrValue*> BdaReadSites(const SpirvEmitterState& state);
+std::vector<const IrValue*> BdaReadSites(const SpirvEmitterState& state, bool routed = false);
 void CollectBdaAnchors(SpirvEmitterState& state);
 void DefineBdaAnchorFunction(SpirvEmitterState& state);
 void EmitBdaAnchors(SpirvEmitterState& state);

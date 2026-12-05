@@ -456,7 +456,7 @@ const MemoryInfo& SharedMemory(SpirvValueEmitContext& ctx, const IrValue& inst) 
 
 }
 
-std::vector<const IrValue*> BdaReadSites(const SpirvEmitterState& state) {
+std::vector<const IrValue*> BdaReadSites(const SpirvEmitterState& state, bool routed) {
     std::vector<const IrValue*> sites;
     std::unordered_set<const IrValue*> grouped;
     const auto& memory = state.program.Resources().memoryInfo;
@@ -475,9 +475,14 @@ std::vector<const IrValue*> BdaReadSites(const SpirvEmitterState& state) {
         const auto index = inst->Flags<MemoryFlags>().index;
         if (index >= memory.size() || grouped.contains(inst)) continue;
         const auto& mem = memory[index];
-        if (mem.planningOnly || RoutesApertures(state, mem)) continue;
+        const bool apertures = RoutesApertures(state, mem);
+        if (mem.planningOnly || (apertures && !routed)) continue;
         if (mem.kind != ResourceKind::ScalarAddress && mem.kind != ResourceKind::Flat && mem.kind != ResourceKind::Global) continue;
         if (info.dataBits == 32u && info.components == 1u) {
+            if (apertures) {
+                sites.push_back(inst);
+                continue;
+            }
             for (const auto& member : AdjacentBdaLoads(state, *inst, mem)) grouped.insert(member.first);
         } else if (info.components > 1u && UsedBdaDwords(*inst, info.components) == 0u) {
             continue;
@@ -627,6 +632,9 @@ void LoadAddress(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t 
         ctx.Define(inst, EmitValueOrZeroIfCondition(ctx.state, ActiveArgument(ctx, inst), [&] {
             const auto address = GuestAddress(ctx, inst, mem);
             const auto global = [&] {
+                if (const auto split = FindBdaSplitAnchor(ctx, inst)) {
+                    return EmitAnchoredBdaRead(ctx.state, inst, *split, GuestAddressLow(ctx, inst, mem), static_cast<std::int32_t>(mem.offset), bits, 1u, 1u, [&] { return std::array<std::uint32_t, 4>{EmitBdaRead(ctx, inst, address, bits)}; })[0];
+                }
                 if (ctx.state.bdaRangeCacheFunction == 0u) return EmitBdaRead(ctx, inst, address, bits);
                 return EmitCachedBdaRead(ctx.state, inst, address, 0, bits, 1u, 1u, [&] { return std::array<std::uint32_t, 4>{EmitBdaRead(ctx, inst, address, bits)}; })[0];
             };
@@ -673,6 +681,9 @@ void LoadAddressWide(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint3
                 }
                 return ConstructU32Composite(state, components, values);
             }, [&] {
+                if (const auto split = FindBdaSplitAnchor(ctx, inst)) {
+                    return ConstructU32Composite(state, components, EmitAnchoredBdaRead(state, inst, *split, GuestAddressLow(ctx, inst, mem), static_cast<std::int32_t>(mem.offset), 32u, components, 0u, [&] { return EmitBdaDwordReads(ctx, inst, base, mem.offset, components); }));
+                }
                 if (state.bdaRangeCacheFunction == 0u) return ConstructU32Composite(state, components, EmitBdaDwordReads(ctx, inst, base, mem.offset, components));
                 return ConstructU32Composite(state, components, EmitCachedBdaRead(state, inst, base, static_cast<std::int32_t>(mem.offset), 32u, components, 0u, [&] { return EmitBdaDwordReads(ctx, inst, base, mem.offset, components); }));
             });

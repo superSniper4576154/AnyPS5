@@ -41,6 +41,11 @@ inline constexpr std::array<std::uint32_t, 28> BdaSplitBaseCode{
     0x80060804u, 0x82078005u, 0xdc308000u, 0x04060002u, 0xdc308100u, 0x05060002u, 0xf4000243u, 0xfa000008u, 0xbf8c0070u,
     0x4a020901u, 0x4a020305u, 0x4a020209u, 0x8008c008u, 0xbf0aff08u, 0x00000100u, 0xbf85fff0u,
     0xdc708000u, 0x00000103u, 0xbf810000u};
+inline constexpr std::array<std::uint32_t, 28> BdaFlatSplitBaseCode{
+    0x34040082u, 0x34060082u, 0x4a0606ffu, BdaSplitBaseOutput, 0xf4040100u, 0xfa000000u, 0xbe880380u, 0x7e020280u, 0x7e100280u, 0xbf8cc07fu,
+    0x4a120408u, 0xd70f6a06u, 0x00021204u, 0x500e1005u, 0xdc300000u, 0x047d0006u, 0xdc300100u, 0x057d0006u, 0xbf8c0070u,
+    0x4a020901u, 0x4a020305u, 0x8008c008u, 0xbf0aff08u, 0x00000100u, 0xbf85fff1u,
+    0xdc708000u, 0x00000103u, 0xbf810000u};
 inline constexpr std::uint32_t BvhRecordDwords = 16u;
 inline constexpr std::uint32_t BvhLoopPasses = 2u;
 template<bool Loop>

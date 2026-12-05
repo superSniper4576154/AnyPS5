@@ -634,10 +634,11 @@ std::vector<std::uint32_t> SplitBaseModule(bool split, std::uint32_t wave, std::
     return words;
 }
 
-std::vector<std::uint32_t> SplitBaseModule(bool split, std::uint32_t wave) {
+std::vector<std::uint32_t> SplitBaseModule(bool split, std::uint32_t wave, bool flat) {
     static constexpr std::array<std::uint32_t, 2> userData{0x10000000u, 0x00000002u};
     static constexpr std::array<std::uint32_t, 2> pointer{0x10000000u + BdaSplitBasePointer, 0x00000002u};
     static const std::array<ShaderRecompiler::MemoryRegion, 1> regions{{{0x210000000ull, std::as_bytes(std::span(pointer))}}};
+    if (flat) return SplitBaseModule(split, wave, BdaFlatSplitBaseCode, userData, regions);
     return SplitBaseModule(split, wave, BdaSplitBaseCode, userData, regions);
 }
 
@@ -672,16 +673,17 @@ void RunBvhSplitBaseStaticTests() {
 void RunBdaSplitBaseStaticTests() {
     using AgcDriver::Graphics::Require;
     const auto lookup = [](const EntryCall& call) { return call.callee.starts_with("read_bda_") || call.callee == "get_bda_pointer" || call.callee == "probe_bda_pointer"; };
-    for (const std::uint32_t wave : {32u, 64u}) {
-        const auto label = "a wave" + std::to_string(wave) + " loop of carried-add BDA reads";
-        const auto off = EntryCalls(SplitBaseModule(false, wave));
-        const auto on = EntryCalls(SplitBaseModule(true, wave));
+    for (const auto [wave, flat] : {std::pair{32u, false}, std::pair{64u, false}, std::pair{32u, true}, std::pair{64u, true}}) {
+        const auto label = "a wave" + std::to_string(wave) + " loop of carried-add " + (flat ? "flat" : "global and scalar") + " BDA reads";
+        const std::size_t reads = flat ? 2u : 3u;
+        const auto off = EntryCalls(SplitBaseModule(false, wave, flat));
+        const auto on = EntryCalls(SplitBaseModule(true, wave, flat));
         std::vector<EntryCall> offLoop;
         std::vector<EntryCall> onLoop;
         std::ranges::copy_if(off, std::back_inserter(offLoop), [&](const EntryCall& call) { return call.loop && lookup(call); });
         std::ranges::copy_if(on, std::back_inserter(onLoop), [&](const EntryCall& call) { return call.loop && lookup(call); });
         const auto searches = [](const std::vector<EntryCall>& calls, bool loop) { return std::ranges::count_if(calls, [&](const EntryCall& call) { return call.callee == "bda_anchor_range" && call.loop == loop; }); };
-        Require(offLoop.size() == 3u, label + " without APS5_BDA_SPLIT_BASE does not look up each of its three reads in the loop: " + std::to_string(offLoop.size()));
+        Require(offLoop.size() == reads, label + " without APS5_BDA_SPLIT_BASE does not look up each of its " + std::to_string(reads) + " reads in the loop: " + std::to_string(offLoop.size()));
         Require(searches(off, false) == 0 && searches(off, true) == 0, label + " without APS5_BDA_SPLIT_BASE searches a base range");
         Require(searches(on, true) == 0, label + " with APS5_BDA_SPLIT_BASE searches the base range inside the loop");
         Require(searches(on, false) == 1, label + " with APS5_BDA_SPLIT_BASE does not search the shared base range once before the loop: " + std::to_string(searches(on, false)));

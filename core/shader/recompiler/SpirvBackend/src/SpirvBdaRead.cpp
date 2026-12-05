@@ -436,14 +436,14 @@ constexpr std::uint64_t BdaAnchorSpanLimit = std::uint64_t{1} << 62u;
 
 constexpr std::size_t MaxBdaSplitBases = 16;
 
-const IrValue* BdaReadHandle(const SpirvEmitterState& state, const IrValue& inst) {
+const IrValue* BdaReadHandle(const SpirvEmitterState& state, const IrValue& inst, bool routed = false) {
     if (AddressOpcodeInfoOf(inst.Opcode()).access != AddressAccess::Read || inst.ArgumentCount() < 2u) return nullptr;
     const auto index = inst.Flags<MemoryFlags>().index;
     const auto& memory = state.program.Resources().memoryInfo;
     if (index >= memory.size()) return nullptr;
     const auto& info = memory[index];
     if (info.kind != ResourceKind::ScalarAddress && info.kind != ResourceKind::Flat && info.kind != ResourceKind::Global) return nullptr;
-    if (info.planningOnly || info.addressIsFull || RoutesApertures(state, info)) return nullptr;
+    if (info.planningOnly || info.addressIsFull || (!routed && RoutesApertures(state, info))) return nullptr;
     const IrValue* handle = inst.Argument(0) != nullptr ? inst.Argument(0)->Resolve() : nullptr;
     if (handle == nullptr || handle->Opcode() != IrOpcode::GetAddressResource || handle->ArgumentCount() != 2u || handle->Argument(0) == nullptr || handle->Argument(1) == nullptr) return nullptr;
     return handle;
@@ -553,8 +553,8 @@ void CollectBdaSplitBases(SpirvEmitterState& state) {
         if (found == candidates.end()) found = candidates.insert(candidates.end(), Candidate{low, high, descriptor, {}});
         found->reads.emplace_back(inst, split);
     };
-    for (const IrValue* inst : BdaReadSites(state)) {
-        const IrValue* handle = BdaReadHandle(state, *inst);
+    for (const IrValue* inst : BdaReadSites(state, true)) {
+        const IrValue* handle = BdaReadHandle(state, *inst, true);
         if (handle == nullptr) continue;
         const auto split = MatchBdaSplitAddress(handle->Argument(0), handle->Argument(1));
         if (split) add(split->baseLow, split->baseHigh, false, inst, *split);
