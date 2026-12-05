@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -204,6 +205,8 @@ int main(int argc, char** argv) {
             if (!probe) return VulkanTestSkipped;
         }
         const bool off = argc > 1 && std::string(argv[1]) == "--off";
+        const bool exact = AgcDriver::Graphics::RuntimeSwitches::Set(AgcDriver::Graphics::RuntimeSwitch::ExactBarriers);
+        const std::uint64_t joinedAfterBarrier = off ? 0 : exact ? 1 : 0;
         for (const auto* code : StoreCodes) Register(code, sizeof(StoreOne));
         Register(CopyCode.data(), sizeof(CopyCode));
         for (auto& target : Targets) target = NewBlock();
@@ -212,17 +215,18 @@ int main(int argc, char** argv) {
 
         for (int round = 0; round < 3; ++round) {
             const auto joined = RunBuilds(false);
-            const std::uint64_t expected = off ? 0 : Builds - 1;
+            const std::uint64_t expected = off ? 0 : exact ? Builds : Builds - 1;
             check(joined == expected, "unordered dispatches of " + std::to_string(Builds) + " builds, round " + std::to_string(round + 1) + ": " + std::to_string(joined) + " joined a run, expected " + std::to_string(expected));
             const auto ordered = RunBuilds(true);
-            check(ordered == 0, "dispatches ordered by partial flushes, round " + std::to_string(round + 1) + ": " + std::to_string(ordered) + " joined a run, expected 0");
+            const std::uint64_t orderedExpected = off ? 0 : exact ? Builds : 0;
+            check(ordered == orderedExpected, "dispatches ordered by partial flushes, round " + std::to_string(round + 1) + ": " + std::to_string(ordered) + " joined a run, expected " + std::to_string(orderedExpected));
             SameBuildTwice();
             const auto dependent = ReadAfterWrite(true);
-            check(dependent == 0, "a dispatch reading what the previous unordered one wrote, round " + std::to_string(round + 1) + ": " + std::to_string(dependent) + " joined a run, expected 0");
+            check(dependent == joinedAfterBarrier, "a dispatch reading what the previous unordered one wrote, round " + std::to_string(round + 1) + ": " + std::to_string(dependent) + " joined a run, expected " + std::to_string(joinedAfterBarrier));
             const auto afterRead = WriteAfterAccess(true);
-            check(afterRead == 0, "a dispatch overwriting what the previous unordered one read, round " + std::to_string(round + 1) + ": " + std::to_string(afterRead) + " joined a run, expected 0");
+            check(afterRead == joinedAfterBarrier, "a dispatch overwriting what the previous unordered one read, round " + std::to_string(round + 1) + ": " + std::to_string(afterRead) + " joined a run, expected " + std::to_string(joinedAfterBarrier));
             const auto afterWrite = WriteAfterAccess(false);
-            check(afterWrite == 0, "a dispatch overwriting what the previous unordered one wrote, round " + std::to_string(round + 1) + ": " + std::to_string(afterWrite) + " joined a run, expected 0");
+            check(afterWrite == joinedAfterBarrier, "a dispatch overwriting what the previous unordered one wrote, round " + std::to_string(round + 1) + ": " + std::to_string(afterWrite) + " joined a run, expected " + std::to_string(joinedAfterBarrier));
             const auto disjoint = ReadAfterWrite(false);
             const std::uint64_t disjointExpected = off ? 0 : 1;
             check(disjoint == disjointExpected, "a dispatch reading memory the previous unordered one does not write, round " + std::to_string(round + 1) + ": " + std::to_string(disjoint) + " joined a run, expected " + std::to_string(disjointExpected));
