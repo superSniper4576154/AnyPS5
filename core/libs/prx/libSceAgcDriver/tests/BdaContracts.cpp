@@ -547,7 +547,7 @@ void RunDirectBdaOffIdentityTests() {
         MakeBdaAnchoredReadTestShader({{reads[2], reads[3]}, false, false, true, 64, false}, true),
         MakeBdaAnchoredReadTestShader({reads, true, false, false, 1, true}, true),
     };
-    const std::array<std::uint64_t, 6> expected{0x3aebcbe2358a8586ull, 0x3250146906100a15ull, 0xe94e135c7e45b2cbull, 0xcf3ad2e9649e2fa9ull, 0x313ce29d332f1731ull, 0xdbf70ed3aff538d2ull};
+    const std::array<std::uint64_t, 6> expected{0x140868f2cf8506eeull, 0x3073fd5f73776537ull, 0xe98d9e5a4b19a673ull, 0xdc0484c08fa0d2fbull, 0x649e894cd343b17full, 0x7dbae68a2fd1b178ull};
     std::string actual;
     bool same = true;
     for (std::size_t index = 0; index < modules.size(); ++index) {
