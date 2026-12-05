@@ -1,5 +1,6 @@
 #include <stdexcept>
 #include "prx/libSceAgcDriver/Execution/include/AsyncLog.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/LeanShaderVariant.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
@@ -3256,6 +3257,10 @@ std::string Recorder::TimingKeyLabel(std::uint64_t key) {
         std::snprintf(text, sizeof(text), "drawset 0x%llx", static_cast<unsigned long long>(key & ~(DrawTimingFlag | DrawStageTimingFlag)));
         return text;
     }
+    if ((key & DrawTimingFlag) == 0 && (key & LeanTimingFlag) != 0) {
+        std::snprintf(text, sizeof(text), "0x%llx-lean", static_cast<unsigned long long>(key & ~LeanTimingFlag));
+        return text;
+    }
     std::snprintf(text, sizeof(text), (key & DrawTimingFlag) != 0 ? "draw 0x%llx" : "0x%llx", static_cast<unsigned long long>(key & ~DrawTimingFlag));
     return text;
 }
@@ -4175,6 +4180,7 @@ void Recorder::readGpuTiming(Batch& batch) {
         totals.ms += ns / 1e6;
         totals.bytes += batch.timedBytes[i];
         (key >= ClassKey(CommandClass::DispatchLeading) && key < ClassKey(CommandClass::Count) ? timingClassMs : timingProgramMs) += ns / 1e6;
+        if (auto& lean = LeanShaderVariant::Global(); lean.Enabled() && (key & DrawTimingFlag) == 0 && !(key >= ClassKey(CommandClass::DispatchLeading) && key < ClassKey(CommandClass::Count)) && lean.Selected(key & ~LeanTimingFlag)) lean.AddTiming(key & ~LeanTimingFlag, (key & LeanTimingFlag) != 0, ns / 1e6);
         intervals.emplace_back(stamps[i * 2], stamps[i * 2] + ticks);
         ranges.push_back(GpuProfile::Range{key, batch.timedTags[i], batch.timedQueues[i], batch.timedBytes[i], stamps[i * 2], ticks});
     }
@@ -4210,6 +4216,7 @@ void Recorder::readGpuTiming(Batch& batch) {
     AgcDriver::ProfilePrint_nid_no_patch("[gputime] %.0f ms of GPU time in %llu batches over 10 s (batch %.0f ms first to last command; classes %.0f ms, all ranges %.0f ms, untimed %.0f ms outside every range; %llu presents; %llu ranges dropped at the %u cap); by program:", timingProgramMs, static_cast<unsigned long long>(timingBatches), timingBatchMs, timingClassMs, timingUnionMs, timingBatchMs - timingUnionMs, static_cast<unsigned long long>(presents), static_cast<unsigned long long>(timingDropped.exchange(0, std::memory_order_relaxed)), timingCapacity.load(std::memory_order_relaxed));
     for (std::size_t i = 0; i < hot.size() && i < 12; ++i) AgcDriver::ProfilePrint_nid_no_patch(" %s x%llu %.0fms", Recorder::TimingKeyLabel(hot[i].first).c_str(), static_cast<unsigned long long>(hot[i].second.count), hot[i].second.ms);
     AgcDriver::ProfilePrint_nid_no_patch("; by class:%s\n", classes.c_str());
+    if (const auto& lean = LeanShaderVariant::Global(); lean.Enabled()) AgcDriver::ProfilePrint_nid_no_patch("%s", lean.Report().c_str());
     timingByKey.clear();
     timingProgramMs = timingClassMs = timingUnionMs = timingBatchMs = 0;
     timingBatches = 0;
