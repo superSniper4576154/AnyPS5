@@ -592,6 +592,62 @@ void KeptBytesSettle(Mode mode) {
     ExpectNoLeaks(mode);
 }
 
+void KeptBytesSettleOpenBatch(Mode mode) {
+    const bool earlySwitch = std::getenv("APS5_EARLY_KEPT_BYTES_SETTLE") != nullptr && std::getenv("APS5_LOCKED_KEPT_BYTES_WAIT") == nullptr;
+    const bool expectEarly = mode != Mode::NoTimeline && earlySwitch;
+    constexpr auto Budget = Recorder::KeptBytesBudget;
+    constexpr auto site = AgcDriver::GuestMemory::GpuLockSite::Dispatch;
+    Begin(mode);
+    auto& gpu = AgcDriver::GuestMemory::GpuMutex();
+    std::lock_guard hold(gpu);
+    {
+        const auto recorder = Make(mode);
+        std::vector<std::shared_ptr<int>> owners;
+        const auto submit = [&](std::size_t bytes) {
+            auto object = std::make_shared<int>(static_cast<int>(owners.size()));
+            recorder->KeepBytes(object.get(), bytes);
+            recorder->Keep(object);
+            owners.push_back(std::move(object));
+            recorder->Submit();
+        };
+        for (int index = 0; index < 4; ++index) submit(Budget / 2);
+        Expect(mode, recorder->InFlightKeptBytes() == 2 * Budget, "four half-budget batches do not fill the bound");
+        recorder->KeepBytes(owners[3].get(), Budget / 2);
+        Expect(mode, !recorder->SettleKeptBytesUnlocked(site) && mock.lockedGpuWaits + mock.unlockedGpuWaits == 0, "a settle waited for an open batch whose bytes are already in flight");
+        recorder->Submit();
+        mock.lockedGpuWaits = mock.unlockedGpuWaits = 0;
+        recorder->Sync();
+        mock.lockedGpuWaits = mock.unlockedGpuWaits = 0;
+        owners.clear();
+        for (int index = 0; index < 4; ++index) submit(Budget / 2);
+        auto small = std::make_shared<int>(-1);
+        recorder->KeepBytes(small.get(), Budget / 4);
+        Expect(mode, !recorder->SettleKeptBytesUnlocked(site) && mock.lockedGpuWaits + mock.unlockedGpuWaits == 0, "a settle waited for an open batch under half the budget");
+        auto big = std::make_shared<int>(-2);
+        recorder->KeepBytes(big.get(), Budget);
+        bool otherTook = false;
+        mock.duringWait = [&] {
+            std::thread other([&] {
+                if (!gpu.try_lock()) return;
+                otherTook = true;
+                gpu.unlock();
+            });
+            other.join();
+        };
+        const bool settled = recorder->SettleKeptBytesUnlocked(site);
+        mock.duringWait = nullptr;
+        Expect(mode, settled == expectEarly && otherTook == expectEarly, std::string("the settle before a budget open batch ") + (settled ? "waited" : "did not wait") + " without the mutex");
+        Expect(mode, gpu.DepthOnThisThread() == 1, "the settle did not take the GPU mutex back at the caller's depth");
+        recorder->BoundKeptBytes();
+        Expect(mode, recorder->InFlightKeptBytes() <= 2 * Budget, "the bound left more than twice the budget in flight");
+        Expect(mode, !expectEarly || mock.lockedGpuWaits == 0, "the bound after an early settle made " + Count(mock.lockedGpuWaits) + " GPU waits under the mutex");
+        Expect(mode, expectEarly || mode == Mode::NoTimeline || mock.lockedGpuWaits != 0, "without the early settle the bound did not wait under the mutex; the test no longer shows the cause");
+        recorder->Sync();
+        Expect(mode, recorder->InFlightKeptBytes() == 0, "the sync left kept bytes in flight");
+    }
+    ExpectNoLeaks(mode);
+}
+
 void TimelineCreationFails() {
     const auto mode = Mode::NoTimeline;
     Begin(mode);
@@ -691,6 +747,7 @@ int main() {
             FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY);
             FailedPoll(mode);
             KeptBytesSettle(mode);
+            KeptBytesSettleOpenBatch(mode);
         }
         TimelineCreationFails();
         WalksAgree();
