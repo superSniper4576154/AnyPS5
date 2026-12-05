@@ -12,6 +12,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <span>
+#include <utility>
 #include <map>
 #include <memory>
 #include <unordered_map>
@@ -605,6 +607,22 @@ public:
         if (bytes == 0 || bytes > UINTPTR_MAX - address) return;
         std::lock_guard lock(mutex);
         forgetZero(address, address + bytes);
+    }
+
+    void ForgetKnownZero(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+        std::lock_guard lock(mutex);
+        std::vector<std::uintptr_t> chunks;
+        if (zeroPages.size() < ranges.size()) {
+            chunks.reserve(zeroPages.size());
+            for (const auto& [chunk, bits] : zeroPages) chunks.push_back(chunk);
+            for (const auto chunk : chunks) {
+                const auto chunkEnd = chunk + chunkBytes;
+                auto range = std::partition_point(ranges.begin(), ranges.end(), [&](const auto& entry) { return ((entry.second + 4095) & ~std::uint64_t{4095}) <= chunk; });
+                for (; range != ranges.end() && range->first < chunkEnd; ++range) forgetZero(std::max<std::uintptr_t>(range->first, chunk), std::min<std::uintptr_t>(range->second, chunkEnd));
+            }
+            return;
+        }
+        for (const auto& [begin, end] : ranges) forgetZero(begin, end);
     }
 
     std::uint64_t KnownZeroMarks() const {

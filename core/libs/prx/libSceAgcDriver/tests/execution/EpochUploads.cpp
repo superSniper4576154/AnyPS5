@@ -22,10 +22,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver {
@@ -141,6 +143,12 @@ void NoteWrite(AgcDriver::Graphics::Recorder& recorder, std::uint64_t address, s
     recorder.NotePendingWrite(address, bytes);
 }
 
+void NoteReachList(AgcDriver::Graphics::Recorder& recorder, AgcDriver::Graphics::Recorder::ReadList ranges) {
+    std::lock_guard lock(GuestMemory::GpuMutex());
+    std::sort(ranges.begin(), ranges.end());
+    recorder.NotePendingReachList(std::make_shared<const AgcDriver::Graphics::Recorder::ReadList>(std::move(ranges)));
+}
+
 }
 
 int main() {
@@ -212,6 +220,20 @@ int main() {
         NoteWrite(*recorder, Address(other) + 0x10000, 64);
         device->WaitIdle();
         Expect(Build(context, block), enabled, 5u, 3u, "a build after a recorded GPU write to another range");
+
+        const auto reachDropped = GuestBufferMemory::EpochUploadTotals().dropped;
+        NoteReachList(*recorder, {{Address(other) + 0x10000, Address(other) + 0x10040}, {Address(block) + 0x10000, Address(block) + 0x10040}});
+        block[0] = 8u;
+        device->WaitIdle();
+        Expect(Build(context, block), false, 8u, 3u, "a build after a shared list of reached ranges that finished within the epoch");
+        Require(!enabled || GuestBufferMemory::EpochUploadTotals().dropped == reachDropped + 1, "epoch uploads: a shared list of reached ranges did not drop the copy under it");
+        NoteReachList(*recorder, {{Address(other) + 0x10000, Address(other) + 0x10040}});
+        device->WaitIdle();
+        Expect(Build(context, block), enabled, 8u, 3u, "a build after a shared list that reaches another range only");
+        block[0] = 5u;
+        NoteWrite(*recorder, Address(block) + 0x10000, 64);
+        device->WaitIdle();
+        Expect(Build(context, block), false, 5u, 3u, "a build after the list's range was written again");
 
         GuestArena::GuestArenaSetHostWriteEndHook_nid_no_patch(&GuestBufferMemory::NoteHostWrite);
         const auto hostDropped = GuestBufferMemory::EpochUploadTotals().hostDropped;

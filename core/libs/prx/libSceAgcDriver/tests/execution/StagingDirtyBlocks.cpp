@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -15,6 +16,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -176,6 +179,23 @@ int main() {
         Expect(data, 8, "a use after another build's GPU store into its range");
         check(AgcDriver::Graphics::ResidentShadowCountsForTests().gpuDirtyNotes > notesBefore, "another build's GPU store marked no resident shadow");
         std::puts("staging dirty blocks: another build's GPU store reached the next use through its write note");
+
+        auto* const recorder = AgcDriver::Graphics::Recorder::Active();
+        check(recorder != nullptr, "no active recorder");
+        const auto reachedAt = reinterpret_cast<std::uint64_t>(data);
+        const AgcDriver::Graphics::Recorder::ReadList reached{{reachedAt, reachedAt + 64u}, {reachedAt + 65536u, reachedAt + 65536u + 64u}};
+        const auto marks = [&](bool shared) {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            const auto before = AgcDriver::Graphics::ResidentShadowCountsForTests().gpuDirtyNotes;
+            if (shared) recorder->NotePendingReachList(std::make_shared<const AgcDriver::Graphics::Recorder::ReadList>(reached));
+            else recorder->NotePendingReach(reached);
+            return AgcDriver::Graphics::ResidentShadowCountsForTests().gpuDirtyNotes - before;
+        };
+        const auto single = marks(false);
+        const auto listed = marks(true);
+        check(single != 0 && listed == single, "a shared list marked " + std::to_string(listed) + " resident shadow ranges, the same ranges one by one " + std::to_string(single));
+        Dispatch(IncrementCode.data(), data, RegionBytes);
+        Expect(data, 9, "a use after a shared list of reached ranges");
         AliasTest(false);
         AliasTest(true);
 

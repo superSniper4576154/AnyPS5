@@ -8637,6 +8637,34 @@ bool ShaderResources::StorePages() const {
     return bda != nullptr && bda->StorePages();
 }
 
+namespace {
+
+struct ReachNoteCounters {
+    std::uint64_t uses = 0;
+    std::uint64_t shared = 0;
+    std::uint64_t ranges = 0;
+    std::uint64_t most = 0;
+    std::uint64_t verified = 0;
+    double ms = 0;
+    std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+};
+
+void countReachNotes(std::size_t ranges, bool shared, std::chrono::steady_clock::time_point started) {
+    static ReachNoteCounters counters;
+    const auto now = std::chrono::steady_clock::now();
+    ++counters.uses;
+    counters.shared += shared ? 1u : 0u;
+    counters.verified += shared && Recorder::VerifiesReachNotes() ? 1u : 0u;
+    counters.ranges += ranges;
+    counters.most = std::max<std::uint64_t>(counters.most, ranges);
+    counters.ms += std::chrono::duration<double, std::milli>(now - started).count();
+    if (now - counters.last < std::chrono::seconds(10)) return;
+    AgcDriver::ProfilePrint_nid_no_patch("[reach-notes] (10 s): %llu uses that store through addresses noted %llu ranges (%llu at most) in %.1f ms under the GPU mutex; %llu uses as a shared list (APS5_SHARED_REACH_NOTES), %llu verified\n", static_cast<unsigned long long>(counters.uses), static_cast<unsigned long long>(counters.ranges), static_cast<unsigned long long>(counters.most), counters.ms, static_cast<unsigned long long>(counters.shared), static_cast<unsigned long long>(counters.verified));
+    counters = {};
+}
+
+}
+
 void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
     if (bda != nullptr && program != 0) bda->NameProgram(program);
     if (bda != nullptr && recorder.Device() == context.device) bda->NoteUse(recorder.OpenSerial());
@@ -8703,9 +8731,30 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
         if (usesBda && !bdaReadOnly && Recorder::CountsTableStores()) recorder.NoteStoreTables(program, descriptorTables);
         recorder.NotePendingWrites(guestMemory.Writes());
         if (usesBda && !bdaReadOnly) {
-            std::vector<std::pair<std::uint64_t, std::uint64_t>> reachable;
-            guestMemory.AddressStores(reachable);
-            recorder.NotePendingReach(reachable);
+            const auto started = BuildProfiled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            std::size_t noted = 0;
+            auto split = Recorder::SharedReachNotes() ? guestMemory.SplitAddressStores() : std::nullopt;
+            if (split.has_value()) {
+                if (Recorder::VerifiesReachNotes()) {
+                    std::vector<std::pair<std::uint64_t, std::uint64_t>> entries;
+                    guestMemory.AddressStores(entries);
+                    auto joined = *split->space;
+                    joined.insert(joined.end(), split->own.begin(), split->own.end());
+                    const auto empty = [](const auto& range) { return range.second <= range.first; };
+                    std::erase_if(entries, empty);
+                    std::erase_if(joined, empty);
+                    Require(entries == joined, "APS5_SHARED_REACH_NOTES=verify: the shared list differs from the ranges noted one by one");
+                }
+                noted = split->space->size() + split->own.size();
+                recorder.NotePendingReachList(split->space);
+                recorder.NotePendingReach(split->own);
+            } else {
+                std::vector<std::pair<std::uint64_t, std::uint64_t>> reachable;
+                guestMemory.AddressStores(reachable);
+                noted = reachable.size();
+                recorder.NotePendingReach(reachable);
+            }
+            if (BuildProfiled()) countReachNotes(noted, split.has_value(), started);
         }
     }
     guestMemory.MarkDirectWrites();

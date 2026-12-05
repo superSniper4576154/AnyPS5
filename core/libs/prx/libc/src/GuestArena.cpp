@@ -1014,6 +1014,10 @@ void GuestArenaForgetKnownZero_nid_no_patch(std::uintptr_t address, std::size_t 
     WindowsMappings::Get().ForgetKnownZero(address, bytes);
 }
 
+void GuestArenaForgetKnownZeroRanges_nid_no_patch(const std::pair<std::uint64_t, std::uint64_t>* ranges, std::size_t count) {
+    WindowsMappings::Get().ForgetKnownZero({ranges, count});
+}
+
 std::uint64_t GuestArenaKnownZeroMarks_nid_no_patch() {
     return WindowsMappings::Get().KnownZeroMarks();
 }
