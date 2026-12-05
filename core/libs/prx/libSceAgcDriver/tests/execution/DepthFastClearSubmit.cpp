@@ -598,7 +598,7 @@ struct UnorderedOutcome {
     std::uint32_t first = 0;
 };
 
-UnorderedOutcome BindBehindQueueWrite(AgcDriver::VulkanDevice& device, std::uint32_t before, std::uint32_t written, std::uint32_t writer) {
+UnorderedOutcome BindBehindQueueWrite(AgcDriver::VulkanDevice& device, std::uint32_t before, std::uint32_t written, std::uint32_t writer, bool orderedAfterWrite = false, std::optional<std::uint32_t> lateWriter = std::nullopt) {
     using namespace AgcDriver::Graphics;
     constexpr std::uint32_t Reader = 0x20u;
     const auto context = device.graphicsContext();
@@ -619,9 +619,14 @@ UnorderedOutcome BindBehindQueueWrite(AgcDriver::VulkanDevice& device, std::uint
         const Recorder::WriterScope scope(writer);
         RecordHtileWords(context, *Recorder::Active(), htile, written);
     }
+    if (orderedAfterWrite) Recorder::SetReadOrder({Reader, Recorder::NotedWrites()});
     outcome.before = HtileSettleCounts();
     outcome.settled = SettleClearedHtileUnlocked(context, target);
     std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    if (lateWriter) {
+        const Recorder::WriterScope scope(*lateWriter);
+        RecordHtileWords(context, *Recorder::Active(), htile, 0xf0u);
+    }
     const auto waits = Recorder::ThreadHookWaits();
     Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "the depth surface did not bind after the queue's HTILE write");
     outcome.waitedUnderMutex = Recorder::ThreadHookWaits() != waits;
@@ -665,6 +670,77 @@ void UnorderedWritesSkipTheSettle(AgcDriver::VulkanDevice& device) {
     std::printf("HTILE behind another queue's write with ordered reads off: settled=%d waited=%d first=0x%08x\n", off.settled, off.waitedUnderMutex, off.first);
     Require(off.settled && off.after.unordered == off.before.unordered, "the settle skipped another queue's HTILE write with ordered reads off");
     Require(off.uniform && off.first == 0xfffc000fu, "the HTILE cleared by another queue's write was not stored back as expanded with ordered reads off");
+    Recorder::SetOrderedReadModeForTest(std::nullopt);
+}
+
+void HtileSkipCases(AgcDriver::VulkanDevice& device) {
+    using namespace AgcDriver::Graphics;
+    constexpr std::uint32_t Reader = 0x20u;
+    constexpr std::uint32_t Writer = 0x28u;
+    Require(HtileUnorderedSkipMode() == HtileUnorderedSkip::On, "the HTILE skip cases require APS5_HTILE_UNORDERED_SKIP on");
+    Require(Recorder::OrderedReadMode() == Recorder::OrderedReads::Off, "the HTILE skip cases require ordered reads off");
+    const auto entries = Recorder::OrderedWriteEntriesForTest();
+
+    const auto other = BindBehindQueueWrite(device, 0x5u, 0x5u, Writer);
+    std::printf("skip: HTILE behind another queue's unordered write: settled=%d waited=%d first=0x%08x\n", other.settled, other.waitedUnderMutex, other.first);
+    Require(!other.settled && other.after.settled == other.before.settled, "the skip waited for another queue's unordered HTILE write");
+    Require(other.after.skipped == other.before.skipped + 1u && other.after.skipTaken == other.before.skipTaken + 1u, "the store-back did not read the HTILE behind another queue's unordered write without a wait");
+    Require(!other.waitedUnderMutex, "the bind waited for another queue's unordered HTILE write under the GPU mutex");
+    Require(other.uniform && other.first == 0x5u, "the HTILE behind another queue's unordered write changed");
+    Require(other.after.unordered == other.before.unordered, "the skip counted on the APS5_ORDERED_READS rule");
+
+    const auto cleared = BindBehindQueueWrite(device, 0xf0u, 0xf0u, Writer);
+    std::printf("skip: cleared HTILE behind another queue's unordered write: settled=%d waited=%d first=0x%08x\n", cleared.settled, cleared.waitedUnderMutex, cleared.first);
+    Require(!cleared.settled && cleared.after.skipTaken == cleared.before.skipTaken + 1u, "the store-back of a cleared HTILE did not take the skipped settle");
+    Require(cleared.waitedUnderMutex, "the store-back of a cleared HTILE did not read it again after the wait");
+    Require(cleared.uniform && cleared.first == 0xfffc000fu, "the cleared HTILE behind another queue's unordered write was not stored back as expanded");
+
+    const auto own = BindBehindQueueWrite(device, 0x5u, 0xf0u, Reader);
+    std::printf("skip: HTILE behind the queue's own write: settled=%d waited=%d first=0x%08x\n", own.settled, own.waitedUnderMutex, own.first);
+    Require(own.settled && own.after.skipped == own.before.skipped, "the skip did not wait for the queue's own HTILE write");
+    Require(own.uniform && own.first == 0xfffc000fu, "the HTILE cleared by the queue's own write was not stored back as expanded");
+
+    const auto unknown = BindBehindQueueWrite(device, 0x5u, 0xf0u, Recorder::UnknownWriter);
+    std::printf("skip: HTILE behind a write without a queue: settled=%d waited=%d first=0x%08x\n", unknown.settled, unknown.waitedUnderMutex, unknown.first);
+    Require(unknown.settled && unknown.after.skipped == unknown.before.skipped, "the skip did not wait for an HTILE write without a known queue");
+    Require(unknown.uniform && unknown.first == 0xfffc000fu, "the HTILE cleared by a write without a queue was not stored back as expanded");
+
+    const auto ordered = BindBehindQueueWrite(device, 0x5u, 0xf0u, Writer, true);
+    std::printf("skip: HTILE behind another queue's write ordered by a label: settled=%d waited=%d first=0x%08x\n", ordered.settled, ordered.waitedUnderMutex, ordered.first);
+    Require(ordered.settled && ordered.after.skipped == ordered.before.skipped, "the skip did not wait for another queue's HTILE write ordered before the draw");
+    Require(ordered.uniform && ordered.first == 0xfffc000fu, "the HTILE cleared by another queue's ordered write was not stored back as expanded");
+
+    const auto late = BindBehindQueueWrite(device, 0x5u, 0x5u, Writer, false, Reader);
+    std::printf("skip: HTILE behind the queue's own write recorded after the settle: settled=%d waited=%d first=0x%08x\n", late.settled, late.waitedUnderMutex, late.first);
+    Require(late.after.skipped == late.before.skipped + 1u && late.after.skipRefused == late.before.skipRefused + 1u, "the store-back kept a skip over the queue's own HTILE write recorded after it");
+    Require(late.waitedUnderMutex && late.uniform && late.first == 0xfffc000fu, "the HTILE cleared by the queue's own write after the skip was not stored back as expanded");
+
+    const auto lateOther = BindBehindQueueWrite(device, 0x5u, 0x5u, Writer, false, 0x30u);
+    Require(lateOther.after.skipTaken == lateOther.before.skipTaken + 1u && !lateOther.waitedUnderMutex && lateOther.first == 0xf0u, "the store-back waited for a third queue's unordered HTILE write recorded after the skip");
+
+    Require(Recorder::OrderedWriteEntriesForTest() == entries && entries == 0u, "the HTILE skip created ordered-read index entries");
+}
+
+void HtileSkipSwitchModes(AgcDriver::VulkanDevice& device) {
+    using namespace AgcDriver::Graphics;
+    constexpr std::uint32_t Writer = 0x28u;
+    Recorder::SetOrderedReadModeForTest(Recorder::OrderedReads::Off);
+    SetHtileUnorderedSkipForTest(HtileUnorderedSkip::On);
+    HtileSkipCases(device);
+
+    SetHtileUnorderedSkipForTest(HtileUnorderedSkip::Verify);
+    const auto verified = BindBehindQueueWrite(device, 0x5u, 0xf0u, Writer);
+    std::printf("skip verify: HTILE behind another queue's unordered write: settled=%d waited=%d first=0x%08x\n", verified.settled, verified.waitedUnderMutex, verified.first);
+    Require(verified.settled && verified.after.skipVerified == verified.before.skipVerified + 1u && verified.after.skipped == verified.before.skipped, "the skip in verify mode did not keep the wait and count it");
+    Require(verified.uniform && verified.first == 0xfffc000fu, "the HTILE cleared by another queue's write was not stored back as expanded in verify mode");
+
+    SetHtileUnorderedSkipForTest(HtileUnorderedSkip::Off);
+    const auto off = BindBehindQueueWrite(device, 0x5u, 0xf0u, Writer);
+    std::printf("skip off: HTILE behind another queue's unordered write: settled=%d waited=%d first=0x%08x\n", off.settled, off.waitedUnderMutex, off.first);
+    Require(off.settled && off.after.skipped == off.before.skipped && off.after.skipVerified == off.before.skipVerified, "the switched-off skip did not wait as before");
+    Require(off.uniform && off.first == 0xfffc000fu, "the HTILE cleared by another queue's write was not stored back as expanded with the skip off");
+    Require(Recorder::OrderedWriteEntriesForTest() == 0u, "the HTILE skip modes created ordered-read index entries");
+    SetHtileUnorderedSkipForTest(std::nullopt);
     Recorder::SetOrderedReadModeForTest(std::nullopt);
 }
 
@@ -719,7 +795,7 @@ int main(int argc, char** argv) {
             std::puts("HTILE mask recorder lifetime tests passed");
             return 0;
         }
-        if (argc == 2 && (std::string(argv[1]) == "--settle" || std::string(argv[1]) == "--settle-off")) {
+        if (argc == 2 && (std::string(argv[1]) == "--settle" || std::string(argv[1]) == "--settle-off" || std::string(argv[1]) == "--settle-skip")) {
             if (!StoresFills(*device, NewBlock())) {
                 std::puts("skipped HTILE settle: the Vulkan device cannot fill imported guest memory");
                 return VulkanTestSkipped;
@@ -729,11 +805,18 @@ int main(int argc, char** argv) {
                 Require(AgcDriver::Graphics::Recorder::Active() != nullptr, "the HTILE settle tests require the device's recorder");
             }
             if (std::string(argv[1]) == "--settle-off") SettleSwitchOff(*device);
-            else {
+            else if (std::string(argv[1]) == "--settle-skip") {
                 SettledBindMatchesLockedBind(*device);
                 SettleLeavesFillsToTheGpu(*device);
                 SettleRefusedUnderMutex(*device);
                 WriteAfterSettleIsObserved(*device);
+                HtileSkipCases(*device);
+            } else {
+                SettledBindMatchesLockedBind(*device);
+                SettleLeavesFillsToTheGpu(*device);
+                SettleRefusedUnderMutex(*device);
+                WriteAfterSettleIsObserved(*device);
+                HtileSkipSwitchModes(*device);
                 UnorderedWritesSkipTheSettle(*device);
             }
             LibcRunShutdown_nid_postfix();
