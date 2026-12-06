@@ -2365,7 +2365,8 @@ std::uint64_t SourceVersion() {
         const char* text = std::getenv(name);
         return text != nullptr && std::strcmp(text, "0") == 0;
     };
-    const std::uint64_t nanSwitches = (disabled("APS5_NAN_PAYLOAD_CALLS") ? 1u : 0u) | (disabled("APS5_NAN_PROPAGATE_SUMS") ? 2u : 0u);
+    const char* calls = std::getenv("APS5_NAN_PAYLOAD_CALLS");
+    const std::uint64_t nanSwitches = (calls != nullptr && std::strcmp(calls, "1") == 0 ? 1u : 0u) | (disabled("APS5_NAN_PROPAGATE_SUMS") ? 2u : 0u);
     if (nanSwitches != 0u) {
         version = (version ^ nanSwitches ^ 0x7fc0de0000000000ull) * 0x9e3779b97f4a7c15ull;
         version ^= version >> 29u;

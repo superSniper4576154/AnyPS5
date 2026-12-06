@@ -1531,7 +1531,7 @@ void EmitWindowLaneGuard(SpirvValueEmitContext& ctx, const IrValue& inst, std::u
 bool NanPayloadCalls() {
     static const bool enabled = [] {
         const char* value = std::getenv("APS5_NAN_PAYLOAD_CALLS");
-        return value == nullptr || std::string_view(value) != "0";
+        return value != nullptr && std::string_view(value) == "1";
     }();
     return enabled;
 }

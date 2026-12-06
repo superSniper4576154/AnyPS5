@@ -161,7 +161,8 @@ alignas(256) constexpr std::array<std::uint32_t, 10> MinMax{
 
 bool SumsPropagate() {
     const auto module = Parse(Recompiled(Chain));
-    const bool calls = !Disabled("APS5_NAN_PAYLOAD_CALLS");
+    const char* callsText = std::getenv("APS5_NAN_PAYLOAD_CALLS");
+    const bool calls = callsText != nullptr && std::string_view(callsText) == "1";
     bool passed = true;
     for (std::size_t kind = 0; kind < 2; ++kind) {
         const char* name = kind == 0 ? "v_add_f32" : "v_sub_f32/v_subrev_f32";

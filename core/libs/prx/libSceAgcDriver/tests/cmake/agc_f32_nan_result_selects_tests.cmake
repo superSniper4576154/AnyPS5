@@ -10,12 +10,12 @@ if(BUILD_TESTING)
         set_tests_properties(agc_f32_nan_result_selects PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
-    add_test(NAME agc_f32_nan_result_selects_inline COMMAND agc_f32_nan_result_selects_tests)
+    add_test(NAME agc_f32_nan_result_selects_calls COMMAND agc_f32_nan_result_selects_tests)
     add_test(NAME agc_f32_nan_result_selects_sums_off COMMAND agc_f32_nan_result_selects_tests)
-    set_tests_properties(agc_f32_nan_result_selects_inline PROPERTIES ENVIRONMENT "APS5_NAN_PAYLOAD_CALLS=0")
+    set_tests_properties(agc_f32_nan_result_selects_calls PROPERTIES ENVIRONMENT "APS5_NAN_PAYLOAD_CALLS=1")
     set_tests_properties(agc_f32_nan_result_selects_sums_off PROPERTIES ENVIRONMENT "APS5_NAN_PROPAGATE_SUMS=0")
     if(WIN32)
-        set_tests_properties(agc_f32_nan_result_selects_inline agc_f32_nan_result_selects_sums_off PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_f32_nan_result_selects_calls agc_f32_nan_result_selects_sums_off PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()
