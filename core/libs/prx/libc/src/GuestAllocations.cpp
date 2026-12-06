@@ -32,6 +32,7 @@
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
+#include <pthread.h>
 #else
 #include <link.h>
 #endif
@@ -45,8 +46,75 @@
 namespace GuestAllocations {
 namespace {
 
-struct Registry {
+std::uint64_t currentThreadId() {
+#ifdef _WIN32
+    return GetCurrentThreadId();
+#elif defined(__APPLE__)
+    std::uint64_t id = 0;
+    pthread_threadid_np(nullptr, &id);
+    return id;
+#else
+    return static_cast<std::uint64_t>(gettid());
+#endif
+}
+
+std::uint64_t steadyNanos() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+thread_local bool inMutation = false;
+
+class RegistryMutex {
+public:
+    void lock() {
+        mutex.lock();
+        noteOwner(__builtin_return_address(0));
+    }
+    bool try_lock() {
+        if (!mutex.try_lock()) return false;
+        noteOwner(__builtin_return_address(0));
+        return true;
+    }
+    void unlock() {
+        owner.store(0, std::memory_order_relaxed);
+        mutex.unlock();
+    }
+    void markMutation() {
+        mutation.store(true, std::memory_order_relaxed);
+    }
+    LockHolder holder() const {
+        LockHolder held{};
+        held.thread = owner.load(std::memory_order_relaxed);
+        if (held.thread == 0) return held;
+        const auto taken = since.load(std::memory_order_relaxed);
+        const auto now = steadyNanos();
+        held.heldNs = now > taken ? now - taken : 0;
+        held.site = site.load(std::memory_order_relaxed);
+        held.mutation = mutation.load(std::memory_order_relaxed);
+#ifdef _WIN32
+        HMODULE module = nullptr;
+        if (held.site != 0 && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(held.site), &module) != 0) held.siteOffset = held.site - reinterpret_cast<std::uintptr_t>(module);
+#endif
+        return held;
+    }
+
+private:
+    void noteOwner(const void* caller) {
+        since.store(steadyNanos(), std::memory_order_relaxed);
+        site.store(reinterpret_cast<std::uintptr_t>(caller), std::memory_order_relaxed);
+        mutation.store(inMutation, std::memory_order_relaxed);
+        owner.store(currentThreadId(), std::memory_order_relaxed);
+    }
+
     std::mutex mutex;
+    std::atomic<std::uint64_t> owner{0};
+    std::atomic<std::uint64_t> since{0};
+    std::atomic<std::uintptr_t> site{0};
+    std::atomic<bool> mutation{false};
+};
+
+struct Registry {
+    RegistryMutex mutex;
     std::map<std::uint64_t, std::shared_ptr<const Range>> ranges;
     bool mainImageRegistered = false;
     std::map<std::uintptr_t, std::uintptr_t> registeredImages;
@@ -235,7 +303,7 @@ void require(bool condition, const char* reason) {
 enum MutationOp : std::uint32_t { OpAdd = 1u, OpRemove = 2u, OpProtect = 4u, OpUnmap = 8u, OpImage = 16u };
 
 struct MutationState {
-    std::unique_lock<std::mutex> lock;
+    std::unique_lock<RegistryMutex> lock;
     std::vector<std::pair<std::uintptr_t, std::size_t>> changed;
     std::vector<std::pair<std::uintptr_t, std::size_t>> gpuMapped;
     std::vector<std::pair<std::uintptr_t, std::size_t>> unpinned;
@@ -346,7 +414,9 @@ bool backWritableImageAnonymously() {
 }
 
 void* GuestAllocationsBegin_nid_postfix() {
-    auto* state = new MutationState{std::unique_lock<std::mutex>(registry().mutex), {}};
+    inMutation = true;
+    auto* state = new MutationState{std::unique_lock<RegistryMutex>(registry().mutex), {}};
+    registry().mutex.markMutation();
     registry().readableLease.reset();
     registry().allLease.reset();
     return state;
@@ -389,6 +459,7 @@ void GuestAllocationsEnd_nid_postfix(void* mutation) noexcept {
     registry().readableLease.reset();
     registry().allLease.reset();
     delete state;
+    inMutation = false;
     if (!weak.empty()) observer(weak, ended);
     if (noted) gpuMapObserverCalls.fetch_sub(1);
 }
@@ -416,6 +487,10 @@ void GuestAllocationsInvalidate_nid_postfix(std::uintptr_t address, std::size_t 
 void GuestAllocationsTagMutation_nid_no_patch(void* mutation, std::uint32_t source) {
     require(source < BumpSources, "unknown guest allocation change source");
     if (mutation != nullptr) static_cast<MutationState*>(mutation)->tag = source;
+}
+
+LockHolder GuestAllocationsLockHolder_nid_no_patch() {
+    return registry().mutex.holder();
 }
 
 void GuestAllocationsBumpCounts_nid_no_patch(BumpCounts* counts) {

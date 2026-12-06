@@ -10,6 +10,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include <cstdlib>
 #include <cstring>
@@ -171,6 +172,16 @@ void Driver::landPendingWaits(std::uint32_t queue) {
 }
 
 namespace {
+
+void PrintGuestMapLockHolder() {
+    const auto held = GuestAllocations::GuestAllocationsLockHolder_nid_no_patch();
+    if (held.thread == 0) {
+        std::fprintf(stderr, "[gpu]   guest memory map lock: free\n");
+        return;
+    }
+    std::fprintf(stderr, "[gpu]   guest memory map lock: held by thread 0x%llx for %.1f ms%s, taken at 0x%llx (module offset 0x%llx)\n", static_cast<unsigned long long>(held.thread), static_cast<double>(held.heldNs) / 1e6,
+                 held.mutation ? " in a mapping change" : "", static_cast<unsigned long long>(held.site), static_cast<unsigned long long>(held.siteOffset));
+}
 
 void PrintLaterWrites(std::span<const std::uint32_t> following) {
     constexpr std::size_t ShownLaterWrites = 8;
@@ -673,6 +684,7 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
             std::fprintf(stderr, "[gpu] queue 0x%x WAIT_REG_MEM%s at 0x%llx still waiting after %dms (function %u ref 0x%llx value 0x%llx)\n", queue, wide ? "_64" : "", static_cast<unsigned long long>(awaited), 10 * waitTimeoutMs(), packet[1] & 7u,
                          static_cast<unsigned long long>(reference), static_cast<unsigned long long>(current));
             PrintLaterWrites(following);
+            PrintGuestMapLockHolder();
         }
     }
     if (timelineReached) gpuRecord.Take(GpuLabelSync::Taken::Timeline);

@@ -79,7 +79,16 @@ struct BumpCounts {
     std::uint64_t importDrains[BumpSources];
 };
 
+struct LockHolder {
+    std::uint64_t thread;
+    std::uint64_t heldNs;
+    std::uintptr_t site;
+    std::uintptr_t siteOffset;
+    bool mutation;
+};
+
 extern "C" {
+LockHolder GuestAllocationsLockHolder_nid_no_patch();
 void* GuestAllocationsBegin_nid_postfix();
 void GuestAllocationsRegisterMainImage_nid_postfix(void* mutation);
 void GuestAllocationsRegisterImage_nid_postfix(void* mutation, const void* image);
