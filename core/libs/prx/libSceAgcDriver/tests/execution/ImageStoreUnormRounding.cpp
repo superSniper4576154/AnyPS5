@@ -228,7 +228,7 @@ std::array<std::uint32_t, 8> TextureDescriptor(const void* data, std::uint32_t f
     };
 }
 
-ShaderRecompiler::SpirvContentHash Dispatch(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::uint8_t* texels, std::span<const std::uint32_t> code, std::uint32_t format, std::uint32_t swizzle, const std::array<std::uint32_t, 4>& buffer) {
+ShaderRecompiler::SpirvContentHash Dispatch(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::uint8_t* texels, std::span<const std::uint32_t> code, std::uint32_t format, std::uint32_t swizzle, const std::array<std::uint32_t, 4>& buffer, bool cached) {
     std::vector<std::uint32_t> userData(16, 0u);
     const auto texture = TextureDescriptor(texels, format, swizzle);
     std::copy(buffer.begin(), buffer.end(), userData.begin());
@@ -241,7 +241,7 @@ ShaderRecompiler::SpirvContentHash Dispatch(AgcDriver::VulkanDevice& device, con
         target,
         {0, 0, 0, 128}
     };
-    request.useCache = false;
+    request.useCache = cached;
     const auto result = ShaderRecompiler::Recompile(request);
     Require(!result.registrationModule, "image store unorm rounding: the compute shader was emitted in registration form");
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
@@ -251,13 +251,13 @@ ShaderRecompiler::SpirvContentHash Dispatch(AgcDriver::VulkanDevice& device, con
     return result.spirv.ContentHash();
 }
 
-ShaderRecompiler::SpirvContentHash Store(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::uint8_t* texels, const Format& format) {
+ShaderRecompiler::SpirvContentHash Store(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::uint8_t* texels, const Format& format, bool cached = false) {
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         for (std::uint32_t index = 0; index < 4u; ++index) Input[tid * 4u + index] = std::bit_cast<std::uint32_t>(Value(format, tid, index));
     }
     const auto initial = Initial();
     std::copy(initial.begin(), initial.end(), texels);
-    return Dispatch(device, target, texels, StoreCode, format.format, SwizzleOf(format), BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u)));
+    return Dispatch(device, target, texels, StoreCode, format.format, SwizzleOf(format), BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u)), cached);
 }
 
 std::array<std::uint32_t, 4> VertexBufferDescriptor(const void* data, std::uint32_t stride, std::uint32_t count) {
@@ -269,11 +269,11 @@ std::vector<std::uint32_t> CasePixelCode(std::uint32_t value) {
     return {0x7e3c0f00u, 0x7e3e0f01u, 0x7e2802ffu, value, 0x7e2a02ffu, value, 0x7e2c02ffu, value, 0x7e2e02ffu, value, 0xf0201f08u, 0x0001141eu, 0x7e0e02f2u, 0xf800180fu, 0x07070707u, 0xbf810000u};
 }
 
-ShaderRecompiler::SpirvContentHash StoreCase(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::uint8_t* texels, const Case& entry) {
+ShaderRecompiler::SpirvContentHash StoreCase(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::uint8_t* texels, const Case& entry, bool cached = false) {
     Input.fill(entry.value);
     const auto initial = Initial();
     std::copy(initial.begin(), initial.end(), texels);
-    return Dispatch(device, target, texels, StoreCode, entry.format.format, IdentitySwizzle, BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u)));
+    return Dispatch(device, target, texels, StoreCode, entry.format.format, IdentitySwizzle, BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u)), cached);
 }
 
 void DrawCase(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Case& entry) {
@@ -390,16 +390,16 @@ void RuntimeSpecialization(AgcDriver::VulkanDevice& device, std::uint8_t* texels
     const auto& floating = Cases.at(6);
     Require(unorm.format == Unorm8.format && floating.format.format == Float32.format, "image store unorm rounding: the runtime specialization cases are not an 8-bit UNORM and a 32-bit float store");
     const auto created = device.ComputePipelinesCreated();
-    const auto unormModule = Store(device, target, texels, unorm);
+    const auto unormModule = Store(device, target, texels, unorm, true);
     CheckTexels(texels, unorm);
-    const auto floatModule = StoreCase(device, target, texels, floating);
+    const auto floatModule = StoreCase(device, target, texels, floating, true);
     const auto mismatch = CaseMismatch(texels, floating, 2u, "compute shader, runtime specialization table");
     Require(mismatch.empty(), mismatch);
     Require(unormModule != floatModule, "image store unorm rounding: with runtime specialization a second store format kept the module folded for the first");
-    const auto sharedModule = Store(device, target, texels, unorm);
+    const auto sharedModule = Store(device, target, texels, unorm, true);
     CheckTexels(texels, unorm);
     Require(sharedModule == floatModule, "image store unorm rounding: with runtime specialization an 8-bit UNORM and a 32-bit float store do not share one module once both were seen");
-    const auto again = StoreCase(device, target, texels, floating);
+    const auto again = StoreCase(device, target, texels, floating, true);
     const auto mismatchAgain = CaseMismatch(texels, floating, 2u, "compute shader, runtime specialization table, again");
     Require(mismatchAgain.empty(), mismatchAgain);
     Require(again == floatModule, "image store unorm rounding: with runtime specialization the 32-bit float store left the shared module");

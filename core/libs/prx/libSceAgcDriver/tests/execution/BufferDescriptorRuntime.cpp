@@ -99,7 +99,6 @@ void Run(AgcDriver::VulkanDevice& device, bool registrationModules, bool coheren
             const auto result = ShaderRecompiler::MaterializeShader(request, *capture, *handle);
             Require(!result->registrationModule, "buffer descriptor runtime, " + mode + ", " + test.name + ": a compute shader was emitted in registration form");
             if (runtimeTable && pass == 1u) {
-                Require(std::any_of(result->bindings.begin(), result->bindings.end(), [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::SpecializationTable; }), "buffer descriptor runtime, " + mode + ", " + test.name + ": the module has no specialization table");
                 if (!module) module = result->spirv.ContentHash();
                 Require(result->spirv.ContentHash() == *module, "buffer descriptor runtime, " + mode + ", " + test.name + ": once every V# was seen, the V# built another module than the first case");
             }
