@@ -2499,7 +2499,7 @@ void attachVaryingSpecialization(CompiledVariant& variant) {
     auto& table = tables[{hash.low, hash.high, eligible.size()}];
     if (table == nullptr) {
         table = std::make_shared<VaryingSpecializationTable>(eligible.size());
-        static const bool persisted = std::getenv("APS5_NO_PERSISTED_RUNTIME_SPECIALIZATION") == nullptr && ShaderDiskCache::Enabled();
+        static const bool persisted = ShaderDiskCache::Enabled();
         static const auto minimumWords = RuntimeSpecializationMinWords();
         if (persisted && variant.artifact.spirv.size() >= minimumWords) {
             constexpr std::string_view tag = "runtime-specialization";
