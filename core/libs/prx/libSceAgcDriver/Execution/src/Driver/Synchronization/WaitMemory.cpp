@@ -171,6 +171,62 @@ void Driver::landPendingWaits(std::uint32_t queue) {
     }
 }
 
+void Driver::printEarlierWriters(std::uint64_t address) {
+    std::lock_guard historyLock(writeHistoryMutex());
+    std::vector<std::pair<WriteRecord, std::size_t>> writers;
+    for (const auto& record : writeHistory()) {
+        if (record.length == 0 || record.target > address || address >= record.target + std::max<std::uint64_t>(record.length, 4)) continue;
+        const auto same = std::ranges::find_if(writers, [&](const auto& writer) {
+            return writer.first.queue == record.queue && writer.first.opcode == record.opcode && writer.first.target == record.target && writer.first.length == record.length;
+        });
+        if (same == writers.end()) {
+            writers.emplace_back(record, 1u);
+        } else {
+            ++same->second;
+            if (record.order > same->first.order) same->first = record;
+        }
+    }
+    if (writers.empty()) std::fprintf(stderr, "[gpu]   no GPU packet in the write history wrote it\n");
+    for (const auto& [record, count] : writers) {
+        char last[48] = "";
+        if (record.valued) std::snprintf(last, sizeof(last), ", the last of value 0x%llx", static_cast<unsigned long long>(record.value));
+        std::fprintf(stderr, "[gpu]   earlier write by queue 0x%x opcode 0x%x at 0x%llx+0x%llx (%zu in the write history%s)\n", record.queue, record.opcode, static_cast<unsigned long long>(record.target), static_cast<unsigned long long>(record.length), count, last);
+    }
+}
+
+void Driver::printAwaitedWriters(std::uint64_t address, std::size_t bytes, bool earlierWriters) {
+    if (earlierWriters) printEarlierWriters(address);
+    {
+        std::lock_guard lock(labelStoresMutex);
+        const auto found = labelStores.find(address);
+        bool any = false;
+        if (found != labelStores.end()) {
+            for (const auto& store : found->second) {
+                if (store.stamp == 0) continue;
+                any = true;
+                std::fprintf(stderr, "[gpu]   label store by queue 0x%x value 0x%x at event %llu%s\n", store.queue, store.value, static_cast<unsigned long long>(store.stamp), store.ordered ? "" : " (unordered)");
+            }
+        }
+        if (!any) std::fprintf(stderr, "[gpu]   no label store recorded for it\n");
+    }
+    std::lock_guard lock(mutex);
+    for (const auto& [queue, worker] : workers) {
+        bool writes = false;
+        for (std::size_t offset = 0; offset < std::max<std::size_t>(bytes, 4) && !writes; offset += 4) writes = worker.unfinishedWrites.contains(address + offset);
+        std::uint64_t waitingAt = 0;
+        std::uint64_t reference = 0;
+        if (queue == 0 || (queue >= 0x20 && queue <= SubmissionQueueEnd)) {
+            const auto& slot = awaitedSlots[queue == 0 ? 0 : queue - 0x20 + 1];
+            waitingAt = slot.address.load(std::memory_order_acquire);
+            reference = slot.reference.load(std::memory_order_acquire);
+        }
+        char waiting[96] = "not waiting";
+        if (waitingAt != 0) std::snprintf(waiting, sizeof(waiting), "waiting at 0x%llx for 0x%llx", static_cast<unsigned long long>(waitingAt), static_cast<unsigned long long>(reference));
+        std::fprintf(stderr, "[gpu]   queue 0x%x: %zu pending submissions, executing packet %llu, %s, %s\n", queue, worker.pending.size(), static_cast<unsigned long long>(worker.executingPacket.load(std::memory_order_relaxed) & 0xffffffffull),
+                     writes ? "has an unfinished write to it" : "no unfinished write to it", waiting);
+    }
+}
+
 namespace {
 
 void PrintGuestMapLockHolder() {
@@ -637,28 +693,7 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
                 const std::uint64_t current = Pm4::LoadLabel(awaited, awaitedBytes);
                 std::fprintf(stderr, "[gpu] queue 0x%x WAIT_REG_MEM%s%s at 0x%llx timed out after %dms (function %u ref 0x%llx mask 0x%llx value 0x%llx)\n", queue, wide ? "_64" : "", requireMemory ? " (landing)" : "",
                              static_cast<unsigned long long>(awaited), waitTimeoutMs(), packet[1] & 7u, static_cast<unsigned long long>(reference), static_cast<unsigned long long>(mask), static_cast<unsigned long long>(current));
-                const auto address = awaited;
-                {
-                    std::lock_guard historyLock(writeHistoryMutex());
-                    std::vector<std::pair<WriteRecord, std::size_t>> writers;
-                    for (const auto& record : writeHistory()) {
-                        if (record.length == 0 || record.target > address || address >= record.target + std::max<std::uint64_t>(record.length, 4)) continue;
-                        const auto same = std::ranges::find_if(writers, [&](const auto& writer) {
-                            return writer.first.queue == record.queue && writer.first.opcode == record.opcode && writer.first.target == record.target && writer.first.length == record.length;
-                        });
-                        if (same == writers.end()) {
-                            writers.emplace_back(record, 1u);
-                        } else {
-                            ++same->second;
-                            if (record.order > same->first.order) same->first = record;
-                        }
-                    }
-                    for (const auto& [record, count] : writers) {
-                        char last[48] = "";
-                        if (record.valued) std::snprintf(last, sizeof(last), ", the last of value 0x%llx", static_cast<unsigned long long>(record.value));
-                        std::fprintf(stderr, "[gpu]   earlier write by queue 0x%x opcode 0x%x at 0x%llx+0x%llx (%zu in the write history%s)\n", record.queue, record.opcode, static_cast<unsigned long long>(record.target), static_cast<unsigned long long>(record.length), count, last);
-                    }
-                }
+                printEarlierWriters(awaited);
                 PrintLaterWrites(following);
 
                 if (const auto reportDevice = device.Load(); reportDevice != nullptr) {
@@ -685,6 +720,7 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
                          static_cast<unsigned long long>(reference), static_cast<unsigned long long>(current));
             PrintLaterWrites(following);
             PrintGuestMapLockHolder();
+            printAwaitedWriters(awaited, awaitedBytes, !warned);
         }
     }
     if (timelineReached) gpuRecord.Take(GpuLabelSync::Taken::Timeline);
