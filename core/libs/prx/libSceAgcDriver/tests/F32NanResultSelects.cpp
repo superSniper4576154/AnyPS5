@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <map>
 #include <span>
@@ -92,6 +93,30 @@ std::uint32_t NanSelectsOnResult(const Module& module, std::uint32_t result) {
     return selects;
 }
 
+bool Disabled(const char* name) {
+    const char* text = std::getenv(name);
+    return text != nullptr && std::string_view(text) == "0";
+}
+
+std::string PropagatedResultProblem(const Module& module, std::uint32_t result, bool calls) {
+    std::uint32_t tests = 0;
+    const Instruction* phi = nullptr;
+    const auto [first, last] = module.users.equal_range(result);
+    for (auto user = first; user != last; ++user) {
+        const auto& instruction = module.definitions.at(user->second);
+        if (instruction.opcode == spv::OpIsNan) ++tests;
+        if (instruction.opcode == spv::OpPhi && instruction.operands.size() == 4 && instruction.operands[2] == result) phi = &instruction;
+    }
+    if (tests != 1u) return "is tested by " + std::to_string(tests) + " OpIsNan, expected 1";
+    if (phi == nullptr) return "reaches no OpPhi that keeps it when it is not NaN";
+    if (NanSelectsOnResult(module, result) != 0u) return "still passes an integer NaN select";
+    const auto payload = module.definitions.find(phi->operands[0]);
+    if (payload == module.definitions.end()) return "has a NaN payload with no definition";
+    if (calls && payload->second.opcode != spv::OpFunctionCall) return "builds its NaN payload inline, expected a call";
+    if (!calls && payload->second.opcode != spv::OpBitcast) return "calls for its NaN payload, expected the inline selection";
+    return {};
+}
+
 std::vector<std::uint32_t> Recompiled(std::span<const std::uint32_t> code) {
     const std::array<std::uint32_t, 4> userData{0x10000000u, 0x00100000u, 0x40u, 0x00027facu};
     const std::array<std::uint32_t, 2> capabilities{1u, 61u};
@@ -124,28 +149,55 @@ alignas(256) constexpr std::array<std::uint32_t, 11> Chain{
     0xe0701000u, 0x80000801u, 0xbf810000u,
 };
 
+bool SumsPropagate() {
+    const auto module = Parse(Recompiled(Chain));
+    const bool calls = !Disabled("APS5_NAN_PAYLOAD_CALLS");
+    bool passed = true;
+    for (std::size_t kind = 0; kind < 2; ++kind) {
+        const char* name = kind == 0 ? "v_add_f32" : "v_sub_f32/v_subrev_f32";
+        if (module.results[kind].empty()) {
+            std::printf("FAIL: no %s result in the module\n", name);
+            passed = false;
+            continue;
+        }
+        for (const auto result : module.results[kind]) {
+            const auto problem = PropagatedResultProblem(module, result, calls);
+            if (!problem.empty()) {
+                std::printf("FAIL: the %s result %u %s\n", name, result, problem.c_str());
+                passed = false;
+            }
+        }
+    }
+    return passed;
+}
+
+bool SumsSelect() {
+    const auto module = Parse(Recompiled(Chain));
+    bool passed = true;
+    for (std::size_t kind = 0; kind < 2; ++kind) {
+        const char* name = kind == 0 ? "v_add_f32" : "v_sub_f32/v_subrev_f32";
+        if (module.results[kind].empty()) {
+            std::printf("FAIL: no %s result in the module\n", name);
+            passed = false;
+            continue;
+        }
+        for (const auto result : module.results[kind]) {
+            const auto selects = NanSelectsOnResult(module, result);
+            if (selects != 1u) {
+                std::printf("FAIL: the %s result %u passes %u NaN selects before the register holds it, expected 1\n", name, result, selects);
+                passed = false;
+            }
+        }
+    }
+    return passed;
+}
+
 }
 
 int main() {
     try {
-        const auto module = Parse(Recompiled(Chain));
-        bool passed = true;
-        for (std::size_t kind = 0; kind < 2; ++kind) {
-            const char* name = kind == 0 ? "v_add_f32" : "v_sub_f32/v_subrev_f32";
-            if (module.results[kind].empty()) {
-                std::printf("FAIL: no %s result in the module\n", name);
-                passed = false;
-                continue;
-            }
-            for (const auto result : module.results[kind]) {
-                const auto selects = NanSelectsOnResult(module, result);
-                if (selects != 1u) {
-                    std::printf("FAIL: the %s result %u passes %u NaN selects before the register holds it, expected 1\n", name, result, selects);
-                    passed = false;
-                }
-            }
-        }
-        std::printf(passed ? "PASS: every f32 add and sub result passes one NaN select\n" : "f32 NaN result selects: FAILED\n");
+        const bool passed = Disabled("APS5_NAN_PROPAGATE_SUMS") ? SumsSelect() : SumsPropagate();
+        std::printf(passed ? "PASS: f32 NaN results\n" : "f32 NaN results: FAILED\n");
         return passed ? 0 : 1;
     } catch (const std::exception& error) {
         std::printf("FAIL: %s\n", error.what());

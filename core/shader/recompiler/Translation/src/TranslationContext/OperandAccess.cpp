@@ -412,6 +412,7 @@ IrValue* TranslationContext::propagatedNanResultF32(std::initializer_list<IrValu
         noteNan(ir.Emit(IrOpcode::FPIsNan32, IrType::U1, {result}), *result, NanCheckWord);
         return result;
     }
+    if (NanPropagatedSums()) return nanResultF32(sources, result);
     ++program.Metadata().nanSpeculationRepairedOps;
     const auto isNan = [&](IrValue& bits) -> IrValue& { return ir.UGreaterThan(ir.BitwiseAnd(bits, ir.Constant(0x7fffffffu)), ir.Constant(0x7f800000u)); };
     IrValue* nan = &ir.Constant(0xffc00000u);

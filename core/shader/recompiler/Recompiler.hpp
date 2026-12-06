@@ -1201,6 +1201,7 @@ void SetDebugProbeActive(bool active);
 [[nodiscard]] bool RayTracingStrict();
 [[nodiscard]] bool RayTracingMiss();
 [[nodiscard]] bool ExactF32Arithmetic();
+[[nodiscard]] bool NanPropagatedSums();
 struct NanSpeculationConfig {
     bool enabled = false;
     std::uint32_t stageMask = 0x7u;

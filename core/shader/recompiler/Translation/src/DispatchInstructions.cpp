@@ -270,6 +270,14 @@ bool ExactF32Arithmetic() {
     return exact;
 }
 
+bool NanPropagatedSums() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_NAN_PROPAGATE_SUMS");
+        return text == nullptr || std::strcmp(text, "0") != 0;
+    }();
+    return enabled;
+}
+
 DebugProbe DebugProbeConfig() {
     static const DebugProbe parsed = [] {
         DebugProbe result;
