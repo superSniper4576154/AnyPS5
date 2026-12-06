@@ -289,6 +289,8 @@ function(add_shader_recompiler target runtimeTarget)
             RuntimeImageDescriptors::Deny
             RuntimeSpecializationMinWords
             RuntimeSpecializationRequested
+            RuntimeBufferDescriptors::LearnedRequested
+            LearnRuntimeBuffers
             ImageTableAbi::PoisonCode
             ImageTableAbi::PoisonReasonName
             ImageTableAbi::TableHeader

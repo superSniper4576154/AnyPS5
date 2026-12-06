@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "ShaderDiskCache.hpp"
+#include "RuntimeBufferDescriptors.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <atomic>
@@ -394,6 +395,29 @@ int main(int argc, char** argv) {
         std::atomic<std::size_t> next{0};
         std::atomic<unsigned> failures{0};
         std::atomic<std::size_t> skipped{0};
+        if (ShaderRecompiler::RuntimeBufferDescriptors::LearnedRequested()) {
+            const auto learning = std::chrono::steady_clock::now();
+            std::atomic<std::size_t> learnedNext{0};
+            std::atomic<std::size_t> learnedFailures{0};
+            std::vector<std::thread> learners;
+            for (unsigned index = 0; index < threads; ++index) {
+                learners.emplace_back([&] {
+                    for (;;) {
+                        const auto job = learnedNext.fetch_add(1);
+                        if (job >= recipes.size()) return;
+                        try {
+                            AgcDriver::ComputeAhead::Recipe recipe;
+                            if (!AgcDriver::ComputeAhead::DecodeRecipe(ReadFile(recipes[job]), recipe)) throw std::runtime_error("undecodable recipe");
+                            AgcDriver::ComputeAhead::LearnRecipe(targetDevice, recipe);
+                        } catch (const std::exception&) {
+                            learnedFailures.fetch_add(1);
+                        }
+                    }
+                });
+            }
+            for (auto& learner : learners) learner.join();
+            std::cerr << "[recipe-replay] learned run-time buffer fields from " << recipes.size() << " recipes (" << learnedFailures.load() << " could not be captured) in " << std::chrono::duration<double>(std::chrono::steady_clock::now() - learning).count() << " s\n" << std::flush;
+        }
         const auto started = std::chrono::steady_clock::now();
         std::vector<std::thread> workers;
         for (unsigned index = 0; index < threads; ++index) {

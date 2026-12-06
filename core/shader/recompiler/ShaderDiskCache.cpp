@@ -146,7 +146,7 @@ constexpr std::size_t fieldCount() {
 }
 
 static_assert(fieldCount<ShaderInfo>() == 24, "ShaderInfo changed: update the info encoder");
-static_assert(fieldCount<BufferResource>() == 14, "BufferResource changed: update the info encoder");
+static_assert(fieldCount<BufferResource>() == 15, "BufferResource changed: update the info encoder");
 static_assert(fieldCount<ImageResource>() == 55, "ImageResource changed: update the info encoder");
 static_assert(fieldCount<SamplerResource>() == 8, "SamplerResource changed: update the info encoder");
 static_assert(fieldCount<SampledResourcePair>() == 4, "SampledResourcePair changed: update the info encoder");
@@ -923,6 +923,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
         out.Value(buffer.typedAlignment);
         out.Value(buffer.dynamicAccess);
         out.Value(buffer.staticReadExtent);
+        out.Value(buffer.runtimeFields);
     });
     writer.List(info.images, [](Writer& out, const ImageResource& image) {
         out.Value(image.source);
@@ -1046,6 +1047,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(buffer.typedAlignment);
         in.Value(buffer.dynamicAccess);
         in.Value(buffer.staticReadExtent);
+        in.Value(buffer.runtimeFields);
     });
     reader.List(info.images, 210, [](Reader& in, ImageResource& image) {
         in.Value(image.source);

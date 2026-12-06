@@ -352,6 +352,12 @@ void reportTranslationStages(bool force) {
         ProfileLine("%s", RuntimeBufferDescriptors::Report(now, reported).c_str());
         reported = now;
     }
+    if (RuntimeBufferDescriptors::LearnedRequested()) {
+        static RuntimeBufferDescriptors::Counts reported;
+        const auto now = RuntimeBufferDescriptors::Totals();
+        ProfileLine("%s", RuntimeBufferDescriptors::LearnedReport(now, reported).c_str());
+        reported = now;
+    }
 }
 
 }
@@ -722,7 +728,28 @@ struct EmittedLayout {
     CompiledBindingLayout discarded;
     std::size_t discardedWords = 0;
     bool twoLanes = false;
+    std::vector<std::uint8_t> runtimeFields;
 };
+
+namespace {
+
+const std::vector<std::uint8_t>*& learnedFieldsSlot() {
+    thread_local const std::vector<std::uint8_t>* fields = nullptr;
+    return fields;
+}
+
+class LearnedFieldsScope {
+public:
+    explicit LearnedFieldsScope(const std::vector<std::uint8_t>* fields) : previous(learnedFieldsSlot()) { learnedFieldsSlot() = fields; }
+    ~LearnedFieldsScope() { learnedFieldsSlot() = previous; }
+    LearnedFieldsScope(const LearnedFieldsScope&) = delete;
+    LearnedFieldsScope& operator=(const LearnedFieldsScope&) = delete;
+
+private:
+    const std::vector<std::uint8_t>* previous;
+};
+
+}
 
 struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
     std::mutex mutex;
@@ -751,6 +778,7 @@ struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
     std::unique_ptr<ResultMemoTable> memo;
     std::unique_ptr<ResultMemoTable> maskedMemo;
     std::unique_ptr<ResultMemoTable> tableMemo;
+    std::shared_ptr<RuntimeBufferFieldTable> runtimeBufferFields;
 };
 
 namespace {
@@ -1200,7 +1228,7 @@ bool sameBindings(const CompiledBindingLayout& left, const CompiledBindingLayout
 const CompiledVariant* emittedVariant(const SourceEntry& source, const IrProgram& program, const CompiledBindingLayout& bindings, bool registration, std::uint32_t leanOverhead, std::optional<bool> discardedTwoLanes = std::nullopt) {
     for (const auto& emitted : source.emitted) {
         const auto twoLanes = emitted.discardedWords != 0u ? std::optional<bool>(emitted.twoLanes) : std::nullopt;
-        if (emitted.program != &program || twoLanes != discardedTwoLanes || !sameBindings(emitted.bindings, bindings)) continue;
+        if (emitted.program != &program || twoLanes != discardedTwoLanes || !sameBindings(emitted.bindings, bindings) || emitted.runtimeFields != RuntimeBufferFieldsOf(program.Info())) continue;
         for (const auto& variant : source.variants) {
             if (variant->artifact.variantId == emitted.variantId && variant->artifact.registrationModule == registration && variant->artifact.leanOverhead == leanOverhead) return variant.get();
         }
@@ -1224,6 +1252,11 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
     constexpr BindingAllocator bindingAllocator;
     bool registration = request.target.registrationModules && request.shader.stage == ShaderStage::Fragment;
     program.Metadata().bindingLayoutComplete = false;
+    {
+        const auto* learned = learnedFieldsSlot();
+        auto& buffers = program.Info().buffers;
+        for (std::size_t index = 0; index < buffers.size(); ++index) buffers[index].runtimeFields = learned != nullptr && !registration && index < learned->size() ? (*learned)[index] : std::uint8_t{0};
+    }
     const bool stencilReplay = request.shader.stage == ShaderStage::Fragment && std::ranges::any_of(program.Info().outputs, [](const StageOutput& output) { return output.kind == StageOutputKind::StencilRef; }) && std::ranges::find(request.target.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityStencilExportEXT)) == request.target.supportedCapabilities.end();
     StageClock clock(TranslationStage::Bindings);
     auto bindings = bindingAllocator.Allocate(program, request.layout, registration, stencilReplay);
@@ -1232,6 +1265,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
         if (const auto* emitted = emittedVariant(*source, program, bindings, registration, request.target.leanOverhead)) return reusedVariant(request, *emitted, nextVariantId());
         record.emplace();
         record->program = &program;
+        record->runtimeFields = RuntimeBufferFieldsOf(program.Info());
     }
     clock.Next(TranslationStage::Finish);
 
@@ -2771,11 +2805,95 @@ struct HeldProgramArena {
     }
 };
 
+bool learnsRuntimeBufferFields(const RecompileRequest& request) {
+    return request.target.runtimeBufferFields && request.useCache && !(request.target.registrationModules && request.shader.stage == ShaderStage::Fragment);
+}
+
+std::shared_ptr<RuntimeBufferFieldTable> learnedTable(SourceEntry& source, const RecompileRequest& request, std::size_t count) {
+    if (!learnsRuntimeBufferFields(request)) return nullptr;
+    if (source.runtimeBufferFields != nullptr) return count == 0u || source.runtimeBufferFields->Count() == count ? source.runtimeBufferFields : nullptr;
+    if (count == 0u) return nullptr;
+    auto table = std::make_shared<RuntimeBufferFieldTable>(count);
+    if (ShaderDiskCache::Enabled() && !DebugProbeActive()) {
+        constexpr std::string_view tag = "runtime-buffer-fields";
+        std::vector<std::byte> planKey;
+        ShaderDiskCache::BuildPlanKey(request, HostSubgroupSize(request), planKey);
+        std::vector<std::byte> key(tag.size());
+        std::memcpy(key.data(), tag.data(), tag.size());
+        key.insert(key.end(), planKey.begin(), planKey.end());
+        std::vector<std::uint32_t> stored;
+        if (!ShaderDiskCache::LoadSpecialized(key, stored)) stored.clear();
+        static_cast<void>(table->Seed(stored, [key = std::move(key)](const std::vector<std::uint32_t>& encoded) { ShaderDiskCache::StoreSpecialized(key, encoded); }));
+    }
+    source.runtimeBufferFields = table;
+    return table;
+}
+
+void observeRuntimeBufferFields(RuntimeBufferFieldTable& table, const ShaderInfo& info, const ResourceSnapshot& snapshot) {
+    std::vector<RuntimeBufferFieldTable::Sample> samples(std::min(info.buffers.size(), snapshot.buffers.size()));
+    for (std::size_t index = 0; index < samples.size(); ++index) {
+        const auto& descriptor = snapshot.buffers[index];
+        if (descriptor.dwordCount != 4u || !BufferDescriptorPresent(descriptor)) continue;
+        const auto fields = BufferSpecializationFields(descriptor, {}, index);
+        samples[index] = {true, info.buffers[index].scalar, !ReadsBaseMisalignmentAtRunTime(info.buffers[index]), fields.word1, fields.word3, fields.tail, fields.misalignment};
+    }
+    auto& live = RuntimeBufferDescriptors::Live();
+    live.learnedObservations.fetch_add(1, std::memory_order_relaxed);
+    if (const auto learned = table.Observe(samples); learned != 0u) live.learnedBuffers.fetch_add(learned, std::memory_order_relaxed);
+}
+
+std::vector<std::uint8_t> runtimeBufferFieldUses(const CompiledVariant& variant) {
+    auto uses = RuntimeBufferFieldsOf(variant.info.info);
+    if (variant.artifact.spirv.empty()) return uses;
+    const auto words = variant.artifact.spirv.Words();
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = words[cursor] >> 16u;
+        const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
+        if (count == 0u || count > words.size() - cursor || op == spv::OpFunction) break;
+        if (op == spv::OpDecorate && count == 4u && words[cursor + 2u] == spv::DecorationSpecId) {
+            const auto id = words[cursor + 3u];
+            const auto buffer = (id - PipelineSpecialization::BufferBase) / PipelineSpecialization::BufferWords;
+            if (id >= PipelineSpecialization::BufferBase && id < PipelineSpecialization::ImageBase && buffer < uses.size()) uses[buffer] |= static_cast<std::uint8_t>(1u << ((id - PipelineSpecialization::BufferBase) % PipelineSpecialization::BufferWords));
+        }
+        cursor += count;
+    }
+    return uses;
+}
+
+void teachSubstitutes(const CompiledVariant& variant, const RuntimeBufferFieldTable& table) {
+    if (variant.substitutes == nullptr) return;
+    const auto slots = table.Slots();
+    const auto known = variant.substitutes->Slots();
+    for (std::size_t index = 0; index < slots.size() && index < known.size(); ++index) {
+        if (slots[index].known && !known[index].known) variant.substitutes->Learn(index, {slots[index].word1, slots[index].word3, slots[index].misalignment, slots[index].tail, true});
+    }
+}
+
+bool sameRuntimeFields(const ShaderInfo& info, std::span<const std::uint8_t> wanted) {
+    for (std::size_t index = 0; index < info.buffers.size(); ++index) {
+        if (info.buffers[index].runtimeFields != (index < wanted.size() ? wanted[index] : std::uint8_t{0})) return false;
+    }
+    return true;
+}
+
 std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source, const RecompileRequest& request, bool& cacheHit, ShaderPreparationContext* preparation = nullptr) {
     const HeldProgramArena held(source);
     if (source.nanSpeculated) MarkNanSpeculationApplied(request.shader.codeAddress);
+    auto fieldTable = learnedTable(source, request, source.plan != nullptr ? source.plan->info.buffers.size() : std::size_t{0});
+    const auto wantedFields = fieldTable != nullptr ? fieldTable->Mask() : std::vector<std::uint8_t>{};
+    const bool runtimeFields = std::ranges::any_of(wantedFields, [](std::uint8_t fields) { return fields != 0u; });
+    const LearnedFieldsScope fieldsScope(runtimeFields ? &wantedFields : nullptr);
+    const auto attachFields = [&](CompiledVariant& variant) {
+        if (fieldTable == nullptr) fieldTable = learnedTable(source, request, variant.info.info.buffers.size());
+        if (fieldTable != nullptr && fieldTable->Count() == variant.info.info.buffers.size()) {
+            variant.runtimeBufferFields = fieldTable;
+            variant.runtimeFieldUses = runtimeBufferFieldUses(variant);
+            teachSubstitutes(variant, *fieldTable);
+        }
+        if (runtimeFields) RuntimeBufferDescriptors::Live().learnedVariants.fetch_add(1, std::memory_order_relaxed);
+    };
     for (const auto& candidate : source.variants) {
-        if (sameLayout(candidate->layout, request.layout) && candidate->artifact.leanOverhead == request.target.leanOverhead) {
+        if (sameLayout(candidate->layout, request.layout) && candidate->artifact.leanOverhead == request.target.leanOverhead && RuntimeBufferFieldsCurrent(*candidate, wantedFields)) {
             cacheHit = true;
             NoteShader(2);
             return candidate;
@@ -2792,12 +2910,19 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
     if (disk) {
         const StageClock clock(TranslationStage::VariantLoad);
         ShaderDiskCache::BuildKey(request, HostSubgroupSize(request), diskKey);
+        if (runtimeFields) {
+            constexpr std::string_view tag = "runtime-buffer-fields";
+            const auto* bytes = reinterpret_cast<const std::byte*>(tag.data());
+            diskKey.insert(diskKey.end(), bytes, bytes + tag.size());
+            for (const auto fields : wantedFields) diskKey.push_back(static_cast<std::byte>(fields));
+        }
         CompiledVariant loaded;
-        if (ShaderDiskCache::Load(diskKey, loaded)) {
+        if (ShaderDiskCache::Load(diskKey, loaded) && sameRuntimeFields(loaded.info.info, wantedFields)) {
             loaded.layout = request.layout;
             if (loaded.artifact.bindlessHeap) ResourceMaterializer::RegisterBindlessInterfaces(loaded.info.info, loaded.info.stage);
             loaded.artifact.variantId = nextVariantId();
             attachSubstitutes(loaded);
+            attachFields(loaded);
             ShaderDiskCache::ReleaseMapped(loaded.artifact.spirv);
             variant = std::make_shared<const CompiledVariant>(std::move(loaded));
             NoteShader(2);
@@ -2818,6 +2943,7 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
                 return CountedCompile([&] { return compileVariant(request, std::move(program), &emissionFailure); });
             }();
             attachSubstitutes(compiled);
+            attachFields(compiled);
             unshared = std::make_shared<CompiledVariant>(std::move(compiled));
             variant = unshared;
         } catch (...) {
@@ -2835,6 +2961,22 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
     return variant;
 }
 
+std::shared_ptr<const CompiledVariant> learnedVariant(SourceEntry& source, const std::shared_ptr<const CompiledVariant>& variant, const RecompileRequest& request, const ResourceSnapshot& snapshot) {
+    auto* table = variant->runtimeBufferFields.get();
+    if (table == nullptr) return variant;
+    observeRuntimeBufferFields(*table, variant->info.info, snapshot);
+    teachSubstitutes(*variant, *table);
+    if (RuntimeBufferFieldsCurrent(*variant, table->Mask())) return variant;
+    bool cacheHit = false;
+    std::shared_ptr<const CompiledVariant> learned;
+    {
+        std::lock_guard lock(source.mutex);
+        learned = findOrCompileVariant(source, request, cacheHit);
+    }
+    if (learned != variant) RuntimeBufferDescriptors::Live().learnedRedirects.fetch_add(1, std::memory_order_relaxed);
+    return learned;
+}
+
 RecompileResult materializeVariant(SourceEntry& source, const RecompileRequest& request, const ResourceSnapshot& snapshot) {
     std::shared_ptr<const CompiledVariant> variant;
     bool cacheHit = false;
@@ -2842,6 +2984,7 @@ RecompileResult materializeVariant(SourceEntry& source, const RecompileRequest& 
         std::lock_guard lock(source.mutex);
         variant = findOrCompileVariant(source, request, cacheHit);
     }
+    variant = learnedVariant(source, variant, request, snapshot);
     auto result = materializeResult(*variant, request, snapshot);
     result.cacheHit = cacheHit;
     return result;
@@ -3584,7 +3727,8 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto variantId = variant->artifact.variantId;
     const auto substitutes = bufferSubstitutesEnabled() && variant->substitutes != nullptr ? variant->substitutes->Slots() : std::vector<BufferSubstitute>{};
-    const auto varyingSalt = request.target.runtimeSpecialization == RuntimeSpecializationMode::Learned && variant->varying != nullptr ? variant->varying->Generation() * 0xd6e8feb86659fd93ull : 0u;
+    const auto fieldSalt = variant->runtimeBufferFields != nullptr ? variant->runtimeBufferFields->Generation() * 0x9fb21c651e98df25ull : 0u;
+    const auto varyingSalt = (request.target.runtimeSpecialization == RuntimeSpecializationMode::Learned && variant->varying != nullptr ? variant->varying->Generation() * 0xd6e8feb86659fd93ull : 0u) ^ fieldSalt;
     const auto hash = snapshotHash(request, snapshot, false, substitutes) ^ varyingSalt;
     const auto index = (variantId * 0x9e3779b97f4a7c15ull) ^ hash;
     auto& counters = resultMemoCounters();
@@ -3686,6 +3830,7 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         if (profile) counters.patchNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
         counters.patched.fetch_add(1, std::memory_order_relaxed);
     } else {
+        if (const auto learned = learnedVariant(source, variant, request, snapshot); learned != variant) return materializePreparedMemoized(source, learned, request, snapshot, cacheHit, memoHit, memoOnly, contended);
         if (masking) patch = std::make_shared<MemoPatch>();
         result = std::make_shared<RecompileResult>(materializeResult(*variant, request, snapshot, false, patch.get(), &substitutes));
         if (profile) counters.populateNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
@@ -3903,6 +4048,16 @@ static std::shared_ptr<const ResourceCapture> captureResources(const RecompileRe
     return capture;
 }
 
+void LearnRuntimeBuffers(const RecompileRequest& request, const ResourceCapture& capture) {
+    if (capture.source == nullptr || capture.plan == nullptr) return;
+    std::shared_ptr<RuntimeBufferFieldTable> table;
+    {
+        std::lock_guard lock(capture.source->mutex);
+        table = learnedTable(*capture.source, request, capture.plan->info.buffers.size());
+    }
+    if (table != nullptr) observeRuntimeBufferFields(*table, capture.plan->info, capture.snapshot);
+}
+
 std::shared_ptr<const SourceHandle> ResolveSource(const RecompileRequest& request) {
     if (!request.useCache) return nullptr;
     static_cast<void>(RequestInputInfo(request));
@@ -4000,7 +4155,8 @@ std::shared_ptr<const ResourceCapture> PreparedShaderInvocation::Capture(const S
 std::shared_ptr<const RecompileResult> PreparedShaderInvocation::Materialize(const ResourceCapture& capture) const {
     if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
     if (request.useCache && ResultMemo()) return materializePreparedMemoized(*handle->source, handle->artifact, request, capture.snapshot, true, nullptr);
-    auto result = std::make_shared<RecompileResult>(materializeResult(*handle->artifact, request, capture.snapshot));
+    const auto variant = learnedVariant(*handle->source, handle->artifact, request, capture.snapshot);
+    auto result = std::make_shared<RecompileResult>(materializeResult(*variant, request, capture.snapshot));
     result->cacheHit = true;
     return result;
 }
@@ -4049,7 +4205,8 @@ std::shared_ptr<const RecompileResult> MaterializeShader(const RecompileRequest&
     if (!MatchesPreparedShader(request, handle)) throw std::runtime_error("ShaderRecompiler: prepared artifact does not match the static ABI");
     if (capture.source != handle.source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
     if (request.useCache && ResultMemo()) return materializePreparedMemoized(*handle.source, handle.artifact, request, capture.snapshot, true, nullptr);
-    auto result = std::make_shared<RecompileResult>(materializeResult(*handle.artifact, request, capture.snapshot));
+    const auto variant = learnedVariant(*handle.source, handle.artifact, request, capture.snapshot);
+    auto result = std::make_shared<RecompileResult>(materializeResult(*variant, request, capture.snapshot));
     result->cacheHit = true;
     return result;
 }

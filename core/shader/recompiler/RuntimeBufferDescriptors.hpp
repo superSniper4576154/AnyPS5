@@ -23,12 +23,25 @@ inline constexpr std::array<std::string_view, static_cast<std::size_t>(Fallback:
     "host program over memory outside the guest address space",
 };
 
+enum class Mode : std::uint8_t { Off, Full, Learned };
+
+inline Mode ParseMode(const char* value) {
+    if (value == nullptr || *value == '\0' || std::string_view(value) == "0") return Mode::Off;
+    if (std::string_view(value) == "learned") return Mode::Learned;
+    return Mode::Full;
+}
+
+inline Mode RequestedMode() {
+    static const Mode mode = ParseMode(std::getenv("APS5_RUNTIME_BUFFER_DESCRIPTORS"));
+    return mode;
+}
+
 inline bool Requested() {
-    static const bool requested = [] {
-        const char* value = std::getenv("APS5_RUNTIME_BUFFER_DESCRIPTORS");
-        return value != nullptr && *value != '\0' && std::string_view(value) != "0";
-    }();
-    return requested;
+    return RequestedMode() == Mode::Full;
+}
+
+inline bool LearnedRequested() {
+    return RequestedMode() == Mode::Learned;
 }
 
 struct Counts {
@@ -39,6 +52,10 @@ struct Counts {
     std::uint64_t deferredLoads = 0;
     std::uint64_t unresolved = 0;
     std::array<std::uint64_t, static_cast<std::size_t>(Fallback::Count)> fallbacks{};
+    std::uint64_t learnedObservations = 0;
+    std::uint64_t learnedBuffers = 0;
+    std::uint64_t learnedVariants = 0;
+    std::uint64_t learnedRedirects = 0;
 };
 
 struct Counters {
@@ -49,6 +66,10 @@ struct Counters {
     std::atomic<std::uint64_t> deferredLoads{0};
     std::atomic<std::uint64_t> unresolved{0};
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(Fallback::Count)> fallbacks{};
+    std::atomic<std::uint64_t> learnedObservations{0};
+    std::atomic<std::uint64_t> learnedBuffers{0};
+    std::atomic<std::uint64_t> learnedVariants{0};
+    std::atomic<std::uint64_t> learnedRedirects{0};
 };
 
 Counters& Live();
@@ -63,6 +84,10 @@ inline Counts Totals() {
     counts.deferredLoads = live.deferredLoads.load(std::memory_order_relaxed);
     counts.unresolved = live.unresolved.load(std::memory_order_relaxed);
     for (std::size_t reason = 0; reason < counts.fallbacks.size(); ++reason) counts.fallbacks[reason] = live.fallbacks[reason].load(std::memory_order_relaxed);
+    counts.learnedObservations = live.learnedObservations.load(std::memory_order_relaxed);
+    counts.learnedBuffers = live.learnedBuffers.load(std::memory_order_relaxed);
+    counts.learnedVariants = live.learnedVariants.load(std::memory_order_relaxed);
+    counts.learnedRedirects = live.learnedRedirects.load(std::memory_order_relaxed);
     return counts;
 }
 
@@ -117,6 +142,14 @@ inline std::string Report(const Counts& now, const Counts& before) {
     std::snprintf(line, sizeof(line), "[runtime-buffers] (10 s) programs on the run-time path %llu (%llu buffer accesses, %llu V#s read at run time, %llu of them specializations avoided, %llu already unresolvable at compile time, %llu V# words loaded from guest memory instead of the flattened SRT); programs on the specialized path by reason: %s\n",
             static_cast<unsigned long long>(now.programs - before.programs), static_cast<unsigned long long>(now.accesses - before.accesses), static_cast<unsigned long long>(now.descriptors - before.descriptors),
             static_cast<unsigned long long>(now.specializationsAvoided - before.specializationsAvoided), static_cast<unsigned long long>(now.unresolved - before.unresolved), static_cast<unsigned long long>(now.deferredLoads - before.deferredLoads), fallbacks.c_str());
+    return line;
+}
+
+inline std::string LearnedReport(const Counts& now, const Counts& before) {
+    char line[512];
+    std::snprintf(line, sizeof(line), "[runtime-buffers] (10 s) learned: %llu V# sets observed, %llu buffers newly seen with differing fields, %llu variants built with fields read at run time, %llu materializations moved to such a variant\n",
+        static_cast<unsigned long long>(now.learnedObservations - before.learnedObservations), static_cast<unsigned long long>(now.learnedBuffers - before.learnedBuffers),
+        static_cast<unsigned long long>(now.learnedVariants - before.learnedVariants), static_cast<unsigned long long>(now.learnedRedirects - before.learnedRedirects));
     return line;
 }
 

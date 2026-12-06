@@ -52,6 +52,19 @@ std::uint32_t nonzero(SpirvEmitterState& state, std::uint32_t value) {
     return Binary(state, spv::OpINotEqual, TypeBool(state), value, ConstantU32(state, 0u));
 }
 
+std::uint8_t learnedFields(const SpirvEmitterState& state, const MemoryInfo& memory) {
+    if (memory.gpuDescriptor || state.registrationModules) return 0u;
+    return state.program.Info().buffers.at(memory.resource).runtimeFields;
+}
+
+std::uint32_t learnedPresent(SpirvValueEmitContext& context, const IrValue& handle) {
+    auto& state = context.state;
+    auto baseHigh = context.Arg(handle, 1u);
+    if (GcnGuestShaders()) baseHigh = Binary(state, spv::OpBitwiseAnd, TypeU32(state), baseHigh, ConstantU32(state, GcnBufferWord1Mask));
+    const auto addressed = Binary(state, spv::OpLogicalOr, TypeBool(state), nonzero(state, context.Arg(handle, 0u)), nonzero(state, field(state, baseHigh, 0u, 16u)));
+    return both(state, nonzero(state, context.Arg(handle, 2u)), addressed);
+}
+
 std::uint32_t gcnBufferFormat(SpirvEmitterState& state, std::uint32_t index) {
     const auto u32 = TypeU32(state);
     if (state.gcnBufferFormatFunction == 0u) {
@@ -147,11 +160,12 @@ RuntimeDescriptor descriptor(SpirvValueEmitContext& context, const IrValue& inst
     const auto* handle = instruction.Argument(0)->Resolve();
     if (handle->Opcode() != IrOpcode::GetBufferResource || handle->ArgumentCount() != 4u) context.Fail(instruction, "requires a runtime four-dword V#");
     const auto& memory = context.Memory(instruction);
-    const bool runtime = memory.gpuDescriptor || state.registrationModules;
+    const auto learned = learnedFields(state, memory);
+    const bool runtime = memory.gpuDescriptor || state.registrationModules || (learned & BufferRuntimeField::Word1) != 0u;
     const auto first = PipelineSpecialization::BufferBase + memory.resource * PipelineSpecialization::BufferWords;
     auto word1 = runtime ? context.Arg(*handle, 1u) : state.module.SpecializationConstant(TypeU32(state), first, 0u);
     if (runtime && GcnGuestShaders()) word1 = Binary(state, spv::OpBitwiseAnd, TypeU32(state), word1, ConstantU32(state, GcnBufferWord1Mask));
-    const bool runtimeFormat = memory.gpuDescriptor || (state.registrationModules && !state.program.Info().buffers.at(memory.resource).descriptorFormatted);
+    const bool runtimeFormat = memory.gpuDescriptor || (state.registrationModules && !state.program.Info().buffers.at(memory.resource).descriptorFormatted) || (learned & BufferRuntimeField::Word3) != 0u;
     auto word3 = runtimeFormat ? context.Arg(*handle, 3u) : state.module.SpecializationConstant(TypeU32(state), first + 1u, 0u);
     if (runtimeFormat && GcnGuestShaders()) word3 = gcnWord3(state, word1, word3);
     const auto u32 = TypeU32(state);
@@ -257,6 +271,11 @@ std::uint32_t descriptorMisalignment(SpirvValueEmitContext& context, const IrVal
     const auto& memory = context.Memory(instruction);
     auto& state = context.state;
     if (ReadsBaseMisalignmentAtRunTime(state.program.Info().buffers.at(memory.resource))) return EmitAndConstant(state, state.memoryByteOffsets.at(ResourceForDescriptor(state, DescriptorBindingKind::Buffers, memory.resource)), 3u);
+    if ((learnedFields(state, memory) & BufferRuntimeField::Misalignment) != 0u) {
+        const auto* handle = instruction.Argument(0)->Resolve();
+        if (handle->Opcode() != IrOpcode::GetBufferResource || handle->ArgumentCount() != 4u) context.Fail(instruction, "requires a runtime four-dword V#");
+        return Select(state, TypeU32(state), learnedPresent(context, *handle), EmitAndConstant(state, context.Arg(*handle, 0u), 3u), ConstantU32(state, 0u));
+    }
     return state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::BufferBase + memory.resource * PipelineSpecialization::BufferWords + 3u, 0u);
 }
 
@@ -955,6 +974,16 @@ std::uint32_t formattedCall(SpirvValueEmitContext& context, const IrValue& instr
         if (state.registrationModules) {
             const auto word3 = state.program.Info().buffers.at(memory.resource).descriptorFormatted ? state.module.SpecializationConstant(u32, first + 1u, 0u) : parameters[6];
             shared = {ConstantU32(state, 0u), parameters[3], parameters[5], word3, nonzero(state, parameters[7]), parameters[0], nonzero(state, parameters[8]), parameters[1], parameters[2]};
+        } else if (const auto learned = learnedFields(state, memory); learned != 0u) {
+            auto stride = parameters[5];
+            std::uint32_t swizzle = 0u;
+            if ((learned & BufferRuntimeField::Word1) == 0u) {
+                const auto word1 = state.module.SpecializationConstant(u32, first, 0u);
+                stride = field(state, word1, 16u, 14u);
+                swizzle = both(state, nonzero(state, stride), nonzero(state, field(state, word1, 31u, 1u)));
+            } else swizzle = nonzero(state, parameters[7]);
+            const auto word3 = (learned & BufferRuntimeField::Word3) != 0u ? parameters[6] : state.module.SpecializationConstant(u32, first + 1u, 0u);
+            shared = {ConstantU32(state, 0u), parameters[3], stride, word3, swizzle, parameters[0], nonzero(state, parameters[8]), parameters[1], parameters[2]};
         } else {
             const auto word1 = state.module.SpecializationConstant(u32, first, 0u);
             const auto stride = field(state, word1, 16u, 14u);
@@ -1223,7 +1252,9 @@ std::uint32_t EmitRuntimeScalarBufferLoad(SpirvValueEmitContext& context, const 
     if (!context.Memory(instruction).gpuDescriptor) {
         const auto first = PipelineSpecialization::BufferBase + context.Memory(instruction).resource * PipelineSpecialization::BufferWords;
         const auto misalignment = descriptorMisalignment(context, instruction);
-        const auto tail = state.module.SpecializationConstant(TypeU32(state), first + 2u, 0u);
+        const auto tail = (learnedFields(state, context.Memory(instruction)) & BufferRuntimeField::Tail) != 0u
+            ? Select(state, u32, resource.valid, EmitAndConstant(state, Select(state, u32, equal(state, resource.stride, ConstantU32(state, 0u)), resource.records, Binary(state, spv::OpIMul, u32, resource.stride, resource.records)), 3u), ConstantU32(state, 0u))
+            : state.module.SpecializationConstant(u32, first + 2u, 0u);
         const auto whole = both(state, equal(state, misalignment, ConstantU32(state, 0u)), equal(state, tail, ConstantU32(state, 0u)));
         return readBuffer(context, instruction, byte, 32u, inBounds, Select(state, TypeBool(state), whole, noCarry, inBounds));
     }

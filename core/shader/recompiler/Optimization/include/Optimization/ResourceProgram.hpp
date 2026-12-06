@@ -44,6 +44,7 @@ struct ResourceCapture {
     std::uint64_t sourceNanoseconds = 0;
 };
 [[nodiscard]] std::shared_ptr<const ResourceCapture> CaptureResources(const RecompileRequest& request, const SrtRuntime& runtime);
+void LearnRuntimeBuffers(const RecompileRequest& request, const ResourceCapture& capture);
 
 // The resolved source of a request (its cache entry with the plan built), for a driver that
 // memoizes it per registered shader: ResolveSource is what CaptureResources does before the walk

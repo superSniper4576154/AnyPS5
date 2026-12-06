@@ -10,6 +10,7 @@
 #include "Optimization/ResourceProgram.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
+#include "RuntimeBufferDescriptors.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -21,6 +22,7 @@
 #include <deque>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -391,6 +393,7 @@ private:
             return;
         }
         bytes = {};
+        LearnSiblings(device, file);
         const auto rebuilt = Rebuild(device, recipe);
         if (rebuilt.result == nullptr) {
             failed.fetch_add(1, std::memory_order_relaxed);
@@ -415,6 +418,7 @@ private:
             Recipe recipe;
             if (!ReadFile(file.path, bytes) || !DecodeRecipe(bytes, recipe)) throw std::runtime_error("the recipe file cannot be read");
             bytes = {};
+            LearnSiblings(device, file);
             const auto rebuilt = Rebuild(device, recipe);
             if (rebuilt.result == nullptr) throw std::runtime_error("the recompiler returned no result");
             if (rebuilt.identityKnown) (rebuilt.identityMatches ? identityMatched : identityDiffered).fetch_add(1, std::memory_order_relaxed);
@@ -657,18 +661,15 @@ void Flush() {
     Recorder::Instance().Flush();
 }
 
-std::shared_ptr<const ShaderRecompiler::RecompileResult> MaterializeRequest(ShaderRecompiler::RecompileRequest request) {
-    for (unsigned attempt = 0;; ++attempt) {
+namespace {
+
+template<typename TAttempt>
+auto WithRequestRetries(ShaderRecompiler::RecompileRequest& request, TAttempt&& attempt) {
+    for (unsigned tried = 0;; ++tried) {
         try {
-            const auto handle = ShaderRecompiler::PrepareShader(request);
-            const auto invocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(request, handle);
-            if (!invocation.has_value()) throw std::runtime_error("the request does not match its prepared shader");
-            ShaderRecompiler::RequestMemoryView memory(request.context.memory);
-            const auto runtime = memory.MakeRuntime(request.context.userData, request.shader.codeAddress);
-            const auto capture = invocation->Capture(runtime);
-            return invocation->Materialize(*capture);
+            return attempt(request);
         } catch (const ShaderRecompiler::NanSpeculationRetry&) {
-            if (attempt != 0) throw;
+            if (tried != 0) throw;
         } catch (const ShaderRecompiler::ConvertedSampleRequired&) {
             if (request.context.convertedSamples) throw;
             request.context.convertedSamples = true;
@@ -681,6 +682,89 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> MaterializeRequest(Shad
             request.context.layerRowSamples = true;
         }
     }
+}
+
+class SiblingLearning {
+public:
+    static SiblingLearning& Instance() {
+        static auto* learning = new SiblingLearning();
+        return *learning;
+    }
+
+    void Learn(const VulkanDevice& device, const RecipeFile& file) {
+        const auto directory = file.path.parent_path();
+        std::once_flag* flag = nullptr;
+        std::vector<std::filesystem::path> siblings;
+        {
+            std::lock_guard lock(mutex);
+            auto& index = indexes[directory];
+            if (!index.listed) {
+                for (auto& listed : ListRecipes(directory)) index.byAddress[listed.header.address].push_back(std::move(listed.path));
+                index.listed = true;
+            }
+            auto& slot = index.learned[file.header.address];
+            if (slot == nullptr) slot = std::make_unique<std::once_flag>();
+            flag = slot.get();
+            if (const auto found = index.byAddress.find(file.header.address); found != index.byAddress.end()) siblings = found->second;
+        }
+        std::call_once(*flag, [&] {
+            for (const auto& path : siblings) {
+                try {
+                    std::vector<std::byte> bytes;
+                    Recipe recipe;
+                    if (!ReadFile(path, bytes) || !DecodeRecipe(bytes, recipe)) continue;
+                    LearnRecipe(device, recipe);
+                } catch (const std::exception&) {
+                }
+            }
+        });
+    }
+
+private:
+    struct Index {
+        bool listed = false;
+        std::map<std::uint64_t, std::vector<std::filesystem::path>> byAddress;
+        std::map<std::uint64_t, std::unique_ptr<std::once_flag>> learned;
+    };
+
+    std::mutex mutex;
+    std::map<std::filesystem::path, Index> indexes;
+};
+
+}
+
+void LearnRequest(ShaderRecompiler::RecompileRequest request) {
+    WithRequestRetries(request, [](const ShaderRecompiler::RecompileRequest& attempt) {
+        ShaderRecompiler::RequestMemoryView memory(attempt.context.memory);
+        const auto runtime = memory.MakeRuntime(attempt.context.userData, attempt.shader.codeAddress);
+        const auto capture = ShaderRecompiler::CaptureResources(attempt, runtime);
+        ShaderRecompiler::LearnRuntimeBuffers(attempt, *capture);
+    });
+}
+
+void LearnRecipe(const VulkanDevice& device, const Recipe& recipe) {
+    const auto deserialized = ShaderRecompiler::RequestSerializer{}.Deserialize(recipe.text);
+    auto request = deserialized.request;
+    request.target = device.ComputeTarget(request.context.waveSize);
+    if (!request.target.runtimeBufferFields) return;
+    LearnRequest(request);
+}
+
+void LearnSiblings(const VulkanDevice& device, const RecipeFile& file) {
+    if (!ShaderRecompiler::RuntimeBufferDescriptors::LearnedRequested()) return;
+    SiblingLearning::Instance().Learn(device, file);
+}
+
+std::shared_ptr<const ShaderRecompiler::RecompileResult> MaterializeRequest(ShaderRecompiler::RecompileRequest request) {
+    return WithRequestRetries(request, [](const ShaderRecompiler::RecompileRequest& attempt) {
+        const auto handle = ShaderRecompiler::PrepareShader(attempt);
+        const auto invocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(attempt, handle);
+        if (!invocation.has_value()) throw std::runtime_error("the request does not match its prepared shader");
+        ShaderRecompiler::RequestMemoryView memory(attempt.context.memory);
+        const auto runtime = memory.MakeRuntime(attempt.context.userData, attempt.shader.codeAddress);
+        const auto capture = invocation->Capture(runtime);
+        return invocation->Materialize(*capture);
+    });
 }
 
 Rebuilt Rebuild(const VulkanDevice& device, const Recipe& recipe) {

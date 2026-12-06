@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "Recompiler.hpp"
 #include "CompiledVariant.hpp"
+#include "RuntimeBufferDescriptors.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "Optimization/DescriptorBindingBuilder.hpp"
 #include "Optimization/ResourceProgram.hpp"
@@ -113,8 +114,90 @@ void Run(AgcDriver::VulkanDevice& device, bool registrationModules, bool coheren
     }
 }
 
+constexpr std::array<std::uint32_t, 8> ScalarCode{0x34020082u, 0xf4200200u, 0xfa000004u, 0xbf8cc07fu, 0x7e040208u, 0xe0701000u, 0x80010201u, 0xbf810000u};
+
+void LearnedRuntimeBuffers(AgcDriver::VulkanDevice& device) {
+    alignas(256) auto code = ScalarCode;
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(std::span(code))}}};
+    std::array<std::uint32_t, 8> userData{};
+    std::uint32_t expected = 0;
+    std::memcpy(&expected, Input.data() + 4u, sizeof(expected));
+    const auto materialize = [&](bool learned, std::uint32_t records) {
+        auto target = device.ComputeTarget(Lanes);
+        target.runtimeBufferFields = learned;
+        auto request = Request(userData, target, memory);
+        request.shader.code = code;
+        request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(code.data());
+        const auto handle = ShaderRecompiler::PrepareShader(request);
+        const auto input = BufferDescriptor(Input.data(), records);
+        const auto output = BufferDescriptor(Output.data(), sizeof(Output));
+        std::copy(input.begin(), input.end(), userData.begin());
+        std::copy(output.begin(), output.end(), userData.begin() + 4);
+        Output.fill(Fill);
+        ShaderRecompiler::SrtRuntime runtime{};
+        runtime.userData = userData;
+        const auto capture = ShaderRecompiler::CaptureResources(request, runtime, *handle);
+        const auto result = ShaderRecompiler::MaterializeShader(request, *capture, *handle);
+        device.Dispatch(*result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+        device.WaitIdle();
+        const std::string name = std::string(learned ? "learned run-time buffer fields" : "specialized buffer fields") + ", records " + std::to_string(records);
+        Require(std::all_of(Output.begin(), Output.end(), [expected](std::uint32_t value) { return value == expected; }), "buffer descriptor runtime, " + name + ": a scalar read returned " + Hex(Output[0]) + ", expected " + Hex(expected));
+        return result->spirv.ContentHash();
+    };
+    const auto folded = materialize(false, InputBytes);
+    Require(materialize(false, InputBytes - 1u) != folded, "buffer descriptor runtime, specialized buffer fields: a V# whose size tail differs built the same module, so the tail is not a specialization constant and the learned test proves nothing");
+    Require(materialize(true, InputBytes) == folded, "buffer descriptor runtime, learned run-time buffer fields: a program seen with one V# built another module than with the switch off");
+    const auto shared = materialize(true, InputBytes - 1u);
+    Require(shared != folded, "buffer descriptor runtime, learned run-time buffer fields: a V# whose size tail differs did not move the program to the run-time path");
+    for (const auto records : {InputBytes - 2u, InputBytes, InputBytes - 1u, 9u}) Require(materialize(true, records) == shared, "buffer descriptor runtime, learned run-time buffer fields, records " + std::to_string(records) + ": once the size tail was seen to differ, the V# built another module than the shared one");
+}
+
+void LearnedRuntimeBufferTable() {
+    using ShaderRecompiler::RuntimeBufferFieldTable;
+    using Table = RuntimeBufferFieldTable;
+    Table table(3u);
+    std::vector<std::vector<std::uint32_t>> stored;
+    Require(!table.Seed({}, [&](const std::vector<std::uint32_t>& words) { stored.push_back(words); }), "an empty seed of learned buffer fields was decoded");
+    std::vector<Table::Sample> first(3u);
+    first[0] = {true, false, false, 0x00040000u, 0x31016facu, 1u, 2u};
+    first[1] = {true, true, true, 0x00000000u, 0x31016facu, 1u, 2u};
+    Require(table.Observe(first) == 0u && stored.size() == 1u && table.Generation() == 0u && table.Mask() == std::vector<std::uint8_t>(3u, 0u), "the first V# of each buffer was not recorded as known with no field read at run time");
+    auto second = first;
+    second[0].tail = 3u;
+    second[0].misalignment = 1u;
+    second[1].tail = 3u;
+    second[2] = {true, false, false, 0x00080000u, 0x00000001u, 0u, 0u};
+    Require(table.Observe(second) == 1u && table.Mask() == std::vector<std::uint8_t>{0u, Table::Tail, 0u} && table.Generation() == 1u, "a differing tail was learned only where scalar loads read it, a misalignment only where the buffer is written, and a first V# nowhere");
+    auto third = second;
+    third[0].word1 = 0x00080000u;
+    third[1].misalignment = 3u;
+    third[2].present = false;
+    third[2].word3 = 0u;
+    Require(table.Observe(third) == 1u && table.Mask() == std::vector<std::uint8_t>{Table::Word1, Table::Tail | Table::Misalignment, 0u} && table.Generation() == 2u, "a differing stride or written misalignment was not learned, or a null V# was compared");
+    Require(table.Observe(third) == 0u && table.Generation() == 2u, "a V# already seen changed the learned fields");
+    const auto words = Table::Encode(table.Slots());
+    std::vector<Table::Slot> decoded;
+    Require(Table::Decode(words, 3u, decoded) && decoded == table.Slots(), "learned buffer fields do not survive Encode and Decode");
+    Require(!Table::Decode(words, 4u, decoded), "learned buffer fields of another buffer count were accepted");
+    auto corrupt = words;
+    corrupt[1] = 0x20u << 1u;
+    Require(!Table::Decode(corrupt, 3u, decoded), "learned buffer fields with an unknown field bit were accepted");
+    Require(!stored.empty() && stored.back() == words, "the table was not stored when it learned a field");
+    Table reseeded(3u);
+    Require(reseeded.Seed(stored.back(), {}) && reseeded.Mask() == table.Mask() && reseeded.Generation() != 0u, "reseeding lost the learned fields");
+    ShaderRecompiler::CompiledVariant variant;
+    variant.info.info.buffers.resize(2u);
+    variant.info.info.buffers[0].runtimeFields = Table::Word1;
+    variant.runtimeFieldUses = {static_cast<std::uint8_t>(Table::Word1 | Table::Word3), Table::Word1};
+    Require(ShaderRecompiler::RuntimeBufferFieldsCurrent(variant, std::vector<std::uint8_t>{static_cast<std::uint8_t>(Table::Word1 | Table::Tail), Table::Tail}), "a learned field the module does not read made the module stale");
+    Require(!ShaderRecompiler::RuntimeBufferFieldsCurrent(variant, std::vector<std::uint8_t>{static_cast<std::uint8_t>(Table::Word1 | Table::Word3), 0u}), "a learned field the module folds left the module current");
+    namespace Descriptors = ShaderRecompiler::RuntimeBufferDescriptors;
+    Require(Descriptors::ParseMode(nullptr) == Descriptors::Mode::Off && Descriptors::ParseMode("") == Descriptors::Mode::Off && Descriptors::ParseMode("0") == Descriptors::Mode::Off, "an unset, empty or 0 APS5_RUNTIME_BUFFER_DESCRIPTORS is not off");
+    Require(Descriptors::ParseMode("learned") == Descriptors::Mode::Learned && Descriptors::ParseMode("1") == Descriptors::Mode::Full, "APS5_RUNTIME_BUFFER_DESCRIPTORS=learned is not the learned mode, or 1 is not the full mode");
+}
+
 void ScalarReads(AgcDriver::VulkanDevice& device) {
-    constexpr std::array<std::uint32_t, 8> scalarCode{0x34020082u, 0xf4200200u, 0xfa000004u, 0xbf8cc07fu, 0x7e040208u, 0xe0701000u, 0x80010201u, 0xbf810000u};
+    const auto& scalarCode = ScalarCode;
     std::array<std::uint32_t, 8> userData{};
     const auto output = BufferDescriptor(Output.data(), sizeof(Output));
     std::copy(output.begin(), output.end(), userData.begin() + 4);
@@ -375,9 +458,15 @@ int main(int argc, char** argv) {
     try {
         PersistedSubstitutes();
         PersistedVaryingSpecialization();
+        LearnedRuntimeBufferTable();
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         for (std::uint32_t index = 0; index < InputBytes; ++index) Input[index] = static_cast<std::uint8_t>(index * 41u + 3u + (index >> 3u));
+        if (argc == 2 && std::string(argv[1]) == "--learned-runtime-buffers") {
+            LearnedRuntimeBuffers(*device);
+            std::puts("buffer descriptor learned run-time buffer field tests passed");
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "--runtime-specialization") {
             Run(*device, false, false, ShaderRecompiler::RuntimeSpecializationMode::Learned);
             std::puts("buffer descriptor runtime specialization tests passed");

@@ -7,6 +7,7 @@
 #include "Optimization/include/Optimization/DescriptorBindingBuilder.hpp"
 #include "PipelineSpecialization.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -217,6 +218,143 @@ private:
     std::function<void(const std::vector<std::uint32_t>&)> persist;
 };
 
+class RuntimeBufferFieldTable {
+public:
+    static constexpr std::uint8_t Word1 = BufferRuntimeField::Word1;
+    static constexpr std::uint8_t Word3 = BufferRuntimeField::Word3;
+    static constexpr std::uint8_t Tail = BufferRuntimeField::Tail;
+    static constexpr std::uint8_t Misalignment = BufferRuntimeField::Misalignment;
+    static constexpr std::uint8_t AllFields = BufferRuntimeField::All;
+    static constexpr std::size_t SlotWords = 5u;
+
+    struct Slot {
+        bool known = false;
+        std::uint8_t runtime = 0;
+        std::uint32_t word1 = 0;
+        std::uint32_t word3 = 0;
+        std::uint32_t tail = 0;
+        std::uint32_t misalignment = 0;
+
+        bool operator==(const Slot&) const = default;
+    };
+
+    struct Sample {
+        bool present = false;
+        bool tailSpecialized = false;
+        bool misalignmentSpecialized = false;
+        std::uint32_t word1 = 0;
+        std::uint32_t word3 = 0;
+        std::uint32_t tail = 0;
+        std::uint32_t misalignment = 0;
+    };
+
+    explicit RuntimeBufferFieldTable(std::size_t count) : slots(count), mask(count, 0u) {}
+
+    [[nodiscard]] std::size_t Count() const {
+        return slots.size();
+    }
+
+    [[nodiscard]] std::vector<std::uint8_t> Mask() const {
+        std::lock_guard lock(mutex);
+        return mask;
+    }
+
+    [[nodiscard]] std::vector<Slot> Slots() const {
+        std::lock_guard lock(mutex);
+        return slots;
+    }
+
+    [[nodiscard]] std::uint64_t Generation() const {
+        return generation.load(std::memory_order_acquire);
+    }
+
+    std::size_t Observe(std::span<const Sample> samples) {
+        std::size_t learned = 0;
+        std::vector<std::uint32_t> encoded;
+        std::function<void(const std::vector<std::uint32_t>&)> store;
+        {
+            std::lock_guard lock(mutex);
+            bool changed = false;
+            bool widened = false;
+            for (std::size_t index = 0; index < samples.size() && index < slots.size(); ++index) {
+                const auto& sample = samples[index];
+                if (!sample.present) continue;
+                auto& slot = slots[index];
+                if (!slot.known) {
+                    slot = {true, slot.runtime, sample.word1, sample.word3, sample.tail, sample.misalignment};
+                    changed = true;
+                    continue;
+                }
+                std::uint8_t differs = 0;
+                if (slot.word1 != sample.word1) differs |= Word1;
+                if (slot.word3 != sample.word3) differs |= Word3;
+                if (sample.tailSpecialized && slot.tail != sample.tail) differs |= Tail;
+                if (sample.misalignmentSpecialized && slot.misalignment != sample.misalignment) differs |= Misalignment;
+                differs &= static_cast<std::uint8_t>(~slot.runtime);
+                if (differs == 0u) continue;
+                if (slot.runtime == 0u) ++learned;
+                slot.runtime |= differs;
+                mask[index] = slot.runtime;
+                changed = true;
+                widened = true;
+            }
+            if (widened) generation.fetch_add(1, std::memory_order_acq_rel);
+            if (changed && persist) {
+                store = persist;
+                encoded = Encode(slots);
+            }
+        }
+        if (store) store(encoded);
+        return learned;
+    }
+
+    bool Seed(std::span<const std::uint32_t> words, std::function<void(const std::vector<std::uint32_t>&)> store) {
+        std::vector<Slot> known;
+        const bool decoded = !words.empty() && Decode(words, slots.size(), known);
+        std::lock_guard lock(mutex);
+        if (decoded) {
+            bool widened = false;
+            for (std::size_t index = 0; index < slots.size(); ++index) {
+                auto& slot = slots[index];
+                const auto& stored = known[index];
+                const auto runtime = static_cast<std::uint8_t>(slot.runtime | stored.runtime);
+                if (!slot.known) slot = stored;
+                slot.runtime = runtime;
+                if (mask[index] != slot.runtime) widened = true;
+                mask[index] = slot.runtime;
+            }
+            if (widened) generation.fetch_add(1, std::memory_order_acq_rel);
+        }
+        persist = std::move(store);
+        return decoded;
+    }
+
+    [[nodiscard]] static std::vector<std::uint32_t> Encode(std::span<const Slot> slots) {
+        std::vector<std::uint32_t> words{static_cast<std::uint32_t>(slots.size())};
+        for (const auto& slot : slots) words.insert(words.end(), {(slot.known ? 1u : 0u) | (static_cast<std::uint32_t>(slot.runtime) << 1u), slot.word1, slot.word3, slot.tail, slot.misalignment});
+        return words;
+    }
+
+    [[nodiscard]] static bool Decode(std::span<const std::uint32_t> words, std::size_t count, std::vector<Slot>& slots) {
+        if (words.size() != 1u + count * SlotWords || words[0] != count) return false;
+        std::vector<Slot> decoded(count);
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto* at = words.data() + 1u + index * SlotWords;
+            if ((at[0] >> 1u) > AllFields) return false;
+            decoded[index] = {(at[0] & 1u) != 0u, static_cast<std::uint8_t>(at[0] >> 1u), at[1], at[2], at[3], at[4]};
+        }
+        slots = std::move(decoded);
+        return true;
+    }
+
+private:
+    mutable std::mutex mutex;
+    std::vector<Slot> slots;
+    std::vector<std::uint8_t> mask;
+    std::atomic<std::uint64_t> generation{0};
+    std::function<void(const std::vector<std::uint32_t>&)> persist;
+};
+
 struct CompiledVariant {
     BindingLayout layout;
     CompiledShaderInfo info;
@@ -224,7 +362,25 @@ struct CompiledVariant {
     CompiledShaderArtifact artifact;
     std::shared_ptr<BufferSubstituteTable> substitutes;
     std::shared_ptr<VaryingSpecializationTable> varying;
+    std::shared_ptr<RuntimeBufferFieldTable> runtimeBufferFields;
+    std::vector<std::uint8_t> runtimeFieldUses;
 };
+
+[[nodiscard]] inline std::vector<std::uint8_t> RuntimeBufferFieldsOf(const ShaderInfo& info) {
+    std::vector<std::uint8_t> fields(info.buffers.size());
+    for (std::size_t index = 0; index < fields.size(); ++index) fields[index] = info.buffers[index].runtimeFields;
+    return fields;
+}
+
+[[nodiscard]] inline bool RuntimeBufferFieldsCurrent(const CompiledVariant& variant, std::span<const std::uint8_t> wanted) {
+    const auto& buffers = variant.info.info.buffers;
+    for (std::size_t index = 0; index < buffers.size(); ++index) {
+        auto want = index < wanted.size() ? wanted[index] : std::uint8_t{0};
+        if (index < variant.runtimeFieldUses.size()) want &= variant.runtimeFieldUses[index];
+        if (buffers[index].runtimeFields != want) return false;
+    }
+    return true;
+}
 
 }
 

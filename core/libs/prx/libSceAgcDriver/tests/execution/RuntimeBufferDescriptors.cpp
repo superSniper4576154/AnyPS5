@@ -99,7 +99,7 @@ std::array<std::uint32_t, 4> Descriptor(const void* data, std::uint32_t records,
 
 bool Enabled() {
     const char* value = std::getenv("APS5_RUNTIME_BUFFER_DESCRIPTORS");
-    return value != nullptr && *value != '\0' && std::string(value) != "0";
+    return value != nullptr && *value != '\0' && std::string(value) != "0" && std::string(value) != "learned";
 }
 
 struct Program {

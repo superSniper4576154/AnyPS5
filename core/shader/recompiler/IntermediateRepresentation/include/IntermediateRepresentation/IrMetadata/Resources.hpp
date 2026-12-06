@@ -29,9 +29,18 @@ struct BufferResource {
     std::uint8_t typedAlignment = 1;
     bool dynamicAccess = false;
     std::uint32_t staticReadExtent = 0;
+    std::uint8_t runtimeFields = 0;
 
     bool operator==(const BufferResource& other) const = default;
 };
+
+namespace BufferRuntimeField {
+inline constexpr std::uint8_t Word1 = 1u;
+inline constexpr std::uint8_t Word3 = 2u;
+inline constexpr std::uint8_t Tail = 4u;
+inline constexpr std::uint8_t Misalignment = 8u;
+inline constexpr std::uint8_t All = Word1 | Word3 | Tail | Misalignment;
+}
 
 inline bool ReadsBaseMisalignmentAtRunTime(const BufferResource& buffer) {
     return !buffer.written && !buffer.atomic;

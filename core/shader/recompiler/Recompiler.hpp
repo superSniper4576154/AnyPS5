@@ -450,6 +450,7 @@ struct SpirvTarget {
     bool runtimeImageDescriptors = false;
     RuntimeSpecializationMode runtimeSpecialization = RuntimeSpecializationMode::Off;
     std::uint32_t runtimeSpecializationMinWords = 100000u;
+    bool runtimeBufferFields = false;
     std::uint32_t leanOverhead = 0;
 };
 

@@ -98,6 +98,9 @@ struct Rebuilt {
 
 [[nodiscard]] std::shared_ptr<const ShaderRecompiler::RecompileResult> MaterializeRequest(ShaderRecompiler::RecompileRequest request);
 [[nodiscard]] Rebuilt Rebuild(const VulkanDevice& device, const Recipe& recipe);
+void LearnRequest(ShaderRecompiler::RecompileRequest request);
+void LearnRecipe(const VulkanDevice& device, const Recipe& recipe);
+void LearnSiblings(const VulkanDevice& device, const RecipeFile& file);
 
 struct ReplayCounters {
     std::uint64_t recipes = 0;
