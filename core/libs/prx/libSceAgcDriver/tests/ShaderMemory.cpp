@@ -7882,6 +7882,64 @@ void verifyRuntimeImageDescriptors() {
     require(denied.result && denied.result->bindlessHeap && denied.result->runtimeImageShader == 0u && !denied.result->bindlessTables.empty() && !SnapshotTablesEmpty(denied.capture->snapshot), "run-time image descriptors: a denied program did not go back to the captured table");
 }
 
+void verifyRuntimeSpecialization() {
+    using namespace ShaderRecompiler;
+    static TableTexture textures[2];
+    alignas(4096) static TableGuest guest;
+    auto& heap = guest.heap;
+    std::fill(heap.begin(), heap.end(), std::array<std::uint32_t, 8>{});
+    FillTableSrt(guest, heap.data(), 32u, 4u);
+    const auto userData = TableUserData(guest);
+    auto directCode = TableWholeCode;
+    directCode[8] = 0xbe900380u;
+    directCode[9] = 0xbf800000u;
+    const auto request = [&](RuntimeSpecializationMode mode) {
+        auto value = TableRequest(directCode, userData);
+        value.target.runtimeSpecialization = mode;
+        value.target.runtimeSpecializationMinWords = 0u;
+        return value;
+    };
+    const std::array<std::array<std::uint32_t, 8>, 3> descriptors{TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D), TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D), std::array<std::uint32_t, 8>{}};
+    const std::array<const char*, 3> names{"an 8888 UNORM T#", "a 32 UINT T#", "a null T#"};
+    const auto compile = [&](RuntimeSpecializationMode mode, std::size_t index) {
+        heap[0] = descriptors[index];
+        return CompileTable(request(mode));
+    };
+
+    const auto unorm = compile(RuntimeSpecializationMode::Off, 0u);
+    const auto uint = compile(RuntimeSpecializationMode::Off, 1u);
+    require(unorm.result && uint.result && unorm.result->spirv.ContentHash() != uint.result->spirv.ContentHash(), "runtime specialization: with the switch off an 8888 UNORM and a 32 UINT T# already share a module, so the test proves nothing");
+    require(TableBinding(*unorm.result, DescriptorRole::SpecializationTable) == nullptr, "runtime specialization: with the switch off a module has a specialization table");
+
+    std::vector<TableCompiled> eager;
+    for (std::size_t index = 0; index < descriptors.size(); ++index) eager.push_back(compile(RuntimeSpecializationMode::Eager, index));
+    const auto& first = *eager.front().result;
+    const auto* firstTable = TableBinding(first, DescriptorRole::SpecializationTable);
+    require(firstTable != nullptr && firstTable->count == 1u && firstTable->kind == DescriptorKind::StorageBuffer && !firstTable->guestDescriptor.empty() && firstTable->binding == RuntimeAbi::SpecializationTableBinding(RuntimeAbi::Stage::Main), "runtime specialization: the eager module has no well-formed specialization table binding");
+    for (std::size_t index = 1; index < eager.size(); ++index) {
+        const auto& result = *eager[index].result;
+        const std::string name = names[index];
+        require(result.spirv.ContentHash() == first.spirv.ContentHash(), ("runtime specialization: " + name + " built another module than an 8888 UNORM T#").c_str());
+        require(result.specializationId == first.specializationId, ("runtime specialization: " + name + " has another specialization ID than an 8888 UNORM T#").c_str());
+        require(result.bindings.size() == first.bindings.size(), ("runtime specialization: " + name + " has another binding count than an 8888 UNORM T#").c_str());
+        for (std::size_t binding = 0; binding < result.bindings.size() && binding < first.bindings.size(); ++binding) {
+            require(result.bindings[binding].binding == first.bindings[binding].binding && result.bindings[binding].count == first.bindings[binding].count, ("runtime specialization: " + name + " changed the binding layout").c_str());
+        }
+        const auto* table = TableBinding(result, DescriptorRole::SpecializationTable);
+        require(table != nullptr && table->guestDescriptor.size() == firstTable->guestDescriptor.size(), ("runtime specialization: " + name + " has a table of another width").c_str());
+        require(table != nullptr && table->guestDescriptor != firstTable->guestDescriptor, ("runtime specialization: " + name + " left the table words of an 8888 UNORM T#").c_str());
+    }
+    const auto again = compile(RuntimeSpecializationMode::Eager, 0u);
+    const auto* againTable = TableBinding(*again.result, DescriptorRole::SpecializationTable);
+    require(againTable != nullptr && againTable->guestDescriptor == firstTable->guestDescriptor, "runtime specialization: the same T# gave other table words");
+
+    std::vector<std::uint64_t> offKey;
+    std::vector<std::uint64_t> eagerKey;
+    RecompileCacheKey::Build(request(RuntimeSpecializationMode::Off), offKey);
+    RecompileCacheKey::Build(request(RuntimeSpecializationMode::Eager), eagerKey);
+    require(offKey == eagerKey, "runtime specialization: the switch changed the recompile cache key");
+}
+
 void verifyDescriptorPhis() {
     using namespace ShaderRecompiler;
     {
@@ -14800,6 +14858,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--runtime-image-descriptors") {
             verifyRuntimeImageDescriptors();
             std::cout << "Run-time image descriptors passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--runtime-specialization") {
+            verifyRuntimeSpecialization();
+            std::cout << "Runtime specialization passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--registered-view-churn") {

@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <optional>
 #include <span>
 #include <string>
 #include <tuple>
@@ -60,14 +61,17 @@ ShaderRecompiler::RecompileRequest Request(std::span<const std::uint32_t> userDa
     };
 }
 
-void Run(AgcDriver::VulkanDevice& device, bool registrationModules, bool coherent = false) {
+void Run(AgcDriver::VulkanDevice& device, bool registrationModules, bool coherent = false, ShaderRecompiler::RuntimeSpecializationMode specialization = ShaderRecompiler::RuntimeSpecializationMode::Off) {
     alignas(256) auto code = Code;
     if (coherent) code[1] |= 0x4000u;
-    const std::string mode = registrationModules ? "registration modules" : "specialized modules";
+    const bool runtimeTable = specialization != ShaderRecompiler::RuntimeSpecializationMode::Off;
+    const std::string mode = runtimeTable ? "runtime specialization table" : registrationModules ? "registration modules" : "specialized modules";
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(std::span(code))}}};
     std::array<std::uint32_t, 8> userData{};
     auto target = device.ComputeTarget(Lanes);
     target.registrationModules = registrationModules;
+    target.runtimeSpecialization = specialization;
+    if (runtimeTable) target.runtimeSpecializationMinWords = 0u;
     auto request = Request(userData, target, memory);
     request.shader.code = code;
     request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(code.data());
@@ -81,6 +85,7 @@ void Run(AgcDriver::VulkanDevice& device, bool registrationModules, bool coheren
         {"records 64 base +2", 2, 64, true},
         {"absent", 0, 128, false},
     }};
+    std::optional<ShaderRecompiler::SpirvContentHash> module;
     for (const auto& test : cases) {
         Output.fill(Fill);
         const auto input = test.present ? BufferDescriptor(Input.data() + test.baseOffset, test.records) : std::array<std::uint32_t, 4>{0u, 0u, 0u, 0x31016facu};
@@ -92,6 +97,11 @@ void Run(AgcDriver::VulkanDevice& device, bool registrationModules, bool coheren
         const auto capture = ShaderRecompiler::CaptureResources(request, runtime, *handle);
         const auto result = ShaderRecompiler::MaterializeShader(request, *capture, *handle);
         Require(!result->registrationModule, "buffer descriptor runtime, " + mode + ", " + test.name + ": a compute shader was emitted in registration form");
+        if (runtimeTable) {
+            Require(std::any_of(result->bindings.begin(), result->bindings.end(), [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::SpecializationTable; }), "buffer descriptor runtime, " + mode + ", " + test.name + ": the module has no specialization table");
+            if (!module) module = result->spirv.ContentHash();
+            Require(result->spirv.ContentHash() == *module, "buffer descriptor runtime, " + mode + ", " + test.name + ": the V# built another module than the first case");
+        }
         device.Dispatch(*result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(Code.data()));
         device.WaitIdle();
         for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
@@ -341,12 +351,17 @@ void PersistedSubstitutes() {
     Require(stored.size() == 1 && stored[0][2].known && stored[0][2].word1 == 0x00080000u && stored[0][1] == slots[1], "a newly learned slot was not stored with the table");
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
         PersistedSubstitutes();
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         for (std::uint32_t index = 0; index < InputBytes; ++index) Input[index] = static_cast<std::uint8_t>(index * 41u + 3u + (index >> 3u));
+        if (argc == 2 && std::string(argv[1]) == "--runtime-specialization") {
+            Run(*device, false, false, ShaderRecompiler::RuntimeSpecializationMode::Eager);
+            std::puts("buffer descriptor runtime specialization tests passed");
+            return 0;
+        }
         Run(*device, false);
         Run(*device, true);
         Run(*device, false, true);

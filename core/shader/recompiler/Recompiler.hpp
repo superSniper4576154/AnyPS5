@@ -386,6 +386,12 @@ struct TessellationTargetLimits {
     std::uint32_t maxEvaluationOutputComponents;
 };
 
+enum class RuntimeSpecializationMode : std::uint8_t {
+    Off,
+    Eager,
+    Learned
+};
+
 struct SpirvTarget {
     std::uint32_t vulkanVersion;
     std::uint32_t spirvVersion;
@@ -443,6 +449,8 @@ struct SpirvTarget {
     bool spannedUnreachableVerify = false;
     bool bindlessImages = false;
     bool runtimeImageDescriptors = false;
+    RuntimeSpecializationMode runtimeSpecialization = RuntimeSpecializationMode::Off;
+    std::uint32_t runtimeSpecializationMinWords = 100000u;
     std::uint32_t leanOverhead = 0;
 };
 
@@ -996,6 +1004,8 @@ private:
 };
 
 [[nodiscard]] SharedSpirv InternSpirv(std::vector<std::uint32_t> words);
+[[nodiscard]] RuntimeSpecializationMode RuntimeSpecializationRequested();
+[[nodiscard]] std::uint32_t RuntimeSpecializationMinWords();
 
 struct VertexInput {
     std::uint32_t location;

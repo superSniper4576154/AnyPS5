@@ -228,7 +228,7 @@ std::array<std::uint32_t, 8> TextureDescriptor(const void* data, std::uint32_t f
     };
 }
 
-void Dispatch(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::span<const std::uint32_t> code, std::uint32_t format, std::uint32_t swizzle, const std::array<std::uint32_t, 4>& buffer) {
+ShaderRecompiler::SpirvContentHash Dispatch(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::uint8_t* texels, std::span<const std::uint32_t> code, std::uint32_t format, std::uint32_t swizzle, const std::array<std::uint32_t, 4>& buffer) {
     std::vector<std::uint32_t> userData(16, 0u);
     const auto texture = TextureDescriptor(texels, format, swizzle);
     std::copy(buffer.begin(), buffer.end(), userData.begin());
@@ -238,7 +238,7 @@ void Dispatch(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::span<c
     ShaderRecompiler::RecompileRequest request{
         {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
         {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
-        device.Target(),
+        target,
         {0, 0, 0, 128}
     };
     request.useCache = false;
@@ -248,15 +248,16 @@ void Dispatch(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::span<c
     device.WaitIdle();
     AgcDriver::Graphics::StorageTexture::FlushPending(reinterpret_cast<std::uintptr_t>(texels), TexelBytes, nullptr, "test");
     device.WaitIdle();
+    return result.spirv.ContentHash();
 }
 
-void Store(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Format& format) {
+ShaderRecompiler::SpirvContentHash Store(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::uint8_t* texels, const Format& format) {
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         for (std::uint32_t index = 0; index < 4u; ++index) Input[tid * 4u + index] = std::bit_cast<std::uint32_t>(Value(format, tid, index));
     }
     const auto initial = Initial();
     std::copy(initial.begin(), initial.end(), texels);
-    Dispatch(device, texels, StoreCode, format.format, SwizzleOf(format), BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u)));
+    return Dispatch(device, target, texels, StoreCode, format.format, SwizzleOf(format), BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u)));
 }
 
 std::array<std::uint32_t, 4> VertexBufferDescriptor(const void* data, std::uint32_t stride, std::uint32_t count) {
@@ -268,11 +269,11 @@ std::vector<std::uint32_t> CasePixelCode(std::uint32_t value) {
     return {0x7e3c0f00u, 0x7e3e0f01u, 0x7e2802ffu, value, 0x7e2a02ffu, value, 0x7e2c02ffu, value, 0x7e2e02ffu, value, 0xf0201f08u, 0x0001141eu, 0x7e0e02f2u, 0xf800180fu, 0x07070707u, 0xbf810000u};
 }
 
-void StoreCase(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Case& entry) {
+ShaderRecompiler::SpirvContentHash StoreCase(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::uint8_t* texels, const Case& entry) {
     Input.fill(entry.value);
     const auto initial = Initial();
     std::copy(initial.begin(), initial.end(), texels);
-    Dispatch(device, texels, StoreCode, entry.format.format, IdentitySwizzle, BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u)));
+    return Dispatch(device, target, texels, StoreCode, entry.format.format, IdentitySwizzle, BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u)));
 }
 
 void DrawCase(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Case& entry) {
@@ -381,22 +382,44 @@ void CheckTexels(const std::uint8_t* texels, const Format& format) {
     }
 }
 
+void RuntimeSpecialization(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
+    auto target = device.Target();
+    target.runtimeSpecialization = ShaderRecompiler::RuntimeSpecializationMode::Eager;
+    target.runtimeSpecializationMinWords = 0u;
+    const auto& unorm = Formats.front();
+    const auto& floating = Cases.at(6);
+    Require(unorm.format == Unorm8.format && floating.format.format == Float32.format, "image store unorm rounding: the runtime specialization cases are not an 8-bit UNORM and a 32-bit float store");
+    const auto created = device.ComputePipelinesCreated();
+    const auto unormModule = Store(device, target, texels, unorm);
+    CheckTexels(texels, unorm);
+    const auto floatModule = StoreCase(device, target, texels, floating);
+    const auto mismatch = CaseMismatch(texels, floating, 2u, "compute shader, runtime specialization table");
+    Require(mismatch.empty(), mismatch);
+    Require(unormModule == floatModule, "image store unorm rounding: with runtime specialization an 8-bit UNORM and a 32-bit float store built two modules");
+    Require(device.ComputePipelinesCreated() == created + 1u, "image store unorm rounding: with runtime specialization an 8-bit UNORM and a 32-bit float store built " + std::to_string(device.ComputePipelinesCreated() - created) + " compute pipelines, expected one");
 }
 
-int main() {
+}
+
+int main(int argc, char** argv) {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         GuestBlock block;
         auto* texels = block.Data();
+        if (argc == 2 && std::string(argv[1]) == "--runtime-specialization") {
+            RuntimeSpecialization(*device, texels);
+            std::puts("image store unorm rounding runtime specialization tests passed");
+            return 0;
+        }
         for (const auto& format : Formats) {
-            Store(*device, texels, format);
+            Store(*device, device->Target(), texels, format);
             CheckTexels(texels, format);
         }
         const std::string pixelShader = device->Target().registrationModules ? "pixel shader, registration module" : "pixel shader, specialized module";
         std::string failures;
         for (const auto& entry : Cases) {
-            StoreCase(*device, texels, entry);
+            StoreCase(*device, device->Target(), texels, entry);
             const auto compute = CaseMismatch(texels, entry, 2u, "compute shader, specialized module");
             DrawCase(*device, texels, entry);
             const auto pixel = CaseMismatch(texels, entry, Height, pixelShader);
