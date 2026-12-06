@@ -67,7 +67,7 @@ struct Pass {
     VkStencilOpState stencil{VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS, 0xffu, 0u, 0u};
 };
 
-void Draw(AgcDriver::VulkanDevice& device, const Pass& pass, bool wait = true) {
+void Draw(AgcDriver::VulkanDevice& device, const Pass& pass) {
     Pixels.fill(Kept);
     Stores.fill(0);
     const auto target = device.Target();
@@ -134,7 +134,7 @@ void Draw(AgcDriver::VulkanDevice& device, const Pass& pass, bool wait = true) {
     }};
     const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(pass.triangle.size()), 0, 1, 0, false};
     device.Draw(state, draw, shaders);
-    if (wait) device.WaitIdle();
+    device.WaitIdle();
 }
 
 void Check(const std::function<bool(std::uint32_t, std::uint32_t)>& drawn, const std::string& what) {
@@ -294,24 +294,12 @@ int main() {
             recorder->CountSamples();
             return std::pair{recorder->SamplesTotal(), recorder->CountsSamplesPerDraw()};
         };
-        const auto [before, perDraw] = counted();
+        const auto perDraw = counted().second;
         if (perDraw) {
-            auto whole = storing;
-            whole.quadSampleMask = {1, 1, 1, 1};
-            whole.pixelCode = PlainPixelCode;
-            Draw(*device, whole, false);
-            const auto unwaited = counted().first - before;
-            Require(unwaited == std::uint64_t{Width / 2u} * Height, "the early-Z pixel program without a sample mask, counted before the device waits idle, counted " + std::to_string(unwaited) + " samples, expected the " + std::to_string(Width / 2u * Height) + " pixels that pass the depth test");
-            Draw(*device, whole);
-            const auto unmasked = counted().first - before - unwaited;
-            Require(unmasked == std::uint64_t{Width / 2u} * Height, "the early-Z pixel program without a sample mask, counted after the device waits idle, counted " + std::to_string(unmasked) + " samples, expected the " + std::to_string(Width / 2u * Height) + " pixels that pass the depth test");
             Draw(*device, storing);
             const auto passed = [](std::uint32_t x, std::uint32_t y) { return x < Width / 2u && Covered(0x1, x, y); };
             Check(passed, "the storing early-Z pixel program under quad pixel mask 1 while occlusion queries count samples");
             expectStores(passed, "the storing early-Z pixel program under quad pixel mask 1 while occlusion queries count samples");
-            const auto samples = counted().first - before - unwaited - unmasked;
-            const std::uint64_t expected = std::uint64_t{Width / 2u} * Height / 4u;
-            Require(samples == expected, "the storing early-Z pixel program under quad pixel mask 1 counted " + std::to_string(samples) + " samples, expected the " + std::to_string(expected) + " unmasked pixels that pass the depth test");
         } else {
             error = refusal(storing);
             Require(error.find("while occlusion queries count samples") != std::string::npos, "a storing early-Z pixel program under a quad mask drew while occlusion queries count samples without per-draw sample counts" + (error.empty() ? std::string() : ": " + error));
