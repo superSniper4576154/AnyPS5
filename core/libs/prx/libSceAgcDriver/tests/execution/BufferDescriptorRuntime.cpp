@@ -201,6 +201,114 @@ void LearnedRuntimeBufferTable() {
     Require(Descriptors::ParseMode("learned") == Descriptors::Mode::Learned && Descriptors::ParseMode("1") == Descriptors::Mode::Full, "APS5_RUNTIME_BUFFER_DESCRIPTORS=learned is not the learned mode, or 1 is not the full mode");
 }
 
+void LearnedRuntimeImageTable() {
+    using Table = ShaderRecompiler::RuntimeImageFieldTable;
+    Table table(2u);
+    std::vector<std::vector<std::uint32_t>> stored;
+    Require(!table.Seed({}, [&](const std::vector<std::uint32_t>& words) { stored.push_back(words); }), "an empty seed of learned image fields was decoded");
+    std::vector<Table::Sample> first(2u);
+    first[0] = {true, true, true, 3u, 0x3acu, {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u}};
+    first[1] = {true, true, false, 1u, 0x3acu, {9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u}};
+    Require(table.Observe(first) == 0u && stored.size() == 1u && table.Generation() == 0u && table.Mask() == std::vector<std::uint8_t>(2u, 0u), "the first T# of each image was not recorded as known with no field read at run time");
+    std::vector<Table::Sample> nulls(2u);
+    nulls[0].observed = true;
+    nulls[1].observed = true;
+    Require(table.Observe(nulls) == 1u && table.Mask() == std::vector<std::uint8_t>{Table::Presence, 0u} && table.Generation() == 1u, "a null T# after a present one was not learned as presence where the image is eligible, or was learned where it is not");
+    auto swizzled = first;
+    swizzled[0].swizzle = 0x32eu;
+    swizzled[1].swizzle = 0x32eu;
+    Require(table.Observe(swizzled) == 0u && table.Mask() == std::vector<std::uint8_t>{Table::Presence | Table::Swizzle, 0u} && table.Generation() == 2u, "a differing swizzle was not learned where the image is eligible, or was learned where it is not");
+    Require(table.Observe(swizzled) == 0u && table.Generation() == 2u, "a T# already seen changed the learned fields");
+    Require(table.Slots()[0].words == first[0].words && table.Slots()[0].swizzle == 0x3acu, "the first present T# of an image was not kept");
+    const auto words = Table::Encode(table.Slots());
+    std::vector<Table::Slot> decoded;
+    Require(Table::Decode(words, 2u, decoded) && decoded == table.Slots(), "learned image fields do not survive Encode and Decode");
+    Require(!Table::Decode(words, 3u, decoded), "learned image fields of another image count were accepted");
+    auto unknown = words;
+    unknown[1] = 1u | 4u | (4u << 3u);
+    Require(!Table::Decode(unknown, 2u, decoded), "learned image fields with an unknown field bit were accepted");
+    auto ineligible = words;
+    ineligible[1 + Table::SlotWords] = 1u | (static_cast<std::uint32_t>(Table::Presence) << 3u);
+    Require(!Table::Decode(ineligible, 2u, decoded), "a learned image field of an ineligible image was accepted");
+    Require(!stored.empty() && stored.back() == words, "the table was not stored when it learned a field");
+    Table reseeded(2u);
+    Require(reseeded.Seed(stored.back(), {}) && reseeded.Mask() == table.Mask() && reseeded.Generation() != 0u, "reseeding lost the learned image fields");
+    Table nullFirst(1u);
+    Require(nullFirst.Observe(std::span(nulls).first(1u)) == 0u && nullFirst.Observe(std::span(first).first(1u)) == 1u && nullFirst.Mask() == std::vector<std::uint8_t>{Table::Presence}, "a present T# after a null one was not learned as presence");
+    ShaderRecompiler::CompiledVariant variant;
+    variant.info.info.images.resize(2u);
+    variant.info.info.imageRuntimeFields = {Table::Presence};
+    Require(ShaderRecompiler::RuntimeImageFieldsCurrent(variant, std::vector<std::uint8_t>{Table::Presence, 0u}), "a module that reads the learned image fields was stale");
+    Require(!ShaderRecompiler::RuntimeImageFieldsCurrent(variant, std::vector<std::uint8_t>{static_cast<std::uint8_t>(Table::Presence | Table::Swizzle)}) && !ShaderRecompiler::RuntimeImageFieldsCurrent(variant, std::vector<std::uint8_t>{}), "a module that folds a learned image field, or reads an unlearned one, was current");
+}
+
+constexpr std::uint32_t ImageWidth = Lanes;
+constexpr std::uint32_t ConvertedUintFormat = 34u;
+constexpr std::uint32_t Image2D = 9u;
+constexpr std::uint32_t SwizzleXYZ1 = 0x3acu;
+constexpr std::uint32_t SwizzleZYX1 = 0x32eu;
+constexpr std::array<std::uint32_t, 8> ImageLoadCode{0x7e020280u, 0xf0001f08u, 0x00000200u, 0xbf8c3f70u, 0x340c0084u, 0xe0781000u, 0x80020206u, 0xbf810000u};
+alignas(256) std::array<std::uint32_t, ImageWidth> Texels{};
+alignas(256) std::array<std::uint32_t, Lanes * 4u> ImageOutput{};
+
+std::array<std::uint32_t, 8> ImageDescriptor(std::uint32_t swizzle) {
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Texels.data()));
+    return {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (ConvertedUintFormat << 20u) | (((ImageWidth - 1u) & 3u) << 30u), (ImageWidth - 1u) >> 2u, swizzle | (Image2D << 28u), 0u, 0u, 0u, 0u};
+}
+
+std::uint32_t TexelField(std::uint32_t texel, std::uint32_t selector) {
+    if (selector == 0u) return 0u;
+    if (selector == 1u) return 1u;
+    return selector == 6u ? texel >> 22u : (texel >> ((selector - 4u) * 11u)) & 2047u;
+}
+
+void LearnedRuntimeImages(AgcDriver::VulkanDevice& device) {
+    for (std::uint32_t x = 0; x < ImageWidth; ++x) Texels[x] = (x * 37u + 5u) | ((2047u - x * 13u) << 11u) | ((x * 29u + 700u) << 22u);
+    alignas(256) auto code = ImageLoadCode;
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(std::span(code))}}};
+    std::array<std::uint32_t, 12> userData{};
+    const auto materialize = [&](bool learned, std::optional<std::uint32_t> swizzle) {
+        auto target = device.ComputeTarget(Lanes);
+        target.runtimeBufferFields = learned;
+        auto request = Request(userData, target, memory);
+        request.shader.code = code;
+        request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(code.data());
+        const auto handle = ShaderRecompiler::PrepareShader(request);
+        const auto image = swizzle.has_value() ? ImageDescriptor(*swizzle) : std::array<std::uint32_t, 8>{};
+        const auto output = BufferDescriptor(ImageOutput.data(), sizeof(ImageOutput));
+        std::copy(image.begin(), image.end(), userData.begin());
+        std::copy(output.begin(), output.end(), userData.begin() + 8);
+        ImageOutput.fill(Fill);
+        ShaderRecompiler::SrtRuntime runtime{};
+        runtime.userData = userData;
+        const auto capture = ShaderRecompiler::CaptureResources(request, runtime, *handle);
+        const auto result = ShaderRecompiler::MaterializeShader(request, *capture, *handle);
+        device.Dispatch(*result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+        device.WaitIdle();
+        const std::string name = std::string(learned ? "learned run-time image fields" : "specialized image fields") + (swizzle.has_value() ? ", swizzle " + Hex(*swizzle) : ", null T#");
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+            for (std::uint32_t component = 0; component < 4u; ++component) {
+                const auto expected = swizzle.has_value() ? TexelField(Texels[lane], (*swizzle >> (component * 3u)) & 7u) : 0u;
+                const auto actual = ImageOutput[lane * 4u + component];
+                Require(actual == expected || (!swizzle.has_value() && component == 3u && actual == 1u), "buffer descriptor runtime, " + name + ": lane " + std::to_string(lane) + " component " + std::to_string(component) + " read " + Hex(actual) + ", expected " + Hex(expected));
+            }
+        }
+        return std::pair{result->spirv.ContentHash(), result->Identity()};
+    };
+    const auto folded = materialize(false, SwizzleXYZ1);
+    Require(materialize(false, std::nullopt).first != folded.first, "buffer descriptor runtime, specialized image fields: a null T# built the same module as a present one, so the image mode is not specialized and the learned test proves nothing");
+    Require(materialize(false, SwizzleZYX1).first != folded.first, "buffer descriptor runtime, specialized image fields: a T# whose swizzle differs built the same module, so the swizzle is not specialized and the learned test proves nothing");
+    Require(materialize(true, SwizzleXYZ1) == folded, "buffer descriptor runtime, learned run-time image fields: a program seen with one T# built another module or pipeline than with the switch off");
+    const auto present = materialize(true, std::nullopt);
+    Require(present.first != folded.first && present.second != folded.second, "buffer descriptor runtime, learned run-time image fields: a null T# did not move the program to the run-time presence test");
+    Require(materialize(true, SwizzleXYZ1) == present, "buffer descriptor runtime, learned run-time image fields: once a null T# was seen, a present T# built another module or pipeline than the shared one");
+    const auto shared = materialize(true, SwizzleZYX1);
+    Require(shared.first != present.first && shared.second != present.second, "buffer descriptor runtime, learned run-time image fields: a T# whose swizzle differs did not move the program to the run-time swizzle");
+    for (const auto swizzle : {std::optional<std::uint32_t>{SwizzleXYZ1}, std::optional<std::uint32_t>{}, std::optional<std::uint32_t>{SwizzleZYX1}}) {
+        Require(materialize(true, swizzle) == shared, "buffer descriptor runtime, learned run-time image fields: once presence and swizzle were learned, a T# built another module or pipeline than the shared one");
+    }
+}
+
 void ScalarReads(AgcDriver::VulkanDevice& device) {
     constexpr std::array<std::uint32_t, 8> scalarCode{0x34020082u, 0xf4200200u, 0xfa000004u, 0xbf8cc07fu, 0x7e040208u, 0xe0701000u, 0x80010201u, 0xbf810000u};
     std::array<std::uint32_t, 8> userData{};
@@ -464,12 +572,18 @@ int main(int argc, char** argv) {
         PersistedSubstitutes();
         PersistedVaryingSpecialization();
         LearnedRuntimeBufferTable();
+        LearnedRuntimeImageTable();
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         for (std::uint32_t index = 0; index < InputBytes; ++index) Input[index] = static_cast<std::uint8_t>(index * 41u + 3u + (index >> 3u));
         if (argc == 2 && std::string(argv[1]) == "--learned-runtime-buffers") {
             LearnedRuntimeBuffers(*device);
             std::puts("buffer descriptor learned run-time buffer field tests passed");
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--learned-runtime-images") {
+            LearnedRuntimeImages(*device);
+            std::puts("buffer descriptor learned run-time image field tests passed");
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--runtime-specialization") {

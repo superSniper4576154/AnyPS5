@@ -733,21 +733,33 @@ struct EmittedLayout {
 
 namespace {
 
-const std::vector<std::uint8_t>*& learnedFieldsSlot() {
-    thread_local const std::vector<std::uint8_t>* fields = nullptr;
+struct LearnedFields {
+    const std::vector<std::uint8_t>* buffers = nullptr;
+    const std::vector<std::uint8_t>* images = nullptr;
+};
+
+LearnedFields& learnedFieldsSlot() {
+    thread_local LearnedFields fields;
     return fields;
 }
 
 class LearnedFieldsScope {
 public:
-    explicit LearnedFieldsScope(const std::vector<std::uint8_t>* fields) : previous(learnedFieldsSlot()) { learnedFieldsSlot() = fields; }
+    explicit LearnedFieldsScope(LearnedFields fields) : previous(learnedFieldsSlot()) { learnedFieldsSlot() = fields; }
     ~LearnedFieldsScope() { learnedFieldsSlot() = previous; }
     LearnedFieldsScope(const LearnedFieldsScope&) = delete;
     LearnedFieldsScope& operator=(const LearnedFieldsScope&) = delete;
 
 private:
-    const std::vector<std::uint8_t>* previous;
+    LearnedFields previous;
 };
+
+std::vector<std::uint8_t> learnedFieldsOf(const ShaderInfo& info) {
+    auto fields = RuntimeBufferFieldsOf(info);
+    const auto images = RuntimeImageFieldsOf(info);
+    fields.insert(fields.end(), images.begin(), images.end());
+    return fields;
+}
 
 }
 
@@ -779,6 +791,7 @@ struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
     std::unique_ptr<ResultMemoTable> maskedMemo;
     std::unique_ptr<ResultMemoTable> tableMemo;
     std::shared_ptr<RuntimeBufferFieldTable> runtimeBufferFields;
+    std::shared_ptr<RuntimeImageFieldTable> runtimeImageFields;
 };
 
 namespace {
@@ -1228,7 +1241,7 @@ bool sameBindings(const CompiledBindingLayout& left, const CompiledBindingLayout
 const CompiledVariant* emittedVariant(const SourceEntry& source, const IrProgram& program, const CompiledBindingLayout& bindings, bool registration, std::uint32_t leanOverhead, std::optional<bool> discardedTwoLanes = std::nullopt) {
     for (const auto& emitted : source.emitted) {
         const auto twoLanes = emitted.discardedWords != 0u ? std::optional<bool>(emitted.twoLanes) : std::nullopt;
-        if (emitted.program != &program || twoLanes != discardedTwoLanes || !sameBindings(emitted.bindings, bindings) || emitted.runtimeFields != RuntimeBufferFieldsOf(program.Info())) continue;
+        if (emitted.program != &program || twoLanes != discardedTwoLanes || !sameBindings(emitted.bindings, bindings) || emitted.runtimeFields != learnedFieldsOf(program.Info())) continue;
         for (const auto& variant : source.variants) {
             if (variant->artifact.variantId == emitted.variantId && variant->artifact.registrationModule == registration && variant->artifact.leanOverhead == leanOverhead) return variant.get();
         }
@@ -1253,9 +1266,15 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
     bool registration = request.target.registrationModules && request.shader.stage == ShaderStage::Fragment;
     program.Metadata().bindingLayoutComplete = false;
     {
-        const auto* learned = learnedFieldsSlot();
+        const auto learned = learnedFieldsSlot();
         auto& buffers = program.Info().buffers;
-        for (std::size_t index = 0; index < buffers.size(); ++index) buffers[index].runtimeFields = learned != nullptr && !registration && index < learned->size() ? (*learned)[index] : std::uint8_t{0};
+        for (std::size_t index = 0; index < buffers.size(); ++index) buffers[index].runtimeFields = learned.buffers != nullptr && !registration && index < learned.buffers->size() ? (*learned.buffers)[index] : std::uint8_t{0};
+        auto& images = program.Info().imageRuntimeFields;
+        images.clear();
+        if (learned.images != nullptr && !registration && std::ranges::any_of(*learned.images, [](std::uint8_t fields) { return fields != 0u; })) {
+            images.assign(program.Info().images.size(), 0u);
+            for (std::size_t index = 0; index < images.size() && index < learned.images->size(); ++index) images[index] = (*learned.images)[index];
+        }
     }
     const bool stencilReplay = request.shader.stage == ShaderStage::Fragment && std::ranges::any_of(program.Info().outputs, [](const StageOutput& output) { return output.kind == StageOutputKind::StencilRef; }) && std::ranges::find(request.target.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityStencilExportEXT)) == request.target.supportedCapabilities.end();
     StageClock clock(TranslationStage::Bindings);
@@ -1265,7 +1284,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
         if (const auto* emitted = emittedVariant(*source, program, bindings, registration, request.target.leanOverhead)) return reusedVariant(request, *emitted, nextVariantId());
         record.emplace();
         record->program = &program;
-        record->runtimeFields = RuntimeBufferFieldsOf(program.Info());
+        record->runtimeFields = learnedFieldsOf(program.Info());
     }
     clock.Next(TranslationStage::Finish);
 
@@ -2320,6 +2339,24 @@ void assignTableResult(RecompileResult& result, const ResolvedImageTables& table
     result.imageTableFaults = tables.faults;
 }
 
+const ResourceSnapshot& imageSubstitutedSnapshot(const CompiledVariant& variant, const ResourceSnapshot& snapshot, ResourceSnapshot& substituted) {
+    const auto& info = variant.info.info;
+    if (variant.runtimeImageFields == nullptr || info.imageRuntimeFields.empty()) return snapshot;
+    std::vector<RuntimeImageFieldTable::Slot> slots;
+    bool copied = false;
+    for (std::size_t index = 0; index < info.imageRuntimeFields.size() && index < snapshot.images.size(); ++index) {
+        if ((info.imageRuntimeFields[index] & ImageRuntimeField::Presence) == 0u || snapshot.images[index].dwordCount != 8u || !ResourceMaterializer::NullImageDescriptor(info.images.at(index), snapshot.images[index])) continue;
+        if (slots.empty()) slots = variant.runtimeImageFields->Slots();
+        if (index >= slots.size() || !slots[index].known) continue;
+        if (!copied) {
+            substituted = snapshot;
+            copied = true;
+        }
+        std::copy(slots[index].words.begin(), slots[index].words.end(), substituted.images[index].dwords.begin());
+    }
+    return copied ? substituted : snapshot;
+}
+
 RecompileResult materializeResult(const CompiledVariant& variant, const RecompileRequest& request, const ResourceSnapshot& captured, bool registrationDefaults = false, MemoPatch* patch = nullptr, const std::vector<BufferSubstitute>* substituteSnapshot = nullptr) {
     const auto localSubstitutes = substituteSnapshot == nullptr && bufferSubstitutesEnabled() && variant.substitutes != nullptr ? variant.substitutes->Slots() : std::vector<BufferSubstitute>{};
     const auto substitutes = substituteSnapshot != nullptr ? std::span<const BufferSubstitute>(*substituteSnapshot) : std::span<const BufferSubstitute>(localSubstitutes);
@@ -2372,12 +2409,14 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     }
     const bool runtimeTable = request.shader.stage == ShaderStage::Compute && request.target.runtimeSpecialization != RuntimeSpecializationMode::Off && !artifact.registrationModule && artifact.spirv.size() >= request.target.runtimeSpecializationMinWords;
     const auto exports = request.context.pixel ? std::span<const std::uint8_t>(request.context.pixel->targetExportMapping) : std::span<const std::uint8_t>{};
-    auto plan = preparedBindingPlan(variant, snapshot, exports, request.target.registrationModules, substitutes, request.target.shaderImageMinLod, request.target.storageReadFormats, false);
+    ResourceSnapshot imageSubstituted;
+    const auto& planSnapshot = imageSubstitutedSnapshot(variant, snapshot, imageSubstituted);
+    auto plan = preparedBindingPlan(variant, planSnapshot, exports, request.target.registrationModules, substitutes, request.target.shaderImageMinLod, request.target.storageReadFormats, false);
     RuntimeSelection selection;
     if (runtimeTable && variant.varying != nullptr) {
         const auto observed = variant.varying->Observe(plan->bindings.specialization, heapLayoutSignature(plan->bindings));
         selection = runtimeSelection(artifact, *observed, plan->bindings.specialization);
-        if (selection.uncompacted) plan = preparedBindingPlan(variant, snapshot, exports, request.target.registrationModules, substitutes, request.target.shaderImageMinLod, request.target.storageReadFormats, true);
+        if (selection.uncompacted) plan = preparedBindingPlan(variant, planSnapshot, exports, request.target.registrationModules, substitutes, request.target.shaderImageMinLod, request.target.storageReadFormats, true);
     }
     const auto tableIds = selection.layout != nullptr ? std::span<const std::uint32_t>(selection.layout->lowered) : std::span<const std::uint32_t>{};
     const auto tableConfigurations = std::span<const std::uint32_t>(selection.configurations);
@@ -2869,11 +2908,67 @@ void teachSubstitutes(const CompiledVariant& variant, const RuntimeBufferFieldTa
     }
 }
 
-bool sameRuntimeFields(const ShaderInfo& info, std::span<const std::uint8_t> wanted) {
+bool sameRuntimeFields(const ShaderInfo& info, std::span<const std::uint8_t> wanted, std::span<const std::uint8_t> wantedImages) {
     for (std::size_t index = 0; index < info.buffers.size(); ++index) {
         if (info.buffers[index].runtimeFields != (index < wanted.size() ? wanted[index] : std::uint8_t{0})) return false;
     }
+    const auto images = RuntimeImageFieldsOf(info);
+    for (std::size_t index = 0; index < images.size(); ++index) {
+        if (images[index] != (index < wantedImages.size() ? wantedImages[index] : std::uint8_t{0})) return false;
+    }
     return true;
+}
+
+std::shared_ptr<RuntimeImageFieldTable> learnedImageTable(SourceEntry& source, const RecompileRequest& request, std::size_t count) {
+    if (!learnsRuntimeBufferFields(request) || GcnGuestShaders()) return nullptr;
+    if (source.runtimeImageFields != nullptr) return count == 0u || source.runtimeImageFields->Count() == count ? source.runtimeImageFields : nullptr;
+    if (count == 0u) return nullptr;
+    auto table = std::make_shared<RuntimeImageFieldTable>(count);
+    if (ShaderDiskCache::Enabled() && !DebugProbeActive()) {
+        constexpr std::string_view tag = "runtime-image-fields";
+        std::vector<std::byte> planKey;
+        ShaderDiskCache::BuildPlanKey(request, HostSubgroupSize(request), planKey);
+        std::vector<std::byte> key(tag.size());
+        std::memcpy(key.data(), tag.data(), tag.size());
+        key.insert(key.end(), planKey.begin(), planKey.end());
+        std::vector<std::uint32_t> stored;
+        if (!ShaderDiskCache::LoadSpecialized(key, stored)) stored.clear();
+        static_cast<void>(table->Seed(stored, [key = std::move(key)](const std::vector<std::uint32_t>& encoded) { ShaderDiskCache::StoreSpecialized(key, encoded); }));
+    }
+    source.runtimeImageFields = table;
+    return table;
+}
+
+bool learnsImageFields(const ShaderInfo& info, std::uint32_t index, std::uint32_t mode) {
+    const auto& image = info.images.at(index);
+    if (image.table != NoTable || image.depthCompare || image.emulatedCompare != 0u || image.volumeGather || image.targetMerge || image.packed || image.byElements != 0u || image.byComponents != 0u) return false;
+    if (index >= info.runtimeImageModes.size() || mode >= info.runtimeImageModes[index].size()) return false;
+    const auto& selected = info.runtimeImageModes[index][mode];
+    if (selected.constantSwizzle || selected.depthCompare || selected.conversionFormat == FmaskExpansion || (selected.conversionFormat == IrBufferFormat::Invalid && !selected.depthBits)) return false;
+    if (ResourceMaterializer::StorageReadImage(info, index) != NoTable) return false;
+    for (std::uint32_t other = 0; other < info.images.size(); ++other) {
+        if (ResourceMaterializer::StorageReadImage(info, other) == index) return false;
+    }
+    return true;
+}
+
+void observeRuntimeImageFields(RuntimeImageFieldTable& table, const ShaderInfo& info, const ResourceSnapshot& snapshot) {
+    std::vector<RuntimeImageFieldTable::Sample> samples(std::min({info.images.size(), snapshot.images.size(), info.runtimeImageModes.size()}));
+    for (std::uint32_t index = 0; index < samples.size(); ++index) {
+        const auto& image = info.images[index];
+        const auto& descriptor = snapshot.images[index];
+        if (image.table != NoTable || descriptor.dwordCount != 8u || info.runtimeImageModes[index].empty()) continue;
+        if (ResourceMaterializer::NullImageDescriptor(image, descriptor)) {
+            samples[index].observed = true;
+            continue;
+        }
+        const auto match = ResourceMaterializer::TryRuntimeImageMode(image, descriptor, info.runtimeImageModes[index]);
+        if (!match.mode.has_value()) continue;
+        auto& sample = samples[index];
+        sample = {true, true, learnsImageFields(info, index, *match.mode), *match.mode, descriptor.dwords[3] & 0xfffu, {}};
+        std::copy(descriptor.dwords.begin(), descriptor.dwords.begin() + 8, sample.words.begin());
+    }
+    if (const auto learned = table.Observe(samples); learned != 0u) RuntimeBufferDescriptors::Live().learnedImages.fetch_add(learned, std::memory_order_relaxed);
 }
 
 std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source, const RecompileRequest& request, bool& cacheHit, ShaderPreparationContext* preparation = nullptr) {
@@ -2882,7 +2977,10 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
     auto fieldTable = learnedTable(source, request, source.plan != nullptr ? source.plan->info.buffers.size() : std::size_t{0});
     const auto wantedFields = fieldTable != nullptr ? fieldTable->Mask() : std::vector<std::uint8_t>{};
     const bool runtimeFields = std::ranges::any_of(wantedFields, [](std::uint8_t fields) { return fields != 0u; });
-    const LearnedFieldsScope fieldsScope(runtimeFields ? &wantedFields : nullptr);
+    auto imageTable = learnedImageTable(source, request, source.plan != nullptr ? source.plan->info.images.size() : std::size_t{0});
+    const auto wantedImages = imageTable != nullptr ? imageTable->Mask() : std::vector<std::uint8_t>{};
+    const bool runtimeImages = std::ranges::any_of(wantedImages, [](std::uint8_t fields) { return fields != 0u; });
+    const LearnedFieldsScope fieldsScope({runtimeFields ? &wantedFields : nullptr, runtimeImages ? &wantedImages : nullptr});
     const auto attachFields = [&](CompiledVariant& variant) {
         if (fieldTable == nullptr) fieldTable = learnedTable(source, request, variant.info.info.buffers.size());
         if (fieldTable != nullptr && fieldTable->Count() == variant.info.info.buffers.size()) {
@@ -2890,10 +2988,12 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
             variant.runtimeFieldUses = runtimeBufferFieldUses(variant);
             teachSubstitutes(variant, *fieldTable);
         }
-        if (runtimeFields) RuntimeBufferDescriptors::Live().learnedVariants.fetch_add(1, std::memory_order_relaxed);
+        if (imageTable == nullptr) imageTable = learnedImageTable(source, request, variant.info.info.images.size());
+        if (imageTable != nullptr && imageTable->Count() == variant.info.info.images.size()) variant.runtimeImageFields = imageTable;
+        if (runtimeFields || runtimeImages) RuntimeBufferDescriptors::Live().learnedVariants.fetch_add(1, std::memory_order_relaxed);
     };
     for (const auto& candidate : source.variants) {
-        if (sameLayout(candidate->layout, request.layout) && candidate->artifact.leanOverhead == request.target.leanOverhead && RuntimeBufferFieldsCurrent(*candidate, wantedFields)) {
+        if (sameLayout(candidate->layout, request.layout) && candidate->artifact.leanOverhead == request.target.leanOverhead && RuntimeBufferFieldsCurrent(*candidate, wantedFields) && RuntimeImageFieldsCurrent(*candidate, runtimeImages ? std::span<const std::uint8_t>(wantedImages) : std::span<const std::uint8_t>{})) {
             cacheHit = true;
             NoteShader(2);
             return candidate;
@@ -2916,8 +3016,14 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
             diskKey.insert(diskKey.end(), bytes, bytes + tag.size());
             for (const auto fields : wantedFields) diskKey.push_back(static_cast<std::byte>(fields));
         }
+        if (runtimeImages) {
+            constexpr std::string_view tag = "runtime-image-fields";
+            const auto* bytes = reinterpret_cast<const std::byte*>(tag.data());
+            diskKey.insert(diskKey.end(), bytes, bytes + tag.size());
+            for (const auto fields : wantedImages) diskKey.push_back(static_cast<std::byte>(fields));
+        }
         CompiledVariant loaded;
-        if (ShaderDiskCache::Load(diskKey, loaded) && sameRuntimeFields(loaded.info.info, wantedFields)) {
+        if (ShaderDiskCache::Load(diskKey, loaded) && sameRuntimeFields(loaded.info.info, wantedFields, runtimeImages ? std::span<const std::uint8_t>(wantedImages) : std::span<const std::uint8_t>{})) {
             loaded.layout = request.layout;
             if (loaded.artifact.bindlessHeap) ResourceMaterializer::RegisterBindlessInterfaces(loaded.info.info, loaded.info.stage);
             loaded.artifact.variantId = nextVariantId();
@@ -2963,10 +3069,16 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
 
 std::shared_ptr<const CompiledVariant> learnedVariant(SourceEntry& source, const std::shared_ptr<const CompiledVariant>& variant, const RecompileRequest& request, const ResourceSnapshot& snapshot) {
     auto* table = variant->runtimeBufferFields.get();
-    if (table == nullptr) return variant;
-    observeRuntimeBufferFields(*table, variant->info.info, snapshot);
-    teachSubstitutes(*variant, *table);
-    if (RuntimeBufferFieldsCurrent(*variant, table->Mask())) return variant;
+    auto* images = variant->runtimeImageFields.get();
+    if (table == nullptr && images == nullptr) return variant;
+    if (table != nullptr) {
+        observeRuntimeBufferFields(*table, variant->info.info, snapshot);
+        teachSubstitutes(*variant, *table);
+    }
+    if (images != nullptr) observeRuntimeImageFields(*images, variant->info.info, snapshot);
+    const bool buffersCurrent = table == nullptr || RuntimeBufferFieldsCurrent(*variant, table->Mask());
+    const bool imagesCurrent = images == nullptr || RuntimeImageFieldsCurrent(*variant, images->Mask());
+    if (buffersCurrent && imagesCurrent) return variant;
     bool cacheHit = false;
     std::shared_ptr<const CompiledVariant> learned;
     {
@@ -3727,7 +3839,7 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto variantId = variant->artifact.variantId;
     const auto substitutes = bufferSubstitutesEnabled() && variant->substitutes != nullptr ? variant->substitutes->Slots() : std::vector<BufferSubstitute>{};
-    const auto fieldSalt = variant->runtimeBufferFields != nullptr ? variant->runtimeBufferFields->Generation() * 0x9fb21c651e98df25ull : 0u;
+    const auto fieldSalt = (variant->runtimeBufferFields != nullptr ? variant->runtimeBufferFields->Generation() * 0x9fb21c651e98df25ull : 0u) ^ (variant->runtimeImageFields != nullptr ? variant->runtimeImageFields->Generation() * 0xc4ceb9fe1a85ec53ull : 0u);
     const auto varyingSalt = (request.target.runtimeSpecialization == RuntimeSpecializationMode::Learned && variant->varying != nullptr ? variant->varying->Generation() * 0xd6e8feb86659fd93ull : 0u) ^ fieldSalt;
     const auto hash = snapshotHash(request, snapshot, false, substitutes) ^ varyingSalt;
     const auto index = (variantId * 0x9e3779b97f4a7c15ull) ^ hash;
@@ -4056,6 +4168,12 @@ void LearnRuntimeBuffers(const RecompileRequest& request, const ResourceCapture&
         table = learnedTable(*capture.source, request, capture.plan->info.buffers.size());
     }
     if (table != nullptr) observeRuntimeBufferFields(*table, capture.plan->info, capture.snapshot);
+    std::shared_ptr<RuntimeImageFieldTable> images;
+    {
+        std::lock_guard lock(capture.source->mutex);
+        images = learnedImageTable(*capture.source, request, capture.plan->info.images.size());
+    }
+    if (images != nullptr) observeRuntimeImageFields(*images, capture.plan->info, capture.snapshot);
 }
 
 std::shared_ptr<const SourceHandle> ResolveSource(const RecompileRequest& request) {

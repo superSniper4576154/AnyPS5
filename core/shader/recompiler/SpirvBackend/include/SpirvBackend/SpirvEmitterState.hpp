@@ -190,6 +190,9 @@ private:
 
 struct SpirvEmitterState {
     const ImageResource* runtimeImage = nullptr;
+    std::uint32_t learnedImageResource = 0xffffffffu;
+    std::uint32_t learnedImagePresent = 0;
+    std::uint32_t learnedImageDword3 = 0;
     SpirvTableAccess tableAccess;
     SpirvEmitterState(const IrProgram& program, const ShaderStageInputInfo& inputInfo);
     SpirvEmitterState(const IrProgram& program, const ShaderStageInputInfo& inputInfo, SpirvInstructionIndex&& index);

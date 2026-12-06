@@ -19,6 +19,7 @@ struct ShaderInfo {
     std::vector<BufferResource> buffers;
     std::vector<ImageResource> images;
     std::vector<std::vector<ImageResource>> runtimeImageModes;
+    std::vector<std::uint8_t> imageRuntimeFields;
     std::vector<SamplerResource> samplers;
     std::vector<SampledResourcePair> sampledPairs;
     std::vector<StageInput> inputs;

@@ -53,8 +53,21 @@ struct SampleSetup {
     std::uint32_t coord;
 };
 
+std::uint8_t LearnedImageFields(const SpirvEmitterState& state, std::uint32_t resource) {
+    const auto& info = state.program.Info();
+    if (state.registrationModules || resource >= info.imageRuntimeFields.size() || info.images.at(resource).table != NoTable) return 0u;
+    return info.imageRuntimeFields[resource];
+}
+
 std::uint32_t RuntimeImageSwizzle(SpirvEmitterState& state, std::uint32_t resource, std::uint32_t component) {
     const bool table = state.program.Info().images.at(resource).table != NoTable;
+    if (const auto learned = LearnedImageFields(state, resource); learned != 0u) {
+        if (state.learnedImageResource != resource) FailEmit("a learned image swizzle is requested outside the access of its image");
+        const auto selector = (learned & ImageRuntimeField::Swizzle) != 0u
+            ? Binary(state, spv::OpBitwiseAnd, TypeU32(state), Binary(state, spv::OpShiftRightLogical, TypeU32(state), state.learnedImageDword3, ConstantU32(state, component * 3u)), ConstantU32(state, 7u))
+            : state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ImageBase + resource * PipelineSpecialization::ImageWords + 1u + component, component + 4u);
+        return (learned & ImageRuntimeField::Presence) != 0u ? Select(state, TypeU32(state), state.learnedImagePresent, selector, ConstantU32(state, 0u)) : selector;
+    }
     if (!table && !state.registrationModules) return state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ImageBase + resource * PipelineSpecialization::ImageWords + 1u + component, component + 4u);
     if (table && !state.tableAccess.active) FailEmit("image table swizzle requested outside a table access");
     const auto descriptor = table ? state.tableAccess.dword3 : RuntimeImageDword(state, resource, offsetof(RuntimeAbi::ResourceMetadata, descriptor) / sizeof(std::uint32_t) + 3u);
@@ -3751,10 +3764,49 @@ bool SameImageModeForInstruction(const IrValue& inst, const MemoryInfo& memory, 
     return false;
 }
 
+class LearnedImageAccess {
+public:
+    LearnedImageAccess(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& memory, const ImageResource& image) : state(ctx.state) {
+        if (LearnedImageFields(state, memory.resource) == 0u) return;
+        const auto* handle = inst.Argument(0)->Resolve();
+        if (handle->Opcode() != IrOpcode::GetImageResource || handle->ArgumentCount() != 8u) ctx.Fail(inst, "reads the learned fields of an image without its eight-dword T#");
+        const auto u32 = TypeU32(state);
+        const auto boolean = TypeBool(state);
+        const auto word0 = ctx.Arg(*handle, 0u);
+        const auto word1 = ctx.Arg(*handle, 1u);
+        const auto word3 = ctx.Arg(*handle, 3u);
+        const auto zero = [&](std::uint32_t value) { return Binary(state, spv::OpIEqual, boolean, value, ConstantU32(state, 0u)); };
+        const auto either = [&](std::uint32_t left, std::uint32_t right) { return Binary(state, spv::OpLogicalOr, boolean, left, right); };
+        const auto both = [&](std::uint32_t left, std::uint32_t right) { return Binary(state, spv::OpLogicalAnd, boolean, left, right); };
+        const auto type = Binary(state, spv::OpShiftRightLogical, u32, word3, ConstantU32(state, 28u));
+        auto absent = both(zero(word0), zero(Binary(state, spv::OpBitwiseAnd, u32, word1, ConstantU32(state, 0xffu))));
+        if ((image.read || image.written) && !image.atomic) absent = either(absent, Binary(state, spv::OpULessThanEqual, boolean, type, ConstantU32(state, 1u)));
+        if (image.resourceClass == ImageResourceClass::Sampled && image.read && !image.written && !image.atomic) {
+            const auto color = both(Binary(state, spv::OpUGreaterThanEqual, boolean, type, ConstantU32(state, static_cast<std::uint32_t>(ImageType::Color1D))), Binary(state, spv::OpULessThanEqual, boolean, type, ConstantU32(state, static_cast<std::uint32_t>(ImageType::Color2DMsaa))));
+            const auto format = Binary(state, spv::OpBitwiseAnd, u32, Binary(state, spv::OpShiftRightLogical, u32, word1, ConstantU32(state, 20u)), ConstantU32(state, 0x1ffu));
+            absent = either(absent, both(color, either(zero(format), Binary(state, spv::OpIEqual, boolean, format, ConstantU32(state, 0x1ffu)))));
+        }
+        state.learnedImageResource = memory.resource;
+        state.learnedImagePresent = Unary(state, spv::OpLogicalNot, boolean, absent);
+        state.learnedImageDword3 = word3;
+    }
+    ~LearnedImageAccess() {
+        state.learnedImageResource = 0xffffffffu;
+        state.learnedImagePresent = 0u;
+        state.learnedImageDword3 = 0u;
+    }
+    LearnedImageAccess(const LearnedImageAccess&) = delete;
+    LearnedImageAccess& operator=(const LearnedImageAccess&) = delete;
+
+private:
+    SpirvEmitterState& state;
+};
+
 void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
     auto& state = ctx.state;
     const auto& memory = ctx.Memory(inst);
     const auto& base = ImageResourceOf(state, memory);
+    const LearnedImageAccess learnedAccess(ctx, inst, memory, base);
     const auto imageInfo = ImageOpcodeInfoOf(inst.Opcode());
     const auto& samplers = state.program.Info().samplers;
     const bool tableSampler = imageInfo.needsSampler && memory.sampler < samplers.size() && samplers[memory.sampler].table != NoTable;

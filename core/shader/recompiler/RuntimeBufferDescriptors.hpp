@@ -54,6 +54,7 @@ struct Counts {
     std::array<std::uint64_t, static_cast<std::size_t>(Fallback::Count)> fallbacks{};
     std::uint64_t learnedObservations = 0;
     std::uint64_t learnedBuffers = 0;
+    std::uint64_t learnedImages = 0;
     std::uint64_t learnedVariants = 0;
     std::uint64_t learnedRedirects = 0;
 };
@@ -68,6 +69,7 @@ struct Counters {
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(Fallback::Count)> fallbacks{};
     std::atomic<std::uint64_t> learnedObservations{0};
     std::atomic<std::uint64_t> learnedBuffers{0};
+    std::atomic<std::uint64_t> learnedImages{0};
     std::atomic<std::uint64_t> learnedVariants{0};
     std::atomic<std::uint64_t> learnedRedirects{0};
 };
@@ -86,6 +88,7 @@ inline Counts Totals() {
     for (std::size_t reason = 0; reason < counts.fallbacks.size(); ++reason) counts.fallbacks[reason] = live.fallbacks[reason].load(std::memory_order_relaxed);
     counts.learnedObservations = live.learnedObservations.load(std::memory_order_relaxed);
     counts.learnedBuffers = live.learnedBuffers.load(std::memory_order_relaxed);
+    counts.learnedImages = live.learnedImages.load(std::memory_order_relaxed);
     counts.learnedVariants = live.learnedVariants.load(std::memory_order_relaxed);
     counts.learnedRedirects = live.learnedRedirects.load(std::memory_order_relaxed);
     return counts;
@@ -146,9 +149,9 @@ inline std::string Report(const Counts& now, const Counts& before) {
 }
 
 inline std::string LearnedReport(const Counts& now, const Counts& before) {
-    char line[512];
-    std::snprintf(line, sizeof(line), "[runtime-buffers] (10 s) learned: %llu V# sets observed, %llu buffers newly seen with differing fields, %llu variants built with fields read at run time, %llu materializations moved to such a variant\n",
-        static_cast<unsigned long long>(now.learnedObservations - before.learnedObservations), static_cast<unsigned long long>(now.learnedBuffers - before.learnedBuffers),
+    char line[640];
+    std::snprintf(line, sizeof(line), "[runtime-buffers] (10 s) learned: %llu V# sets observed, %llu buffers newly seen with differing fields, %llu images newly seen with a null and a present T# or differing swizzles, %llu variants built with fields read at run time, %llu materializations moved to such a variant\n",
+        static_cast<unsigned long long>(now.learnedObservations - before.learnedObservations), static_cast<unsigned long long>(now.learnedBuffers - before.learnedBuffers), static_cast<unsigned long long>(now.learnedImages - before.learnedImages),
         static_cast<unsigned long long>(now.learnedVariants - before.learnedVariants), static_cast<unsigned long long>(now.learnedRedirects - before.learnedRedirects));
     return line;
 }
