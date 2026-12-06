@@ -296,11 +296,17 @@ int main() {
         };
         const auto [before, perDraw] = counted();
         if (perDraw) {
+            auto whole = storing;
+            whole.quadSampleMask = {1, 1, 1, 1};
+            whole.pixelCode = PlainPixelCode;
+            Draw(*device, whole);
+            const auto unmasked = counted().first - before;
+            Require(unmasked == std::uint64_t{Width / 2u} * Height, "the early-Z pixel program without a sample mask counted " + std::to_string(unmasked) + " samples, expected the " + std::to_string(Width / 2u * Height) + " pixels that pass the depth test");
             Draw(*device, storing);
             const auto passed = [](std::uint32_t x, std::uint32_t y) { return x < Width / 2u && Covered(0x1, x, y); };
             Check(passed, "the storing early-Z pixel program under quad pixel mask 1 while occlusion queries count samples");
             expectStores(passed, "the storing early-Z pixel program under quad pixel mask 1 while occlusion queries count samples");
-            const auto samples = counted().first - before;
+            const auto samples = counted().first - before - unmasked;
             const std::uint64_t expected = std::uint64_t{Width / 2u} * Height / 4u;
             Require(samples == expected, "the storing early-Z pixel program under quad pixel mask 1 counted " + std::to_string(samples) + " samples, expected the " + std::to_string(expected) + " unmasked pixels that pass the depth test");
         } else {
