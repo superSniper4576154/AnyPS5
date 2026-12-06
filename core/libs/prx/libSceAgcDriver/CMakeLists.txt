@@ -1254,6 +1254,18 @@ target_link_libraries(agc_precompile PRIVATE libSceAgcDriver SDL2-static libc)
 set_target_properties(agc_precompile PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_precompile)
 
+add_executable(agc_translate_ahead EXCLUDE_FROM_ALL tools/TranslateAhead.cpp ${CMAKE_SOURCE_DIR}/core/libs/prx/libSceAgc/Shader/src/ShaderUtils.cpp)
+target_include_directories(agc_translate_ahead PRIVATE
+        ${LIBS_INCLUDE_DIR}
+        $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>
+        ${CMAKE_SOURCE_DIR}/core/shader/recompiler
+        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
+)
+target_link_libraries(agc_translate_ahead PRIVATE libSceAgcDriver SDL2-static libc)
+set_target_properties(agc_translate_ahead PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_translate_ahead)
+
 add_library(agc_oracle_support STATIC tools/OracleCodeObject.cpp tools/OracleDispatch.cpp)
 target_include_directories(agc_oracle_support PUBLIC
         ${LIBS_INCLUDE_DIR}

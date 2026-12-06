@@ -1931,12 +1931,11 @@ struct RegisteredPreparation {
 bool RegistrationPrepareWithinMemoryBudget();
 void LogRegistrationPrepareDeferred();
 
-std::unique_ptr<RegisteredPreparation> PlanRegistered(const ShaderSnapshot& snapshot, const VulkanDevice& device, const QueueState& state, bool registration, bool* deferred = nullptr) {
-    if (registration && std::getenv("APS5_LAZY_SHADER_PREPARE") == nullptr && !RegistrationPrepareWithinMemoryBudget()) {
-        if (deferred != nullptr) *deferred = true;
-        LogRegistrationPrepareDeferred();
-        return {};
-    }
+std::unique_ptr<RegisteredPreparation> PlanRegisteredShader(const ShaderSnapshot& snapshot, const VulkanDevice& device, const QueueState& state, bool registration, bool* deferred, std::string* skipped) {
+    const auto skip = [&](const char* reason) {
+        if (skipped != nullptr) *skipped = reason;
+        return std::unique_ptr<RegisteredPreparation>{};
+    };
     using Stage = ShaderRecompiler::ShaderStage;
     const auto header = ReadHeader(snapshot);
     std::uint32_t programRegister;
@@ -1948,18 +1947,19 @@ std::unique_ptr<RegisteredPreparation> PlanRegistered(const ShaderSnapshot& snap
     case 1: stage = Stage::Fragment; programRegister = 0x008; resourceRegister = 0x00b; break;
     case 2: stage = Stage::Vertex; programRegister = 0x0c8; resourceRegister = 0x08b; firstUser = 8; break;
     case 4: stage = Stage::Mesh; programRegister = 0x0c8; resourceRegister = 0x08b; break;
-    case 3: case 5: case 8: return {};
+    case 3: case 5: case 8: return skip("its type is prepared with its pipeline");
     case 6: stage = Stage::Mesh; programRegister = 0x088; resourceRegister = 0x08b; break;
     case 7: stage = Stage::TessellationControl; programRegister = 0x108; resourceRegister = 0x10b; break;
     default:
         if (registration) {
             APS5_LOG_ERR("Shader 0x%llx has unsupported registered shader type %u; it is not prepared at registration", static_cast<unsigned long long>(snapshot.codeAddress), static_cast<unsigned>(snapshot.type));
-            return nullptr;
+            return skip("unsupported registered shader type");
         }
         throw std::runtime_error("AGC driver: unsupported registered shader type " + std::to_string(snapshot.type));
     }
     const auto defer = [&](const char* reason) {
         APS5_LOG_ERR("Shader 0x%llx could not be prepared at registration (%s); preparing it when it is used", static_cast<unsigned long long>(snapshot.codeAddress), reason);
+        if (skipped != nullptr) *skipped = reason;
         *deferred = true;
         return std::unique_ptr<RegisteredPreparation>{};
     };
@@ -1994,16 +1994,16 @@ std::unique_ptr<RegisteredPreparation> PlanRegistered(const ShaderSnapshot& snap
         compute = Graphics::DecodeComputeStageInfo(state.shader, snapshot.header);
         if (header.specials == nullptr) {
             if (deferred != nullptr) return defer("its header has no specials to give its wave size");
-            return {};
+            return skip("its header has no specials to give its wave size");
         }
         const auto special = ReadHeaderArray(snapshot, header.specials, 1).front();
         wave = (special.dispatch_modifier & 0x8000u) != 0 ? 32u : 64u;
     } else if (stage == Stage::Fragment) {
         const auto count = RegisterValue(state.context, 0x1b6) & 0x3fu;
-        if (registration && count != 0) return nullptr;
+        if (registration && count != 0) return skip("its interpolants are linked at draw");
         pixel = Graphics::DecodePixelStageInfo(state.context, {});
         const auto& capabilities = device.Target().supportedCapabilities;
-        if (pixel->stencilRefExportEnable && std::ranges::find(capabilities, static_cast<std::uint32_t>(spv::CapabilityStencilExportEXT)) == capabilities.end()) return nullptr;
+        if (pixel->stencilRefExportEnable && std::ranges::find(capabilities, static_cast<std::uint32_t>(spv::CapabilityStencilExportEXT)) == capabilities.end()) return skip("it exports stencil, which the device lacks");
         wave = pixel->wave32 ? 32u : 64u;
     } else {
         const auto routing = RegisterValue(state.context, 0x2d5);
@@ -2013,14 +2013,14 @@ std::unique_ptr<RegisteredPreparation> PlanRegistered(const ShaderSnapshot& snap
         });
         if (registration && stage == Stage::Vertex && (((routing & 0x02002024u) == 0x2000u && ProgramUsesWorkgroup(snapshot, codeOffset)) || unroutedBarrier)) {
             if (unroutedBarrier && deferred != nullptr) return defer("its s_barrier depends on draw routing");
-            return nullptr;
+            return skip("its workgroup use depends on draw routing");
         }
         if ((routing & 0x20u) != 0 || stage == Stage::Mesh || (routing & 4u) != 0 || ((routing >> 3u) & 3u) == 1u) {
-            if (registration) return {};
+            if (registration) return skip("its stage routing is known at draw");
             auto stageState = state;
             stageState.context[0x1b6] = 0;
             const auto stages = Graphics::DecodeShaderStages(stageState);
-            if (stages.tessellationGeometry) return {};
+            if (stages.tessellationGeometry) return skip("tessellation with geometry is prepared at draw");
             graphics = ShaderRecompiler::GraphicsCompileContext{0, {}, stages.mesh, stages.tessellation, {}};
             if (stages.mesh) { stage = Stage::Mesh; firstUser = 0; }
             if (stages.tessellation && snapshot.type == 2) stage = Stage::TessellationEvaluation;
@@ -2047,6 +2047,15 @@ std::unique_ptr<RegisteredPreparation> PlanRegistered(const ShaderSnapshot& snap
     if (graphics && graphics->tessellation) request.layout.pushConstantSizeBytes = ShaderRecompiler::TessellationLevelPushOffsetBytes;
     if (pixel && device.GraphicsPipelineLibraries()) request.layout.pushConstantOffsetBytes = Graphics::FixedPushOffset(Stage::Fragment);
     return plan;
+}
+
+std::unique_ptr<RegisteredPreparation> PlanRegistered(const ShaderSnapshot& snapshot, const VulkanDevice& device, const QueueState& state, bool registration, bool* deferred = nullptr) {
+    if (registration && std::getenv("APS5_LAZY_SHADER_PREPARE") == nullptr && !RegistrationPrepareWithinMemoryBudget()) {
+        if (deferred != nullptr) *deferred = true;
+        LogRegistrationPrepareDeferred();
+        return {};
+    }
+    return PlanRegisteredShader(snapshot, device, state, registration, deferred, nullptr);
 }
 
 bool LibraryPrebuildEnabled() {
@@ -2104,6 +2113,33 @@ std::vector<PreparedShaders::Entry> PrepareRegistered(const ShaderSnapshot& snap
     const auto plan = PlanRegistered(snapshot, device, state, registration, deferred);
     return plan != nullptr ? PrepareRegistered(*plan) : std::vector<PreparedShaders::Entry>{};
 }
+
+}
+
+RegistrationAhead PrepareRegistrationAhead(ShaderSnapshot& snapshot, const VulkanDevice& device) {
+    snapshot.registeredState = std::make_shared<const RegisteredShaderState>(DecodeRegisteredState(snapshot));
+    QueueState registered{};
+    registered.shader = snapshot.registeredState->shader.Expand();
+    registered.context = snapshot.registeredState->context.Expand();
+    registered.userConfig = snapshot.registeredState->userConfig.Expand();
+    RegistrationAhead result;
+    bool deferred = false;
+    const auto plan = PlanRegisteredShader(snapshot, device, registered, true, &deferred, &result.skipped);
+    if (plan == nullptr) {
+        result.deferred = deferred;
+        if (result.skipped.empty()) result.skipped = "not prepared at registration";
+        return result;
+    }
+    result.stage = plan->request->shader.stage;
+    result.prepared = PrepareRegistered(*plan).size();
+    return result;
+}
+
+void PrepareNullPixelAhead(const VulkanDevice& device) {
+    static_cast<void>(PrepareNullPixelProgram(device));
+}
+
+namespace {
 
 PreparedAtUse PrepareDeferredAbis(const ShaderSnapshot& snapshot, std::unique_lock<std::mutex>& lock) {
     auto& prepared = *snapshot.prepared;
