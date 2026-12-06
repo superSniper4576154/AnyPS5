@@ -2917,6 +2917,17 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
         set_tests_properties(guest_system_flexible_memory PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
+    if(WIN32)
+        add_test_executable(guest_map_slot_trap_tests ${LIBS_INCLUDE_DIR}/tests/GuestMapSlotTrap.cpp)
+        target_include_directories(guest_map_slot_trap_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(guest_map_slot_trap_tests PRIVATE libkernel libc)
+        configure_windows_unwind(guest_map_slot_trap_tests)
+        foreach(mode direct system)
+            add_test(NAME guest_map_slot_trap_${mode} COMMAND guest_map_slot_trap_tests ${mode})
+            set_tests_properties(guest_map_slot_trap_${mode} PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77 ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+        endforeach()
+    endif()
     add_test_executable(guest_page_table_stats_tests ${LIBS_INCLUDE_DIR}/tests/GuestPageTableStats.cpp)
     target_include_directories(guest_page_table_stats_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_page_table_stats_tests PRIVATE libkernel libc)
