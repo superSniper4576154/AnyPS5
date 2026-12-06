@@ -42,6 +42,12 @@ inline constexpr std::uint8_t Misalignment = 8u;
 inline constexpr std::uint8_t All = Word1 | Word3 | Tail | Misalignment;
 }
 
+namespace ImageRuntimeField {
+inline constexpr std::uint8_t Presence = 1u;
+inline constexpr std::uint8_t Swizzle = 2u;
+inline constexpr std::uint8_t All = Presence | Swizzle;
+}
+
 inline bool ReadsBaseMisalignmentAtRunTime(const BufferResource& buffer) {
     return !buffer.written && !buffer.atomic;
 }

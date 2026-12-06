@@ -145,7 +145,7 @@ constexpr std::size_t fieldCount() {
     }
 }
 
-static_assert(fieldCount<ShaderInfo>() == 24, "ShaderInfo changed: update the info encoder");
+static_assert(fieldCount<ShaderInfo>() == 25, "ShaderInfo changed: update the info encoder");
 static_assert(fieldCount<BufferResource>() == 15, "BufferResource changed: update the info encoder");
 static_assert(fieldCount<ImageResource>() == 55, "ImageResource changed: update the info encoder");
 static_assert(fieldCount<SamplerResource>() == 8, "SamplerResource changed: update the info encoder");
@@ -1027,6 +1027,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
     writer.Value(info.rasterPrimitive);
     writer.Value(info.layerExported);
     writer.Value(info.smoothOffsetBarycentrics);
+    writer.Values(std::span<const std::uint8_t>(info.imageRuntimeFields));
 }
 
 void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
@@ -1153,6 +1154,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
     reader.Value(info.rasterPrimitive);
     reader.Value(info.layerExported);
     reader.Value(info.smoothOffsetBarycentrics);
+    reader.Values(info.imageRuntimeFields);
 }
 
 void encodeInfo(Writer& writer, const CompiledShaderInfo& compiled) {
