@@ -895,6 +895,27 @@ void verifyHashBytes() {
     require(ShaderRecompiler::ShaderDiskCache::EntryName(bytes) == "31a156cfac950b79ac0b4579d052a463.bin", "cache entry name changed");
 }
 
+void verifyBdaCodegenVersion() {
+    const auto plain = ShaderRecompiler::ShaderDiskCache::SourceVersion();
+    std::vector<std::uint64_t> versions{plain};
+    for (const auto* name : {"APS5_BDA_ARENA", "APS5_DIRECT_BDA", "APS5_BDA_SPLIT_BASE"}) {
+        setEnvironment(name, "1");
+        versions.push_back(ShaderRecompiler::ShaderDiskCache::SourceVersion());
+        clearEnvironment(name);
+    }
+    setEnvironment("APS5_BDA_ARENA", "1");
+    setEnvironment("APS5_BDA_ARENA_COUNT", "1");
+    versions.push_back(ShaderRecompiler::ShaderDiskCache::SourceVersion());
+    clearEnvironment("APS5_BDA_ARENA_COUNT");
+    clearEnvironment("APS5_BDA_ARENA");
+    std::ranges::sort(versions);
+    require(std::ranges::adjacent_find(versions) == versions.end(), "a cached module compiled without a BDA code generation switch is reused with it, or the reverse");
+    setEnvironment("APS5_BDA_ARENA", "0");
+    require(ShaderRecompiler::ShaderDiskCache::SourceVersion() == plain, "APS5_BDA_ARENA=0 changes the cache source version");
+    clearEnvironment("APS5_BDA_ARENA");
+    require(ShaderRecompiler::ShaderDiskCache::SourceVersion() == plain, "the cache source version does not return once the BDA switches are cleared");
+}
+
 void verifyKeySensitivity() {
     SampleRequest base;
     const auto key = base.Key();
@@ -3437,6 +3458,7 @@ int main(int argc, char** argv) {
         verifyPrebuiltPack(directory / "packs");
         verifyArtifactStorageIsolation();
         verifyHashBytes();
+        verifyBdaCodegenVersion();
         verifyKeySensitivity();
         verifyMeshBarycentricRequestSerialization();
         verifyFloatModeSerialization();

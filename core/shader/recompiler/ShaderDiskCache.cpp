@@ -2343,8 +2343,25 @@ DiskStore& store() {
 
 }
 
+std::uint64_t BdaCodegenSwitches() {
+    const auto value = [](const char* name) -> std::uint64_t {
+        const char* text = std::getenv(name);
+        return text != nullptr ? std::strtoull(text, nullptr, 0) : 0u;
+    };
+    const std::uint64_t arena = value("APS5_BDA_ARENA") != 0u ? 1u : 0u;
+    const std::uint64_t counting = arena != 0u && value("APS5_BDA_ARENA_COUNT") != 0u ? 2u : 0u;
+    const std::uint64_t direct = std::min<std::uint64_t>(value("APS5_DIRECT_BDA"), 4u) << 2u;
+    const std::uint64_t split = std::min<std::uint64_t>(value("APS5_BDA_SPLIT_BASE"), 0xffffu) << 8u;
+    return arena | counting | direct | split;
+}
+
 std::uint64_t SourceVersion() {
-    return SourceVersionFor(NanSpeculation(), ExactF32Arithmetic());
+    auto version = SourceVersionFor(NanSpeculation(), ExactF32Arithmetic());
+    if (const auto switches = BdaCodegenSwitches(); switches != 0u) {
+        version = (version ^ switches ^ 0xbda0c0de00000000ull) * 0x9e3779b97f4a7c15ull;
+        version ^= version >> 29u;
+    }
+    return version;
 }
 
 std::uint64_t SourceVersionFor(const NanSpeculationConfig& speculation, bool exactF32) {
