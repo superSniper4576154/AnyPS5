@@ -17,6 +17,7 @@
 #include <span>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -114,22 +115,22 @@ void Run(AgcDriver::VulkanDevice& device, bool registrationModules, bool coheren
     }
 }
 
-constexpr std::array<std::uint32_t, 8> ScalarCode{0x34020082u, 0xf4200200u, 0xfa000004u, 0xbf8cc07fu, 0x7e040208u, 0xe0701000u, 0x80010201u, 0xbf810000u};
+constexpr std::array<std::uint32_t, 7> IndexedCode{0x34020082u, 0xe0302000u, 0x80000200u, 0xbf8c3f70u, 0xe0701000u, 0x80010201u, 0xbf810000u};
 
 void LearnedRuntimeBuffers(AgcDriver::VulkanDevice& device) {
-    alignas(256) auto code = ScalarCode;
+    alignas(256) auto code = IndexedCode;
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(std::span(code))}}};
     std::array<std::uint32_t, 8> userData{};
-    std::uint32_t expected = 0;
-    std::memcpy(&expected, Input.data() + 4u, sizeof(expected));
-    const auto materialize = [&](bool learned, std::uint32_t records) {
+    const auto materialize = [&](bool learned, std::uint32_t stride) {
+        const auto records = stride == 0u ? InputBytes : InputBytes / stride;
         auto target = device.ComputeTarget(Lanes);
         target.runtimeBufferFields = learned;
         auto request = Request(userData, target, memory);
         request.shader.code = code;
         request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(code.data());
         const auto handle = ShaderRecompiler::PrepareShader(request);
-        const auto input = BufferDescriptor(Input.data(), records);
+        auto input = BufferDescriptor(Input.data(), records);
+        input[1] |= stride << 16u;
         const auto output = BufferDescriptor(Output.data(), sizeof(Output));
         std::copy(input.begin(), input.end(), userData.begin());
         std::copy(output.begin(), output.end(), userData.begin() + 4);
@@ -140,16 +141,20 @@ void LearnedRuntimeBuffers(AgcDriver::VulkanDevice& device) {
         const auto result = ShaderRecompiler::MaterializeShader(request, *capture, *handle);
         device.Dispatch(*result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
         device.WaitIdle();
-        const std::string name = std::string(learned ? "learned run-time buffer fields" : "specialized buffer fields") + ", records " + std::to_string(records);
-        Require(std::all_of(Output.begin(), Output.end(), [expected](std::uint32_t value) { return value == expected; }), "buffer descriptor runtime, " + name + ": a scalar read returned " + Hex(Output[0]) + ", expected " + Hex(expected));
-        return result->spirv.ContentHash();
+        const std::string name = std::string(learned ? "learned run-time buffer fields" : "specialized buffer fields") + ", stride " + std::to_string(stride);
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+            std::uint32_t expected = 0;
+            if (lane < records) std::memcpy(&expected, Input.data() + lane * stride, sizeof(expected));
+            Require(Output[lane] == expected, "buffer descriptor runtime, " + name + ": lane " + std::to_string(lane) + " read " + Hex(Output[lane]) + ", expected " + Hex(expected));
+        }
+        return std::pair{result->spirv.ContentHash(), result->Identity()};
     };
-    const auto folded = materialize(false, InputBytes);
-    Require(materialize(false, InputBytes - 1u) != folded, "buffer descriptor runtime, specialized buffer fields: a V# whose size tail differs built the same module, so the tail is not a specialization constant and the learned test proves nothing");
-    Require(materialize(true, InputBytes) == folded, "buffer descriptor runtime, learned run-time buffer fields: a program seen with one V# built another module than with the switch off");
-    const auto shared = materialize(true, InputBytes - 1u);
-    Require(shared != folded, "buffer descriptor runtime, learned run-time buffer fields: a V# whose size tail differs did not move the program to the run-time path");
-    for (const auto records : {InputBytes - 2u, InputBytes, InputBytes - 1u, 9u}) Require(materialize(true, records) == shared, "buffer descriptor runtime, learned run-time buffer fields, records " + std::to_string(records) + ": once the size tail was seen to differ, the V# built another module than the shared one");
+    const auto folded = materialize(false, 4u);
+    Require(materialize(false, 8u) != folded, "buffer descriptor runtime, specialized buffer fields: a V# whose stride differs built the same module and pipeline, so the stride is not a specialization constant and the learned test proves nothing");
+    Require(materialize(true, 4u) == folded, "buffer descriptor runtime, learned run-time buffer fields: a program seen with one V# built another module or pipeline than with the switch off");
+    const auto shared = materialize(true, 8u);
+    Require(shared.first != folded.first && shared.second != folded.second, "buffer descriptor runtime, learned run-time buffer fields: a V# whose stride differs did not move the program to the run-time path");
+    for (const auto stride : {0u, 4u, 8u}) Require(materialize(true, stride) == shared, "buffer descriptor runtime, learned run-time buffer fields, stride " + std::to_string(stride) + ": once the stride was seen to differ, the V# built another module or pipeline than the shared one");
 }
 
 void LearnedRuntimeBufferTable() {
@@ -197,7 +202,7 @@ void LearnedRuntimeBufferTable() {
 }
 
 void ScalarReads(AgcDriver::VulkanDevice& device) {
-    const auto& scalarCode = ScalarCode;
+    constexpr std::array<std::uint32_t, 8> scalarCode{0x34020082u, 0xf4200200u, 0xfa000004u, 0xbf8cc07fu, 0x7e040208u, 0xe0701000u, 0x80010201u, 0xbf810000u};
     std::array<std::uint32_t, 8> userData{};
     const auto output = BufferDescriptor(Output.data(), sizeof(Output));
     std::copy(output.begin(), output.end(), userData.begin() + 4);
