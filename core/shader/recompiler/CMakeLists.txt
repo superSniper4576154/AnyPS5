@@ -475,6 +475,27 @@ function(add_shader_recompiler target runtimeTarget)
                     "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()
     endif()
+    if(BUILD_TESTING AND NOT TARGET spirv_specialization_table_tests)
+        add_test_executable(spirv_specialization_table_tests
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/tests/SpirvSpecializationTableTests.cpp"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvSpecialization.cpp")
+        target_include_directories(spirv_specialization_table_tests PRIVATE
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/include"
+            ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR})
+        target_compile_definitions(spirv_specialization_table_tests PRIVATE ANYPS5_ENABLE_SPIRV_TOOLS=$<BOOL:${ANYPS5_ENABLE_SPIRV_TOOLS}>)
+        if(ANYPS5_ENABLE_SPIRV_TOOLS)
+            target_link_libraries(spirv_specialization_table_tests PRIVATE SPIRV-Tools-static)
+        endif()
+        set_target_properties(spirv_specialization_table_tests PROPERTIES CXX_EXTENSIONS OFF)
+        configure_windows_unwind(spirv_specialization_table_tests)
+        add_test(NAME spirv_specialization_table COMMAND spirv_specialization_table_tests)
+        set_tests_properties(spirv_specialization_table PROPERTIES TIMEOUT 20)
+        if(MINGW)
+            target_link_libraries(spirv_specialization_table_tests PRIVATE libc)
+            set_tests_properties(spirv_specialization_table PROPERTIES ENVIRONMENT_MODIFICATION
+                    "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endif()
     if(BUILD_TESTING AND NOT TARGET ir_opcode_traits_tests)
         add_test_executable(ir_opcode_traits_tests
             "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/IntermediateRepresentation/tests/IrOpcodeTraits.cpp"

@@ -3,12 +3,30 @@
 
 #include <cstdint>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace ShaderRecompiler {
 
 [[nodiscard]] std::vector<std::uint32_t> SpecializeSpirv(std::span<const std::uint32_t> words);
 [[nodiscard]] std::vector<std::uint32_t> SpecializeSpirv(std::vector<std::uint32_t>&& words);
+
+enum class SpecializationTableRefusal : std::uint8_t {
+    OutsideFunction,
+    ConstantOperand,
+    Decorated,
+    Type,
+    Count
+};
+
+struct LoweredSpecializationTable {
+    std::vector<std::uint32_t> words;
+    std::vector<std::uint32_t> lowered;
+    std::vector<std::pair<std::uint32_t, SpecializationTableRefusal>> refused;
+};
+
+[[nodiscard]] const char* SpecializationTableRefusalName(SpecializationTableRefusal refusal);
+[[nodiscard]] LoweredSpecializationTable LowerSpecializationToTable(std::span<const std::uint32_t> words, std::span<const std::uint32_t> specIds, std::uint32_t descriptorSet, std::uint32_t binding);
 
 }
 
