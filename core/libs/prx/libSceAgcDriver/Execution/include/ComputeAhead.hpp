@@ -30,7 +30,7 @@ struct Settings {
     unsigned threads = 1;
     std::uint64_t budgetBytes = 64ull << 20u;
     std::uint64_t slowWords = 300000;
-    std::uint64_t maxRecipes = 1024;
+    std::uint64_t maxRecipes = 8192;
     std::uint64_t maxBytes = 2048ull << 20u;
     bool sameVersion = false;
     std::uint64_t commitBytes = 0;

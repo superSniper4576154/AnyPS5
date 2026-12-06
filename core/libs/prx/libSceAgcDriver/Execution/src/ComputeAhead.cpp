@@ -607,9 +607,16 @@ std::vector<std::size_t> ExcessRecipes(std::span<const RecipeFile> files, std::u
         return files[left].path < files[right].path;
     });
     std::vector<std::size_t> excess;
+    std::set<std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>> kept;
     std::uint64_t count = 0;
     std::uint64_t bytes = 0;
     for (const auto index : order) {
+        const auto& header = files[index].header;
+        const bool identified = header.identityLow != 0 || header.identityHigh != 0;
+        if (identified && !kept.emplace(header.sourceVersion, header.identityLow, header.identityHigh).second) {
+            excess.push_back(index);
+            continue;
+        }
         if (count >= maxRecipes || bytes + files[index].bytes > maxBytes) {
             excess.push_back(index);
             continue;

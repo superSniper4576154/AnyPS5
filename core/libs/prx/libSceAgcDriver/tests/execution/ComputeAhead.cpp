@@ -81,6 +81,8 @@ AgcDriver::ComputeAhead::RecipeHeader Header(std::uint64_t runId, std::uint64_t 
     header.words = words;
     header.address = 0x1000 + sequence;
     header.sourceVersion = 7;
+    header.identityLow = runId * 1000u + sequence + 1u;
+    header.identityHigh = 1;
     return header;
 }
 
@@ -139,6 +141,40 @@ void CheckOrderAndPruning(const std::filesystem::path& base) {
     Require(Ahead::ExcessRecipes(files, 100, 1).size() == files.size(), "a byte cap below one recipe left recipes");
     Require(Ahead::ExcessRecipes(files, 100, std::uint64_t{1} << 40u).empty(), "recipes within both caps were pruned");
     Require(Ahead::ExcessRecipes(files, 0, std::uint64_t{1} << 40u).size() == files.size(), "a count cap of 0 left recipes");
+}
+
+void CheckDuplicatePruning(const std::filesystem::path& base) {
+    const auto directory = base / "duplicates";
+    std::filesystem::create_directories(directory);
+    const auto copy = [](std::uint64_t runId, std::uint64_t sequence, std::uint64_t identity, std::uint64_t version) {
+        auto header = Header(runId, sequence, 200000);
+        header.identityLow = identity;
+        header.sourceVersion = version;
+        return header;
+    };
+    WriteRecipe(directory, "p1", copy(1, 0, 100, 7), "p1");
+    WriteRecipe(directory, "q1", copy(1, 1, 200, 7), "q1");
+    WriteRecipe(directory, "p2", copy(2, 0, 100, 7), "p2");
+    WriteRecipe(directory, "p3", copy(3, 0, 100, 7), "p3");
+    WriteRecipe(directory, "p4", copy(4, 0, 100, 8), "p4");
+    WriteRecipe(directory, "r4", copy(4, 1, 300, 7), "r4");
+    const auto files = Ahead::ListRecipes(directory);
+    Require(files.size() == 6, "the duplicate listing found " + std::to_string(files.size()) + " recipes, not 6");
+    const auto keptNames = [&](std::uint64_t maxRecipes) {
+        const auto excess = Ahead::ExcessRecipes(files, maxRecipes, std::uint64_t{1} << 40u);
+        std::vector<std::string> names;
+        for (std::size_t index = 0; index < files.size(); ++index) {
+            if (!std::ranges::binary_search(excess, index)) names.push_back(files[index].path.stem().string());
+        }
+        std::ranges::sort(names);
+        std::string kept;
+        for (const auto& name : names) kept += name + " ";
+        return kept;
+    };
+    const auto all = keptNames(100);
+    Require(all == "p3 p4 q1 r4 ", "older copies of a pipeline were not pruned to the newest per source version: " + all);
+    const auto capped = keptNames(3);
+    Require(capped == "p3 p4 r4 ", "duplicates counted against the cap and pushed out a pipeline's only recipe, or the cap kept the wrong ones: " + capped);
 }
 
 void CheckCarryover(const std::filesystem::path& base) {
@@ -343,6 +379,7 @@ int main() {
         setenv("ANYPS5_SHADER_CACHE_DIR", (base / "cache").string().c_str(), 1);
         CheckCodec();
         CheckOrderAndPruning(base);
+        CheckDuplicatePruning(base);
         CheckCarryover(base);
         CheckSettings();
         {
