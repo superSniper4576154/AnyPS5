@@ -351,9 +351,32 @@ void PersistedSubstitutes() {
     Require(stored.size() == 1 && stored[0][2].known && stored[0][2].word1 == 0x00080000u && stored[0][1] == slots[1], "a newly learned slot was not stored with the table");
 }
 
+void PersistedVaryingSpecialization() {
+    using ShaderRecompiler::VaryingSpecializationTable;
+    const std::vector<std::uint32_t> known{ShaderRecompiler::PipelineSpecialization::MipCountBase + 1u, ShaderRecompiler::PipelineSpecialization::CompareBase};
+    const auto words = VaryingSpecializationTable::Encode(known, 4u);
+    std::vector<std::uint32_t> decoded;
+    Require(VaryingSpecializationTable::Decode(words, 4u, decoded) && decoded == known, "learned varying constants do not survive Encode and Decode");
+    Require(!VaryingSpecializationTable::Decode(words, 5u, decoded), "a stored varying set of another constant count was accepted");
+    auto unsorted = words;
+    std::swap(unsorted[2], unsorted[3]);
+    Require(!VaryingSpecializationTable::Decode(unsorted, 4u, decoded), "a stored varying set out of order was accepted");
+    VaryingSpecializationTable table(4u);
+    std::vector<std::vector<std::uint32_t>> stored;
+    table.Seed(known, [&](const std::vector<std::uint32_t>& learned) { stored.push_back(learned); });
+    const std::vector<ShaderRecompiler::PipelineSpecializationConstant> constants{{known[0], 1u}, {known[1], 0u}};
+    Require(table.Observe(constants) == known && stored.empty(), "a seeded varying set was lost or stored again");
+    const auto grown = ShaderRecompiler::PipelineSpecialization::MipCountBase + 2u;
+    const std::vector<ShaderRecompiler::PipelineSpecializationConstant> firstValue{{grown, 3u}};
+    const std::vector<ShaderRecompiler::PipelineSpecializationConstant> secondValue{{grown, 4u}};
+    Require(table.Observe(firstValue).size() == 2u && stored.empty(), "a constant seen once was learned as varying");
+    Require(table.Observe(secondValue).size() == 3u && stored.size() == 1u && stored[0].size() == 3u, "a constant seen with two values was not learned and stored");
+}
+
 int main(int argc, char** argv) {
     try {
         PersistedSubstitutes();
+        PersistedVaryingSpecialization();
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         for (std::uint32_t index = 0; index < InputBytes; ++index) Input[index] = static_cast<std::uint8_t>(index * 41u + 3u + (index >> 3u));

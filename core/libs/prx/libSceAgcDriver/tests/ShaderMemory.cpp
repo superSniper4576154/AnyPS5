@@ -7940,6 +7940,49 @@ void verifyRuntimeSpecialization() {
     require(offKey == eagerKey, "runtime specialization: the switch changed the recompile cache key");
 }
 
+void verifyLearnedRuntimeSpecialization() {
+    using namespace ShaderRecompiler;
+    static TableTexture textures[2];
+    alignas(4096) static TableGuest guest;
+    auto& heap = guest.heap;
+    std::fill(heap.begin(), heap.end(), std::array<std::uint32_t, 8>{});
+    FillTableSrt(guest, heap.data(), 32u, 4u);
+    const auto userData = TableUserData(guest);
+    auto directCode = TableWholeCode;
+    directCode[8] = 0xbe900380u;
+    directCode[9] = 0xbf800000u;
+    const auto unormT = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
+    const auto uintT = TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D);
+    const auto compile = [&](RuntimeSpecializationMode mode, const std::array<std::uint32_t, 8>& descriptor) {
+        heap[0] = descriptor;
+        auto value = TableRequest(directCode, userData);
+        value.target.runtimeSpecialization = mode;
+        value.target.runtimeSpecializationMinWords = 0u;
+        return CompileTable(value);
+    };
+
+    const auto eagerUnorm = compile(RuntimeSpecializationMode::Eager, unormT);
+    const auto eagerUint = compile(RuntimeSpecializationMode::Eager, uintT);
+    const auto* eagerUnormTable = TableBinding(*eagerUnorm.result, DescriptorRole::SpecializationTable);
+    const auto* eagerUintTable = TableBinding(*eagerUint.result, DescriptorRole::SpecializationTable);
+    require(eagerUnormTable != nullptr && eagerUintTable != nullptr && eagerUnormTable->guestDescriptor.size() == eagerUintTable->guestDescriptor.size(), "learned runtime specialization: the eager modules have no comparable tables");
+    std::size_t differing = 0;
+    for (std::size_t word = 0; word < eagerUnormTable->guestDescriptor.size(); ++word) differing += eagerUnormTable->guestDescriptor[word] != eagerUintTable->guestDescriptor[word] ? 1u : 0u;
+    require(differing != 0u, "learned runtime specialization: an 8888 UNORM and a 32 UINT T# share every table word, so the test proves nothing");
+
+    const auto first = compile(RuntimeSpecializationMode::Learned, unormT);
+    require(first.result && TableBinding(*first.result, DescriptorRole::SpecializationTable) == nullptr, "learned runtime specialization: the first T# seen already has a specialization table");
+    const auto learned = compile(RuntimeSpecializationMode::Learned, uintT);
+    const auto* learnedTable = TableBinding(*learned.result, DescriptorRole::SpecializationTable);
+    require(learnedTable != nullptr && learnedTable->guestDescriptor.size() == differing, "learned runtime specialization: a T# that differs from the first did not get a table of exactly the differing constants");
+    require(learned.result->spirv.ContentHash() != first.result->spirv.ContentHash(), "learned runtime specialization: learning a varying constant kept the folded module");
+    const auto back = compile(RuntimeSpecializationMode::Learned, unormT);
+    const auto* backTable = TableBinding(*back.result, DescriptorRole::SpecializationTable);
+    require(back.result->spirv.ContentHash() == learned.result->spirv.ContentHash(), "learned runtime specialization: the first T# did not move to the learned module");
+    require(back.result->specializationId == learned.result->specializationId, "learned runtime specialization: the first T# has another specialization ID than the learned module");
+    require(backTable != nullptr && backTable->guestDescriptor.size() == differing && backTable->guestDescriptor != learnedTable->guestDescriptor, "learned runtime specialization: the first T# did not carry its own values in a table of the learned width");
+}
+
 void verifyDescriptorPhis() {
     using namespace ShaderRecompiler;
     {
@@ -14858,6 +14901,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--runtime-image-descriptors") {
             verifyRuntimeImageDescriptors();
             std::cout << "Run-time image descriptors passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--runtime-specialization-learned") {
+            verifyLearnedRuntimeSpecialization();
+            std::cout << "Learned runtime specialization passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--runtime-specialization") {

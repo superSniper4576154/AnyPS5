@@ -2270,6 +2270,12 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         }
         std::ranges::sort(candidates);
         candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+        if (request.target.runtimeSpecialization == RuntimeSpecializationMode::Learned) {
+            const auto varying = variant.varying != nullptr ? variant.varying->Observe(plan->bindings.specialization) : std::vector<std::uint32_t>{};
+            std::vector<std::uint32_t> learned;
+            std::ranges::set_intersection(candidates, varying, std::back_inserter(learned));
+            candidates = std::move(learned);
+        }
         if (!candidates.empty()) tableLayout = specializationTableLayout(artifact, candidates);
     }
     const auto tableIds = tableLayout != nullptr ? std::span<const std::uint32_t>(tableLayout->lowered) : std::span<const std::uint32_t>{};
@@ -2474,7 +2480,44 @@ bool sameLayout(const BindingLayout& left, const BindingLayout& right) {
     return left.descriptorSet == right.descriptorSet && left.firstBinding == right.firstBinding && left.pushConstantOffsetBytes == right.pushConstantOffsetBytes && left.pushConstantSizeBytes == right.pushConstantSizeBytes;
 }
 
+void attachVaryingSpecialization(CompiledVariant& variant) {
+    if (variant.info.stage != IrShaderStage::Compute || variant.artifact.spirv.empty()) return;
+    std::set<std::uint32_t> eligible;
+    const auto words = variant.artifact.spirv.Words();
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = words[cursor] >> 16u;
+        const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
+        if (count == 0u || count > words.size() - cursor || op == spv::OpFunction) break;
+        if (op == spv::OpDecorate && count == 4u && words[cursor + 2u] == spv::DecorationSpecId && PipelineSpecialization::IsDescriptorDerived(words[cursor + 3u])) eligible.insert(words[cursor + 3u]);
+        cursor += count;
+    }
+    if (eligible.empty()) return;
+    const auto hash = variant.artifact.spirv.ContentHash();
+    static std::mutex mutex;
+    static std::map<std::tuple<std::uint64_t, std::uint64_t, std::size_t>, std::shared_ptr<VaryingSpecializationTable>> tables;
+    std::lock_guard lock(mutex);
+    auto& table = tables[{hash.low, hash.high, eligible.size()}];
+    if (table == nullptr) {
+        table = std::make_shared<VaryingSpecializationTable>(eligible.size());
+        static const bool persisted = std::getenv("APS5_NO_PERSISTED_RUNTIME_SPECIALIZATION") == nullptr && ShaderDiskCache::Enabled();
+        static const auto minimumWords = RuntimeSpecializationMinWords();
+        if (persisted && variant.artifact.spirv.size() >= minimumWords) {
+            constexpr std::string_view tag = "runtime-specialization";
+            std::vector<std::byte> key(tag.size() + 3u * sizeof(std::uint64_t));
+            std::memcpy(key.data(), tag.data(), tag.size());
+            const std::uint64_t parts[] = {hash.low, hash.high, eligible.size()};
+            std::memcpy(key.data() + tag.size(), parts, sizeof(parts));
+            std::vector<std::uint32_t> stored;
+            std::vector<std::uint32_t> seed;
+            if (ShaderDiskCache::LoadSpecialized(key, stored) && !VaryingSpecializationTable::Decode(stored, eligible.size(), seed)) seed.clear();
+            table->Seed(seed, [key = std::move(key), count = eligible.size()](const std::vector<std::uint32_t>& learned) { ShaderDiskCache::StoreSpecialized(key, VaryingSpecializationTable::Encode(learned, count)); });
+        }
+    }
+    variant.varying = table;
+}
+
 void attachSubstitutes(CompiledVariant& variant) {
+    attachVaryingSpecialization(variant);
     const auto slots = variant.info.info.buffers.size();
     if (slots == 0u || variant.artifact.spirv.empty()) return;
     const auto hash = variant.artifact.spirv.ContentHash();
@@ -2524,7 +2567,7 @@ RuntimeSpecializationMode RuntimeSpecializationRequested() {
     if (value == nullptr || *value == '\0') return RuntimeSpecializationMode::Off;
     const std::string_view text(value);
     if (text == "eager") return RuntimeSpecializationMode::Eager;
-    if (text == "learned") throw std::runtime_error("ShaderRecompiler: APS5_RUNTIME_SPECIALIZATION=learned is not implemented");
+    if (text == "learned") return RuntimeSpecializationMode::Learned;
     throw std::runtime_error("ShaderRecompiler: APS5_RUNTIME_SPECIALIZATION must be eager or learned, not " + std::string(text));
 }
 
@@ -3472,7 +3515,8 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto variantId = variant->artifact.variantId;
     const auto substitutes = bufferSubstitutesEnabled() && variant->substitutes != nullptr ? variant->substitutes->Slots() : std::vector<BufferSubstitute>{};
-    const auto hash = snapshotHash(request, snapshot, false, substitutes);
+    const auto varyingSalt = request.target.runtimeSpecialization == RuntimeSpecializationMode::Learned && variant->varying != nullptr ? variant->varying->Generation() * 0xd6e8feb86659fd93ull : 0u;
+    const auto hash = snapshotHash(request, snapshot, false, substitutes) ^ varyingSalt;
     const auto index = (variantId * 0x9e3779b97f4a7c15ull) ^ hash;
     auto& counters = resultMemoCounters();
     const auto acquire = [&](std::unique_lock<std::mutex>& lock) {
@@ -3502,7 +3546,7 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
     const bool masking = MaskedResultMemo();
     std::array<std::uint64_t, MemoPartCount> parts{};
     std::array<std::uint64_t, TablePartCount> tableParts{};
-    const auto maskedHash = masking ? snapshotHash(request, snapshot, true, substitutes, profile ? &parts : nullptr, profile ? &tableParts : nullptr) : 0u;
+    const auto maskedHash = masking ? snapshotHash(request, snapshot, true, substitutes, profile ? &parts : nullptr, profile ? &tableParts : nullptr) ^ varyingSalt : 0u;
     const auto maskedIndex = (variantId * 0x9e3779b97f4a7c15ull) ^ maskedHash;
     std::shared_ptr<const RecompileResult> donor;
     std::shared_ptr<const MemoPatch> donorPatch;
@@ -3522,7 +3566,7 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
     }
     if (memoOnly && donor == nullptr) return nullptr;
     const bool tablePatching = masking && MemoTablePatch() && !snapshot.tables.tables.empty();
-    const auto tableHash = tablePatching ? snapshotHash(request, snapshot, true, substitutes, nullptr, nullptr, true) : 0u;
+    const auto tableHash = tablePatching ? snapshotHash(request, snapshot, true, substitutes, nullptr, nullptr, true) ^ varyingSalt : 0u;
     const auto tableIndex = (variantId * 0x9e3779b97f4a7c15ull) ^ tableHash;
     std::shared_ptr<const RecompileResult> tableDonor;
     std::shared_ptr<const MemoPatch> tableDonorPatch;
