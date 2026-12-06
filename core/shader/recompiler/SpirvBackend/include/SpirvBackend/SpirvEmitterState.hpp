@@ -495,6 +495,8 @@ struct SpirvEmitterState {
         std::optional<int> bound;
     };
     SpirvValueMap<NanCondition> nanConditions;
+    std::uint32_t nanPayloadLabel = 0;
+    std::map<std::array<std::uint32_t, 5>, std::uint32_t> nanPayloadValues;
     std::vector<const IrValue*> nanConditionWork;
     SpirvValueMarks nanConditionVisited;
     SpirvValueMap<NanRegionMember> nanRegionMembers;

@@ -1544,16 +1544,29 @@ bool NanPayloadBranch() {
     return enabled;
 }
 
+std::uint32_t NanPayloadValue(SpirvEmitterState& state, spv::Op opcode, std::uint32_t type, std::uint32_t first, std::uint32_t second = 0u, std::uint32_t third = 0u) {
+    if (state.nanPayloadLabel != state.currentLabel) {
+        state.nanPayloadValues.clear();
+        state.nanPayloadLabel = state.currentLabel;
+    }
+    const auto [found, inserted] = state.nanPayloadValues.try_emplace({static_cast<std::uint32_t>(opcode), type, first, second, third}, 0u);
+    if (!inserted) return found->second;
+    if (opcode == spv::OpSelect) found->second = Select(state, type, first, second, third);
+    else if (second != 0u) found->second = Binary(state, opcode, type, first, second);
+    else found->second = Unary(state, opcode, type, first);
+    return found->second;
+}
+
 std::uint32_t NanPayloadBits(SpirvEmitterState& state, std::span<const std::uint32_t> sources, std::span<const std::uint32_t> sourceBits, std::uint32_t guard, bool quiet) {
     const auto u32 = TypeU32(state);
     const auto boolean = TypeBool(state);
     auto propagated = ConstantU32(state, 0xffc00000u);
     for (auto index = sources.size(); index-- > 0u;) {
-        auto selected = Unary(state, spv::OpIsNan, boolean, sources[index]);
-        if (guard != 0u && index + 1u == sources.size()) selected = Binary(state, spv::OpLogicalAnd, boolean, selected, Unary(state, spv::OpLogicalNot, boolean, guard));
-        propagated = Select(state, u32, selected, sourceBits[index], propagated);
+        auto selected = NanPayloadValue(state, spv::OpIsNan, boolean, sources[index]);
+        if (guard != 0u && index + 1u == sources.size()) selected = NanPayloadValue(state, spv::OpLogicalAnd, boolean, selected, NanPayloadValue(state, spv::OpLogicalNot, boolean, guard));
+        propagated = NanPayloadValue(state, spv::OpSelect, u32, selected, sourceBits[index], propagated);
     }
-    return quiet ? Binary(state, spv::OpBitwiseOr, u32, propagated, ConstantU32(state, 0x00400000u)) : propagated;
+    return quiet ? NanPayloadValue(state, spv::OpBitwiseOr, u32, propagated, ConstantU32(state, 0x00400000u)) : propagated;
 }
 
 std::uint32_t NanPayloadFunction(SpirvEmitterState& state, std::size_t count, bool guarded, bool quiet) {
@@ -1643,8 +1656,8 @@ std::uint32_t EmitNanPropagateF32(SpirvValueEmitContext& ctx, const IrValue& ins
         std::array<std::uint32_t, 3> tested{};
         for (std::size_t index = 0; index < keptCount; ++index) {
             const IrValue* source = inst.Argument(3u + keptIndex[index])->Resolve();
-            bits[index] = source->HasImmediate() ? ConstantU32(state, source->ImmediateU32()) : Unary(state, spv::OpBitcast, u32, kept[index]);
-            tested[index] = source->HasImmediate() ? Unary(state, spv::OpBitcast, f32, bits[index]) : kept[index];
+            bits[index] = source->HasImmediate() ? ConstantU32(state, source->ImmediateU32()) : NanPayloadValue(state, spv::OpBitcast, u32, kept[index]);
+            tested[index] = source->HasImmediate() ? NanPayloadValue(state, spv::OpBitcast, f32, bits[index]) : kept[index];
         }
         return NanPayloadBits(state, std::span(tested).first(keptCount), std::span(bits).first(keptCount), guardedAddend ? invalid : 0u, quiet);
     };
