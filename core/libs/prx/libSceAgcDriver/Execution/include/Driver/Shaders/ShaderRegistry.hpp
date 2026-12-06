@@ -327,6 +327,16 @@ bool VertexWorkgroupRequired(const QueueState& queue, const ShaderRegistry& regi
 
 std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareShaderWithDiagnostics(const ShaderRecompiler::RecompileRequest& request, ShaderRecompiler::ShaderPreparationContext* preparation = nullptr);
 
+struct RegistrationAhead {
+    std::size_t prepared = 0;
+    bool deferred = false;
+    std::string skipped;
+    ShaderRecompiler::ShaderStage stage = ShaderRecompiler::ShaderStage::Compute;
+};
+
+RegistrationAhead PrepareRegistrationAhead(ShaderSnapshot& snapshot, const VulkanDevice& device);
+void PrepareNullPixelAhead(const VulkanDevice& device);
+
 std::uint64_t NullPixelProgramAddress();
 ShaderSnapshot PrepareNullPixelProgram(const VulkanDevice& device);
 std::uint64_t DepthCopyPixelProgramAddress(bool multisampled);
