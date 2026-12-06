@@ -391,7 +391,7 @@ build/core/libs/prx/libSceAgcDriver/agc_translate_ahead --input <extractor outpu
 build/core/libs/prx/libSceAgcDriver/agc_translate_ahead --input <extractor output> --cache-dir <title>/shader_cache --threads 16 --report translate.tsv
 ```
 
-Largest shaders go first. A second run finds the stored translations and reports them as `cached`. `--help` lists the options. On Windows use `agc_translate_ahead.exe` and prepend `build/core/libs/libs/unpatched` to the process `PATH`.
+Largest shaders go first. A second run finds the stored translations in the cache instead of translating them again; the summary counts the entries written and loaded. `--help` lists the options. On Windows use `agc_translate_ahead.exe` and prepend `build/core/libs/libs/unpatched` to the process `PATH`.
 
 ## Frame capture and replay
 

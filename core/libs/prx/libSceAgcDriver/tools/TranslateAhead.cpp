@@ -2,10 +2,8 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
-#include "prx/libSceAgc/Shader/include/ShaderUtils.hpp"
 #include "HiddenWindow.hpp"
-#include "RdnaDecoder/DiagnosticSink.hpp"
-#include "SceShaders.hpp"
+#include "TranslateAheadInput.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
 #include <algorithm>
@@ -48,15 +46,6 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-constexpr std::string_view ShaderType = "ps5-shader";
-constexpr std::uint32_t HeaderMagic = 0x34333231u;
-constexpr std::uint32_t HeaderVersion = 0x18u;
-constexpr std::uint64_t AddressBase = 0x100ull;
-constexpr unsigned AddressShift = 28;
-constexpr std::uint64_t HeaderAddressOffset = 1ull << 27u;
-constexpr std::uint64_t MaximumBlobBytes = 1ull << 27u;
-constexpr std::array<std::size_t, 6> PointerFields{offsetof(Shader, user_data), offsetof(Shader, cx_registers), offsetof(Shader, sh_registers), offsetof(Shader, specials), offsetof(Shader, input_semantics), offsetof(Shader, output_semantics)};
-constexpr std::array<std::size_t, 5> UserDataPointerFields{offsetof(ShaderUserData, direct_resource_offset), offsetof(ShaderUserData, sharp_resource_offset), offsetof(ShaderUserData, sharp_resource_offset) + 8, offsetof(ShaderUserData, sharp_resource_offset) + 16, offsetof(ShaderUserData, sharp_resource_offset) + 24};
 constexpr std::chrono::seconds ProgressInterval{5};
 
 struct Options {
@@ -70,12 +59,7 @@ struct Options {
     bool headless = false;
 };
 
-struct Entry {
-    std::string hash;
-    std::uint64_t size = 0;
-    std::uint64_t occurrences = 0;
-    std::uint8_t type = 0;
-};
+namespace Ahead = AgcDriver::Tools::TranslateAhead;
 
 struct Outcome {
     std::string stage;
@@ -159,149 +143,20 @@ Options Parse(int argc, char** argv) {
     return options;
 }
 
-std::string Unescape(std::string_view text) {
-    std::string out;
-    for (std::size_t index = 0; index < text.size(); ++index) {
-        if (text[index] != '\\' || index + 1 == text.size()) {
-            out.push_back(text[index]);
-            continue;
-        }
-        switch (text[++index]) {
-        case 't': out.push_back('\t'); break;
-        case 'n': out.push_back('\n'); break;
-        case 'r': out.push_back('\r'); break;
-        case '\\': out.push_back('\\'); break;
-        default: throw std::runtime_error("manifest: unknown escape \\" + std::string(1, text[index]));
-        }
-    }
-    return out;
-}
-
-std::vector<std::string_view> Columns(std::string_view line) {
-    std::vector<std::string_view> columns;
-    for (;;) {
-        const auto tab = line.find('\t');
-        columns.push_back(line.substr(0, tab));
-        if (tab == std::string_view::npos) return columns;
-        line.remove_prefix(tab + 1);
-    }
-}
-
-std::map<std::string, std::string> FieldsOf(std::string_view text) {
-    std::map<std::string, std::string> fields;
-    while (!text.empty()) {
-        const auto end = text.find(';');
-        const auto pair = text.substr(0, end);
-        const auto equals = pair.find('=');
-        if (equals == std::string_view::npos) throw std::runtime_error("manifest: a field has no '=': " + std::string(pair));
-        fields[Unescape(pair.substr(0, equals))] = Unescape(pair.substr(equals + 1));
-        if (end == std::string_view::npos) break;
-        text.remove_prefix(end + 1);
-    }
-    return fields;
-}
-
-std::vector<Entry> ReadManifest(const std::filesystem::path& path, std::uint64_t& rows, std::uint64_t& otherTypes) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) throw std::runtime_error("cannot read " + Display(path));
-    std::string line;
-    if (!std::getline(in, line)) throw std::runtime_error(Display(path) + " is empty");
-    if (!line.empty() && line.back() == '\r') line.pop_back();
-    std::unordered_map<std::string, std::size_t> column;
-    const auto names = Columns(line);
-    for (std::size_t index = 0; index < names.size(); ++index) column.emplace(std::string(names[index]), index);
-    for (const char* name : {"sha256", "type", "size", "first", "fields"}) {
-        if (!column.contains(name)) throw std::runtime_error(Display(path) + " has no " + name + " column");
-    }
-    std::vector<Entry> entries;
-    std::unordered_map<std::string, std::size_t> indices;
-    while (std::getline(in, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty()) continue;
-        const auto fields = Columns(line);
-        if (fields.size() < names.size()) throw std::runtime_error(Display(path) + ": a row has " + std::to_string(fields.size()) + " columns, the header " + std::to_string(names.size()));
-        ++rows;
-        if (Unescape(fields[column["type"]]) != ShaderType) {
-            ++otherTypes;
-            continue;
-        }
-        const auto hash = std::string(fields[column["sha256"]]);
-        if (hash.size() != 64 || hash.find_first_not_of("0123456789abcdef") != std::string::npos) throw std::runtime_error("manifest: invalid sha256 " + hash);
-        const auto [found, added] = indices.emplace(hash, entries.size());
-        if (added) {
-            const auto described = FieldsOf(fields[column["fields"]]);
-            const auto type = described.find("type");
-            if (type == described.end()) throw std::runtime_error("manifest: shader " + hash + " has no type field");
-            entries.push_back({hash, Number("size", fields[column["size"]], 1), 0, static_cast<std::uint8_t>(Number("type", type->second, 0))});
-        }
-        ++entries[found->second].occurrences;
-    }
-    return entries;
-}
-
 std::vector<std::uint8_t> ReadBlob(const std::filesystem::path& path, std::uint64_t size) {
+    if (size > Ahead::MaximumBlobBytes) throw std::runtime_error("blob larger than a shader can be");
     std::ifstream in(path, std::ios::binary);
     if (!in) throw std::runtime_error("blob missing");
-    if (size > MaximumBlobBytes) throw std::runtime_error("blob larger than a shader can be");
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
     in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     if (in.gcount() != static_cast<std::streamsize>(bytes.size()) || in.peek() != std::char_traits<char>::eof()) throw std::runtime_error("blob size differs from the manifest");
     return bytes;
 }
 
-template<typename TValue>
-TValue Load(const std::vector<std::uint8_t>& bytes, std::size_t at) {
-    TValue value;
-    std::memcpy(&value, bytes.data() + at, sizeof(TValue));
-    return value;
-}
-
-template<typename TValue>
-void Store(std::vector<std::uint8_t>& bytes, std::size_t at, TValue value) {
-    std::memcpy(bytes.data() + at, &value, sizeof(TValue));
-}
-
-AgcDriver::DriverDetail::ShaderSnapshot Relocate(const std::vector<std::uint8_t>& blob, std::uint64_t index) {
-    if (blob.size() < sizeof(Shader)) throw std::runtime_error("blob shorter than a shader header");
-    if (Load<std::uint32_t>(blob, offsetof(Shader, file_header)) != HeaderMagic || Load<std::uint32_t>(blob, offsetof(Shader, version)) != HeaderVersion) throw std::runtime_error("blob is not a version 0x18 shader header");
-    const std::uint64_t headerBytes = Load<std::uint32_t>(blob, offsetof(Shader, header_size));
-    const std::uint64_t codeBytes = Load<std::uint32_t>(blob, offsetof(Shader, shader_size));
-    if (headerBytes < sizeof(Shader) || codeBytes == 0 || codeBytes % 4u != 0 || headerBytes + codeBytes != blob.size()) throw std::runtime_error("blob size disagrees with its header");
-    if (Load<std::uint64_t>(blob, offsetof(Shader, code)) != 0) throw std::runtime_error("blob has its code pointer set");
-    if (codeBytes > HeaderAddressOffset || headerBytes > HeaderAddressOffset) throw std::runtime_error("shader larger than its address slot");
-    const auto codeAddress = (AddressBase + index) << AddressShift;
-    const auto headerAddress = codeAddress + HeaderAddressOffset;
-    std::vector<std::uint8_t> header(blob.begin(), blob.begin() + static_cast<std::ptrdiff_t>(headerBytes));
-    const auto resolve = [&](std::size_t field) -> std::uint64_t {
-        const auto value = Load<std::uint64_t>(header, field);
-        if (value == 0) return 0;
-        const auto target = field + value;
-        if (target < sizeof(Shader) || target > headerBytes) throw std::runtime_error("header pointer outside the header");
-        Store<std::uint64_t>(header, field, headerAddress + target);
-        return target;
-    };
-    std::uint64_t registers = 0;
-    for (const auto field : PointerFields) {
-        const auto target = resolve(field);
-        if (field == offsetof(Shader, sh_registers)) registers = target;
-        if (field != offsetof(Shader, user_data) || target == 0) continue;
-        if (target + sizeof(ShaderUserData) > headerBytes) throw std::runtime_error("user data past the header");
-        for (const auto nested : UserDataPointerFields) resolve(target + nested);
-    }
-    Store<std::uint64_t>(header, offsetof(Shader, code), codeAddress);
-    const std::uint32_t count = Load<std::uint8_t>(header, offsetof(Shader, num_sh_registers));
-    const auto type = Load<std::uint8_t>(header, offsetof(Shader, type));
-    if (registers + std::uint64_t{count} * sizeof(ShaderRegister) > headerBytes) throw std::runtime_error("shader registers past the header");
-    std::vector<ShaderRegister> shaderRegisters(count);
-    if (count != 0) std::memcpy(shaderRegisters.data(), header.data() + registers, count * sizeof(ShaderRegister));
-    if (PatchProgramAddressRegister(registers != 0 ? shaderRegisters.data() : nullptr, count, type, codeAddress, 0) != 0) throw std::runtime_error("program address register not patched");
-    if (count != 0) std::memcpy(header.data() + registers, shaderRegisters.data(), count * sizeof(ShaderRegister));
-    AgcDriver::DriverDetail::ShaderSnapshot snapshot{codeAddress, headerAddress, type, {}, {}};
-    std::vector<std::uint32_t> code(static_cast<std::size_t>(codeBytes / 4u));
-    std::memcpy(code.data(), blob.data() + headerBytes, static_cast<std::size_t>(codeBytes));
-    snapshot.code = AgcDriver::DriverDetail::SharedCode(std::move(code));
-    snapshot.header.resize(static_cast<std::size_t>(headerBytes));
-    std::memcpy(snapshot.header.data(), header.data(), header.size());
+AgcDriver::DriverDetail::ShaderSnapshot SnapshotOf(Ahead::RelocatedShader shader) {
+    AgcDriver::DriverDetail::ShaderSnapshot snapshot{shader.codeAddress, shader.headerAddress, shader.type, {}, {}};
+    snapshot.code = AgcDriver::DriverDetail::SharedCode(std::move(shader.code));
+    snapshot.header = std::move(shader.header);
     return snapshot;
 }
 
@@ -324,30 +179,6 @@ const char* TypeName(std::uint8_t type) {
     return type < names.size() ? names[type] : "unknown";
 }
 
-struct ShaderCounts {
-    std::uint64_t compiled = 0;
-    std::uint64_t failed = 0;
-    std::uint64_t reused = 0;
-};
-
-thread_local ShaderCounts shaderCounts;
-ShaderRecompiler::DiagnosticSink forwardingSink;
-const ShaderRecompiler::DiagnosticSink* previousSink = nullptr;
-
-void CountShader(int what) {
-    if (what == 0) ++shaderCounts.compiled;
-    else if (what == 1) ++shaderCounts.failed;
-    else ++shaderCounts.reused;
-    if (previousSink != nullptr && previousSink->shader != nullptr) previousSink->shader(what);
-}
-
-void InstallCountingSink() {
-    previousSink = ShaderRecompiler::Diagnostics();
-    if (previousSink != nullptr) forwardingSink = *previousSink;
-    forwardingSink.shader = CountShader;
-    ShaderRecompiler::SetDiagnosticSink(&forwardingSink);
-}
-
 std::string FirstLine(std::string text) {
     const auto end = text.find_first_of("\r\n");
     if (end != std::string::npos) text.resize(end);
@@ -364,7 +195,7 @@ std::string Duration(double seconds) {
 
 class Translation {
 public:
-    Translation(const Options& options, std::vector<Entry> entries) : options(options), entries(std::move(entries)) {
+    Translation(const Options& options, std::vector<Ahead::ManifestShader> entries) : options(options), entries(std::move(entries)) {
         outcomes.resize(this->entries.size());
         order.resize(this->entries.size());
         for (std::size_t index = 0; index < order.size(); ++index) order[index] = index;
@@ -450,7 +281,7 @@ private:
         outcome.stage = TypeName(entry.type);
         AgcDriver::DriverDetail::ShaderSnapshot snapshot;
         try {
-            snapshot = Relocate(ReadBlob(options.input / "blobs" / (entry.hash + ".bin"), entry.size), index);
+            snapshot = SnapshotOf(Ahead::Relocate(ReadBlob(options.input / "blobs" / (entry.hash + ".bin"), entry.size), index));
         } catch (const std::exception& error) {
             outcome.result = "unusable";
             outcome.reason = FirstLine(error.what());
@@ -460,7 +291,6 @@ private:
             outcome.result = "checked";
             return outcome;
         }
-        shaderCounts = {};
         try {
             const auto ahead = AgcDriver::DriverDetail::PrepareRegistrationAhead(snapshot, *device);
             if (ahead.prepared == 0) {
@@ -470,7 +300,7 @@ private:
             }
             outcome.stage = StageName(ahead.stage);
             outcome.entries = ahead.prepared;
-            outcome.result = shaderCounts.compiled != 0 ? "translated" : "cached";
+            outcome.result = "prepared";
         } catch (const std::exception& error) {
             outcome.result = "failed";
             outcome.reason = FirstLine(error.what());
@@ -487,7 +317,7 @@ private:
     }
 
     const Options& options;
-    std::vector<Entry> entries;
+    std::vector<Ahead::ManifestShader> entries;
     std::vector<std::size_t> order;
     std::vector<Outcome> outcomes;
     std::atomic<std::size_t> next{0};
@@ -501,9 +331,12 @@ private:
 
 int Run(const Options& options) {
     const auto started = Clock::now();
-    std::uint64_t rows = 0;
-    std::uint64_t otherTypes = 0;
-    auto entries = ReadManifest(options.input / "manifest.tsv", rows, otherTypes);
+    std::ifstream manifestFile(options.input / "manifest.tsv", std::ios::binary);
+    if (!manifestFile) throw std::runtime_error("cannot read " + Display(options.input / "manifest.tsv"));
+    auto manifest = Ahead::ReadManifest(manifestFile);
+    const auto rows = manifest.rows;
+    const auto otherTypes = manifest.otherTypes;
+    auto entries = std::move(manifest.shaders);
     std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> types;
     for (const auto& entry : entries) {
         auto& [found, unique] = types[TypeName(entry.type)];
@@ -538,7 +371,6 @@ int Run(const Options& options) {
         char version[17];
         std::snprintf(version, sizeof(version), "%016llx", static_cast<unsigned long long>(ShaderRecompiler::ShaderDiskCache::SourceVersion()));
         std::printf("Shader cache %s (source version %s); device %s, %s\n", Display(ShaderRecompiler::ShaderDiskCache::EntryDirectory()).c_str(), version, device->DeviceName().c_str(), device->DriverInfo().c_str());
-        InstallCountingSink();
         AgcDriver::DriverDetail::PrepareNullPixelAhead(*device);
     }
     std::printf("%s on %u threads, largest first\n", options.dryRun ? "Checking" : "Translating", options.threads);
@@ -554,7 +386,8 @@ int Run(const Options& options) {
     std::printf("Finished after %s\n", Duration(std::chrono::duration<double>(Clock::now() - started).count()).c_str());
     std::fflush(stdout);
     if (device != nullptr) ShaderRecompiler::ShaderDiskCache::Shutdown();
-    return 0;
+    std::fflush(nullptr);
+    std::_Exit(0);
 }
 
 }

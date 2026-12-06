@@ -1254,7 +1254,7 @@ target_link_libraries(agc_precompile PRIVATE libSceAgcDriver SDL2-static libc)
 set_target_properties(agc_precompile PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_precompile)
 
-add_executable(agc_translate_ahead EXCLUDE_FROM_ALL tools/TranslateAhead.cpp ${CMAKE_SOURCE_DIR}/core/libs/prx/libSceAgc/Shader/src/ShaderUtils.cpp)
+add_executable(agc_translate_ahead EXCLUDE_FROM_ALL tools/TranslateAhead.cpp tools/TranslateAheadInput.cpp ${CMAKE_SOURCE_DIR}/core/libs/prx/libSceAgc/Shader/src/ShaderUtils.cpp)
 target_include_directories(agc_translate_ahead PRIVATE
         ${LIBS_INCLUDE_DIR}
         $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>
@@ -1265,6 +1265,16 @@ target_include_directories(agc_translate_ahead PRIVATE
 target_link_libraries(agc_translate_ahead PRIVATE libSceAgcDriver SDL2-static libc)
 set_target_properties(agc_translate_ahead PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_translate_ahead)
+
+if(BUILD_TESTING)
+    add_test_executable(agc_translate_ahead_input_tests tests/TranslateAheadInput.cpp tools/TranslateAheadInput.cpp ${CMAKE_SOURCE_DIR}/core/libs/prx/libSceAgc/Shader/src/ShaderUtils.cpp)
+    target_include_directories(agc_translate_ahead_input_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    configure_host_test_executable(agc_translate_ahead_input_tests)
+    foreach(mode manifest relocate refuse)
+        add_test(NAME agc_translate_ahead_${mode} COMMAND agc_translate_ahead_input_tests ${mode})
+        set_tests_properties(agc_translate_ahead_${mode} PROPERTIES TIMEOUT 20)
+    endforeach()
+endif()
 
 add_library(agc_oracle_support STATIC tools/OracleCodeObject.cpp tools/OracleDispatch.cpp)
 target_include_directories(agc_oracle_support PUBLIC
