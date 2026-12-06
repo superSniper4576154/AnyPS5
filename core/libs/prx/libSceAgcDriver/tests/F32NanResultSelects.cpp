@@ -102,23 +102,47 @@ bool Disabled(const char* name) {
     return text != nullptr && std::string_view(text) == "0";
 }
 
-std::string PropagatedResultProblem(const Module& module, std::uint32_t result, bool calls) {
+bool Enabled(const char* name) {
+    const char* text = std::getenv(name);
+    return text != nullptr && std::string_view(text) == "1";
+}
+
+std::string PropagatedResultProblem(const Module& module, std::uint32_t result, bool calls, bool branch) {
     std::uint32_t tests = 0;
+    std::uint32_t isNan = 0;
     const Instruction* phi = nullptr;
+    std::uint32_t bits = 0;
     const auto [first, last] = module.users.equal_range(result);
     for (auto user = first; user != last; ++user) {
         const auto& instruction = module.definitions.at(user->second);
-        if (instruction.opcode == spv::OpIsNan) ++tests;
+        if (instruction.opcode == spv::OpIsNan) {
+            ++tests;
+            isNan = user->second;
+        }
         if (instruction.opcode == spv::OpPhi && instruction.operands.size() == 4 && instruction.operands[2] == result) phi = &instruction;
+        if (instruction.opcode == spv::OpBitcast) bits = user->second;
     }
     if (tests != 1u) return "is tested by " + std::to_string(tests) + " OpIsNan, expected 1";
-    if (phi == nullptr) return "reaches no OpPhi that keeps it when it is not NaN";
     if (NanSelectsOnResult(module, result) != 0u) return "still passes an integer NaN select";
-    const auto payload = module.definitions.find(phi->operands[0]);
-    if (payload == module.definitions.end()) return "has a NaN payload with no definition";
-    if (calls && payload->second.opcode != spv::OpFunctionCall) return "builds its NaN payload inline, expected a call";
-    if (!calls && payload->second.opcode != spv::OpBitcast) return "calls for its NaN payload, expected the inline selection";
-    return {};
+    if (calls || branch) {
+        if (phi == nullptr) return "reaches no OpPhi that keeps it when it is not NaN";
+        const auto payload = module.definitions.find(phi->operands[0]);
+        if (payload == module.definitions.end()) return "has a NaN payload with no definition";
+        if (calls && payload->second.opcode != spv::OpFunctionCall) return "builds its NaN payload inline, expected a call";
+        if (!calls && payload->second.opcode != spv::OpBitcast) return "calls for its NaN payload, expected the inline selection";
+        return {};
+    }
+    if (phi != nullptr) return "reaches an OpPhi, expected its NaN payload chosen by OpSelect without a branch";
+    if (bits == 0u) return "is never bitcast to the integer word an OpSelect keeps";
+    const auto [selectFirst, selectLast] = module.users.equal_range(bits);
+    for (auto user = selectFirst; user != selectLast; ++user) {
+        const auto& instruction = module.definitions.at(user->second);
+        if (instruction.opcode != spv::OpSelect || instruction.operands.size() != 3 || instruction.operands[0] != isNan || instruction.operands[2] != bits) continue;
+        const auto payload = module.definitions.find(instruction.operands[1]);
+        if (payload == module.definitions.end() || payload->second.opcode == spv::OpFunctionCall) return "has no inline NaN payload in its OpSelect";
+        return {};
+    }
+    return "reaches no OpSelect on its OpIsNan that keeps it when it is not NaN";
 }
 
 std::vector<std::uint32_t> Recompiled(std::span<const std::uint32_t> code) {
@@ -161,8 +185,8 @@ alignas(256) constexpr std::array<std::uint32_t, 10> MinMax{
 
 bool SumsPropagate() {
     const auto module = Parse(Recompiled(Chain));
-    const char* callsText = std::getenv("APS5_NAN_PAYLOAD_CALLS");
-    const bool calls = callsText != nullptr && std::string_view(callsText) == "1";
+    const bool calls = Enabled("APS5_NAN_PAYLOAD_CALLS");
+    const bool branch = Enabled("APS5_NAN_PAYLOAD_BRANCH");
     bool passed = true;
     for (std::size_t kind = 0; kind < 2; ++kind) {
         const char* name = kind == 0 ? "v_add_f32" : "v_sub_f32/v_subrev_f32";
@@ -172,7 +196,7 @@ bool SumsPropagate() {
             continue;
         }
         for (const auto result : module.results[kind]) {
-            const auto problem = PropagatedResultProblem(module, result, calls);
+            const auto problem = PropagatedResultProblem(module, result, calls, branch);
             if (!problem.empty()) {
                 std::printf("FAIL: the %s result %u %s\n", name, result, problem.c_str());
                 passed = false;
