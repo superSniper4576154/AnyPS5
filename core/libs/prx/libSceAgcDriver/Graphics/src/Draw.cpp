@@ -2163,7 +2163,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
     if (draw.indexed) RequireNoMultisampleTarget(draw.indexAddress, static_cast<std::size_t>(indexBytes), "an index buffer read", DepthReadCause::Reuse);
     if (state.pixelEarlyZ && PartialSampleMask(state)) {
         const auto* recorder = Recorder::Active();
-        ValidateSampleMaskCounting(context, state, shaders, recorder != nullptr && recorder->CountingSamples());
+        ValidateSampleMaskCounting(context, state, shaders, recorder != nullptr && recorder->CountingSamples(), recorder != nullptr && recorder->CountsSamplesPerDraw());
     }
     timer.phase(PhaseValidate);
     timing.Mark("validate");
@@ -3531,7 +3531,12 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     std::uint32_t subdraw = 0;
     auto* recorder = record.recorder;
     auto& resources = *record.resources;
-    const auto mergePass = mergePassOf(state, *recorder);
+    const auto mergePass = [&] {
+        const auto pass = mergePassOf(state, *recorder);
+        if (pass != MergePass::Shader || !recorder->CountingSamples() || !SampleMaskCountPass(context, state, shaders)) return pass;
+        Require(recorder->CountsSamplesPerDraw(), "a quad-varying sample mask over early depth or stencil tests while occlusion queries count samples needs bufferDeviceAddress, which lets the samples of one draw be counted apart");
+        return MergePass::Count;
+    }();
     const auto merge = prepareMergeDraw(context, state, shaders, inputs, record, mergePass);
     const bool redrawn = mergePass == MergePass::Late || mergePass == MergePass::Stage;
     const auto& pipeline = redrawn ? merge->pipeline : record.pipeline;

@@ -280,14 +280,33 @@ int main() {
         Draw(*device, late);
         Check([](std::uint32_t x, std::uint32_t y) { return Covered(0x1, x, y); }, "the storing late-Z pixel program under quad pixel mask 1");
         expectStores([](std::uint32_t x, std::uint32_t y) { return Covered(0x1, x, y); }, "the storing late-Z pixel program under quad pixel mask 1");
-        {
+        Draw(*device, reset);
+        Pass far;
+        far.triangle = FarLeftHalf;
+        far.depthTest = true;
+        far.depthWrite = true;
+        far.stencil = always;
+        Draw(*device, far);
+        const auto counted = [] {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             auto* recorder = AgcDriver::Graphics::Recorder::Active();
             Require(recorder != nullptr, "the test device has no command recorder to count samples");
             recorder->CountSamples();
+            return std::pair{recorder->SamplesTotal(), recorder->CountsSamplesPerDraw()};
+        };
+        const auto [before, perDraw] = counted();
+        if (perDraw) {
+            Draw(*device, storing);
+            const auto passed = [](std::uint32_t x, std::uint32_t y) { return x < Width / 2u && Covered(0x1, x, y); };
+            Check(passed, "the storing early-Z pixel program under quad pixel mask 1 while occlusion queries count samples");
+            expectStores(passed, "the storing early-Z pixel program under quad pixel mask 1 while occlusion queries count samples");
+            const auto samples = counted().first - before;
+            const std::uint64_t expected = std::uint64_t{Width / 2u} * Height / 4u;
+            Require(samples == expected, "the storing early-Z pixel program under quad pixel mask 1 counted " + std::to_string(samples) + " samples, expected the " + std::to_string(expected) + " unmasked pixels that pass the depth test");
+        } else {
+            error = refusal(storing);
+            Require(error.find("while occlusion queries count samples") != std::string::npos, "a storing early-Z pixel program under a quad mask drew while occlusion queries count samples without per-draw sample counts" + (error.empty() ? std::string() : ": " + error));
         }
-        error = refusal(storing);
-        Require(error.find("while occlusion queries count samples") != std::string::npos, "a storing early-Z pixel program under a quad mask drew while occlusion queries count samples" + (error.empty() ? std::string() : ": " + error));
         Draw(*device, late);
         expectStores([](std::uint32_t x, std::uint32_t y) { return Covered(0x1, x, y); }, "the storing late-Z pixel program while occlusion queries count samples");
         std::puts("quad sample mask depth and stencil tests passed");

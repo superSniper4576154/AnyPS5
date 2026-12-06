@@ -5,6 +5,7 @@
 #include <initializer_list>
 #include <iterator>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace AgcDriver::Graphics {
@@ -74,6 +75,49 @@ bool InterlockInstruction(const Instruction& instruction) {
     }
 }
 
+bool MemoryClass(std::uint32_t storage) {
+    return storage == spv::StorageClassStorageBuffer || storage == spv::StorageClassPhysicalStorageBuffer || storage == spv::StorageClassUniform || storage == spv::StorageClassImage;
+}
+
+bool ReturningAtomic(spv::Op op) {
+    switch (op) {
+    case spv::OpAtomicExchange:
+    case spv::OpAtomicCompareExchange:
+    case spv::OpAtomicCompareExchangeWeak:
+    case spv::OpAtomicIIncrement:
+    case spv::OpAtomicIDecrement:
+    case spv::OpAtomicIAdd:
+    case spv::OpAtomicISub:
+    case spv::OpAtomicSMin:
+    case spv::OpAtomicUMin:
+    case spv::OpAtomicSMax:
+    case spv::OpAtomicUMax:
+    case spv::OpAtomicAnd:
+    case spv::OpAtomicOr:
+    case spv::OpAtomicXor:
+    case spv::OpAtomicFAddEXT:
+    case spv::OpAtomicFMinEXT:
+    case spv::OpAtomicFMaxEXT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+std::unordered_map<std::uint32_t, std::uint32_t> PointerClasses(const std::vector<Instruction>& instructions) {
+    std::unordered_map<std::uint32_t, std::uint32_t> types;
+    for (const auto& [op, at] : instructions) {
+        if (op == spv::OpTypePointer && at.size() >= 3) types[at[1]] = at[2];
+        else if (op == spv::OpTypeForwardPointer && at.size() >= 3) types[at[1]] = at[2];
+    }
+    std::unordered_map<std::uint32_t, std::uint32_t> pointers;
+    for (const auto& [op, at] : instructions) {
+        if (PrecedesTypes(op) || op == spv::OpTypePointer || op == spv::OpTypeForwardPointer || at.size() < 3) continue;
+        if (const auto found = types.find(at[1]); found != types.end()) pointers[at[2]] = found->second;
+    }
+    return pointers;
+}
+
 }
 
 std::vector<std::uint32_t> MergePassFragment(std::span<const std::uint32_t> words, MergePass pass, std::uint32_t location) {
@@ -107,6 +151,7 @@ std::vector<std::uint32_t> MergePassFragment(std::span<const std::uint32_t> word
     const auto zero = next + 5u;
     const auto one = next + 6u;
     if (stage) next += 7u;
+    const auto relaxed = next;
     std::vector<std::uint32_t> out(words.begin(), words.begin() + 5);
     out.reserve(words.size() + 64);
     const auto emit = [&](spv::Op op, std::initializer_list<std::uint32_t> operands) {
@@ -115,6 +160,17 @@ std::vector<std::uint32_t> MergePassFragment(std::span<const std::uint32_t> word
     };
     bool decorated = !stage;
     bool declared = !stage;
+    const bool count = pass == MergePass::Count;
+    const auto pointerClasses = count ? PointerClasses(instructions) : std::unordered_map<std::uint32_t, std::uint32_t>{};
+    bool relaxedDeclared = !count || std::ranges::none_of(instructions, [](const Instruction& instruction) { return ReturningAtomic(instruction.op); });
+    if (!relaxedDeclared) {
+        Require(u32 != 0, "a pixel shader counted apart from its draw uses atomics but declares no 32-bit unsigned type");
+        ++next;
+    }
+    const auto writesMemory = [&](std::uint32_t pointer) {
+        const auto found = pointerClasses.find(pointer);
+        return found != pointerClasses.end() && MemoryClass(found->second);
+    };
     for (const auto& instruction : instructions) {
         const auto& [op, at] = instruction;
         if (op == spv::OpExecutionMode && at[2] == spv::ExecutionModeEarlyFragmentTests) continue;
@@ -133,10 +189,22 @@ std::vector<std::uint32_t> MergePassFragment(std::span<const std::uint32_t> word
             emit(spv::OpConstant, {f32, one, 0x3f800000u});
             declared = true;
         }
+        if (!relaxedDeclared && op == spv::OpFunction) {
+            emit(spv::OpConstant, {u32, relaxed, 0u});
+            relaxedDeclared = true;
+        }
         function = function || op == spv::OpFunction;
         if (function && (op == spv::OpLoad || op == spv::OpAccessChain)) Require(!unbound(at[3]), "a merging pixel shader reads or addresses its color output to the merged target");
         if ((op == spv::OpDecorate || op == spv::OpName || op == spv::OpStore) && unbound(at[1])) continue;
         if (op == spv::OpVariable && unbound(at[2])) continue;
+        if (count) {
+            Require(op != spv::OpAtomicFlagTestAndSet && op != spv::OpAtomicFlagClear, "a pixel shader counted apart from its draw uses an atomic flag, which the counting draw cannot leave unwritten");
+            if ((op == spv::OpStore || op == spv::OpCopyMemory || op == spv::OpCopyMemorySized || op == spv::OpAtomicStore) && writesMemory(at[1])) continue;
+            if (ReturningAtomic(op) && writesMemory(at[3])) {
+                emit(spv::OpAtomicLoad, {at[1], at[2], at[3], at[4], relaxed});
+                continue;
+            }
+        }
         if (!late && op == spv::OpImageWrite) {
             if (!stage) continue;
             const auto word = next;

@@ -384,13 +384,15 @@ void ValidateSampleMask(const Context& context, const State& state, std::span<co
     }
 }
 
-void ValidateSampleMaskCounting(const Context& context, const State& state, std::span<const CompiledShader> shaders, bool countingSamples) {
-    if (!countingSamples || !state.pixelEarlyZ || !PartialSampleMask(state)) return;
-    if (UniformSampleMask(state) && !SampleMaskInShader(state, HostSampleLocationsFor(context, state).order, context.staticSampleMaskStopsShading)) return;
-    for (const auto& shader : shaders) {
-        if (shader.stage != ShaderRecompiler::ShaderStage::Fragment || shader.program == nullptr) continue;
-        Require(!DeclaresEarlyFragmentTests(*shader.program), "a sample mask that differs between the pixels of a quad, from a pixel program with early depth or stencil tests that writes memory, is unsupported while occlusion queries count samples: the early tests count the pixels the program removes");
-    }
+bool SampleMaskCountPass(const Context& context, const State& state, std::span<const CompiledShader> shaders) {
+    if (!state.pixelEarlyZ || !PartialSampleMask(state)) return false;
+    if (UniformSampleMask(state) && !SampleMaskInShader(state, HostSampleLocationsFor(context, state).order, context.staticSampleMaskStopsShading)) return false;
+    return std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.stage == ShaderRecompiler::ShaderStage::Fragment && shader.program != nullptr && DeclaresEarlyFragmentTests(*shader.program); });
+}
+
+void ValidateSampleMaskCounting(const Context& context, const State& state, std::span<const CompiledShader> shaders, bool countingSamples, bool countsPerDraw) {
+    if (!countingSamples || countsPerDraw) return;
+    Require(!SampleMaskCountPass(context, state, shaders), "a sample mask that differs between the pixels of a quad, from a pixel program with early depth or stencil tests that writes memory, is unsupported while occlusion queries count samples without bufferDeviceAddress, which lets the samples of a draw be counted apart: the early tests count the pixels the program removes");
 }
 
 void ValidateLeadingSamples(const State& state, std::span<const CompiledShader> shaders) {
