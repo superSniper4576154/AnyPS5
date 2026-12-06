@@ -208,7 +208,9 @@ public:
         for (auto& block : m_program.Blocks()) {
             const auto found = blockIndices.find(block.get());
             m_currentBlock = found == blockIndices.end() ? std::numeric_limits<std::uint32_t>::max() : found->second;
+            IrInstructionScanLookahead lookahead(block->Instructions());
             for (IrValue* inst : block->Instructions()) {
+                lookahead.Advance();
                 Collect(*inst);
             }
         }
@@ -460,7 +462,9 @@ private:
             }
             block.sources = m_blockSources[index];
             block.images = m_blockImages[index];
+            IrInstructionScanLookahead lookahead(order[index]->Instructions());
             for (const IrValue* inst : order[index]->Instructions()) {
+                lookahead.Advance();
                 if (inst->Opcode() != IrOpcode::ReadConst || inst->ArgumentCount() != 2u || inst->Argument(0)->Resolve()->Opcode() != IrOpcode::GetSrtResource) continue;
                 const IrValue* slot = inst->Argument(1)->Resolve();
                 if (!slot->HasImmediate() || slot->Type() != IrType::U32 || slot->ImmediateU32() >= m_program.Resources().srtReads.size()) fail("resource control flow has an invalid flat SRT slot");
@@ -551,7 +555,9 @@ private:
 
     void IndexMemoryUsers() {
         for (const auto& block : m_program.Blocks()) {
+            IrInstructionScanLookahead lookahead(block->Instructions());
             for (const IrValue* inst : block->Instructions()) {
+                lookahead.Advance();
                 if (AccessesMemory(inst->Opcode())) {
                     m_memoryUsers[inst->Flags<MemoryFlags>().index].push_back(inst);
                 }
@@ -2464,7 +2470,9 @@ private:
         std::vector<std::pair<const IrValue*, bool>> directSamplers;
         const auto direct = std::numeric_limits<std::uint32_t>::max() / 2u;
         for (auto& block : m_program.Blocks()) {
+            IrInstructionScanLookahead lookahead(block->Instructions());
             for (IrValue* inst : block->Instructions()) {
+                lookahead.Advance();
                 const auto imageInfo = ImageOpcodeInfoOf(inst->Opcode());
                 if (inst->Opcode() == IrOpcode::ImageBvhIntersectRay || imageInfo.access == ImageAccess::None || imageInfo.resourceClass == ImageResourceClass::None || inst->ArgumentCount() == 0u) {
                     continue;
@@ -2564,7 +2572,9 @@ private:
         auto& totals = RuntimeImageDescriptors::Totals();
         std::vector<IrValue*> accesses;
         for (auto& block : m_program.Blocks()) {
+            IrInstructionScanLookahead lookahead(block->Instructions());
             for (IrValue* inst : block->Instructions()) {
+                lookahead.Advance();
                 const auto imageInfo = ImageOpcodeInfoOf(inst->Opcode());
                 if (imageInfo.access == ImageAccess::None || inst->ArgumentCount() == 0u) continue;
                 if (inst->Flags<MemoryFlags>().index >= m_program.Resources().memoryInfo.size()) continue;

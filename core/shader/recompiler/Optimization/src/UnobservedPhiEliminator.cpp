@@ -17,7 +17,9 @@ void DeadCodeEliminator::EliminateUnobservedPhis(IrProgram& program, std::vector
     std::vector<IrValue*> phis;
     IrValueTable<PhiMark> marks;
     for (IrBlock* block : program.BlockOrder()) {
+        IrInstructionScanLookahead lookahead(block->Instructions());
         for (IrValue* value : block->Instructions()) {
+            lookahead.Advance();
             if (!value->IsPhi()) continue;
             PhiMark& mark = marks[value];
             if (!mark.phi) phis.push_back(value);

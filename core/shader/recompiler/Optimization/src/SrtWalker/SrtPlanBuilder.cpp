@@ -63,7 +63,9 @@ void PlanBuilder::Run() {
     std::vector<IrValue*> deferred;
     for (auto& block : _program.Blocks()) {
         auto& instructions = block->Instructions();
+        IrInstructionScanLookahead lookahead(instructions);
         for (auto position = instructions.begin(); position != instructions.end(); ++position) {
+            lookahead.Advance();
             IrValue* inst = *position;
             const auto op = inst->Opcode();
             if (op == IrOpcode::LoadAddressU32 || op == IrOpcode::ReadConstBuffer) {

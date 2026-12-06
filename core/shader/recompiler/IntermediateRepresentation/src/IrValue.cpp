@@ -107,10 +107,17 @@ void IrValue::ReplaceArgument(std::size_t index, IrValue* argument) {
 
 void IrValue::removeUse(const IrValue* user, std::size_t operand) {
     const IrUse* uses = operandUses.data();
-    for (std::uint32_t position = operandUses.count; position > 0; --position) {
-        const IrUse& use = uses[position - 1u];
-        if (use.user != user || use.operand != operand) continue;
-        operandUses.EraseAt(position - 1u);
+    const auto matches = [&](std::uint32_t position) { return uses[position].user == user && uses[position].operand == operand; };
+    std::uint32_t front = 0;
+    std::uint32_t back = operandUses.count;
+    while (front != back) {
+        std::uint32_t position = --back;
+        if (!matches(position)) {
+            if (front == back) return;
+            position = front++;
+            if (!matches(position)) continue;
+        }
+        operandUses.EraseAt(position);
         if (operandUses.count == 0) used = false;
         return;
     }

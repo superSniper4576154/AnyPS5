@@ -1302,9 +1302,11 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
     std::vector<const IrValue*> listedInstructions;
     const auto& blockInfos = state.program.Metadata().blockInfo;
     const auto blockInstructions = state.instructions.InBlock(info != nullptr ? static_cast<std::size_t>(info - blockInfos.data()) : blockInfos.size(), *block, listedInstructions);
+    constexpr std::size_t ValuesAhead = 8u;
     if (state.laneCount == 1u && !state.continueTarget && info != nullptr && !info->terminator.loopHeader) {
         std::size_t begin = 0u;
         for (std::size_t index = 0; index <= blockInstructions.size(); ++index) {
+            if (index + ValuesAhead < blockInstructions.size()) PrefetchValue(blockInstructions[index + ValuesAhead]);
             if (index < blockInstructions.size()) {
                 const auto* value = blockInstructions[index];
                 const bool listed = (defers && selected.deferred.contains(value)) || std::ranges::find(selected.outputs, value) != selected.outputs.end();

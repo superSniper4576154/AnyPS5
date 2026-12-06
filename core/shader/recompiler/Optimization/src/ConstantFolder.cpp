@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <unordered_set>
@@ -1437,7 +1439,17 @@ bool tryFoldValue(IrProgram& program, IrValue& value, OperandFacts& facts) {
 struct FoldSite {
     IrBlock* block = nullptr;
     IrInstructionList::iterator position;
+    IrValue* value = nullptr;
 };
+
+constexpr std::size_t SitesAhead = 24;
+constexpr std::size_t TargetsAhead = 12;
+constexpr std::size_t TargetUsesAhead = 6;
+
+const IrValue* forwardedTarget(const IrValue* value) {
+    if (value->Opcode() != IrOpcode::Identity || value->ArgumentCount() == 0u) return nullptr;
+    return value->Arguments()[0];
+}
 
 void foldValues(IrProgram& program, std::span<IrBlock* const> blocks, std::vector<IrValue*>* words, std::vector<FoldSite>* sites) {
     OperandFacts facts;
@@ -1452,9 +1464,9 @@ void foldValues(IrProgram& program, std::span<IrBlock* const> blocks, std::vecto
             const IrOpcode opcode = inst->Opcode();
             if (opcode == IrOpcode::Phi) {
                 phis.push_back(inst);
-                if (sites != nullptr) sites->push_back({block, position});
+                if (sites != nullptr) sites->push_back({block, position, inst});
             } else if (opcode == IrOpcode::Identity) {
-                if (sites != nullptr) sites->push_back({block, position});
+                if (sites != nullptr) sites->push_back({block, position, inst});
             } else if (opcode == IrOpcode::GetBuiltin && words != nullptr) {
                 words->push_back(inst);
             }
@@ -1503,8 +1515,35 @@ bool ConstantFolder::FoldAndRemoveIdentities(IrProgram& program) const {
     std::vector<FoldSite> sites;
     const bool ancillary = foldBlocks(program, program.BlockOrder(), &sites);
     ResolveControlFlowIdentities(program);
-    for (const FoldSite& site : sites) {
-        IrValue* inst = *site.position;
+    const std::size_t count = sites.size();
+    for (std::size_t index = 0; index < count; ++index) {
+        if (index + SitesAhead < count) {
+            const FoldSite& ahead = sites[index + SitesAhead];
+            PrefetchValue(ahead.value);
+            __builtin_prefetch(std::to_address(ahead.position));
+        }
+        if (index + TargetsAhead < count) {
+            const IrValue* ahead = sites[index + TargetsAhead].value;
+            if (const IrValue* target = forwardedTarget(ahead)) {
+                PrefetchValue(target);
+                const IrUseList& uses = ahead->OperandUses();
+                if (!uses.empty()) __builtin_prefetch(uses.data());
+            }
+        }
+        if (index + TargetUsesAhead < count) {
+            const IrValue* ahead = sites[index + TargetUsesAhead].value;
+            if (const IrValue* target = forwardedTarget(ahead)) {
+                const IrUseList& targetUses = target->OperandUses();
+                if (!targetUses.empty()) {
+                    __builtin_prefetch(targetUses.data());
+                    __builtin_prefetch(targetUses.data() + targetUses.size() - 1u);
+                }
+                const IrUseList& uses = ahead->OperandUses();
+                for (std::size_t use = 0; use < std::min<std::size_t>(uses.size(), 2u); ++use) __builtin_prefetch(uses[use].user);
+            }
+        }
+        const FoldSite& site = sites[index];
+        IrValue* inst = site.value;
         if (inst->Opcode() != IrOpcode::Identity) continue;
         inst->ReplaceUsesWith(inst->Argument(0), false);
         site.block->Instructions().erase(site.position);

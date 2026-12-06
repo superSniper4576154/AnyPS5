@@ -1,5 +1,6 @@
 #include "Optimization/BindingAllocator.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
+#include "IntermediateRepresentation/IrBlock.hpp"
 #include <algorithm>
 #include <array>
 #include <stdexcept>
@@ -13,57 +14,58 @@ namespace {
     throw std::runtime_error(message);
 }
 
-std::vector<std::uint32_t> collectUserData(const IrProgram& program) {
+struct ProgramScan {
+    std::vector<std::uint32_t> userData;
+    bool sharedMetadataInvalid = false;
+    bool gds = false;
+};
+
+ProgramScan scanProgram(const IrProgram& program) {
+    const std::vector<MemoryInfo>& memoryInfo = program.Resources().memoryInfo;
+    ProgramScan scan;
     std::array<bool, NumScalarRegs> registers {};
     for (const auto& block : program.Blocks()) {
+        IrInstructionLookahead lookahead(block->Instructions());
         for (const IrValue* inst : block->Instructions()) {
-            if (inst->Opcode() != IrOpcode::GetUserData || !inst->HasUses()) {
-                continue;
+            lookahead.Advance();
+            const IrOpcode opcode = inst->Opcode();
+            if (opcode == IrOpcode::GetUserData && inst->HasUses()) {
+                const IrValue* operand = inst->Argument(0);
+                if (operand->Type() != IrType::ScalarReg) {
+                    fail("shader binding layout failed: typed shader contains an invalid user-data register");
+                }
+                const std::uint32_t index = operand->Register().index;
+                if (index >= NumScalarRegs) {
+                    fail("shader binding layout failed: typed shader contains an invalid user-data register");
+                }
+                registers[index] = true;
             }
-            const IrValue* operand = inst->Argument(0);
-            if (operand->Type() != IrType::ScalarReg) {
-                fail("shader binding layout failed: typed shader contains an invalid user-data register");
-            }
-            const std::uint32_t index = operand->Register().index;
-            if (index >= NumScalarRegs) {
-                fail("shader binding layout failed: typed shader contains an invalid user-data register");
-            }
-            registers[index] = true;
-        }
-    }
-    std::vector<std::uint32_t> result;
-    for (std::uint32_t index = 0; index < registers.size(); index++) {
-        if (registers[index]) {
-            result.push_back(index);
-        }
-    }
-    return result;
-}
-
-void addBinding(IrBindingLayout& layout, DescriptorBindingKind kind, std::vector<std::uint32_t> resources = {}) {
-    layout.descriptors.push_back(IrDescriptorBinding {kind, std::move(resources)});
-}
-
-bool usesGds(const IrProgram& program) {
-    const std::vector<MemoryInfo>& memoryInfo = program.Resources().memoryInfo;
-    bool result = false;
-    for (const auto& block : program.Blocks()) {
-        for (const IrValue* inst : block->Instructions()) {
-            if (SharedAccessOf(inst->Opcode()) == SharedAccess::None) {
+            if (scan.sharedMetadataInvalid || SharedAccessOf(opcode) == SharedAccess::None) {
                 continue;
             }
             const std::uint32_t index = inst->Flags<MemoryFlags>().index;
             if (index >= memoryInfo.size()) {
-                fail("shader binding layout failed: typed shader contains invalid shared-memory metadata");
+                scan.sharedMetadataInvalid = true;
+                continue;
             }
             const ResourceKind kind = memoryInfo[index].kind;
             if (kind != ResourceKind::Lds && kind != ResourceKind::Gds) {
-                fail("shader binding layout failed: typed shader contains invalid shared-memory metadata");
+                scan.sharedMetadataInvalid = true;
+                continue;
             }
-            result |= kind == ResourceKind::Gds;
+            scan.gds = scan.gds || kind == ResourceKind::Gds;
         }
     }
-    return result;
+    for (std::uint32_t index = 0; index < registers.size(); index++) {
+        if (registers[index]) {
+            scan.userData.push_back(index);
+        }
+    }
+    return scan;
+}
+
+void addBinding(IrBindingLayout& layout, DescriptorBindingKind kind, std::vector<std::uint32_t> resources = {}) {
+    layout.descriptors.push_back(IrDescriptorBinding {kind, std::move(resources)});
 }
 
 }
@@ -96,7 +98,8 @@ BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const Bin
     const ShaderInfo& info = program.Resources().info;
 
     IrBindingLayout next;
-    next.userDataRegisters = collectUserData(program);
+    ProgramScan scan = scanProgram(program);
+    next.userDataRegisters = std::move(scan.userData);
     next.memoryOffsetDword = static_cast<std::uint32_t>(next.userDataRegisters.size());
     next.memoryOffsetCount = static_cast<std::uint32_t>(info.buffers.size());
     next.dispatchThreadLimit = info.dispatchThreadLimit;
@@ -164,7 +167,10 @@ BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const Bin
         if (samplers.size() > RuntimeAbi::SamplerHeapCapacity) fail("shader sampler pairs exceed runtime heap capacity: " + std::to_string(samplers.size() / 2u) + " samplers");
         addBinding(next, DescriptorBindingKind::Samplers, std::move(samplers));
     }
-    if (usesGds(program)) {
+    if (scan.sharedMetadataInvalid) {
+        fail("shader binding layout failed: typed shader contains invalid shared-memory metadata");
+    }
+    if (scan.gds) {
         addBinding(next, DescriptorBindingKind::Gds);
     }
     if (info.usesDma) {

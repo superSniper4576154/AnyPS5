@@ -866,7 +866,30 @@ inline std::uint64_t HashSpirvWords(std::span<const std::uint32_t> words, std::u
 
 inline SpirvContentHash HashSpirvContent(std::span<const std::uint32_t> words) {
     if (words.empty()) return {};
-    return {HashSpirvWords(words, 0x5eed5a1d00000001ull), HashSpirvWords(words, 0x5eed5a1d00000002ull)};
+    constexpr std::uint64_t multiplier = 0x9e3779b97f4a7c15ull;
+    const std::uint64_t length = static_cast<std::uint64_t>(words.size()) * multiplier;
+    std::uint64_t low = 0x5eed5a1d00000001ull ^ length;
+    std::uint64_t high = 0x5eed5a1d00000002ull ^ length;
+    const auto mix = [&](std::uint64_t chunk) {
+        chunk *= 0xff51afd7ed558ccdull;
+        chunk ^= chunk >> 32u;
+        low = (low ^ chunk) * multiplier;
+        low = (low << 27u) | (low >> 37u);
+        high = (high ^ chunk) * multiplier;
+        high = (high << 27u) | (high >> 37u);
+    };
+    std::size_t index = 0;
+    for (; index + 2 <= words.size(); index += 2) mix(words[index] | (static_cast<std::uint64_t>(words[index + 1]) << 32u));
+    if (index < words.size()) mix(words[index] ^ 0x8000000000000000ull);
+    const auto finish = [](std::uint64_t hash) {
+        hash ^= hash >> 33u;
+        hash *= 0xff51afd7ed558ccdull;
+        hash ^= hash >> 33u;
+        hash *= 0xc4ceb9fe1a85ec53ull;
+        hash ^= hash >> 33u;
+        return hash;
+    };
+    return {finish(low), finish(high)};
 }
 
 struct LoadedSpirv {
