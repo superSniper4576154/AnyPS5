@@ -26,7 +26,8 @@ struct LoweredSpecializationTable {
 };
 
 [[nodiscard]] const char* SpecializationTableRefusalName(SpecializationTableRefusal refusal);
-[[nodiscard]] LoweredSpecializationTable LowerSpecializationToTable(std::span<const std::uint32_t> words, std::span<const std::uint32_t> specIds, std::uint32_t descriptorSet, std::uint32_t binding);
+[[nodiscard]] LoweredSpecializationTable AnalyzeSpecializationTable(std::span<const std::uint32_t> words, std::span<const std::uint32_t> specIds);
+[[nodiscard]] LoweredSpecializationTable LowerSpecializationToSelection(std::span<const std::uint32_t> words, std::span<const std::uint32_t> specIds, std::span<const std::uint32_t> configurations, std::uint32_t descriptorSet, std::uint32_t binding);
 
 }
 

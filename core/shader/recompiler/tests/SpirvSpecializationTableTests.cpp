@@ -4,10 +4,13 @@
 #include "spirv-tools/libspirv.hpp"
 #endif
 #include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -167,35 +170,118 @@ void validate(const char* name, std::span<const std::uint32_t> words, bool vulka
 #endif
 }
 
-void lowersInEveryFunction(std::uint32_t version, bool vulkan12) {
-    const Module module(version);
-    validate("source", module.words, vulkan12);
-    const std::vector<std::uint32_t> ids{ModeSpec, MinLodSpec, EnabledSpec, LengthSpec, 9999u};
-    const auto lowered = ShaderRecompiler::LowerSpecializationToTable(module.words, ids, TableSet, TableBinding);
-    require(lowered.lowered == std::vector<std::uint32_t>{ModeSpec, EnabledSpec, MinLodSpec}, "the mode, bool and float constants are lowered in sorted order");
-    require(lowered.refused.size() == 1u && lowered.refused.front().first == LengthSpec && lowered.refused.front().second == ShaderRecompiler::SpecializationTableRefusal::OutsideFunction, "an array length is refused as a use outside a function body");
-    require(count(lowered.words, spv::OpSpecConstant) == 1u && count(lowered.words, spv::OpSpecConstantTrue) == 0u, "only the refused constant stays a specialization constant");
-    require(tableLoads(lowered.words, Helper) == 2u, "the helper loads the mode and the bool");
-    require(tableLoads(lowered.words, Main) == 2u, "the entry point loads the mode and the float");
-    require(count(lowered.words, spv::OpINotEqual) == 1u, "the bool is compared with zero");
-    require(count(lowered.words, spv::OpBitcast) == 2u, "the float is bitcast from the table word");
-    validate("lowered", lowered.words, vulkan12);
+std::vector<std::uint32_t> switchModule() {
+    Module module(0x00010300u);
+    auto& words = module.words;
+    const auto functionStart = [&] {
+        for (std::size_t cursor = 5; cursor < words.size(); cursor += words[cursor] >> 16u) {
+            if ((words[cursor] & 0xffffu) == spv::OpFunction) return cursor;
+        }
+        return words.size();
+    }();
+    words.resize(functionStart);
+    module.emit(spv::OpFunction, {Void, Main, spv::FunctionControlMaskNone, FunctionType});
+    module.emit(spv::OpLabel, {module.id()});
+    const auto isTwo = module.id();
+    const auto two = module.id();
+    words.insert(words.begin() + static_cast<std::ptrdiff_t>(functionStart), {(4u << 16u) | spv::OpConstant, Uint, two, 2u});
+    module.emit(spv::OpIEqual, {Bool, isTwo, Mode, two});
+    const auto chosen = module.id();
+    module.emit(spv::OpSelect, {Uint, chosen, isTwo, One, Zero});
+    module.store(One, chosen);
+    const auto merge = module.id();
+    std::array<std::uint32_t, 4> cases{};
+    for (auto& label : cases) label = module.id();
+    module.emit(spv::OpSelectionMerge, {merge, spv::SelectionControlMaskNone});
+    module.emit(spv::OpSwitch, {Mode, merge, 0u, cases[0], 1u, cases[1], 2u, cases[2], 3u, cases[3]});
+    for (std::uint32_t index = 0; index < cases.size(); ++index) {
+        module.emit(spv::OpLabel, {cases[index]});
+        const auto value = module.id();
+        module.emit(spv::OpIAdd, {Uint, value, Mode, index == 0u ? Zero : One});
+        module.store(Zero, value);
+        module.emit(spv::OpBranch, {merge});
+    }
+    module.emit(spv::OpLabel, {merge});
+    module.emit(spv::OpReturn, {});
+    module.emit(spv::OpFunctionEnd, {});
+    words[3] = module.next;
+    return words;
 }
 
-void unchangedWithoutCandidates() {
+std::vector<std::uint32_t> switchInstruction(std::span<const std::uint32_t> words) {
+    for (std::size_t cursor = 5; cursor < words.size() && (words[cursor] >> 16u) != 0u; cursor += words[cursor] >> 16u) {
+        if ((words[cursor] & 0xffffu) == spv::OpSwitch) return {words.begin() + static_cast<std::ptrdiff_t>(cursor), words.begin() + static_cast<std::ptrdiff_t>(cursor + (words[cursor] >> 16u))};
+    }
+    return {};
+}
+
+void analyzesCandidates() {
     const Module module(0x00010300u);
-    const std::vector<std::uint32_t> ids{LengthSpec};
-    const auto lowered = ShaderRecompiler::LowerSpecializationToTable(module.words, ids, TableSet, TableBinding);
-    require(lowered.lowered.empty() && lowered.words == module.words, "a module whose requested constants are all refused is unchanged");
-    require(lowered.refused.size() == 1u, "the refused constant is reported");
+    const std::vector<std::uint32_t> ids{ModeSpec, MinLodSpec, EnabledSpec, LengthSpec, 9999u};
+    const auto analysis = ShaderRecompiler::AnalyzeSpecializationTable(module.words, ids);
+    require(analysis.lowered == std::vector<std::uint32_t>{ModeSpec, EnabledSpec, MinLodSpec}, "the mode, bool and float constants can be read at run time, in sorted order");
+    require(analysis.refused.size() == 1u && analysis.refused.front().first == LengthSpec && analysis.refused.front().second == ShaderRecompiler::SpecializationTableRefusal::OutsideFunction, "an array length is refused as a use outside a function body");
+    require(analysis.words.empty(), "the analysis returns no module");
+}
+
+void selectsObservedValues(std::uint32_t version, bool vulkan12) {
+    const Module module(version);
+    validate("source", module.words, vulkan12);
+    const std::vector<std::uint32_t> ids{ModeSpec, EnabledSpec, MinLodSpec};
+    const std::vector<std::uint32_t> configurations{7u, 1u, 0x3f000000u, 9u, 0u, 0x3f000000u};
+    const auto lowered = ShaderRecompiler::LowerSpecializationToSelection(module.words, ids, configurations, TableSet, TableBinding);
+    require(lowered.lowered == ids && lowered.refused.empty(), "the selection lowers exactly the requested constants");
+    require(count(lowered.words, spv::OpSpecConstant) == 1u && count(lowered.words, spv::OpSpecConstantTrue) == 0u, "only the refused constant stays a specialization constant");
+    require(tableLoads(lowered.words, Helper) == 1u && tableLoads(lowered.words, Main) == 1u, "each function reads the configuration index once");
+    require(count(lowered.words, spv::OpBitcast) == 0u, "a float that is the same in every configuration folds to a constant");
+    validate("selected", lowered.words, vulkan12);
+    const auto specialized = ShaderRecompiler::SpecializeSpirv(lowered.words);
+    validate("selected and specialized", specialized, vulkan12);
+
+    bool threw = false;
+    try {
+        static_cast<void>(ShaderRecompiler::LowerSpecializationToSelection(module.words, ids, std::vector<std::uint32_t>{7u, 1u, 0x3f000000u}, TableSet, TableBinding));
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    require(threw, "a single configuration is refused instead of lowered");
+    threw = false;
+    try {
+        static_cast<void>(ShaderRecompiler::LowerSpecializationToSelection(module.words, std::vector<std::uint32_t>{ModeSpec, LengthSpec}, std::vector<std::uint32_t>{1u, 2u, 3u, 4u}, TableSet, TableBinding));
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    require(threw, "a constant that cannot be read at run time is refused instead of lowered");
+}
+
+void prunesUnobservedCases() {
+    const auto source = switchModule();
+    validate("switch source", source, false);
+    const std::vector<std::uint32_t> ids{ModeSpec};
+    const std::vector<std::uint32_t> configurations{3u, 1u};
+    const auto lowered = ShaderRecompiler::LowerSpecializationToSelection(source, ids, configurations, TableSet, TableBinding);
+    validate("switch selected", lowered.words, false);
+    const auto selector = switchInstruction(lowered.words);
+    require(selector.size() == 7u && selector[3] == 1u && selector[5] == 3u && selector[2] == selector[4], "the switch keeps only the observed cases and sends its default to one of them");
+    require(count(lowered.words, spv::OpIEqual) == 1u, "a comparison that is false in every configuration folds, leaving only the configuration test");
+    const auto specialized = ShaderRecompiler::SpecializeSpirv(lowered.words);
+    validate("switch selected and specialized", specialized, false);
+    require(count(specialized, spv::OpStore) == 3u, "the stores of the unobserved cases are gone after specialization");
+
+    const std::vector<std::uint32_t> uncovered{3u, 5u};
+    const auto partial = ShaderRecompiler::LowerSpecializationToSelection(source, ids, uncovered, TableSet, TableBinding);
+    validate("switch with an uncovered value", partial.words, false);
+    const auto kept = switchInstruction(partial.words);
+    require(kept.size() == 5u && kept[3] == 3u, "a value no case names keeps the default and only the observed case");
 }
 
 }
 
 int main() {
-    lowersInEveryFunction(0x00010300u, false);
-    lowersInEveryFunction(0x00010500u, true);
-    unchangedWithoutCandidates();
+    analyzesCandidates();
+    selectsObservedValues(0x00010300u, false);
+    selectsObservedValues(0x00010500u, true);
+    prunesUnobservedCases();
     if (failed) return EXIT_FAILURE;
     std::puts("spirv specialization table tests passed");
     return EXIT_SUCCESS;

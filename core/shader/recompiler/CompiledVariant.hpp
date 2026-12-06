@@ -81,82 +81,138 @@ private:
 
 class VaryingSpecializationTable {
 public:
-    explicit VaryingSpecializationTable(std::size_t eligibleIds) : eligibleIds(eligibleIds) {}
+    static constexpr std::size_t MaxConfigurations = 16u;
 
-    [[nodiscard]] std::vector<std::uint32_t> Varying() const {
-        std::lock_guard lock(mutex);
-        return varying;
-    }
+    struct Configuration {
+        std::vector<PipelineSpecializationConstant> values;
+        std::uint64_t heap = 0;
+
+        bool operator==(const Configuration&) const = default;
+    };
+
+    struct Observed {
+        std::vector<std::uint32_t> varying;
+        std::vector<Configuration> configurations;
+    };
+
+    explicit VaryingSpecializationTable(std::size_t eligibleIds) : eligibleIds(eligibleIds), observed(std::make_shared<const Observed>()) {}
 
     [[nodiscard]] std::uint64_t Generation() const {
         std::lock_guard lock(mutex);
         return generation;
     }
 
-    std::vector<std::uint32_t> Observe(std::span<const PipelineSpecializationConstant> constants) {
-        std::vector<std::uint32_t> learned;
+    [[nodiscard]] std::shared_ptr<const Observed> Snapshot() const {
+        std::lock_guard lock(mutex);
+        return observed;
+    }
+
+    [[nodiscard]] static Configuration Describe(std::span<const PipelineSpecializationConstant> constants, std::uint64_t heap) {
+        Configuration configuration;
+        for (const auto& constant : constants) {
+            if (PipelineSpecialization::IsDescriptorDerived(constant.id)) configuration.values.push_back(constant);
+        }
+        std::ranges::sort(configuration.values, [](const PipelineSpecializationConstant& left, const PipelineSpecializationConstant& right) { return left.id < right.id || (left.id == right.id && left.value < right.value); });
+        configuration.heap = heap;
+        return configuration;
+    }
+
+    std::shared_ptr<const Observed> Observe(std::span<const PipelineSpecializationConstant> constants, std::uint64_t heap) {
+        auto configuration = Describe(constants, heap);
         std::function<void(const std::vector<std::uint32_t>&)> store;
-        std::vector<std::uint32_t> snapshot;
+        std::vector<std::uint32_t> encoded;
+        std::shared_ptr<const Observed> snapshot;
         {
             std::lock_guard lock(mutex);
-            bool grown = false;
-            for (const auto& constant : constants) {
-                if (!PipelineSpecialization::IsDescriptorDerived(constant.id)) continue;
-                const auto [found, inserted] = first.emplace(constant.id, constant.value);
-                if (inserted || found->second == constant.value) continue;
-                const auto at = std::ranges::lower_bound(varying, constant.id);
-                if (at != varying.end() && *at == constant.id) continue;
-                varying.insert(at, constant.id);
-                grown = true;
+            if (configurations.size() >= MaxConfigurations || std::ranges::find(configurations, configuration) != configurations.end()) return observed;
+            configurations.push_back(std::move(configuration));
+            observed = Summarize(configurations);
+            ++generation;
+            if (persist) {
+                store = persist;
+                encoded = Encode(configurations, eligibleIds);
             }
-            if (grown) {
-                ++generation;
-                if (persist) {
-                    learned = varying;
-                    store = persist;
-                }
-            }
-            snapshot = varying;
+            snapshot = observed;
         }
-        if (store) store(learned);
+        if (store) store(encoded);
         return snapshot;
     }
 
-    void Seed(std::span<const std::uint32_t> known, std::function<void(const std::vector<std::uint32_t>&)> store) {
+    bool Seed(std::span<const std::uint32_t> words, std::function<void(const std::vector<std::uint32_t>&)> store) {
+        std::vector<Configuration> known;
+        const bool decoded = words.empty() || Decode(words, eligibleIds, known);
         std::lock_guard lock(mutex);
-        for (const auto id : known) {
-            const auto at = std::ranges::lower_bound(varying, id);
-            if (at == varying.end() || *at != id) varying.insert(at, id);
+        for (auto& configuration : known) {
+            if (configurations.size() < MaxConfigurations && std::ranges::find(configurations, configuration) == configurations.end()) configurations.push_back(std::move(configuration));
         }
-        if (!known.empty()) ++generation;
+        if (!known.empty()) {
+            observed = Summarize(configurations);
+            ++generation;
+        }
         persist = std::move(store);
+        return decoded;
     }
 
     [[nodiscard]] std::size_t EligibleIds() const {
         return eligibleIds;
     }
 
-    [[nodiscard]] static std::vector<std::uint32_t> Encode(std::span<const std::uint32_t> varying, std::size_t eligibleIds) {
-        std::vector<std::uint32_t> words{static_cast<std::uint32_t>(eligibleIds), static_cast<std::uint32_t>(varying.size())};
-        words.insert(words.end(), varying.begin(), varying.end());
+    [[nodiscard]] static std::vector<std::uint32_t> Encode(std::span<const Configuration> configurations, std::size_t eligibleIds) {
+        std::vector<std::uint32_t> words{static_cast<std::uint32_t>(eligibleIds), static_cast<std::uint32_t>(configurations.size())};
+        for (const auto& configuration : configurations) {
+            words.insert(words.end(), {static_cast<std::uint32_t>(configuration.heap), static_cast<std::uint32_t>(configuration.heap >> 32u), static_cast<std::uint32_t>(configuration.values.size())});
+            for (const auto& constant : configuration.values) words.insert(words.end(), {constant.id, constant.value});
+        }
         return words;
     }
 
-    [[nodiscard]] static bool Decode(std::span<const std::uint32_t> words, std::size_t eligibleIds, std::vector<std::uint32_t>& varying) {
-        if (words.size() < 2u || words[0] != eligibleIds || words[1] > eligibleIds || words.size() != 2u + words[1]) return false;
-        const auto ids = words.subspan(2u);
-        for (std::size_t index = 0; index < ids.size(); ++index) {
-            if (!PipelineSpecialization::IsDescriptorDerived(ids[index]) || (index != 0u && ids[index] <= ids[index - 1u])) return false;
+    [[nodiscard]] static bool Decode(std::span<const std::uint32_t> words, std::size_t eligibleIds, std::vector<Configuration>& configurations) {
+        if (words.size() < 2u || words[0] != eligibleIds || words[1] > MaxConfigurations) return false;
+        std::vector<Configuration> decoded;
+        std::size_t cursor = 2u;
+        for (std::uint32_t index = 0; index < words[1]; ++index) {
+            if (words.size() - cursor < 3u) return false;
+            Configuration configuration;
+            configuration.heap = words[cursor] | (static_cast<std::uint64_t>(words[cursor + 1u]) << 32u);
+            const auto count = words[cursor + 2u];
+            cursor += 3u;
+            if (count > eligibleIds || (words.size() - cursor) / 2u < count) return false;
+            for (std::uint32_t value = 0; value < count; ++value) {
+                const PipelineSpecializationConstant constant{words[cursor], words[cursor + 1u]};
+                cursor += 2u;
+                if (!PipelineSpecialization::IsDescriptorDerived(constant.id) || (!configuration.values.empty() && constant.id <= configuration.values.back().id)) return false;
+                configuration.values.push_back(constant);
+            }
+            if (std::ranges::find(decoded, configuration) != decoded.end()) return false;
+            decoded.push_back(std::move(configuration));
         }
-        varying.assign(ids.begin(), ids.end());
+        if (cursor != words.size()) return false;
+        configurations = std::move(decoded);
         return true;
     }
 
 private:
+    static std::shared_ptr<const Observed> Summarize(const std::vector<Configuration>& configurations) {
+        auto summary = std::make_shared<Observed>();
+        summary->configurations = configurations;
+        std::map<std::uint32_t, std::pair<std::uint32_t, std::size_t>> seen;
+        for (const auto& configuration : configurations) {
+            for (const auto& constant : configuration.values) {
+                const auto [found, inserted] = seen.try_emplace(constant.id, constant.value, 0u);
+                ++found->second.second;
+                if (!inserted && found->second.first != constant.value) found->second.second = configurations.size() + 1u;
+            }
+        }
+        for (const auto& [id, entry] : seen) {
+            if (entry.second != configurations.size()) summary->varying.push_back(id);
+        }
+        return summary;
+    }
+
     mutable std::mutex mutex;
     std::size_t eligibleIds = 0;
-    std::map<std::uint32_t, std::uint32_t> first;
-    std::vector<std::uint32_t> varying;
+    std::vector<Configuration> configurations;
+    std::shared_ptr<const Observed> observed;
     std::uint64_t generation = 0;
     std::function<void(const std::vector<std::uint32_t>&)> persist;
 };

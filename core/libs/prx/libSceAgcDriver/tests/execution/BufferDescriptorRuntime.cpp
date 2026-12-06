@@ -86,28 +86,30 @@ void Run(AgcDriver::VulkanDevice& device, bool registrationModules, bool coheren
         {"absent", 0, 128, false},
     }};
     std::optional<ShaderRecompiler::SpirvContentHash> module;
-    for (const auto& test : cases) {
-        Output.fill(Fill);
-        const auto input = test.present ? BufferDescriptor(Input.data() + test.baseOffset, test.records) : std::array<std::uint32_t, 4>{0u, 0u, 0u, 0x31016facu};
-        const auto output = BufferDescriptor(Output.data(), sizeof(Output));
-        std::copy(input.begin(), input.end(), userData.begin());
-        std::copy(output.begin(), output.end(), userData.begin() + 4);
-        ShaderRecompiler::SrtRuntime runtime{};
-        runtime.userData = userData;
-        const auto capture = ShaderRecompiler::CaptureResources(request, runtime, *handle);
-        const auto result = ShaderRecompiler::MaterializeShader(request, *capture, *handle);
-        Require(!result->registrationModule, "buffer descriptor runtime, " + mode + ", " + test.name + ": a compute shader was emitted in registration form");
-        if (runtimeTable) {
-            Require(std::any_of(result->bindings.begin(), result->bindings.end(), [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::SpecializationTable; }), "buffer descriptor runtime, " + mode + ", " + test.name + ": the module has no specialization table");
-            if (!module) module = result->spirv.ContentHash();
-            Require(result->spirv.ContentHash() == *module, "buffer descriptor runtime, " + mode + ", " + test.name + ": the V# built another module than the first case");
-        }
-        device.Dispatch(*result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(Code.data()));
-        device.WaitIdle();
-        for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
-            std::uint32_t expected = 0;
-            if (test.present && lane * 4u + 4u <= test.records) std::memcpy(&expected, Input.data() + test.baseOffset + lane * 4u, sizeof(expected));
-            Require(Output[lane] == expected, "buffer descriptor runtime, " + mode + ", " + test.name + ": lane " + std::to_string(lane) + " is " + Hex(Output[lane]) + ", expected " + Hex(expected));
+    for (std::uint32_t pass = 0; pass < (runtimeTable ? 2u : 1u); ++pass) {
+        for (const auto& test : cases) {
+            Output.fill(Fill);
+            const auto input = test.present ? BufferDescriptor(Input.data() + test.baseOffset, test.records) : std::array<std::uint32_t, 4>{0u, 0u, 0u, 0x31016facu};
+            const auto output = BufferDescriptor(Output.data(), sizeof(Output));
+            std::copy(input.begin(), input.end(), userData.begin());
+            std::copy(output.begin(), output.end(), userData.begin() + 4);
+            ShaderRecompiler::SrtRuntime runtime{};
+            runtime.userData = userData;
+            const auto capture = ShaderRecompiler::CaptureResources(request, runtime, *handle);
+            const auto result = ShaderRecompiler::MaterializeShader(request, *capture, *handle);
+            Require(!result->registrationModule, "buffer descriptor runtime, " + mode + ", " + test.name + ": a compute shader was emitted in registration form");
+            if (runtimeTable && pass == 1u) {
+                Require(std::any_of(result->bindings.begin(), result->bindings.end(), [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::SpecializationTable; }), "buffer descriptor runtime, " + mode + ", " + test.name + ": the module has no specialization table");
+                if (!module) module = result->spirv.ContentHash();
+                Require(result->spirv.ContentHash() == *module, "buffer descriptor runtime, " + mode + ", " + test.name + ": once every V# was seen, the V# built another module than the first case");
+            }
+            device.Dispatch(*result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(Code.data()));
+            device.WaitIdle();
+            for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+                std::uint32_t expected = 0;
+                if (test.present && lane * 4u + 4u <= test.records) std::memcpy(&expected, Input.data() + test.baseOffset + lane * 4u, sizeof(expected));
+                Require(Output[lane] == expected, "buffer descriptor runtime, " + mode + ", pass " + std::to_string(pass) + ", " + test.name + ": lane " + std::to_string(lane) + " is " + Hex(Output[lane]) + ", expected " + Hex(expected));
+            }
         }
     }
 }
@@ -353,24 +355,21 @@ void PersistedSubstitutes() {
 
 void PersistedVaryingSpecialization() {
     using ShaderRecompiler::VaryingSpecializationTable;
-    const std::vector<std::uint32_t> known{ShaderRecompiler::PipelineSpecialization::MipCountBase + 1u, ShaderRecompiler::PipelineSpecialization::CompareBase};
-    const auto words = VaryingSpecializationTable::Encode(known, 4u);
-    std::vector<std::uint32_t> decoded;
-    Require(VaryingSpecializationTable::Decode(words, 4u, decoded) && decoded == known, "learned varying constants do not survive Encode and Decode");
-    Require(!VaryingSpecializationTable::Decode(words, 5u, decoded), "a stored varying set of another constant count was accepted");
-    auto unsorted = words;
-    std::swap(unsorted[2], unsorted[3]);
-    Require(!VaryingSpecializationTable::Decode(unsorted, 4u, decoded), "a stored varying set out of order was accepted");
+    const auto mip = ShaderRecompiler::PipelineSpecialization::MipCountBase + 1u;
     VaryingSpecializationTable table(4u);
     std::vector<std::vector<std::uint32_t>> stored;
-    table.Seed(known, [&](const std::vector<std::uint32_t>& learned) { stored.push_back(learned); });
-    const std::vector<ShaderRecompiler::PipelineSpecializationConstant> constants{{known[0], 1u}, {known[1], 0u}};
-    Require(table.Observe(constants) == known && stored.empty(), "a seeded varying set was lost or stored again");
-    const auto grown = ShaderRecompiler::PipelineSpecialization::MipCountBase + 2u;
-    const std::vector<ShaderRecompiler::PipelineSpecializationConstant> firstValue{{grown, 3u}};
-    const std::vector<ShaderRecompiler::PipelineSpecializationConstant> secondValue{{grown, 4u}};
-    Require(table.Observe(firstValue).size() == 2u && stored.empty(), "a constant seen once was learned as varying");
-    Require(table.Observe(secondValue).size() == 3u && stored.size() == 1u && stored[0].size() == 3u, "a constant seen with two values was not learned and stored");
+    Require(table.Seed({}, [&](const std::vector<std::uint32_t>& words) { stored.push_back(words); }), "an empty seed of observed configurations was refused");
+    static_cast<void>(table.Observe(std::vector<ShaderRecompiler::PipelineSpecializationConstant>{{mip, 1u}}, 0u));
+    static_cast<void>(table.Observe(std::vector<ShaderRecompiler::PipelineSpecializationConstant>{{mip, 2u}}, 0u));
+    Require(stored.size() == 2u, "each new observed configuration was not stored");
+    std::vector<VaryingSpecializationTable::Configuration> decoded;
+    Require(VaryingSpecializationTable::Decode(stored.back(), 4u, decoded) && decoded == table.Snapshot()->configurations, "observed configurations do not survive Encode and Decode");
+    Require(!VaryingSpecializationTable::Decode(stored.back(), 5u, decoded), "stored configurations of another constant count were accepted");
+    VaryingSpecializationTable reseeded(4u);
+    std::vector<std::vector<std::uint32_t>> restored;
+    Require(reseeded.Seed(stored.back(), [&](const std::vector<std::uint32_t>& words) { restored.push_back(words); }) && reseeded.Snapshot()->varying == std::vector<std::uint32_t>{mip}, "reseeding lost the varying constant");
+    static_cast<void>(reseeded.Observe(std::vector<ShaderRecompiler::PipelineSpecializationConstant>{{mip, 1u}}, 0u));
+    Require(restored.empty(), "a reseeded configuration was stored again");
 }
 
 int main(int argc, char** argv) {
@@ -381,7 +380,7 @@ int main(int argc, char** argv) {
         if (!device) return VulkanTestSkipped;
         for (std::uint32_t index = 0; index < InputBytes; ++index) Input[index] = static_cast<std::uint8_t>(index * 41u + 3u + (index >> 3u));
         if (argc == 2 && std::string(argv[1]) == "--runtime-specialization") {
-            Run(*device, false, false, ShaderRecompiler::RuntimeSpecializationMode::Eager);
+            Run(*device, false, false, ShaderRecompiler::RuntimeSpecializationMode::Learned);
             std::puts("buffer descriptor runtime specialization tests passed");
             return 0;
         }

@@ -1511,7 +1511,7 @@ std::shared_ptr<const SpecializationTableLayout> specializationTableLayout(const
         std::lock_guard lock(mutex);
         if (const auto found = layouts.find(key); found != layouts.end()) return found->second;
     }
-    auto lowered = LowerSpecializationToTable(artifact.spirv.Words(), candidates, RuntimeAbi::DescriptorSet, specializationTableBinding());
+    auto lowered = AnalyzeSpecializationTable(artifact.spirv.Words(), candidates);
     auto layout = std::make_shared<SpecializationTableLayout>();
     layout->lowered = std::move(lowered.lowered);
     layout->refused = std::move(lowered.refused);
@@ -1529,7 +1529,78 @@ std::shared_ptr<const SpecializationTableLayout> specializationTableLayout(const
     return found->second;
 }
 
-PreparedDescriptorBinding specializationTablePreparedBinding(std::span<const PipelineSpecializationConstant> specialization, std::span<const std::uint32_t> ids) {
+std::uint64_t heapLayoutSignature(const DescriptorBindingPlan& plan) {
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    const auto mix = [&](std::uint64_t word) {
+        hash ^= word;
+        hash *= 0x100000001b3ull;
+    };
+    for (const auto& constant : plan.specialization) {
+        if (!PipelineSpecialization::IsDescriptorDerived(constant.id)) mix((static_cast<std::uint64_t>(constant.id) << 32u) | constant.value);
+    }
+    for (const auto& binding : plan.bindings) {
+        mix((static_cast<std::uint64_t>(binding.descriptor.binding) << 32u) | binding.descriptor.count);
+        mix(static_cast<std::uint64_t>(binding.descriptor.role));
+        mix(binding.resources.size());
+        for (const auto resource : binding.resources) mix(resource);
+    }
+    return hash;
+}
+
+struct RuntimeSelection {
+    std::shared_ptr<const SpecializationTableLayout> layout;
+    std::vector<std::uint32_t> configurations;
+    std::uint32_t row = 0;
+    bool uncompacted = false;
+};
+
+RuntimeSelection runtimeSelection(const CompiledShaderArtifact& artifact, const VaryingSpecializationTable::Observed& observed, std::span<const PipelineSpecializationConstant> specialization) {
+    RuntimeSelection selection;
+    if (observed.varying.empty()) return selection;
+    std::map<std::uint32_t, std::uint32_t> current;
+    for (const auto& constant : specialization) {
+        if (PipelineSpecialization::IsDescriptorDerived(constant.id) && !current.emplace(constant.id, constant.value).second) throw std::runtime_error("ShaderRecompiler: a binding plan supplies a descriptor-derived constant twice");
+    }
+    std::vector<std::uint32_t> candidates;
+    for (const auto id : observed.varying) {
+        if (current.contains(id)) candidates.push_back(id);
+    }
+    if (candidates.empty()) return selection;
+    auto layout = specializationTableLayout(artifact, candidates);
+    if (layout->lowered.empty()) return selection;
+    const auto valueOf = [](const VaryingSpecializationTable::Configuration& configuration, std::uint32_t id) -> std::optional<std::uint32_t> {
+        const auto found = std::ranges::lower_bound(configuration.values, id, {}, &PipelineSpecializationConstant::id);
+        return found != configuration.values.end() && found->id == id ? std::optional(found->value) : std::nullopt;
+    };
+    std::map<std::vector<std::uint32_t>, std::set<std::uint64_t>> rows;
+    for (const auto& configuration : observed.configurations) {
+        const bool matches = std::ranges::all_of(layout->refused, [&](const std::pair<std::uint32_t, SpecializationTableRefusal>& refused) { return valueOf(configuration, refused.first) == current.at(refused.first); });
+        if (!matches) continue;
+        std::vector<std::uint32_t> row;
+        row.reserve(layout->lowered.size());
+        for (const auto id : layout->lowered) {
+            const auto value = valueOf(configuration, id);
+            if (!value) break;
+            row.push_back(*value);
+        }
+        if (row.size() == layout->lowered.size()) rows[std::move(row)].insert(configuration.heap);
+    }
+    std::vector<std::uint32_t> currentRow;
+    for (const auto id : layout->lowered) currentRow.push_back(current.at(id));
+    const auto found = rows.find(currentRow);
+    if (rows.size() < 2u || found == rows.end()) return selection;
+    std::set<std::uint64_t> heaps;
+    for (const auto& [row, rowHeaps] : rows) {
+        if (row == currentRow) selection.row = static_cast<std::uint32_t>(selection.configurations.size() / currentRow.size());
+        selection.configurations.insert(selection.configurations.end(), row.begin(), row.end());
+        heaps.insert(rowHeaps.begin(), rowHeaps.end());
+    }
+    selection.uncompacted = heaps.size() > 1u;
+    selection.layout = std::move(layout);
+    return selection;
+}
+
+PreparedDescriptorBinding specializationTablePreparedBinding(std::uint32_t row) {
     PreparedDescriptorBinding entry{};
     auto& physical = entry.descriptor;
     physical.kind = DescriptorKind::StorageBuffer;
@@ -1537,12 +1608,7 @@ PreparedDescriptorBinding specializationTablePreparedBinding(std::span<const Pip
     physical.descriptorSet = RuntimeAbi::DescriptorSet;
     physical.binding = specializationTableBinding();
     physical.count = 1u;
-    physical.guestDescriptor.reserve(ids.size());
-    for (const auto id : ids) {
-        const auto found = std::ranges::find(specialization, id, &PipelineSpecializationConstant::id);
-        if (found == specialization.end()) throw std::runtime_error("ShaderRecompiler: a runtime specialization table names a constant the binding plan does not supply");
-        physical.guestDescriptor.push_back(found->value);
-    }
+    physical.guestDescriptor.push_back(row);
     return entry;
 }
 
@@ -1577,15 +1643,9 @@ struct SpecializedSpirv {
     SharedSpirv spirv;
 };
 
-std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target, std::span<const std::uint32_t> tableIds) {
+std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target, std::span<const std::uint32_t> tableIds, std::span<const std::uint32_t> tableConfigurations) {
     const StageClock clock(TranslationStage::Specialize);
     auto source = SpecializeVertexInputTypes(artifact, classes);
-    std::vector<std::uint32_t> loweredWords;
-    if (!tableIds.empty()) {
-        auto lowered = LowerSpecializationToTable(source.Words(), tableIds, RuntimeAbi::DescriptorSet, specializationTableBinding());
-        if (!std::ranges::equal(lowered.lowered, tableIds)) throw std::runtime_error("ShaderRecompiler: a runtime specialization table lowered other constants than its layout names");
-        loweredWords = std::move(lowered.words);
-    }
     std::map<std::uint32_t, std::uint32_t> supplied;
     for (const auto& constant : constants) {
         if (!supplied.emplace(constant.id, constant.value).second) throw std::runtime_error("duplicate prepared specialization ID");
@@ -1594,8 +1654,9 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
     std::set<std::uint32_t> retained;
     std::set<std::uint32_t> specializedIds;
     std::set<std::uint32_t> pushTypes;
+    std::set<std::uint32_t> selected;
     std::optional<std::uint32_t> replaySlotBytes;
-    const std::span<const std::uint32_t> words = tableIds.empty() ? std::span<const std::uint32_t>(source.Words()) : std::span<const std::uint32_t>(loweredWords);
+    const auto& words = source.Words();
     if (words.size() < 5u || words[0] != spv::MagicNumber) throw std::runtime_error("invalid prepared specialization module");
     for (std::size_t cursor = 5; cursor < words.size();) {
         const auto count = words[cursor] >> 16u;
@@ -1606,6 +1667,11 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
             if (PipelineSpecialization::IsDispatchSupplied(words[cursor + 3u])) {
                 if (supplied.contains(words[cursor + 3u])) throw std::runtime_error("a dispatch specialization value is supplied at dispatch, not prepared");
                 if (!retained.insert(words[cursor + 1u]).second) throw std::runtime_error("duplicate dispatch specialization");
+                cursor += count;
+                continue;
+            }
+            if (std::ranges::binary_search(tableIds, words[cursor + 3u])) {
+                if (!selected.insert(words[cursor + 1u]).second) throw std::runtime_error("duplicate runtime-selected specialization");
                 cursor += count;
                 continue;
             }
@@ -1649,7 +1715,7 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
     for (std::size_t cursor = 5; cursor < words.size();) {
         const auto count = words[cursor] >> 16u;
         const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
-        if ((op == spv::OpSpecConstant && count == 4u && retained.contains(words[cursor + 2u])) || (op == spv::OpDecorate && count == 4u && words[cursor + 2u] == spv::DecorationSpecId && retained.contains(words[cursor + 1u]))) {
+        if (((op == spv::OpSpecConstant || op == spv::OpSpecConstantTrue || op == spv::OpSpecConstantFalse) && count >= 3u && selected.contains(words[cursor + 2u])) || (op == spv::OpSpecConstant && count == 4u && retained.contains(words[cursor + 2u])) || (op == spv::OpDecorate && count == 4u && words[cursor + 2u] == spv::DecorationSpecId && (retained.contains(words[cursor + 1u]) || selected.contains(words[cursor + 1u])))) {
             keep(cursor, cursor + count);
         } else if (op == spv::OpSpecConstant) {
             const auto found = count == 4u ? values.find(words[cursor + 2u]) : values.end();
@@ -1667,6 +1733,11 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
         cursor += count;
     }
     flushKept(words.size());
+    if (!tableIds.empty()) {
+        auto lowered = LowerSpecializationToSelection(materialized, tableIds, tableConfigurations, RuntimeAbi::DescriptorSet, specializationTableBinding());
+        if (selected.size() != tableIds.size()) throw std::runtime_error("ShaderRecompiler: a runtime specialization table names constants the module does not declare");
+        materialized = std::move(lowered.words);
+    }
     materialized = SpecializeFragmentOutputs(SpecializeSpirv(std::move(materialized)), constants, specializedIds);
 #if ANYPS5_ENABLE_SPIRV_TOOLS
     materialized = ValidateAndOptimizeSpirv(materialized, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, true, retained.empty());
@@ -1767,7 +1838,7 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
     return materialized;
 }
 
-std::vector<std::byte> specializedCacheKey(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target, std::span<const std::uint32_t> tableIds) {
+std::vector<std::byte> specializedCacheKey(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target, std::span<const std::uint32_t> tableIds, std::span<const std::uint32_t> tableConfigurations) {
     constexpr std::string_view tag = "specialized-spirv";
     std::vector<std::byte> key(tag.size());
     std::memcpy(key.data(), tag.data(), tag.size());
@@ -1820,17 +1891,19 @@ std::vector<std::byte> specializedCacheKey(const CompiledShaderArtifact& artifac
     if (!tableIds.empty()) {
         put(tableIds.size());
         for (const auto id : tableIds) put(id);
+        put(tableConfigurations.size());
+        for (const auto value : tableConfigurations) put(value);
     }
     return key;
 }
 
-std::vector<std::uint32_t> cachedSpecializeWords(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target, std::span<const std::uint32_t> tableIds) {
+std::vector<std::uint32_t> cachedSpecializeWords(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target, std::span<const std::uint32_t> tableIds, std::span<const std::uint32_t> tableConfigurations) {
     static const bool enabled = std::getenv("APS5_NO_SPECIALIZED_CACHE") == nullptr && ShaderDiskCache::Enabled();
-    if (!enabled) return specializeWords(artifact, classes, constants, target, tableIds);
-    auto key = specializedCacheKey(artifact, classes, constants, target, tableIds);
+    if (!enabled) return specializeWords(artifact, classes, constants, target, tableIds, tableConfigurations);
+    auto key = specializedCacheKey(artifact, classes, constants, target, tableIds, tableConfigurations);
     std::vector<std::uint32_t> words;
     if (ShaderDiskCache::LoadSpecialized(key, words)) return words;
-    words = specializeWords(artifact, classes, constants, target, tableIds);
+    words = specializeWords(artifact, classes, constants, target, tableIds, tableConfigurations);
     ShaderDiskCache::StoreSpecialized(std::move(key), words);
     return words;
 }
@@ -1857,8 +1930,8 @@ void keepSpecializedWords(const SharedSpirv& spirv) {
     }
 }
 
-SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target, std::span<const std::uint32_t> tableIds) {
-    auto materialized = cachedSpecializeWords(artifact, classes, constants, target, tableIds);
+SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target, std::span<const std::uint32_t> tableIds, std::span<const std::uint32_t> tableConfigurations) {
+    auto materialized = cachedSpecializeWords(artifact, classes, constants, target, tableIds, tableConfigurations);
     if (!tableIds.empty()) runtimeSpecializationTotals().modules.fetch_add(1, std::memory_order_relaxed);
     auto module = std::make_shared<SpecializedModule>();
     std::map<std::uint32_t, std::uint32_t> supplied;
@@ -1901,11 +1974,11 @@ SpecializedRebuilds& specializedRebuilds() {
     return rebuilds;
 }
 
-SharedSpirv specializedWords(const SpecializedModule& module, const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target, std::span<const std::uint32_t> tableIds) {
+SharedSpirv specializedWords(const SpecializedModule& module, const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target, std::span<const std::uint32_t> tableIds, std::span<const std::uint32_t> tableConfigurations) {
     std::lock_guard lock(module.mutex);
     if (auto spirv = module.spirv.Lock(); !spirv.empty()) return spirv;
     const auto started = std::chrono::steady_clock::now();
-    auto spirv = InternSpirv(cachedSpecializeWords(artifact, classes, constants, target, tableIds));
+    auto spirv = InternSpirv(cachedSpecializeWords(artifact, classes, constants, target, tableIds, tableConfigurations));
     auto& rebuilds = specializedRebuilds();
     rebuilds.count.fetch_add(1, std::memory_order_relaxed);
     rebuilds.words.fetch_add(spirv.size(), std::memory_order_relaxed);
@@ -2086,7 +2159,7 @@ std::shared_ptr<PreparedBindingPlan> preparedBindingPlan(const CompiledVariant& 
     return plan;
 }
 
-SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target, std::span<const std::uint32_t> tableIds = {}) {
+SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target, std::span<const std::uint32_t> tableIds = {}, std::span<const std::uint32_t> tableConfigurations = {}) {
     struct ModuleKeyStorage {};
     auto& key = HostThreadLocal<std::vector<std::uint64_t>, ModuleKeyStorage>();
     key.clear();
@@ -2094,7 +2167,10 @@ SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::s
     for (const auto& constant : constants) key.push_back(moduleKeyWord(constant));
     if (!tableIds.empty()) {
         key.push_back(~std::uint64_t{0});
+        key.push_back(tableIds.size());
         key.insert(key.end(), tableIds.begin(), tableIds.end());
+        key.push_back(tableConfigurations.size());
+        key.insert(key.end(), tableConfigurations.begin(), tableConfigurations.end());
     }
     static PrimedSharedMutex mutex;
     static std::map<std::vector<std::uint64_t>, std::shared_ptr<SpecializedModuleEntry>> modules;
@@ -2111,7 +2187,7 @@ SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::s
     SharedSpirv built;
     runOnce(*entry, [&] {
         try {
-            auto specialized = buildSpecializedModule(artifact, classes, constants, target, tableIds);
+            auto specialized = buildSpecializedModule(artifact, classes, constants, target, tableIds, tableConfigurations);
             entry->module = std::move(specialized.module);
             built = std::move(specialized.spirv);
         } catch (...) {
@@ -2119,7 +2195,7 @@ SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::s
         }
     });
     if (entry->failure) std::rethrow_exception(entry->failure);
-    if (built.empty()) built = specializedWords(*entry->module, artifact, classes, constants, target, tableIds);
+    if (built.empty()) built = specializedWords(*entry->module, artifact, classes, constants, target, tableIds, tableConfigurations);
     return {entry->module, std::move(built)};
 }
 
@@ -2261,25 +2337,17 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         result.userDataRegisterReads |= reg >= request.context.userDataBaseRegister && index < 64u ? std::uint64_t{1} << index : ~std::uint64_t{0};
     }
     const bool runtimeTable = request.shader.stage == ShaderStage::Compute && request.target.runtimeSpecialization != RuntimeSpecializationMode::Off && !artifact.registrationModule && artifact.spirv.size() >= request.target.runtimeSpecializationMinWords;
-    const auto plan = preparedBindingPlan(variant, snapshot, request.context.pixel ? std::span<const std::uint8_t>(request.context.pixel->targetExportMapping) : std::span<const std::uint8_t>{}, request.target.registrationModules, substitutes, request.target.shaderImageMinLod, request.target.storageReadFormats, runtimeTable);
-    std::shared_ptr<const SpecializationTableLayout> tableLayout;
-    if (runtimeTable) {
-        std::vector<std::uint32_t> candidates;
-        for (const auto& constant : plan->bindings.specialization) {
-            if (PipelineSpecialization::IsDescriptorDerived(constant.id)) candidates.push_back(constant.id);
-        }
-        std::ranges::sort(candidates);
-        candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
-        if (request.target.runtimeSpecialization == RuntimeSpecializationMode::Learned) {
-            const auto varying = variant.varying != nullptr ? variant.varying->Observe(plan->bindings.specialization) : std::vector<std::uint32_t>{};
-            std::vector<std::uint32_t> learned;
-            std::ranges::set_intersection(candidates, varying, std::back_inserter(learned));
-            candidates = std::move(learned);
-        }
-        if (!candidates.empty()) tableLayout = specializationTableLayout(artifact, candidates);
+    const auto exports = request.context.pixel ? std::span<const std::uint8_t>(request.context.pixel->targetExportMapping) : std::span<const std::uint8_t>{};
+    auto plan = preparedBindingPlan(variant, snapshot, exports, request.target.registrationModules, substitutes, request.target.shaderImageMinLod, request.target.storageReadFormats, false);
+    RuntimeSelection selection;
+    if (runtimeTable && variant.varying != nullptr) {
+        const auto observed = variant.varying->Observe(plan->bindings.specialization, heapLayoutSignature(plan->bindings));
+        selection = runtimeSelection(artifact, *observed, plan->bindings.specialization);
+        if (selection.uncompacted) plan = preparedBindingPlan(variant, snapshot, exports, request.target.registrationModules, substitutes, request.target.shaderImageMinLod, request.target.storageReadFormats, true);
     }
-    const auto tableIds = tableLayout != nullptr ? std::span<const std::uint32_t>(tableLayout->lowered) : std::span<const std::uint32_t>{};
-    const auto tableMasked = tableIds.empty() ? std::span<const std::uint32_t>{} : std::span<const std::uint32_t>(tableLayout->masked);
+    const auto tableIds = selection.layout != nullptr ? std::span<const std::uint32_t>(selection.layout->lowered) : std::span<const std::uint32_t>{};
+    const auto tableConfigurations = std::span<const std::uint32_t>(selection.configurations);
+    const auto tableMasked = tableIds.empty() ? std::span<const std::uint32_t>{} : std::span<const std::uint32_t>(selection.layout->masked);
     const DescriptorBindingPlan* bindingPlan = &plan->bindings;
     std::shared_ptr<PreparedModuleEntry> entry;
     struct LocalModuleKeyStorage {};
@@ -2337,7 +2405,10 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     }
     if (!tableIds.empty()) {
         moduleKey.push_back(~0u);
+        moduleKey.push_back(static_cast<std::uint32_t>(tableIds.size()));
         moduleKey.insert(moduleKey.end(), tableIds.begin(), tableIds.end());
+        moduleKey.push_back(static_cast<std::uint32_t>(tableConfigurations.size()));
+        moduleKey.insert(moduleKey.end(), tableConfigurations.begin(), tableConfigurations.end());
     }
     if (!plan->bindings.specialization.empty() || variant.bindings.layout.UsesPushData() || !artifact.vertexInputPatches.empty() || request.context.pixel || depthRemap || request.shader.stage == ShaderStage::Mesh || artifact.bindlessHeap) {
         {
@@ -2379,7 +2450,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
                     constants.push_back({first + 5u, kind});
                 }
             }
-            return artifact.registrationModule && plan->bindings.specialization.empty() ? registrationModule(artifact.variantId, moduleKey, [&] { return specializeModule(variant.artifact, vertexClasses, constants, request.target); }) : specializeModule(variant.artifact, vertexClasses, constants, request.target, tableIds);
+            return artifact.registrationModule && plan->bindings.specialization.empty() ? registrationModule(artifact.variantId, moduleKey, [&] { return specializeModule(variant.artifact, vertexClasses, constants, request.target); }) : specializeModule(variant.artifact, vertexClasses, constants, request.target, tableIds, tableConfigurations);
         };
         SharedSpirv built;
         const auto prepare = [&] {
@@ -2389,7 +2460,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
             DescriptorBindingPlan withTable;
             if (!tableIds.empty()) {
                 withTable = plan->bindings;
-                withTable.bindings.push_back(specializationTablePreparedBinding(plan->bindings.specialization, tableIds));
+                withTable.bindings.push_back(specializationTablePreparedBinding(selection.row));
             }
             auto selected = DescriptorBindingBuilder{}.Select(tableIds.empty() ? plan->bindings : withTable, module->bindings);
             entry->bindings = std::move(selected);
@@ -2502,15 +2573,14 @@ void attachVaryingSpecialization(CompiledVariant& variant) {
         static const bool persisted = ShaderDiskCache::Enabled();
         static const auto minimumWords = RuntimeSpecializationMinWords();
         if (persisted && variant.artifact.spirv.size() >= minimumWords) {
-            constexpr std::string_view tag = "runtime-specialization";
+            constexpr std::string_view tag = "runtime-specialization-configurations";
             std::vector<std::byte> key(tag.size() + 3u * sizeof(std::uint64_t));
             std::memcpy(key.data(), tag.data(), tag.size());
             const std::uint64_t parts[] = {hash.low, hash.high, eligible.size()};
             std::memcpy(key.data() + tag.size(), parts, sizeof(parts));
             std::vector<std::uint32_t> stored;
-            std::vector<std::uint32_t> seed;
-            if (ShaderDiskCache::LoadSpecialized(key, stored) && !VaryingSpecializationTable::Decode(stored, eligible.size(), seed)) seed.clear();
-            table->Seed(seed, [key = std::move(key), count = eligible.size()](const std::vector<std::uint32_t>& learned) { ShaderDiskCache::StoreSpecialized(key, VaryingSpecializationTable::Encode(learned, count)); });
+            if (!ShaderDiskCache::LoadSpecialized(key, stored)) stored.clear();
+            static_cast<void>(table->Seed(stored, [key = std::move(key)](const std::vector<std::uint32_t>& encoded) { ShaderDiskCache::StoreSpecialized(key, encoded); }));
         }
     }
     variant.varying = table;
@@ -2566,9 +2636,8 @@ RuntimeSpecializationMode RuntimeSpecializationRequested() {
     const char* value = std::getenv("APS5_RUNTIME_SPECIALIZATION");
     if (value == nullptr || *value == '\0') return RuntimeSpecializationMode::Off;
     const std::string_view text(value);
-    if (text == "eager") return RuntimeSpecializationMode::Eager;
-    if (text == "learned") return RuntimeSpecializationMode::Learned;
-    throw std::runtime_error("ShaderRecompiler: APS5_RUNTIME_SPECIALIZATION must be eager or learned, not " + std::string(text));
+    if (text == "learned" || text == "eager") return RuntimeSpecializationMode::Learned;
+    throw std::runtime_error("ShaderRecompiler: APS5_RUNTIME_SPECIALIZATION must be learned (or its alias eager), not " + std::string(text));
 }
 
 std::uint32_t RuntimeSpecializationMinWords() {

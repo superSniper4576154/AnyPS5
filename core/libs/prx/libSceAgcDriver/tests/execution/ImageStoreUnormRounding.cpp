@@ -384,7 +384,7 @@ void CheckTexels(const std::uint8_t* texels, const Format& format) {
 
 void RuntimeSpecialization(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
     auto target = device.Target();
-    target.runtimeSpecialization = ShaderRecompiler::RuntimeSpecializationMode::Eager;
+    target.runtimeSpecialization = ShaderRecompiler::RuntimeSpecializationMode::Learned;
     target.runtimeSpecializationMinWords = 0u;
     const auto& unorm = Formats.front();
     const auto& floating = Cases.at(6);
@@ -395,8 +395,15 @@ void RuntimeSpecialization(AgcDriver::VulkanDevice& device, std::uint8_t* texels
     const auto floatModule = StoreCase(device, target, texels, floating);
     const auto mismatch = CaseMismatch(texels, floating, 2u, "compute shader, runtime specialization table");
     Require(mismatch.empty(), mismatch);
-    Require(unormModule == floatModule, "image store unorm rounding: with runtime specialization an 8-bit UNORM and a 32-bit float store built two modules");
-    Require(device.ComputePipelinesCreated() == created + 1u, "image store unorm rounding: with runtime specialization an 8-bit UNORM and a 32-bit float store built " + std::to_string(device.ComputePipelinesCreated() - created) + " compute pipelines, expected one");
+    Require(unormModule != floatModule, "image store unorm rounding: with runtime specialization a second store format kept the module folded for the first");
+    const auto sharedModule = Store(device, target, texels, unorm);
+    CheckTexels(texels, unorm);
+    Require(sharedModule == floatModule, "image store unorm rounding: with runtime specialization an 8-bit UNORM and a 32-bit float store do not share one module once both were seen");
+    const auto again = StoreCase(device, target, texels, floating);
+    const auto mismatchAgain = CaseMismatch(texels, floating, 2u, "compute shader, runtime specialization table, again");
+    Require(mismatchAgain.empty(), mismatchAgain);
+    Require(again == floatModule, "image store unorm rounding: with runtime specialization the 32-bit float store left the shared module");
+    Require(device.ComputePipelinesCreated() == created + 2u, "image store unorm rounding: with runtime specialization an 8-bit UNORM and a 32-bit float store built " + std::to_string(device.ComputePipelinesCreated() - created) + " compute pipelines, expected the folded first one and one shared");
 }
 
 }

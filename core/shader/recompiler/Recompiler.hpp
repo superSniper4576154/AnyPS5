@@ -388,7 +388,6 @@ struct TessellationTargetLimits {
 
 enum class RuntimeSpecializationMode : std::uint8_t {
     Off,
-    Eager,
     Learned
 };
 

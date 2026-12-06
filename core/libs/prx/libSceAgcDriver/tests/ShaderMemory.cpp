@@ -58,6 +58,7 @@
 #include <new>
 #include <chrono>
 #include <thread>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -7882,6 +7883,15 @@ void verifyRuntimeImageDescriptors() {
     require(denied.result && denied.result->bindlessHeap && denied.result->runtimeImageShader == 0u && !denied.result->bindlessTables.empty() && !SnapshotTablesEmpty(denied.capture->snapshot), "run-time image descriptors: a denied program did not go back to the captured table");
 }
 
+void requireSameBindings(const ShaderRecompiler::RecompileResult& left, const ShaderRecompiler::RecompileResult& right, const std::string& message) {
+    require(left.bindings.size() == right.bindings.size(), (message + ": another binding count").c_str());
+    for (std::size_t binding = 0; binding < left.bindings.size() && binding < right.bindings.size(); ++binding) {
+        const auto& a = left.bindings[binding];
+        const auto& b = right.bindings[binding];
+        require(a.binding == b.binding && a.count == b.count && a.role == b.role && a.kind == b.kind, (message + ": another binding layout").c_str());
+    }
+}
+
 void verifyRuntimeSpecialization() {
     using namespace ShaderRecompiler;
     static TableTexture textures[2];
@@ -7900,10 +7910,13 @@ void verifyRuntimeSpecialization() {
         return value;
     };
     const std::array<std::array<std::uint32_t, 8>, 3> descriptors{TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D), TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D), std::array<std::uint32_t, 8>{}};
-    const std::array<const char*, 3> names{"an 8888 UNORM T#", "a 32 UINT T#", "a null T#"};
     const auto compile = [&](RuntimeSpecializationMode mode, std::size_t index) {
         heap[0] = descriptors[index];
         return CompileTable(request(mode));
+    };
+    const auto row = [](const RecompileResult& result) {
+        const auto* table = TableBinding(result, DescriptorRole::SpecializationTable);
+        return table != nullptr && table->guestDescriptor.size() == 1u ? std::optional(table->guestDescriptor[0]) : std::nullopt;
     };
 
     const auto unorm = compile(RuntimeSpecializationMode::Off, 0u);
@@ -7911,76 +7924,89 @@ void verifyRuntimeSpecialization() {
     require(unorm.result && uint.result && unorm.result->spirv.ContentHash() != uint.result->spirv.ContentHash(), "runtime specialization: with the switch off an 8888 UNORM and a 32 UINT T# already share a module, so the test proves nothing");
     require(TableBinding(*unorm.result, DescriptorRole::SpecializationTable) == nullptr, "runtime specialization: with the switch off a module has a specialization table");
 
-    std::vector<TableCompiled> eager;
-    for (std::size_t index = 0; index < descriptors.size(); ++index) eager.push_back(compile(RuntimeSpecializationMode::Eager, index));
-    const auto& first = *eager.front().result;
-    const auto* firstTable = TableBinding(first, DescriptorRole::SpecializationTable);
-    require(firstTable != nullptr && firstTable->count == 1u && firstTable->kind == DescriptorKind::StorageBuffer && !firstTable->guestDescriptor.empty() && firstTable->binding == RuntimeAbi::SpecializationTableBinding(RuntimeAbi::Stage::Main), "runtime specialization: the eager module has no well-formed specialization table binding");
-    for (std::size_t index = 1; index < eager.size(); ++index) {
-        const auto& result = *eager[index].result;
-        const std::string name = names[index];
-        require(result.spirv.ContentHash() == first.spirv.ContentHash(), ("runtime specialization: " + name + " built another module than an 8888 UNORM T#").c_str());
-        require(result.specializationId == first.specializationId, ("runtime specialization: " + name + " has another specialization ID than an 8888 UNORM T#").c_str());
-        require(result.bindings.size() == first.bindings.size(), ("runtime specialization: " + name + " has another binding count than an 8888 UNORM T#").c_str());
-        for (std::size_t binding = 0; binding < result.bindings.size() && binding < first.bindings.size(); ++binding) {
-            require(result.bindings[binding].binding == first.bindings[binding].binding && result.bindings[binding].count == first.bindings[binding].count, ("runtime specialization: " + name + " changed the binding layout").c_str());
-        }
-        const auto* table = TableBinding(result, DescriptorRole::SpecializationTable);
-        require(table != nullptr && table->guestDescriptor.size() == firstTable->guestDescriptor.size(), ("runtime specialization: " + name + " has a table of another width").c_str());
-        require(table != nullptr && table->guestDescriptor != firstTable->guestDescriptor, ("runtime specialization: " + name + " left the table words of an 8888 UNORM T#").c_str());
+    const auto first = compile(RuntimeSpecializationMode::Learned, 0u);
+    require(first.result && first.result->spirv.ContentHash() == unorm.result->spirv.ContentHash() && first.result->spirv.size() == unorm.result->spirv.size(), "runtime specialization: a program seen with one configuration built another module than with the switch off");
+    require(first.result->specialization == unorm.result->specialization, "runtime specialization: a program seen with one configuration has other specialization constants than with the switch off");
+    require(TableBinding(*first.result, DescriptorRole::SpecializationTable) == nullptr, "runtime specialization: a program seen with one configuration has a specialization table");
+    requireSameBindings(*first.result, *unorm.result, "runtime specialization: a program seen with one configuration does not keep the compacted bindings of the switch off");
+
+    const auto shared = compile(RuntimeSpecializationMode::Learned, 1u);
+    const auto back = compile(RuntimeSpecializationMode::Learned, 0u);
+    require(shared.result && back.result, "runtime specialization: the shared module did not compile");
+    const auto sharedRow = row(*shared.result);
+    const auto backRow = row(*back.result);
+    require(sharedRow && backRow && *sharedRow != *backRow && *sharedRow < 2u && *backRow < 2u, "runtime specialization: two configurations do not select two rows of a one-word table");
+    require(back.result->spirv.ContentHash() == shared.result->spirv.ContentHash() && back.result->specializationId == shared.result->specializationId, "runtime specialization: an 8888 UNORM and a 32 UINT T# do not share one module once both were seen");
+    requireSameBindings(*back.result, *shared.result, "runtime specialization: the two configurations of the shared module");
+    const auto larger = std::max(unorm.result->spirv.size(), uint.result->spirv.size());
+    const auto smaller = std::min(unorm.result->spirv.size(), uint.result->spirv.size());
+    const auto words = shared.result->spirv.size();
+    std::cout << "runtime specialization words: 8888 UNORM " << unorm.result->spirv.size() << ", 32 UINT " << uint.result->spirv.size() << ", shared " << words << '\n';
+    require(words <= larger + smaller / 2u, ("runtime specialization: the shared module has " + std::to_string(words) + " words, more than the larger folded module (" + std::to_string(larger) + ") and half the smaller one (" + std::to_string(smaller) + ")").c_str());
+
+    const auto third = compile(RuntimeSpecializationMode::Learned, 2u);
+    require(third.result && third.result->spirv.ContentHash() != shared.result->spirv.ContentHash() && row(*third.result).has_value(), "runtime specialization: a third configuration did not build a module with a table");
+    const auto unormAgain = compile(RuntimeSpecializationMode::Learned, 0u);
+    const auto uintAgain = compile(RuntimeSpecializationMode::Learned, 1u);
+    const auto thirdAgain = compile(RuntimeSpecializationMode::Learned, 2u);
+    std::set<std::uint32_t> rows;
+    for (const auto* result : {third.result.get(), unormAgain.result.get(), uintAgain.result.get()}) {
+        require(result != nullptr && result->spirv.ContentHash() == third.result->spirv.ContentHash(), "runtime specialization: after a third configuration the program built more than one more module");
+        if (result != nullptr && row(*result)) rows.insert(*row(*result));
     }
-    const auto again = compile(RuntimeSpecializationMode::Eager, 0u);
-    const auto* againTable = TableBinding(*again.result, DescriptorRole::SpecializationTable);
-    require(againTable != nullptr && againTable->guestDescriptor == firstTable->guestDescriptor, "runtime specialization: the same T# gave other table words");
+    require(rows.size() == 3u && thirdAgain.result && row(*thirdAgain.result) == row(*third.result), "runtime specialization: three configurations do not select three stable rows");
 
     std::vector<std::uint64_t> offKey;
-    std::vector<std::uint64_t> eagerKey;
+    std::vector<std::uint64_t> learnedKey;
     RecompileCacheKey::Build(request(RuntimeSpecializationMode::Off), offKey);
-    RecompileCacheKey::Build(request(RuntimeSpecializationMode::Eager), eagerKey);
-    require(offKey == eagerKey, "runtime specialization: the switch changed the recompile cache key");
+    RecompileCacheKey::Build(request(RuntimeSpecializationMode::Learned), learnedKey);
+    require(offKey == learnedKey, "runtime specialization: the switch changed the recompile cache key");
 }
 
 void verifyLearnedRuntimeSpecialization() {
     using namespace ShaderRecompiler;
-    static TableTexture textures[2];
-    alignas(4096) static TableGuest guest;
-    auto& heap = guest.heap;
-    std::fill(heap.begin(), heap.end(), std::array<std::uint32_t, 8>{});
-    FillTableSrt(guest, heap.data(), 32u, 4u);
-    const auto userData = TableUserData(guest);
-    auto directCode = TableWholeCode;
-    directCode[8] = 0xbe900380u;
-    directCode[9] = 0xbf800000u;
-    const auto unormT = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
-    const auto uintT = TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D);
-    const auto compile = [&](RuntimeSpecializationMode mode, const std::array<std::uint32_t, 8>& descriptor) {
-        heap[0] = descriptor;
-        auto value = TableRequest(directCode, userData);
-        value.target.runtimeSpecialization = mode;
-        value.target.runtimeSpecializationMinWords = 0u;
-        return CompileTable(value);
-    };
+    using Table = VaryingSpecializationTable;
+    const auto mip = PipelineSpecialization::MipCountBase + 1u;
+    const auto compare = PipelineSpecialization::CompareBase;
+    const auto index = PipelineSpecialization::DescriptorIndex(1u, 0u);
+    const std::vector<PipelineSpecializationConstant> a{{compare, 1u}, {mip, 2u}, {index, 0u}, {PipelineSpecialization::ExportBase, 3u}};
+    const std::vector<PipelineSpecializationConstant> b{{mip, 3u}, {compare, 1u}, {index, 0u}};
+    const std::vector<PipelineSpecializationConstant> c{{mip, 3u}, {compare, 1u}, {index, 1u}};
+    const auto describedA = Table::Describe(a, 7u);
+    require(describedA.values.size() == 2u && describedA.values[0].id == mip && describedA.values[1].id == compare && describedA.heap == 7u, "learned runtime specialization: a configuration keeps other than its descriptor-derived constants and heap layout, or out of order");
+    require(!(Table::Describe(b, 7u) == Table::Describe(b, 8u)), "learned runtime specialization: two heap layouts of the same values are one configuration");
 
-    const auto eagerUnorm = compile(RuntimeSpecializationMode::Eager, unormT);
-    const auto eagerUint = compile(RuntimeSpecializationMode::Eager, uintT);
-    const auto* eagerUnormTable = TableBinding(*eagerUnorm.result, DescriptorRole::SpecializationTable);
-    const auto* eagerUintTable = TableBinding(*eagerUint.result, DescriptorRole::SpecializationTable);
-    require(eagerUnormTable != nullptr && eagerUintTable != nullptr && eagerUnormTable->guestDescriptor.size() == eagerUintTable->guestDescriptor.size(), "learned runtime specialization: the eager modules have no comparable tables");
-    std::size_t differing = 0;
-    for (std::size_t word = 0; word < eagerUnormTable->guestDescriptor.size(); ++word) differing += eagerUnormTable->guestDescriptor[word] != eagerUintTable->guestDescriptor[word] ? 1u : 0u;
-    require(differing != 0u, "learned runtime specialization: an 8888 UNORM and a 32 UINT T# share every table word, so the test proves nothing");
+    Table table(4u);
+    std::vector<std::vector<std::uint32_t>> stored;
+    require(table.Seed({}, [&](const std::vector<std::uint32_t>& words) { stored.push_back(words); }), "learned runtime specialization: an empty seed was refused");
+    const auto once = table.Observe(a, 7u);
+    require(once->configurations.size() == 1u && once->varying.empty() && stored.size() == 1u, "learned runtime specialization: one configuration is not recorded without varying constants");
+    require(table.Observe(a, 7u)->configurations.size() == 1u && stored.size() == 1u, "learned runtime specialization: a configuration seen again was recorded twice");
+    const auto twice = table.Observe(b, 7u);
+    require(twice->configurations.size() == 2u && twice->varying == std::vector<std::uint32_t>{mip} && stored.size() == 2u, "learned runtime specialization: a second value is not learned as the only varying constant");
+    const auto generation = table.Generation();
 
-    const auto first = compile(RuntimeSpecializationMode::Learned, unormT);
-    require(first.result && TableBinding(*first.result, DescriptorRole::SpecializationTable) == nullptr, "learned runtime specialization: the first T# seen already has a specialization table");
-    const auto learned = compile(RuntimeSpecializationMode::Learned, uintT);
-    const auto* learnedTable = TableBinding(*learned.result, DescriptorRole::SpecializationTable);
-    require(learnedTable != nullptr && learnedTable->guestDescriptor.size() == differing, "learned runtime specialization: a T# that differs from the first did not get a table of exactly the differing constants");
-    require(learned.result->spirv.ContentHash() != first.result->spirv.ContentHash(), "learned runtime specialization: learning a varying constant kept the folded module");
-    const auto back = compile(RuntimeSpecializationMode::Learned, unormT);
-    const auto* backTable = TableBinding(*back.result, DescriptorRole::SpecializationTable);
-    require(back.result->spirv.ContentHash() == learned.result->spirv.ContentHash(), "learned runtime specialization: the first T# did not move to the learned module");
-    require(back.result->specializationId == learned.result->specializationId, "learned runtime specialization: the first T# has another specialization ID than the learned module");
-    require(backTable != nullptr && backTable->guestDescriptor.size() == differing && backTable->guestDescriptor != learnedTable->guestDescriptor, "learned runtime specialization: the first T# did not carry its own values in a table of the learned width");
+    Table reseeded(4u);
+    std::vector<std::vector<std::uint32_t>> restored;
+    require(reseeded.Seed(stored.back(), [&](const std::vector<std::uint32_t>& words) { restored.push_back(words); }), "learned runtime specialization: a stored set of configurations was refused");
+    const auto seeded = reseeded.Snapshot();
+    require(seeded->configurations == twice->configurations && seeded->varying == twice->varying, "learned runtime specialization: reseeding lost configurations");
+    require(reseeded.Generation() != 0u, "learned runtime specialization: reseeding left the memo generation of an empty table");
+    require(reseeded.Observe(b, 7u)->configurations.size() == 2u && restored.empty(), "learned runtime specialization: a reseeded configuration was stored again");
+    require(reseeded.Observe(c, 8u)->configurations.size() == 3u && restored.size() == 1u, "learned runtime specialization: a new configuration after reseeding was not stored");
+    require(generation != 0u && table.Generation() == generation, "learned runtime specialization: the original table changed");
+
+    std::vector<Table::Configuration> decoded;
+    require(!Table::Decode(stored.back(), 5u, decoded), "learned runtime specialization: a stored set for another constant count was accepted");
+    auto truncated = stored.back();
+    truncated.pop_back();
+    require(!Table::Decode(truncated, 4u, decoded), "learned runtime specialization: a truncated stored set was accepted");
+    Table refused(4u);
+    require(!refused.Seed(truncated, {}) && refused.Snapshot()->configurations.empty(), "learned runtime specialization: a damaged stored set seeded configurations");
+
+    Table capped(4u);
+    for (std::uint32_t value = 0; value < Table::MaxConfigurations + 4u; ++value) static_cast<void>(capped.Observe(std::vector<PipelineSpecializationConstant>{{mip, value}}, 0u));
+    require(capped.Snapshot()->configurations.size() == Table::MaxConfigurations, "learned runtime specialization: the table recorded more configurations than its cap");
 }
 
 void verifyDescriptorPhis() {
