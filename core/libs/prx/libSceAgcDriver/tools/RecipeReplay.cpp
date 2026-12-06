@@ -41,6 +41,7 @@ struct Options {
     bool pipelines = true;
     bool validate = true;
     bool probedTarget = true;
+    bool disableOptimization = false;
 };
 
 Options Parse(int argc, char** argv) {
@@ -75,6 +76,7 @@ Options Parse(int argc, char** argv) {
         else if (argument == "--no-pipeline") result.pipelines = false;
         else if (argument == "--no-validate") result.validate = false;
         else if (argument == "--compile-only-target") result.probedTarget = false;
+        else if (argument == "--disable-optimization") result.disableOptimization = true;
         else if (argument.starts_with("--")) throw std::runtime_error("unknown argument: " + std::string(argument));
         else result.sources.emplace_back(std::string(argument));
     }
@@ -332,8 +334,10 @@ Row ReplayOne(const AgcDriver::VulkanDevice& targetDevice, AgcDriver::VulkanDevi
         if (options.pipelines) {
             phase = "pipeline";
             auto capture = device.DescribeComputePipeline(*result);
+            if (options.disableOptimization) capture.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
             MakeUnique(capture.spirv, tag);
             const auto replay = device.ReplayComputePipeline(capture, {}, false);
+            row << ",\"pipeline_flags\":" << capture.flags << ",\"optimization_disabled\":" << ((capture.flags & VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT) != 0 ? "true" : "false");
             row << ",\"module_ms\":" << replay.moduleMilliseconds << ",\"pipeline_ms\":" << replay.pipelineMilliseconds;
             if (!replay.statistics.empty()) row << ",\"pipeline_stats\":" << StatisticsJson(replay.statistics);
         }
@@ -349,7 +353,7 @@ Row ReplayOne(const AgcDriver::VulkanDevice& targetDevice, AgcDriver::VulkanDevi
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
-        std::cout << "agc_recipe_replay [--threads N] [--seed S] [--output FILE.jsonl] [--write-spirv DIR] [--program ADDRESS]... [--per-program N] [--deadline-s S] [--no-pipeline] [--no-validate] [--compile-only-target] RECIPE.ahead|DIRECTORY...\n"
+        std::cout << "agc_recipe_replay [--threads N] [--seed S] [--output FILE.jsonl] [--write-spirv DIR] [--program ADDRESS]... [--per-program N] [--deadline-s S] [--no-pipeline] [--no-validate] [--compile-only-target] [--disable-optimization] RECIPE.ahead|DIRECTORY...\n"
                      "Recompiles compute-ahead recipes with this build's recompiler (no game), measures the SPIR-V\n"
                      "(words, functions, blocks of the entry point, DontInline BDA helpers), validates it with spirv-val\n"
                      "when the tool was built with SPIRV-Tools, and times vkCreateComputePipelines on a module made\n"
@@ -365,7 +369,9 @@ int main(int argc, char** argv) {
                      "--per-program keeps at most N recipes of each program address (in file name order); a program's\n"
                      "variants can be dozens of recipes whose driver compiles take tens of seconds each. --deadline-s\n"
                      "starts no recipe after S seconds; the summary counts the recipes it skipped. A line on stderr\n"
-                     "names each recipe as it starts.\n";
+                     "names each recipe as it starts. --disable-optimization creates every pipeline with\n"
+                     "VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT, as APS5_UNOPTIMIZED_COMPUTE_WORDS does for programs at\n"
+                     "least that many words long; each row prints the pipeline_flags it was created with.\n";
         return 0;
     }
     try {
