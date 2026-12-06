@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
-#include <initializer_list>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -148,11 +147,11 @@ std::uint32_t BdaInvocationFaulted(SpirvEmitterState& state) {
 }
 
 bool DefersSrtGuardRecords(const SpirvEmitterState& state) {
-    static const bool immediate = [] {
-        const char* value = std::getenv("APS5_SRT_GUARD_IMMEDIATE");
+    static const bool deferred = [] {
+        const char* value = std::getenv("APS5_SRT_GUARD_DEFERRED");
         return value != nullptr && std::string_view(value) == "1";
     }();
-    return !immediate && state.program.Resources().stage == IrShaderStage::Compute && !(state.bdaStopsInvocations && !state.bdaFaultMasksWrites);
+    return deferred && state.program.Resources().stage == IrShaderStage::Compute && !(state.bdaStopsInvocations && !state.bdaFaultMasksWrites);
 }
 
 void DeferSrtGuardRecord(SpirvEmitterState& state, std::uint32_t poisoned, std::uint32_t value) {
@@ -172,47 +171,6 @@ void DeferSrtGuardRecord(SpirvEmitterState& state, std::uint32_t poisoned, std::
     state.module.AddFunction(spv::OpLoad, flush.u32, previous, flush.variable);
     const auto first = Binary(state, spv::OpLogicalAnd, flush.boolean, poisoned, Binary(state, spv::OpIEqual, flush.boolean, previous, flush.zero));
     state.module.AddFunction(spv::OpStore, flush.variable, Select(state, flush.u32, first, value, previous));
-}
-
-void FlushSrtGuardRecordAtReturns(const SpirvEmitterState& state, std::vector<std::uint32_t>& words) {
-    const auto& flush = state.srtGuardFlush;
-    if (flush.variable == 0u || words.size() < 5u) return;
-    std::vector<std::uint32_t> out(words.begin(), words.begin() + 5);
-    out.reserve(words.size());
-    auto bound = words[3];
-    bool inMain = false;
-    for (std::size_t cursor = 5u; cursor < words.size();) {
-        const auto count = words[cursor] >> 16u;
-        const auto op = words[cursor] & 0xffffu;
-        if (count == 0u || count > words.size() - cursor) FailEmit("malformed SPIR-V while flushing the guarded SRT record");
-        if (op == spv::OpFunction) inMain = words[cursor + 2u] == state.mainFunc;
-        else if (op == spv::OpFunctionEnd) inMain = false;
-        if (inMain && op == spv::OpReturn) {
-            const auto value = bound++;
-            const auto recorded = bound++;
-            const auto record = bound++;
-            const auto merge = bound++;
-            const auto pointer = bound++;
-            const auto exchanged = bound++;
-            const auto emit = [&](std::initializer_list<std::uint32_t> instruction) {
-                out.push_back(static_cast<std::uint32_t>(instruction.size()) << 16u | *instruction.begin());
-                out.insert(out.end(), instruction.begin() + 1, instruction.end());
-            };
-            emit({spv::OpLoad, flush.u32, value, flush.variable});
-            emit({spv::OpINotEqual, flush.boolean, recorded, value, flush.zero});
-            emit({spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone});
-            emit({spv::OpBranchConditional, recorded, record, merge});
-            emit({spv::OpLabel, record});
-            emit({spv::OpAccessChain, flush.pointerType, pointer, flush.faultBuffer, flush.zero, flush.word});
-            emit({spv::OpAtomicCompareExchange, flush.u32, exchanged, pointer, flush.scope, flush.relaxed, flush.relaxed, value, flush.zero});
-            emit({spv::OpBranch, merge});
-            emit({spv::OpLabel, merge});
-        }
-        out.insert(out.end(), words.begin() + static_cast<std::ptrdiff_t>(cursor), words.begin() + static_cast<std::ptrdiff_t>(cursor + count));
-        cursor += count;
-    }
-    out[3] = bound;
-    words = std::move(out);
 }
 
 void StopBdaInvocationIf(SpirvEmitterState& state, std::uint32_t condition) {

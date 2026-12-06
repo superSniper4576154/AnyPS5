@@ -2367,7 +2367,7 @@ std::uint64_t SourceVersion() {
     };
     const char* calls = std::getenv("APS5_NAN_PAYLOAD_CALLS");
     const char* branch = std::getenv("APS5_NAN_PAYLOAD_BRANCH");
-    const char* srtGuard = std::getenv("APS5_SRT_GUARD_IMMEDIATE");
+    const char* srtGuard = std::getenv("APS5_SRT_GUARD_DEFERRED");
     const std::uint64_t nanSwitches = (calls != nullptr && std::strcmp(calls, "1") == 0 ? 1u : 0u) | (disabled("APS5_NAN_PROPAGATE_SUMS") ? 2u : 0u) | (branch != nullptr && std::strcmp(branch, "1") == 0 ? 4u : 0u) | (srtGuard != nullptr && std::strcmp(srtGuard, "1") == 0 ? 8u : 0u);
     if (nanSwitches != 0u) {
         version = (version ^ nanSwitches ^ 0x7fc0de0000000000ull) * 0x9e3779b97f4a7c15ull;

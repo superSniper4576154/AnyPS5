@@ -3,6 +3,7 @@
 
 #include "SpirvBackend/SpirvModule.hpp"
 #include "SpirvBackend/SpirvAnalysis.hpp"
+#include "SpirvBackend/SpirvSrtGuardFlush.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
 #include <algorithm>
 #include <array>
@@ -343,17 +344,7 @@ struct SpirvEmitterState {
     bool bdaStopsInvocations = true;
     bool bdaFaultMasksWrites = false;
     std::array<std::uint32_t, 2> bdaFaultedVariables {};
-    struct SrtGuardFlush {
-        std::uint32_t variable = 0;
-        std::uint32_t u32 = 0;
-        std::uint32_t boolean = 0;
-        std::uint32_t zero = 0;
-        std::uint32_t pointerType = 0;
-        std::uint32_t faultBuffer = 0;
-        std::uint32_t word = 0;
-        std::uint32_t scope = 0;
-        std::uint32_t relaxed = 0;
-    } srtGuardFlush;
+    SpirvSrtGuardFlush srtGuardFlush;
     bool continueTarget = false;
     // Execution scope of the barriers that keep one guest wave's LDS accesses in program order across
     // host invocations (see WaveLdsScope); 0 when none are emitted.

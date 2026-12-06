@@ -144,6 +144,7 @@ function(add_shader_recompiler target runtimeTarget)
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvModuleEmitter.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvBdaLookup.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvBdaFault.cpp
+            ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvSrtGuardFlush.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvBdaRead.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvEmitter.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvBufferFormat.cpp
@@ -544,6 +545,24 @@ function(add_shader_recompiler target runtimeTarget)
         if(MINGW)
             target_link_libraries(spirv_validator_exit_tests PRIVATE libc)
             set_tests_properties(spirv_validator_exit PROPERTIES ENVIRONMENT_MODIFICATION
+                    "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endif()
+    if(BUILD_TESTING AND ANYPS5_ENABLE_SPIRV_TOOLS AND NOT ANYPS5_USE_SYSTEM_DEPS AND NOT TARGET spirv_srt_guard_flush_tests)
+        add_test_executable(spirv_srt_guard_flush_tests
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/tests/SpirvSrtGuardFlushTests.cpp"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvSrtGuardFlush.cpp")
+        target_include_directories(spirv_srt_guard_flush_tests PRIVATE
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/include"
+            "${ANYPS5_SPIRV_HEADERS_SOURCE_DIR}/include")
+        target_link_libraries(spirv_srt_guard_flush_tests PRIVATE SPIRV-Tools-static)
+        set_target_properties(spirv_srt_guard_flush_tests PROPERTIES CXX_EXTENSIONS OFF)
+        configure_windows_unwind(spirv_srt_guard_flush_tests)
+        add_test(NAME spirv_srt_guard_flush COMMAND spirv_srt_guard_flush_tests)
+        set_tests_properties(spirv_srt_guard_flush PROPERTIES TIMEOUT 30)
+        if(MINGW)
+            target_link_libraries(spirv_srt_guard_flush_tests PRIVATE libc)
+            set_tests_properties(spirv_srt_guard_flush PROPERTIES ENVIRONMENT_MODIFICATION
                     "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()
     endif()

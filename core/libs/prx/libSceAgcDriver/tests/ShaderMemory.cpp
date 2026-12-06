@@ -13187,8 +13187,8 @@ void verifyGuardedNullPointers() {
     branch.request.context.memory = validRegions;
     const auto validResult = Recompile(branch.request, *valid);
     require(validResult->poisonedSrtReads == 0u && faultBinding(*validResult) && validResult->bdaAbiVersion == BdaAbi::Version, "guarded pointer: a guarded program has no fault buffer");
-    const char* immediateText = std::getenv("APS5_SRT_GUARD_IMMEDIATE");
-    const bool deferred = immediateText == nullptr || std::string_view(immediateText) != "1";
+    const char* deferredText = std::getenv("APS5_SRT_GUARD_DEFERRED");
+    const bool deferred = deferredText != nullptr && std::string_view(deferredText) == "1";
     const auto latchedOnce = [&](const std::array<std::size_t, 5>& sites, std::size_t guards) {
         const auto [calls, stores, latches, returns, records] = sites;
         if (calls != 0u || stores != 0u) return false;

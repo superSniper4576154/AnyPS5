@@ -371,7 +371,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     const std::size_t wordCount = state.module.FinalizedWords();
     const bool returned = info == nullptr || wordCount <= target.wordLimit || state.spannedWave || ScratchPoolActive(state);
     auto words = returned ? state.module.Finalize() : std::vector<std::uint32_t>();
-    FlushSrtGuardRecordAtReturns(state, words);
+    FlushSrtGuardRecordAtReturns(state.srtGuardFlush, state.mainFunc, words);
     if (info != nullptr) {
         info->keptPastUnreachable.clear();
         info->words = wordCount;
