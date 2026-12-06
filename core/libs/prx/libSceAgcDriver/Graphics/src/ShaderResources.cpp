@@ -1964,6 +1964,7 @@ static bool OverwriteAliased(std::span<const CompiledShader> shaders, const Shad
             case ShaderRecompiler::DescriptorRole::FaultBuffer:
             case ShaderRecompiler::DescriptorRole::ShaderData:
             case ShaderRecompiler::DescriptorRole::FlattenedSrt:
+            case ShaderRecompiler::DescriptorRole::SpecializationTable:
                 break;
             default:
                 return true;
@@ -2523,6 +2524,7 @@ const char* roleName(ShaderRecompiler::DescriptorRole role) {
         case ShaderRecompiler::DescriptorRole::SamplerTable: return "SamplerTable";
         case ShaderRecompiler::DescriptorRole::ImageTableMap: return "ImageTableMap";
         case ShaderRecompiler::DescriptorRole::ImageStorageTable: return "ImageStorageTable";
+        case ShaderRecompiler::DescriptorRole::SpecializationTable: return "SpecializationTable";
     }
     throw std::runtime_error("AGC graphics: unknown descriptor role");
 }
@@ -3441,7 +3443,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                     continue;
                 }
                 const bool addressRole = binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable || binding.role == ShaderRecompiler::DescriptorRole::FaultBuffer;
-                const bool bufferRole = addressRole || binding.role == ShaderRecompiler::DescriptorRole::GuestBuffers || binding.role == ShaderRecompiler::DescriptorRole::ShaderData || binding.role == ShaderRecompiler::DescriptorRole::FlattenedSrt || binding.role == ShaderRecompiler::DescriptorRole::Gds;
+                const bool bufferRole = addressRole || binding.role == ShaderRecompiler::DescriptorRole::GuestBuffers || binding.role == ShaderRecompiler::DescriptorRole::ShaderData || binding.role == ShaderRecompiler::DescriptorRole::FlattenedSrt || binding.role == ShaderRecompiler::DescriptorRole::SpecializationTable || binding.role == ShaderRecompiler::DescriptorRole::Gds;
                 const bool imageRole = binding.role == ShaderRecompiler::DescriptorRole::GuestImages || binding.role == ShaderRecompiler::DescriptorRole::GuestSamplers;
                 if (imageRole) {
                     if (binding.kind == ShaderRecompiler::DescriptorKind::SampledImage || binding.kind == ShaderRecompiler::DescriptorKind::StorageImage) stageResources += binding.count;
@@ -3496,7 +3498,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                     allocations.push_back({gds, Pm4::GdsBytes, true, nullptr, ShaderRecompiler::DescriptorRole::ShaderData, true});
                 } else {
                     const BindSplitScope timed(split, BindSplit::DataBuffers);
-                    Require(binding.count == 1, "shader data and flattened SRT descriptors must not be arrays");
+                    Require(binding.count == 1, "shader data, flattened SRT and specialization table descriptors must not be arrays");
                     Require(!binding.guestDescriptor.empty(), "empty shader data descriptor");
                     if (binding.role == ShaderRecompiler::DescriptorRole::ShaderData) {
                         ValidateRuntimeResources(shader, std::as_bytes(std::span(binding.guestDescriptor)));
@@ -4016,7 +4018,7 @@ bool TemplateDataRefresh() {
 }
 
 bool DataRole(ShaderRecompiler::DescriptorRole role) {
-    return role == ShaderRecompiler::DescriptorRole::ShaderData || role == ShaderRecompiler::DescriptorRole::FlattenedSrt;
+    return role == ShaderRecompiler::DescriptorRole::ShaderData || role == ShaderRecompiler::DescriptorRole::FlattenedSrt || role == ShaderRecompiler::DescriptorRole::SpecializationTable;
 }
 
 // The largest data buffer vkCmdUpdateBuffer refreshes; a template with a bigger one is not reused.

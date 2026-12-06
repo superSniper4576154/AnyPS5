@@ -9,7 +9,7 @@
 
 namespace ShaderRecompiler::RuntimeAbi {
 
-inline constexpr std::uint32_t Version = 14u;
+inline constexpr std::uint32_t Version = 15u;
 inline constexpr std::uint32_t DescriptorSet = 0u;
 inline constexpr std::uint32_t FragmentDescriptorSet = 1u;
 inline constexpr std::uint32_t StageCount = 4u;
@@ -101,6 +101,14 @@ inline void RequireVersion(std::uint32_t version) {
 inline constexpr std::uint32_t ImageStorageTableBinding = StageCount * static_cast<std::uint32_t>(Binding::Count);
 inline constexpr std::uint32_t ImageTableBinding = ImageStorageTableBinding + 1u;
 
+inline constexpr std::uint32_t FirstSpecializationTableBinding = ImageTableBinding + 1u;
+
+inline std::uint32_t SpecializationTableBinding(Stage stage) {
+    const auto group = static_cast<std::uint32_t>(stage);
+    if (group >= StageCount) throw std::runtime_error("Shader runtime ABI: invalid stage");
+    return FirstSpecializationTableBinding + group;
+}
+
 inline std::uint32_t BindingNumber(Stage stage, Binding binding) {
     if (binding == Binding::ImageTable) return ImageTableBinding;
     if (binding == Binding::ImageStorageTable) return ImageStorageTableBinding;
@@ -124,6 +132,7 @@ inline bool UintStorageImageBinding(std::uint32_t number) {
 
 static_assert(FirstImageBinding + ImageBindingCount == static_cast<std::uint32_t>(Binding::Samplers));
 static_assert(static_cast<std::uint32_t>(Binding::ImageTable) > static_cast<std::uint32_t>(Binding::Count) && ImageStorageTableBinding == 260u && ImageTableBinding == 261u);
+static_assert(FirstSpecializationTableBinding == 262u && FirstSpecializationTableBinding > StageCount * static_cast<std::uint32_t>(Binding::Count));
 
 }
 

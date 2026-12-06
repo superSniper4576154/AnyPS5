@@ -611,7 +611,8 @@ enum class DescriptorRole {
     ImageTable,
     SamplerTable,
     ImageTableMap,
-    ImageStorageTable
+    ImageStorageTable,
+    SpecializationTable
 };
 
 class ElementFlags {

@@ -881,6 +881,7 @@ void DescriptorBindingBuilder::Populate(BindingAllocationResult& allocation, con
         case DescriptorRole::Gds:
         case DescriptorRole::BdaPagetable:
         case DescriptorRole::FaultBuffer:
+        case DescriptorRole::SpecializationTable:
             break;
         }
 

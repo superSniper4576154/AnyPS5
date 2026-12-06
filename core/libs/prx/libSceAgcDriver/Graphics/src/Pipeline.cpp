@@ -361,6 +361,7 @@ bool ShadersWriteMemory(std::span<const CompiledShader> shaders) {
             case ShaderRecompiler::DescriptorRole::ImageTable:
             case ShaderRecompiler::DescriptorRole::SamplerTable:
             case ShaderRecompiler::DescriptorRole::ImageTableMap:
+            case ShaderRecompiler::DescriptorRole::SpecializationTable:
                 break;
             }
         }
