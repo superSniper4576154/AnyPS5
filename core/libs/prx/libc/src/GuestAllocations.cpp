@@ -97,6 +97,9 @@ public:
 #endif
         return held;
     }
+    std::uint64_t takenAt() const {
+        return since.load(std::memory_order_relaxed);
+    }
 
 private:
     void noteOwner(const void* caller) {
@@ -124,8 +127,39 @@ struct Registry {
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> retiring;
 };
 
+std::uint64_t mapLockReportNs() {
+    const char* text = std::getenv("APS5_MAP_LOCK_REPORT_MS");
+    return (text != nullptr ? std::strtoull(text, nullptr, 10) : 5000ull) * 1000000ull;
+}
+
+void watchMapLock(const Registry& watched, std::uint64_t reportNs) {
+    const auto period = std::chrono::nanoseconds(std::clamp<std::uint64_t>(reportNs / 4, 1000000ull, 1000000000ull));
+    std::uint64_t reportedThread = 0;
+    std::uint64_t reportedTaken = 0;
+    std::uint64_t nextReportNs = 0;
+    for (;;) {
+        std::this_thread::sleep_for(period);
+        const auto held = watched.mutex.holder();
+        if (held.thread == 0 || held.heldNs < reportNs) continue;
+        const auto taken = watched.mutex.takenAt();
+        if (held.thread != reportedThread || taken != reportedTaken) {
+            reportedThread = held.thread;
+            reportedTaken = taken;
+            nextReportNs = reportNs;
+        }
+        if (held.heldNs < nextReportNs) continue;
+        std::fprintf(stderr, "[memory] guest memory map lock held by thread 0x%llx for %.1f ms%s, taken at 0x%llx (module offset 0x%llx)\n", static_cast<unsigned long long>(held.thread), static_cast<double>(held.heldNs) / 1e6, held.mutation ? " inside a mapping change" : "", static_cast<unsigned long long>(held.site), static_cast<unsigned long long>(held.siteOffset));
+        std::fflush(stderr);
+        nextReportNs = held.heldNs + std::max<std::uint64_t>(reportNs, 10000000000ull);
+    }
+}
+
 Registry& registry() {
-    static auto* value = new Registry;
+    static auto* value = [] {
+        auto* created = new Registry;
+        if (const auto reportNs = mapLockReportNs(); reportNs != 0) std::thread(watchMapLock, std::cref(*created), reportNs).detach();
+        return created;
+    }();
     return *value;
 }
 
