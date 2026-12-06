@@ -1546,8 +1546,16 @@ std::uint32_t EmitFPMedTri32(SpirvEmitterState& state, std::uint32_t arg0, std::
     const auto u32 = TypeU32(state);
     const auto boolean = TypeBool(state);
     const auto bits = [&](std::uint32_t value) { return Unary(state, spv::OpBitcast, u32, value); };
-    const auto value = [&](std::uint32_t valueBits) { return Unary(state, spv::OpBitcast, TypeF32(state), valueBits); };
-    const auto isNan = [&](std::uint32_t valueBits) { return EmitCompareU32Constant(state, spv::OpUGreaterThan, EmitAndConstant(state, valueBits, 0x7fffffffu), 0x7f800000u); };
+    const auto a = bits(arg0);
+    const auto b = bits(arg1);
+    const auto c = bits(arg2);
+    const auto value = [&](std::uint32_t valueBits) {
+        if (valueBits == a) return arg0;
+        if (valueBits == b) return arg1;
+        if (valueBits == c) return arg2;
+        return Unary(state, spv::OpBitcast, TypeF32(state), valueBits);
+    };
+    const auto isNan = [&](std::uint32_t argument) { return Unary(state, spv::OpIsNan, boolean, argument); };
     const auto numeric = [&](std::uint32_t lhs, std::uint32_t rhs, bool maxValue) {
         const auto either = Binary(state, spv::OpBitwiseOr, u32, lhs, rhs);
         const auto bothZero = EmitCompareU32Constant(state, spv::OpIEqual, EmitAndConstant(state, either, 0x7fffffffu), 0u);
@@ -1555,12 +1563,9 @@ std::uint32_t EmitFPMedTri32(SpirvEmitterState& state, std::uint32_t arg0, std::
         const auto ordered = Select(state, u32, Binary(state, maxValue ? spv::OpFOrdGreaterThanEqual : spv::OpFOrdLessThan, boolean, value(lhs), value(rhs)), lhs, rhs);
         return Select(state, u32, bothZero, zeroBits, ordered);
     };
-    const auto a = bits(arg0);
-    const auto b = bits(arg1);
-    const auto c = bits(arg2);
-    const auto nanA = isNan(a);
-    const auto nanB = isNan(b);
-    const auto nanC = isNan(c);
+    const auto nanA = isNan(arg0);
+    const auto nanB = isNan(arg1);
+    const auto nanC = isNan(arg2);
     const auto minAb = Select(state, u32, nanB, a, numeric(a, b, false));
     const auto min3 = Select(state, u32, nanC, minAb, numeric(minAb, c, false));
     const auto median = numeric(minAb, numeric(numeric(a, b, true), c, false), true);

@@ -1833,19 +1833,6 @@ std::uint32_t EmitMinMaxI32Value(SpirvEmitterState& state, std::uint32_t lhs, st
     return Select(state, TypeU32(state), condition, lhs, rhs);
 }
 
-F32Class EmitClassifyF32Bits(SpirvEmitterState& state, std::uint32_t bits) {
-    F32Class cls;
-    cls.bits = bits;
-    const auto absBits = EmitAndConstant(state, cls.bits, 0x7fffffffu);
-    cls.nan = EmitCompareU32Constant(state, spv::OpUGreaterThan, absBits, 0x7f800000u);
-    cls.zero = EmitCompareU32Constant(state, spv::OpIEqual, absBits, 0u);
-    return cls;
-}
-
-F32Class EmitClassifyF32(SpirvEmitterState& state, std::uint32_t value) {
-    return EmitClassifyF32Bits(state, Unary(state, spv::OpBitcast, TypeU32(state), value));
-}
-
 std::uint32_t EmitClassMaskBitMatch(SpirvEmitterState& state, std::uint32_t mask, std::uint32_t bit, std::uint32_t classMatch) {
     const auto selected = EmitCompareU32Constant(state, spv::OpINotEqual, EmitAndConstant(state, mask, 1u << bit), 0u);
     return Binary(state, spv::OpLogicalAnd, TypeBool(state), selected, classMatch);
@@ -1894,17 +1881,17 @@ std::uint32_t EmitMinMaxF32Value(SpirvEmitterState& state, std::uint32_t lhs, st
         const auto positive = Binary(state, spv::OpFOrdGreaterThan, TypeBool(state), rhs, lhs);
         return Select(state, TypeF32(state), positive, rhs, lhs);
     }
-    const auto lhsClass = EmitClassifyF32(state, lhs);
-    const auto rhsClass = EmitClassifyF32(state, rhs);
+    const auto lhsBits = Unary(state, spv::OpBitcast, TypeU32(state), lhs);
+    const auto rhsBits = Unary(state, spv::OpBitcast, TypeU32(state), rhs);
 
     const auto numericCond = Binary(state, maxValue ? spv::OpFOrdGreaterThanEqual : spv::OpFOrdLessThan, TypeBool(state), lhs, rhs);
-    const auto orderedBits = Select(state, TypeU32(state), numericCond, lhsClass.bits, rhsClass.bits);
+    const auto orderedBits = Select(state, TypeU32(state), numericCond, lhsBits, rhsBits);
 
-    const auto bothZero = Binary(state, spv::OpLogicalAnd, TypeBool(state), lhsClass.zero, rhsClass.zero);
-    const auto zeroBits = Binary(state, maxValue ? spv::OpBitwiseAnd : spv::OpBitwiseOr, TypeU32(state), lhsClass.bits, rhsClass.bits);
+    const auto bothZero = EmitCompareU32Constant(state, spv::OpIEqual, EmitAndConstant(state, Binary(state, spv::OpBitwiseOr, TypeU32(state), lhsBits, rhsBits), 0x7fffffffu), 0u);
+    const auto zeroBits = Binary(state, maxValue ? spv::OpBitwiseAnd : spv::OpBitwiseOr, TypeU32(state), lhsBits, rhsBits);
     const auto numericBits = Select(state, TypeU32(state), bothZero, zeroBits, orderedBits);
 
-    const auto resultBits = Select(state, TypeU32(state), rhsClass.nan, lhsClass.bits, numericBits);
+    const auto resultBits = Select(state, TypeU32(state), Unary(state, spv::OpIsNan, TypeBool(state), rhs), lhsBits, numericBits);
     return Unary(state, spv::OpBitcast, TypeF32(state), resultBits);
 }
 

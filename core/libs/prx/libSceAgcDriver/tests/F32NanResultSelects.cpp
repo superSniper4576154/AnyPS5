@@ -28,6 +28,8 @@ struct Module {
     std::multimap<std::uint32_t, std::uint32_t> users;
     std::map<std::uint32_t, std::uint32_t> constants;
     std::vector<std::uint32_t> results[2];
+    std::vector<std::uint32_t> compares;
+    std::vector<std::uint32_t> isNans;
 };
 
 constexpr std::uint32_t ResultOpcodes[2] = {spv::OpFAdd, spv::OpFSub};
@@ -49,6 +51,8 @@ Module Parse(std::span<const std::uint32_t> words) {
             if (opcode == spv::OpConstant && instruction.operands.size() == 1) module.constants[id] = instruction.operands[0];
             for (std::size_t kind = 0; kind < 2; ++kind)
                 if (opcode == ResultOpcodes[kind]) module.results[kind].push_back(id);
+            if (opcode == spv::OpUGreaterThan) module.compares.push_back(id);
+            if (opcode == spv::OpIsNan) module.isNans.push_back(id);
             module.definitions.emplace(id, std::move(instruction));
         }
         offset += count;
@@ -149,6 +153,12 @@ alignas(256) constexpr std::array<std::uint32_t, 11> Chain{
     0xe0701000u, 0x80000801u, 0xbf810000u,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 10> MinMax{
+    0x34020084u, 0xe0381000u, 0x80000401u, 0xbf8c3f70u,
+    0x20100b04u, 0xd5570008u, 0x04160908u, 0xe0701000u,
+    0x80000801u, 0xbf810000u,
+};
+
 bool SumsPropagate() {
     const auto module = Parse(Recompiled(Chain));
     const bool calls = !Disabled("APS5_NAN_PAYLOAD_CALLS");
@@ -192,11 +202,28 @@ bool SumsSelect() {
     return passed;
 }
 
+bool MinMaxTestNanNatively() {
+    const auto module = Parse(Recompiled(MinMax));
+    bool passed = true;
+    std::uint32_t integerTests = 0;
+    for (const auto id : module.compares) integerTests += NanTest(module, id) ? 1u : 0u;
+    if (integerTests != 0u) {
+        std::printf("FAIL: v_max_f32 and v_med3_f32 emit %u integer NaN tests, expected none\n", integerTests);
+        passed = false;
+    }
+    if (module.isNans.size() < 4u) {
+        std::printf("FAIL: v_max_f32 and v_med3_f32 emit %zu OpIsNan, expected at least 4\n", module.isNans.size());
+        passed = false;
+    }
+    return passed;
+}
+
 }
 
 int main() {
     try {
-        const bool passed = Disabled("APS5_NAN_PROPAGATE_SUMS") ? SumsSelect() : SumsPropagate();
+        bool passed = Disabled("APS5_NAN_PROPAGATE_SUMS") ? SumsSelect() : SumsPropagate();
+        passed = MinMaxTestNanNatively() && passed;
         std::printf(passed ? "PASS: f32 NaN results\n" : "f32 NaN results: FAILED\n");
         return passed ? 0 : 1;
     } catch (const std::exception& error) {

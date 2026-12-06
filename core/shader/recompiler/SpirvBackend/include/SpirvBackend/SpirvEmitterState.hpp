@@ -57,12 +57,6 @@ struct ImageSampleLayout {
     std::uint32_t gradY = NoImageComponent;
 };
 
-struct F32Class {
-    std::uint32_t bits = 0;
-    std::uint32_t nan = 0;
-    std::uint32_t zero = 0;
-};
-
 struct MemoryResourceAccess {
     ResourceKind kind = ResourceKind::None;
     std::uint32_t objectPointer = 0;
