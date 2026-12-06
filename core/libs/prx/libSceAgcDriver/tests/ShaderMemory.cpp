@@ -13145,6 +13145,10 @@ void verifyGuardedNullPointers() {
         std::size_t calls = 0;
         std::size_t stores = 0;
         std::size_t latches = 0;
+        std::size_t returns = 0;
+        std::map<std::uint32_t, std::uint32_t> loads;
+        std::vector<std::uint32_t> mainStores;
+        std::vector<std::uint32_t> latchedValues;
         for (std::size_t cursor = 5; cursor < words.size();) {
             const auto count = words[cursor] >> 16u;
             const auto opcode = words[cursor] & 0xffffu;
@@ -13157,11 +13161,20 @@ void verifyGuardedNullPointers() {
             if (function == "main" && opcode == spv::OpAtomicStore && std::find(guardWords.begin(), guardWords.end(), words[cursor + 1]) != guardWords.end()) ++stores;
             if (function == "main" && opcode == spv::OpAtomicCompareExchange && std::find(guardWords.begin(), guardWords.end(), words[cursor + 3]) != guardWords.end()) {
                 require(count == 9u && constants.contains(words[cursor + 8]) && constants[words[cursor + 8]] == 0u, "guarded pointer: the first-fault latch does not compare against zero");
+                latchedValues.push_back(words[cursor + 7]);
                 ++latches;
             }
+            if (function == "main" && opcode == spv::OpReturn) ++returns;
+            if (opcode == spv::OpLoad && count == 4u) loads[words[cursor + 2]] = words[cursor + 3];
+            if (function == "main" && opcode == spv::OpStore) mainStores.push_back(words[cursor + 1]);
             cursor += count;
         }
-        return std::array{calls, stores, latches};
+        std::size_t records = 0;
+        if (!latchedValues.empty() && loads.contains(latchedValues.front())) {
+            const auto variable = loads[latchedValues.front()];
+            records = static_cast<std::size_t>(std::count(mainStores.begin(), mainStores.end(), variable));
+        }
+        return std::array{calls, stores, latches, returns, records};
     };
 
     NestedRequest branch(branchCode, root.data());
@@ -13174,8 +13187,14 @@ void verifyGuardedNullPointers() {
     branch.request.context.memory = validRegions;
     const auto validResult = Recompile(branch.request, *valid);
     require(validResult->poisonedSrtReads == 0u && faultBinding(*validResult) && validResult->bdaAbiVersion == BdaAbi::Version, "guarded pointer: a guarded program has no fault buffer");
-    const auto [branchCalls, branchStores, branchLatches] = guardSites(*validResult);
-    require(branchCalls == 0u && branchStores == 0u && branchLatches == 1u, "guarded pointer: a continuing guarded read must latch its first fault without overwriting the guard word or calling record_bda_fault");
+    const char* immediateText = std::getenv("APS5_SRT_GUARD_IMMEDIATE");
+    const bool deferred = immediateText == nullptr || std::string_view(immediateText) != "1";
+    const auto latchedOnce = [&](const std::array<std::size_t, 5>& sites, std::size_t guards) {
+        const auto [calls, stores, latches, returns, records] = sites;
+        if (calls != 0u || stores != 0u) return false;
+        return deferred ? returns != 0u && latches == returns && records == guards : latches == guards && records == 0u;
+    };
+    require(latchedOnce(guardSites(*validResult), 1u), "guarded pointer: a continuing guarded read must latch its first fault without overwriting the guard word or calling record_bda_fault");
 
     for (const auto pointer : {std::uint64_t{0}, unmapped}) {
         for (const auto condition : {1u, 0u}) {
@@ -13261,8 +13280,7 @@ void verifyGuardedNullPointers() {
     chain.request.context.memory = mappedChainRegions;
     const auto mappedChainResult = Recompile(chain.request, *mappedChain);
     require(chainResult->poisonedSrtReads == 3u && nullChainResult->poisonedSrtReads == 1u && mappedChainResult->poisonedSrtReads == 0u, "guarded pointer: a chain result does not count its poisoned reads");
-    const auto [chainCalls, chainStores, chainLatches] = guardSites(*mappedChainResult);
-    require(chainCalls == 0u && chainStores == 0u && chainLatches == mappedChain->plan->guardedSrtSlots.size(), "guarded pointer: a continuing chain must latch once per guard without overwriting the guard word or calling record_bda_fault");
+    require(latchedOnce(guardSites(*mappedChainResult), mappedChain->plan->guardedSrtSlots.size()), "guarded pointer: a continuing chain must latch once per guard without overwriting the guard word or calling record_bda_fault");
     require(samePipeline(*chainResult, *mappedChainResult) && samePipeline(*nullChainResult, *mappedChainResult), "guarded pointer: a chain's poison changed the variant, the specialization or the module");
 
     const auto poisonedWords = [](const ResourceCapture& capture, std::uint32_t pc, std::uint64_t base) {

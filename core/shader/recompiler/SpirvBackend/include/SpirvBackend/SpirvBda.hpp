@@ -28,6 +28,9 @@ void ValidateBdaTarget(const IrProgram& program, const SpirvTargetOptions& targe
 bool BdaInvocationsMayStop(const IrProgram& program);
 bool BdaInvocationsMayStop(const IrProgram& program, const SpirvInstructionIndex& instructions);
 void StopBdaInvocationIf(SpirvEmitterState& state, std::uint32_t condition);
+bool DefersSrtGuardRecords(const SpirvEmitterState& state);
+void DeferSrtGuardRecord(SpirvEmitterState& state, std::uint32_t poisoned, std::uint32_t value);
+void FlushSrtGuardRecordAtReturns(const SpirvEmitterState& state, std::vector<std::uint32_t>& words);
 std::uint32_t BdaInvocationFaulted(SpirvEmitterState& state);
 std::uint32_t BdaInstructionPc(SpirvEmitterState& state, const IrValue& inst);
 std::uint32_t EmitBdaRead(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t address, std::uint32_t bits);
