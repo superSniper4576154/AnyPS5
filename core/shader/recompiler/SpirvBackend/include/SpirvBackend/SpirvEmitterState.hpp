@@ -302,6 +302,7 @@ struct SpirvEmitterState {
     std::uint32_t dot2F32F16Function = 0;
     std::uint32_t fmaScaleF32Function = 0;
     std::uint32_t reciprocalCorrectionFunction = 0;
+    std::map<std::uint32_t, std::uint32_t> nanPayloadFunctions;
     std::array<std::uint32_t, 3> reciprocalTables {};
     std::map<std::pair<bool, std::uint32_t>, std::uint32_t> interpolateFunctions;
     std::map<std::pair<bool, std::uint32_t>, std::uint32_t> fastInterpolateFunctions;

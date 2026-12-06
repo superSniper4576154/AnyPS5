@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <string_view>
 #include <spirv/unified1/spirv.hpp>
 #include <cstdint>
 #include <stdexcept>
@@ -1527,53 +1528,140 @@ void EmitWindowLaneGuard(SpirvValueEmitContext& ctx, const IrValue& inst, std::u
     EmitIfCondition(state, Binary(state, spv::OpLogicalAnd, boolean, ownLane, overwritten), [&] { RecordBdaFaultWords(state, slot, lane, value, ConstantU32(state, 0u), BdaAbi::FaultReason::WindowLaneSpill); });
 }
 
+bool NanPayloadCalls() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_NAN_PAYLOAD_CALLS");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
+    return enabled;
+}
+
+std::uint32_t NanPayloadBits(SpirvEmitterState& state, std::span<const std::uint32_t> sources, std::span<const std::uint32_t> sourceBits, std::uint32_t guard, bool quiet) {
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    auto propagated = ConstantU32(state, 0xffc00000u);
+    for (auto index = sources.size(); index-- > 0u;) {
+        auto selected = Unary(state, spv::OpIsNan, boolean, sources[index]);
+        if (guard != 0u && index + 1u == sources.size()) selected = Binary(state, spv::OpLogicalAnd, boolean, selected, Unary(state, spv::OpLogicalNot, boolean, guard));
+        propagated = Select(state, u32, selected, sourceBits[index], propagated);
+    }
+    return quiet ? Binary(state, spv::OpBitwiseOr, u32, propagated, ConstantU32(state, 0x00400000u)) : propagated;
+}
+
+std::uint32_t NanPayloadFunction(SpirvEmitterState& state, std::size_t count, bool guarded, bool quiet) {
+    const auto key = static_cast<std::uint32_t>(count) | (guarded ? 0x10u : 0u) | (quiet ? 0x20u : 0u);
+    if (const auto found = state.nanPayloadFunctions.find(key); found != state.nanPayloadFunctions.end()) return found->second;
+    const auto f32 = TypeF32(state);
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    const auto function = state.module.AllocateId();
+    struct Restore {
+        SpirvEmitterState& state;
+        std::uint32_t label;
+        ~Restore() {
+            state.module.EndHelperFunction();
+            state.currentLabel = label;
+        }
+    };
+    state.module.BeginHelperFunction();
+    const Restore restore{state, state.currentLabel};
+    state.module.AddName(function, "nan_payload_f32");
+    std::array<std::uint32_t, 4> parameterTypes{f32, f32, f32, boolean};
+    if (guarded) parameterTypes[count] = boolean;
+    std::uint32_t type = 0;
+    switch (count + (guarded ? 1u : 0u)) {
+        case 1u: type = state.module.Type(spv::OpTypeFunction, f32, parameterTypes[0]); break;
+        case 2u: type = state.module.Type(spv::OpTypeFunction, f32, parameterTypes[0], parameterTypes[1]); break;
+        case 3u: type = state.module.Type(spv::OpTypeFunction, f32, parameterTypes[0], parameterTypes[1], parameterTypes[2]); break;
+        case 4u: type = state.module.Type(spv::OpTypeFunction, f32, parameterTypes[0], parameterTypes[1], parameterTypes[2], parameterTypes[3]); break;
+        default: FailEmit("NaN payload function with an unsupported number of sources");
+    }
+    state.module.AddFunction(spv::OpFunction, f32, function, spv::FunctionControlDontInlineMask, type);
+    std::array<std::uint32_t, 3> sources{};
+    std::array<std::uint32_t, 3> bits{};
+    for (std::size_t index = 0; index < count; ++index) {
+        sources[index] = state.module.AllocateId();
+        state.module.AddFunction(spv::OpFunctionParameter, f32, sources[index]);
+    }
+    std::uint32_t guard = 0u;
+    if (guarded) {
+        guard = state.module.AllocateId();
+        state.module.AddFunction(spv::OpFunctionParameter, boolean, guard);
+    }
+    EmitLabel(state, state.module.AllocateId());
+    for (std::size_t index = 0; index < count; ++index) bits[index] = Unary(state, spv::OpBitcast, u32, sources[index]);
+    const auto payload = NanPayloadBits(state, std::span(sources).first(count), std::span(bits).first(count), guard, quiet);
+    state.module.AddFunction(spv::OpReturnValue, Unary(state, spv::OpBitcast, f32, payload));
+    state.module.AddFunction(spv::OpFunctionEnd);
+    state.nanPayloadFunctions.emplace(key, function);
+    return function;
+}
+
 std::uint32_t EmitNanPropagateF32(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t result, std::uint32_t, std::uint32_t invalid, std::uint32_t source0, std::uint32_t source1, std::uint32_t source2) {
     auto& state = ctx.state;
     const auto flags = inst.Argument(1)->Resolve()->ImmediateU32();
     const bool quiet = (flags & 1u) != 0u;
     const auto count = flags >> 1u;
     const auto u32 = TypeU32(state);
+    const auto f32 = TypeF32(state);
     const auto boolean = TypeBool(state);
-    const auto isNan = [&](std::uint32_t bits) { return Binary(state, spv::OpUGreaterThan, boolean, Binary(state, spv::OpBitwiseAnd, u32, bits, ConstantU32(state, 0x7fffffffu)), ConstantU32(state, 0x7f800000u)); };
     const std::array<std::uint32_t, 3> sources{source0, source1, source2};
     const auto mayBeNan = [&](std::uint32_t index) {
         const IrValue* source = inst.Argument(3u + index)->Resolve();
         return !source->HasImmediate() || (source->ImmediateU32() & 0x7fffffffu) > 0x7f800000u;
     };
-    bool anySource = false;
-    for (std::uint32_t index = 0; index < count; ++index) anySource = anySource || mayBeNan(index);
-    const auto bits = Unary(state, spv::OpBitcast, u32, result);
-    const auto resultNan = isNan(bits);
-    if (!anySource) return Unary(state, spv::OpBitcast, TypeF32(state), Select(state, u32, resultNan, ConstantU32(state, 0xffc00000u), bits));
-    const auto entry = state.currentLabel;
-    const auto propagate = state.module.AllocateId();
-    const auto merge = state.module.AllocateId();
-    state.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlDontFlattenMask);
-    state.module.AddFunction(spv::OpBranchConditional, resultNan, propagate, merge);
-    EmitLabel(state, propagate);
-    auto propagated = ConstantU32(state, 0xffc00000u);
-    const bool guardedAddend = count == 3u && !(inst.Argument(2)->Resolve()->HasImmediate() && !inst.Argument(2)->Resolve()->ImmediateBool());
     const auto repeatsEarlier = [&](std::uint32_t index) {
         for (std::uint32_t earlier = 0; earlier < index; ++earlier) {
             if (sources[earlier] == sources[index]) return true;
         }
         return false;
     };
-    for (auto index = count; index-- > 0u;) {
+    std::array<std::uint32_t, 3> kept{};
+    std::array<std::uint32_t, 3> keptIndex{};
+    std::size_t keptCount = 0;
+    bool immediateSource = false;
+    for (std::uint32_t index = 0; index < count; ++index) {
         if (!mayBeNan(index) || repeatsEarlier(index)) continue;
-        const IrValue* source = inst.Argument(3u + index)->Resolve();
-        const auto sourceBits = source->HasImmediate() ? ConstantU32(state, source->ImmediateU32()) : Unary(state, spv::OpBitcast, u32, sources[index]);
-        auto selected = isNan(sourceBits);
-        if (guardedAddend && index == 2u) selected = Binary(state, spv::OpLogicalAnd, boolean, selected, Unary(state, spv::OpLogicalNot, boolean, invalid));
-        propagated = Select(state, u32, selected, sourceBits, propagated);
+        immediateSource = immediateSource || inst.Argument(3u + index)->Resolve()->HasImmediate();
+        keptIndex[keptCount] = index;
+        kept[keptCount++] = sources[index];
     }
-    if (quiet) propagated = Binary(state, spv::OpBitwiseOr, u32, propagated, ConstantU32(state, 0x00400000u));
+    const auto resultNan = Unary(state, spv::OpIsNan, boolean, result);
+    if (keptCount == 0u) return Unary(state, spv::OpBitcast, f32, Select(state, u32, resultNan, ConstantU32(state, 0xffc00000u), Unary(state, spv::OpBitcast, u32, result)));
+    const bool guardedAddend = count == 3u && keptIndex[keptCount - 1u] == 2u && !(inst.Argument(2)->Resolve()->HasImmediate() && !inst.Argument(2)->Resolve()->ImmediateBool());
+    const bool call = NanPayloadCalls() && !immediateSource && !state.module.InHelperFunction();
+    const auto function = call ? NanPayloadFunction(state, keptCount, guardedAddend, quiet) : 0u;
+    const auto entry = state.currentLabel;
+    const auto propagate = state.module.AllocateId();
+    const auto merge = state.module.AllocateId();
+    state.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlDontFlattenMask);
+    state.module.AddFunction(spv::OpBranchConditional, resultNan, propagate, merge);
+    EmitLabel(state, propagate);
+    std::uint32_t propagated = 0u;
+    if (call) {
+        propagated = state.module.AllocateId();
+        switch (keptCount + (guardedAddend ? 1u : 0u)) {
+            case 1u: state.module.AddFunction(spv::OpFunctionCall, f32, propagated, function, kept[0]); break;
+            case 2u: state.module.AddFunction(spv::OpFunctionCall, f32, propagated, function, kept[0], guardedAddend ? invalid : kept[1]); break;
+            case 3u: state.module.AddFunction(spv::OpFunctionCall, f32, propagated, function, kept[0], kept[1], guardedAddend ? invalid : kept[2]); break;
+            default: state.module.AddFunction(spv::OpFunctionCall, f32, propagated, function, kept[0], kept[1], kept[2], invalid); break;
+        }
+    } else {
+        std::array<std::uint32_t, 3> bits{};
+        std::array<std::uint32_t, 3> tested{};
+        for (std::size_t index = 0; index < keptCount; ++index) {
+            const IrValue* source = inst.Argument(3u + keptIndex[index])->Resolve();
+            bits[index] = source->HasImmediate() ? ConstantU32(state, source->ImmediateU32()) : Unary(state, spv::OpBitcast, u32, kept[index]);
+            tested[index] = source->HasImmediate() ? Unary(state, spv::OpBitcast, f32, bits[index]) : kept[index];
+        }
+        propagated = Unary(state, spv::OpBitcast, f32, NanPayloadBits(state, std::span(tested).first(keptCount), std::span(bits).first(keptCount), guardedAddend ? invalid : 0u, quiet));
+    }
     const auto propagateExit = state.currentLabel;
     state.module.AddFunction(spv::OpBranch, merge);
     EmitLabel(state, merge);
     const auto value = state.module.AllocateId();
-    state.module.AddFunction(spv::OpPhi, u32, value, propagated, propagateExit, bits, entry);
-    return Unary(state, spv::OpBitcast, TypeF32(state), value);
+    state.module.AddFunction(spv::OpPhi, f32, value, propagated, propagateExit, result, entry);
+    return value;
 }
 
 void EmitDescriptorFault(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t condition, std::uint32_t low, std::uint32_t high, std::uint32_t programCounter) {

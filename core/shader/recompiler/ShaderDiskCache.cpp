@@ -2361,6 +2361,15 @@ std::uint64_t SourceVersion() {
         version = (version ^ switches ^ 0xbda0c0de00000000ull) * 0x9e3779b97f4a7c15ull;
         version ^= version >> 29u;
     }
+    const auto disabled = [](const char* name) {
+        const char* text = std::getenv(name);
+        return text != nullptr && std::strcmp(text, "0") == 0;
+    };
+    const std::uint64_t nanSwitches = (disabled("APS5_NAN_PAYLOAD_CALLS") ? 1u : 0u);
+    if (nanSwitches != 0u) {
+        version = (version ^ nanSwitches ^ 0x7fc0de0000000000ull) * 0x9e3779b97f4a7c15ull;
+        version ^= version >> 29u;
+    }
     return version;
 }
 
