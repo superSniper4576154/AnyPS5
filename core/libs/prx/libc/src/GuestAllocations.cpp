@@ -133,6 +133,52 @@ std::uint64_t mapLockReportNs() {
     return (text != nullptr ? std::strtoull(text, nullptr, 10) : 5000ull) * 1000000ull;
 }
 
+#ifdef _WIN32
+std::size_t holderFrames(std::uint64_t thread, std::array<std::uintptr_t, 96>& frames) {
+    HANDLE handle = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, static_cast<DWORD>(thread));
+    if (handle == nullptr) return 0;
+    std::size_t count = 0;
+    if (SuspendThread(handle) != static_cast<DWORD>(-1)) {
+        CONTEXT context{};
+        context.ContextFlags = CONTEXT_FULL;
+        MEMORY_BASIC_INFORMATION stack{};
+        if (GetThreadContext(handle, &context) != 0 && VirtualQuery(reinterpret_cast<const void*>(context.Rsp), &stack, sizeof(stack)) == sizeof(stack)) {
+            frames[count++] = context.Rip;
+            const auto top = reinterpret_cast<std::uintptr_t>(stack.BaseAddress) + stack.RegionSize;
+            for (auto cursor = static_cast<std::uintptr_t>(context.Rsp); cursor + sizeof(std::uintptr_t) <= top && count < frames.size(); cursor += sizeof(std::uintptr_t)) {
+                const auto word = *reinterpret_cast<const std::uintptr_t*>(cursor);
+                HMODULE module = nullptr;
+                if (word > 0x10000 && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(word), &module) != 0) frames[count++] = word;
+            }
+        }
+        ResumeThread(handle);
+    }
+    CloseHandle(handle);
+    return count;
+}
+
+void reportHolderFrames(std::uint64_t thread) {
+    std::array<std::uintptr_t, 96> frames{};
+    const auto count = holderFrames(thread, frames);
+    std::string text;
+    for (std::size_t index = 0; index < count; ++index) {
+        HMODULE module = nullptr;
+        char name[MAX_PATH] = "?";
+        std::uintptr_t offset = frames[index];
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(frames[index]), &module) != 0) {
+            offset -= reinterpret_cast<std::uintptr_t>(module);
+            if (GetModuleFileNameA(module, name, sizeof(name)) != 0) {
+                if (const char* slash = std::strrchr(name, '\\'))std::memmove(name, slash + 1, std::strlen(slash));
+            }
+        }
+        char frame[MAX_PATH + 32];
+        std::snprintf(frame, sizeof(frame), " %s+0x%llx", name, static_cast<unsigned long long>(offset));
+        text += frame;
+    }
+    std::fprintf(stderr, "[memory] guest memory map lock holder 0x%llx stack:%s\n", static_cast<unsigned long long>(thread), text.c_str());
+}
+#endif
+
 void watchMapLock(const Registry& watched, std::uint64_t reportNs) {
     const auto period = std::chrono::nanoseconds(std::clamp<std::uint64_t>(reportNs / 4, 1000000ull, 1000000000ull));
     std::uint64_t reportedThread = 0;
@@ -150,6 +196,9 @@ void watchMapLock(const Registry& watched, std::uint64_t reportNs) {
         }
         if (held.heldNs < nextReportNs) continue;
         std::fprintf(stderr, "[memory] guest memory map lock held by thread 0x%llx for %.1f ms%s, taken at 0x%llx (module offset 0x%llx)\n", static_cast<unsigned long long>(held.thread), static_cast<double>(held.heldNs) / 1e6, held.mutation ? " inside a mapping change" : "", static_cast<unsigned long long>(held.site), static_cast<unsigned long long>(held.siteOffset));
+#ifdef _WIN32
+        reportHolderFrames(held.thread);
+#endif
         std::fflush(stderr);
         nextReportNs = held.heldNs + std::max<std::uint64_t>(reportNs, 10000000000ull);
     }
