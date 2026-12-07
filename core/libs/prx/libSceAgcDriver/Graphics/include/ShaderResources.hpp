@@ -33,6 +33,7 @@ namespace AgcDriver::GuestMemory { struct WriteSubscription; }
 namespace AgcDriver::Graphics {
 
 class Recorder;
+struct StoreBaseWord;
 
 void NoteSplitFallback(SplitFallback reason, double wastedUs);
 
@@ -668,6 +669,8 @@ private:
     void release() noexcept;
     void prepareAddressBindings(std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots);
     void checkAddressBindings(std::span<const CompiledShader> shaders);
+    void collectStoreBases(std::span<const CompiledShader> shaders);
+    std::optional<std::uint32_t> storeBaseWord(const CompiledShader& shader, const StoreBaseWord& word) const;
     void prepareSplit(std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots);
     std::shared_ptr<ShaderResources> lockedRebuild() const;
     std::vector<std::uint64_t> splitSignature() const;
@@ -779,6 +782,7 @@ private:
     std::vector<std::pair<std::uint32_t, std::uint64_t>> runtimeImageShaders;
     bool usesBda = false;
     bool bdaReadOnly = true;
+    std::optional<std::vector<std::uint64_t>> storeBases;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> descriptorTables;
     bool spaceReuse = false;
     bool faultReportOnly = true;

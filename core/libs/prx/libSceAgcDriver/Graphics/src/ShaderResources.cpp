@@ -3518,6 +3518,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
             }
         }
         splitSets = SplitsSets(context, shaders);
+        collectStoreBases(shaders);
         std::array<VkShaderStageFlags, 2> tableFlags{};
         std::array<VkShaderStageFlags, 2> storageTableFlags{};
         for (auto& table : tableStages) {
@@ -3844,6 +3845,7 @@ void ShaderResources::buildComplete() {
         timing.bindingsMs += phase(BuildPhase::Images);
         requireGuestBuffers();
         guestMemory.UploadFinish(usesBda, htileClear);
+        if (storeBases.has_value()) guestMemory.NarrowAddressStores(*storeBases);
         timing.uploadMs += phase(BuildPhase::Upload);
         if (usesBda) bda = std::make_unique<BdaResources>(context, guestMemory, faultReportOnly);
         else if (usesFaultBuffer) bda = std::make_unique<BdaResources>(context, faultReportOnly);
@@ -8873,21 +8875,25 @@ struct ReachNoteCounters {
     std::uint64_t ranges = 0;
     std::uint64_t most = 0;
     std::uint64_t verified = 0;
+    std::uint64_t narrowed = 0;
+    std::uint64_t narrowedBytes = 0;
     double ms = 0;
     std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
 };
 
-void countReachNotes(std::size_t ranges, bool shared, std::chrono::steady_clock::time_point started) {
+void countReachNotes(std::size_t ranges, bool shared, std::optional<std::uint64_t> narrowedBytes, std::chrono::steady_clock::time_point started) {
     static ReachNoteCounters counters;
     const auto now = std::chrono::steady_clock::now();
     ++counters.uses;
     counters.shared += shared ? 1u : 0u;
     counters.verified += shared && Recorder::VerifiesReachNotes() ? 1u : 0u;
     counters.ranges += ranges;
+    counters.narrowed += narrowedBytes.has_value() ? 1u : 0u;
+    counters.narrowedBytes += narrowedBytes.value_or(0u);
     counters.most = std::max<std::uint64_t>(counters.most, ranges);
     counters.ms += std::chrono::duration<double, std::milli>(now - started).count();
     if (now - counters.last < std::chrono::seconds(10)) return;
-    AgcDriver::ProfilePrint_nid_no_patch("[reach-notes] (10 s): %llu uses that store through addresses noted %llu ranges (%llu at most) in %.1f ms under the GPU mutex; %llu uses as a shared list (APS5_SHARED_REACH_NOTES), %llu verified\n", static_cast<unsigned long long>(counters.uses), static_cast<unsigned long long>(counters.ranges), static_cast<unsigned long long>(counters.most), counters.ms, static_cast<unsigned long long>(counters.shared), static_cast<unsigned long long>(counters.verified));
+    AgcDriver::ProfilePrint_nid_no_patch("[reach-notes] (10 s): %llu uses that store through addresses noted %llu ranges (%llu at most) in %.1f ms under the GPU mutex; %llu uses as a shared list (APS5_SHARED_REACH_NOTES), %llu verified; %llu uses narrowed to their store bases' ranges (%.1f MB noted), %llu whole-space (APS5_NARROW_ADDRESS_STORES)\n", static_cast<unsigned long long>(counters.uses), static_cast<unsigned long long>(counters.ranges), static_cast<unsigned long long>(counters.most), counters.ms, static_cast<unsigned long long>(counters.shared), static_cast<unsigned long long>(counters.verified), static_cast<unsigned long long>(counters.narrowed), static_cast<double>(counters.narrowedBytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(counters.uses - counters.narrowed));
     counters = {};
 }
 
@@ -9007,6 +9013,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
         if (usesBda && !bdaReadOnly) {
             const auto started = BuildProfiled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             std::size_t noted = 0;
+            std::optional<std::uint64_t> narrowedBytes;
             auto split = Recorder::SharedReachNotes() ? guestMemory.SplitAddressStores() : std::nullopt;
             if (split.has_value()) {
                 if (Recorder::VerifiesReachNotes()) {
@@ -9026,9 +9033,14 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
                 std::vector<std::pair<std::uint64_t, std::uint64_t>> reachable;
                 guestMemory.AddressStores(reachable);
                 noted = reachable.size();
+                if (BuildProfiled() && guestMemory.AddressStoresNarrowed()) {
+                    std::uint64_t bytes = 0;
+                    for (const auto& [begin, end] : reachable) bytes += end > begin ? end - begin : 0u;
+                    narrowedBytes = bytes;
+                }
                 recorder.NotePendingReach(reachable);
             }
-            if (BuildProfiled()) countReachNotes(noted, split.has_value(), started);
+            if (BuildProfiled()) countReachNotes(noted, split.has_value(), narrowedBytes, started);
         }
     }
     sections.Section(MarkReach);

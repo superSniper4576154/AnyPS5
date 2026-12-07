@@ -165,8 +165,121 @@ Interval binaryOfIntervals(spv::Op opcode, std::uint32_t width, const Interval& 
 }
 
 constexpr std::uint32_t MaxCounterDepth = 8;
+constexpr std::uint32_t MaxBaseDepth = 256;
+constexpr std::uint32_t MaxBaseRounds = 32;
+constexpr std::size_t MaxBaseVisits = std::size_t{1} << 20u;
+constexpr std::size_t MaxBaseWords = 64;
+constexpr std::uint32_t MaxIndexDepth = 8;
 
 std::atomic<bool> provenForTest{false};
+
+enum class BaseKind : std::uint8_t { Pending, Low, Offset, High, Bases, Unknown };
+
+struct BaseValue {
+    BaseKind kind = BaseKind::Pending;
+    std::vector<StoreBaseWord> halves;
+    std::vector<StoreBase> bases;
+
+    bool operator==(const BaseValue& other) const = default;
+};
+
+struct NarrowMemo {
+    BaseValue value;
+    std::uint32_t pass = 0;
+    bool settled = false;
+};
+
+struct WordIndex {
+    bool specialized = false;
+    std::uint32_t specId = 0;
+    std::uint32_t specDefault = 0;
+    std::uint32_t offset = 0;
+};
+
+template<typename T>
+void addUnique(std::vector<T>& into, const T& value) {
+    if (std::ranges::find(into, value) == into.end()) into.push_back(value);
+}
+
+template<typename T>
+void addAll(std::vector<T>& into, const std::vector<T>& values) {
+    for (const auto& value : values) addUnique(into, value);
+}
+
+StoreBaseWord constantWord(std::uint64_t value) {
+    StoreBaseWord word;
+    word.index = static_cast<std::uint32_t>(value);
+    return word;
+}
+
+bool offsetLike(BaseKind kind) {
+    return kind == BaseKind::Offset || kind == BaseKind::Low;
+}
+
+BaseValue unknownValue() {
+    return {BaseKind::Unknown, {}, {}};
+}
+
+BaseValue offsetValue() {
+    return {BaseKind::Offset, {}, {}};
+}
+
+BaseValue joinBases(const BaseValue& left, const BaseValue& right) {
+    if (left.kind == BaseKind::Pending) return right;
+    if (right.kind == BaseKind::Pending) return left;
+    if (left.kind == BaseKind::Unknown || right.kind == BaseKind::Unknown) return unknownValue();
+    if (offsetLike(left.kind) && offsetLike(right.kind) && left.kind != right.kind) return offsetValue();
+    if (left.kind != right.kind) return unknownValue();
+    auto result = left;
+    addAll(result.halves, right.halves);
+    addAll(result.bases, right.bases);
+    return result;
+}
+
+bool pairsWith(const StoreBaseWord& low, const StoreBaseWord& high) {
+    return low.source != StoreBaseWord::Source::Constant && high.source == low.source && high.set == low.set && high.binding == low.binding && high.specialized == low.specialized && high.specId == low.specId && high.specDefault == low.specDefault && high.index == low.index + 1u;
+}
+
+BaseValue composeBases(const std::vector<StoreBaseWord>& lows, const std::vector<StoreBaseWord>& highs) {
+    BaseValue result{BaseKind::Bases, {}, {}};
+    for (const auto& low : lows) {
+        for (const auto& high : highs) {
+            if (pairsWith(low, high)) addUnique(result.bases, StoreBase{low, high});
+        }
+    }
+    if (result.bases.empty() && highs.size() == 1u && highs.front().source == StoreBaseWord::Source::Constant) {
+        for (const auto& low : lows) {
+            if (low.source != StoreBaseWord::Source::Constant) addUnique(result.bases, StoreBase{low, highs.front()});
+        }
+        if (result.bases.empty() && lows.size() == 1u) result.bases.push_back({lows.front(), highs.front()});
+    }
+    return result.bases.empty() ? unknownValue() : result;
+}
+
+BaseValue sumBases(const BaseValue& left, const BaseValue& right) {
+    if (left.kind == BaseKind::Unknown || right.kind == BaseKind::Unknown) return unknownValue();
+    if (left.kind == BaseKind::Pending || right.kind == BaseKind::Pending) return {};
+    if (left.kind == BaseKind::Low && right.kind == BaseKind::High) return composeBases(left.halves, right.halves);
+    if (left.kind == BaseKind::High && right.kind == BaseKind::Low) return composeBases(right.halves, left.halves);
+    if (left.kind == BaseKind::Bases && right.kind == BaseKind::Bases) {
+        auto result = left;
+        addAll(result.bases, right.bases);
+        return result;
+    }
+    if (left.kind == BaseKind::Bases && offsetLike(right.kind)) return left;
+    if (right.kind == BaseKind::Bases && offsetLike(left.kind)) return right;
+    if (left.kind == BaseKind::High && right.kind == BaseKind::Offset) return left;
+    if (right.kind == BaseKind::High && left.kind == BaseKind::Offset) return right;
+    if (left.kind == BaseKind::Low && right.kind == BaseKind::Low) {
+        auto result = left;
+        addAll(result.halves, right.halves);
+        return result;
+    }
+    if (left.kind == BaseKind::Low && right.kind == BaseKind::Offset) return left;
+    if (right.kind == BaseKind::Low && left.kind == BaseKind::Offset) return right;
+    if (left.kind == BaseKind::Offset && right.kind == BaseKind::Offset) return offsetValue();
+    return unknownValue();
+}
 
 class StoreProof {
 public:
@@ -176,6 +289,37 @@ public:
         if (!readable()) return false;
         markReachable();
         return storesComeFromLookups() && lookupsMissGuestMemory();
+    }
+
+    std::optional<std::vector<StoreBase>> Bases() {
+        if (!readable()) return std::nullopt;
+        markReachable();
+        if (!storesComeFromLookups()) return std::nullopt;
+        std::vector<std::uint32_t> roots;
+        for (const auto lookup : writeLookups) {
+            const auto found = calls.find(lookup);
+            if (found == calls.end()) continue;
+            for (const auto& call : found->second) {
+                if (!functionAt(call.block).reachable) continue;
+                if (call.instruction.size() != 7u) return std::nullopt;
+                roots.push_back(call.instruction[4]);
+            }
+        }
+        for (round = 1;; ++round) {
+            if (round > MaxBaseRounds) return std::nullopt;
+            grew = false;
+            visits = 0;
+            for (const auto root : roots) static_cast<void>(wideOf(root, 0u));
+            if (gaveUp) return std::nullopt;
+            if (!grew) break;
+        }
+        std::vector<StoreBase> result;
+        for (const auto root : roots) {
+            const auto found = wideValues.find(root);
+            if (found == wideValues.end() || found->second.first.kind != BaseKind::Bases) return std::nullopt;
+            addAll(result, found->second.first.bases);
+        }
+        return result;
     }
 
     bool StoresAt(std::uint32_t counter) {
@@ -226,6 +370,7 @@ private:
     bool parseInstruction(Instruction instruction, std::uint32_t at) {
         const auto opcode = static_cast<spv::Op>(opcodeOf(instruction));
         const auto size = instruction.size();
+        if (opcode == spv::OpDecorate && size == 4u) noteDecoration(instruction);
         switch (opcode) {
         case spv::OpName:
             if (size > 2) noteName(instruction[1], textOf(instruction.subspan(2)));
@@ -668,6 +813,371 @@ private:
         return extremumOfIntervals(minimum, extremumOfIntervals(opposite(minimum), evaluate(sum.value, block, depth), low, width), high, width);
     }
 
+    void noteDecoration(Instruction instruction) {
+        if (instruction[2] == spv::DecorationDescriptorSet) descriptorSets[instruction[1]] = instruction[3];
+        if (instruction[2] == spv::DecorationBinding) descriptorBindings[instruction[1]] = instruction[3];
+        if (instruction[2] == spv::DecorationSpecId) specIds[instruction[1]] = instruction[3];
+    }
+
+    std::uint32_t widthOfValue(std::uint32_t id) const {
+        const auto instruction = definition(id);
+        return instruction.size() > 2u ? widthOf(instruction[1]) : 0u;
+    }
+
+    std::uint32_t rootOf(std::uint32_t pointer) const {
+        for (std::uint32_t step = 0; step < MaxBaseDepth; ++step) {
+            const auto instruction = definition(pointer);
+            if (instruction.size() < 4u) return pointer;
+            const auto opcode = opcodeOf(instruction);
+            if (opcode != spv::OpAccessChain && opcode != spv::OpInBoundsAccessChain && opcode != spv::OpPtrAccessChain && opcode != spv::OpInBoundsPtrAccessChain && opcode != spv::OpCopyObject) return pointer;
+            pointer = instruction[3];
+        }
+        return pointer;
+    }
+
+    bool written(std::uint32_t variable) {
+        if (!writtenVariables.has_value()) {
+            writtenVariables.emplace();
+            for (const auto& site : stores) writtenVariables->insert(rootOf(PointerOperandStored(opcodeOf(site.instruction), site.instruction)));
+            for (const auto& [callee, sites] : calls) {
+                for (const auto& site : sites) {
+                    for (std::size_t at = 4; at < site.instruction.size(); ++at) writtenVariables->insert(rootOf(site.instruction[at]));
+                }
+            }
+        }
+        return writtenVariables->contains(variable);
+    }
+
+    std::optional<WordIndex> indexOf(std::uint32_t id, std::uint32_t depth) const {
+        const auto instruction = definition(id);
+        if (instruction.size() < 4u || widthOf(instruction[1]) != 32u) return std::nullopt;
+        if (const auto constant = constantOf(instruction); constant.has_value()) return WordIndex{false, 0u, 0u, static_cast<std::uint32_t>(*constant)};
+        const auto opcode = opcodeOf(instruction);
+        if (opcode == spv::OpSpecConstant) {
+            const auto found = specIds.find(id);
+            if (instruction.size() != 4u || found == specIds.end()) return std::nullopt;
+            return WordIndex{true, found->second, instruction[3], 0u};
+        }
+        if (depth >= MaxIndexDepth) return std::nullopt;
+        if ((opcode == spv::OpCopyObject || opcode == spv::OpBitcast) && instruction.size() == 4u) return indexOf(instruction[3], depth + 1u);
+        auto operation = opcode;
+        std::size_t first = 3;
+        if (opcode == spv::OpSpecConstantOp) {
+            if (instruction.size() != 6u) return std::nullopt;
+            operation = instruction[3];
+            first = 4;
+        } else if (instruction.size() != 5u) {
+            return std::nullopt;
+        }
+        if (operation != spv::OpIAdd && operation != spv::OpISub) return std::nullopt;
+        const auto left = indexOf(instruction[first], depth + 1u);
+        const auto right = indexOf(instruction[first + 1u], depth + 1u);
+        if (!left.has_value() || !right.has_value() || (right->specialized && (left->specialized || operation == spv::OpISub))) return std::nullopt;
+        if (right->specialized) {
+            auto result = *right;
+            result.offset = left->offset + right->offset;
+            return result;
+        }
+        auto result = *left;
+        result.offset = operation == spv::OpIAdd ? left->offset + right->offset : left->offset - right->offset;
+        return result;
+    }
+
+    std::optional<StoreBaseWord> wordOf(Instruction load) {
+        if (load.size() < 4u || widthOf(load[1]) != 32u) return std::nullopt;
+        const auto chain = definition(load[3]);
+        if (chain.size() != 6u || (opcodeOf(chain) != spv::OpAccessChain && opcodeOf(chain) != spv::OpInBoundsAccessChain)) return std::nullopt;
+        const auto variable = definition(chain[3]);
+        if (variable.size() < 4u || opcodeOf(variable) != spv::OpVariable) return std::nullopt;
+        const auto member = definition(chain[4]);
+        if (member.empty() || constantOf(member) != std::optional<std::uint64_t>{0u}) return std::nullopt;
+        const auto index = indexOf(chain[5], 0u);
+        if (!index.has_value() || written(chain[3])) return std::nullopt;
+        StoreBaseWord word;
+        word.index = index->offset;
+        word.specialized = index->specialized;
+        word.specId = index->specId;
+        word.specDefault = index->specDefault;
+        const auto storage = variable[3];
+        if (storage == spv::StorageClassPushConstant) {
+            word.source = StoreBaseWord::Source::Push;
+            return word;
+        }
+        const auto set = descriptorSets.find(chain[3]);
+        const auto binding = descriptorBindings.find(chain[3]);
+        if ((storage != spv::StorageClassStorageBuffer && storage != spv::StorageClassUniform) || set == descriptorSets.end() || binding == descriptorBindings.end()) return std::nullopt;
+        const bool aliasWritten = std::ranges::any_of(*writtenVariables, [&](std::uint32_t other) {
+            const auto otherSet = descriptorSets.find(other);
+            const auto otherBinding = descriptorBindings.find(other);
+            return otherSet != descriptorSets.end() && otherBinding != descriptorBindings.end() && otherSet->second == set->second && otherBinding->second == binding->second;
+        });
+        if (aliasWritten) return std::nullopt;
+        word.source = StoreBaseWord::Source::Buffer;
+        word.set = set->second;
+        word.binding = binding->second;
+        return word;
+    }
+
+    static BaseValue capped(BaseValue value) {
+        return value.halves.size() > MaxBaseWords || value.bases.size() > MaxBaseWords ? unknownValue() : value;
+    }
+
+    static BaseValue lowValue() {
+        return {BaseKind::Low, {}, {}};
+    }
+
+    BaseValue settledNarrow(std::uint32_t id) {
+        if (const auto found = narrowValues.find(id); found != narrowValues.end() && found->second.settled) return found->second.value;
+        for (std::uint32_t pass = 0; pass < MaxBaseRounds; ++pass) {
+            ++narrowPass;
+            narrowGrew = false;
+            narrowTouched.clear();
+            const auto value = narrowOf(id, 0u);
+            if (gaveUp) return unknownValue();
+            if (narrowGrew) continue;
+            for (const auto touched : narrowTouched) narrowValues[touched].settled = true;
+            return value;
+        }
+        gaveUp = true;
+        return unknownValue();
+    }
+
+    BaseValue narrowOf(std::uint32_t id, std::uint32_t depth) {
+        if (const auto found = narrowValues.find(id); found != narrowValues.end() && (found->second.settled || found->second.pass == narrowPass)) return found->second.value;
+        if (depth >= MaxBaseDepth || ++visits > MaxBaseVisits) {
+            gaveUp = true;
+            return unknownValue();
+        }
+        auto old = [&] {
+            auto& entry = narrowValues[id];
+            entry.pass = narrowPass;
+            return entry.value;
+        }();
+        narrowTouched.push_back(id);
+        const auto value = capped(joinBases(old, computeNarrow(id, depth + 1u)));
+        auto& entry = narrowValues[id];
+        if (entry.value != value) {
+            entry.value = value;
+            narrowGrew = true;
+        }
+        return value;
+    }
+
+    BaseValue narrowParameter(std::uint32_t id, std::uint32_t depth) {
+        const auto [index, position] = parameterOf.at(id);
+        const auto found = calls.find(functions[index].id);
+        BaseValue result;
+        bool called = false;
+        if (found != calls.end()) {
+            for (const auto& call : found->second) {
+                if (!functionAt(call.block).reachable) continue;
+                if (call.instruction.size() != 4u + functions[index].parameters.size()) return unknownValue();
+                called = true;
+                result = joinBases(result, narrowOf(call.instruction[4 + position], depth));
+            }
+        }
+        return called ? result : unknownValue();
+    }
+
+    BaseValue computeNarrow(std::uint32_t id, std::uint32_t depth) {
+        const auto instruction = definition(id);
+        if (instruction.size() < 3u) return unknownValue();
+        const auto opcode = static_cast<spv::Op>(opcodeOf(instruction));
+        if (opcode == spv::OpFunctionParameter) return narrowParameter(id, depth);
+        const auto width = widthOf(instruction[1]);
+        if (width == 0u || width > 32u) return unknownValue();
+        if (const auto constant = constantOf(instruction); constant.has_value()) return {BaseKind::Low, {constantWord(*constant)}, {}};
+        const auto either = [&](std::uint32_t left, std::uint32_t right) { return joinBases(narrowOf(left, depth), narrowOf(right, depth)); };
+        switch (opcode) {
+        case spv::OpLoad:
+            if (const auto word = wordOf(instruction); word.has_value()) return {BaseKind::Low, {*word}, {}};
+            return lowValue();
+        case spv::OpIAdd:
+        case spv::OpISub:
+        case spv::OpBitwiseOr:
+        case spv::OpBitwiseAnd:
+        case spv::OpBitwiseXor:
+            return instruction.size() == 5u ? either(instruction[3], instruction[4]) : unknownValue();
+        case spv::OpCompositeExtract: {
+            if (instruction.size() != 5u || instruction[4] != 0u) return lowValue();
+            const auto pair = definition(instruction[3]);
+            if (pair.size() != 5u || (opcodeOf(pair) != spv::OpIAddCarry && opcodeOf(pair) != spv::OpISubBorrow)) return lowValue();
+            return either(pair[3], pair[4]);
+        }
+        case spv::OpSelect:
+            return instruction.size() == 6u ? either(instruction[4], instruction[5]) : unknownValue();
+        case spv::OpPhi: {
+            BaseValue result;
+            for (std::size_t at = 3; at + 1u < instruction.size(); at += 2u) result = joinBases(result, narrowOf(instruction[at], depth));
+            return result;
+        }
+        case spv::OpCopyObject:
+        case spv::OpBitcast:
+            if (instruction.size() != 4u) return unknownValue();
+            return widthOfValue(instruction[3]) == 32u ? narrowOf(instruction[3], depth) : lowValue();
+        case spv::OpGroupNonUniformBroadcastFirst:
+            return instruction.size() == 5u ? narrowOf(instruction[4], depth) : unknownValue();
+        case spv::OpGroupNonUniformBroadcast:
+            return instruction.size() == 6u ? narrowOf(instruction[4], depth) : unknownValue();
+        default:
+            return lowValue();
+        }
+    }
+
+    BaseValue wideOf(std::uint32_t id, std::uint32_t depth) {
+        if (const auto found = wideValues.find(id); found != wideValues.end() && found->second.second == round) return found->second.first;
+        if (depth >= MaxBaseDepth || ++visits > MaxBaseVisits) {
+            gaveUp = true;
+            return unknownValue();
+        }
+        auto old = [&] {
+            auto& entry = wideValues[id];
+            entry.second = round;
+            return entry.first;
+        }();
+        const auto value = capped(joinBases(old, computeWide(id, depth + 1u)));
+        auto& entry = wideValues[id];
+        if (entry.first != value) {
+            entry.first = value;
+            grew = true;
+        }
+        return value;
+    }
+
+    BaseValue wideParameter(std::uint32_t id, std::uint32_t depth) {
+        const auto [index, position] = parameterOf.at(id);
+        const auto found = calls.find(functions[index].id);
+        BaseValue result;
+        bool called = false;
+        if (found != calls.end()) {
+            for (const auto& call : found->second) {
+                if (!functionAt(call.block).reachable) continue;
+                if (call.instruction.size() != 4u + functions[index].parameters.size()) return unknownValue();
+                called = true;
+                result = joinBases(result, wideOf(call.instruction[4 + position], depth));
+            }
+        }
+        return called ? result : unknownValue();
+    }
+
+    BaseValue widened(std::uint32_t id) {
+        const auto narrow = settledNarrow(id);
+        if (narrow.kind == BaseKind::Unknown) return unknownValue();
+        if (narrow.kind == BaseKind::Low && !narrow.halves.empty()) return narrow;
+        return offsetValue();
+    }
+
+    BaseValue composed(std::uint32_t low, std::uint32_t high) {
+        const auto lows = settledNarrow(low);
+        const auto highs = settledNarrow(high);
+        if (lows.kind != BaseKind::Low || highs.kind != BaseKind::Low || highs.halves.empty()) return unknownValue();
+        return composeBases(lows.halves, highs.halves);
+    }
+
+    BaseValue computeWide(std::uint32_t id, std::uint32_t depth) {
+        const auto instruction = definition(id);
+        if (instruction.size() < 3u) return unknownValue();
+        const auto opcode = static_cast<spv::Op>(opcodeOf(instruction));
+        if (opcode == spv::OpFunctionParameter) return wideParameter(id, depth);
+        if (const auto constant = constantOf(instruction); constant.has_value()) {
+            if (*constant <= std::numeric_limits<std::uint32_t>::max()) return offsetValue();
+            return {BaseKind::Bases, {}, {StoreBase{constantWord(*constant), constantWord(*constant >> 32u)}}};
+        }
+        const auto width = widthOf(instruction[1]);
+        if (width == 0u) return unknownValue();
+        if (width != 64u) return offsetValue();
+        const auto pending = [](const BaseValue& left, const BaseValue& right) { return left.kind == BaseKind::Pending || right.kind == BaseKind::Pending; };
+        switch (opcode) {
+        case spv::OpUConvert: {
+            if (instruction.size() != 4u) return unknownValue();
+            const auto from = widthOfValue(instruction[3]);
+            if (from == 64u) return wideOf(instruction[3], depth);
+            return from == 32u ? widened(instruction[3]) : offsetValue();
+        }
+        case spv::OpSConvert:
+            if (instruction.size() != 4u) return unknownValue();
+            return widthOfValue(instruction[3]) == 64u ? wideOf(instruction[3], depth) : offsetValue();
+        case spv::OpCopyObject:
+            return instruction.size() == 4u ? wideOf(instruction[3], depth) : unknownValue();
+        case spv::OpBitcast: {
+            if (instruction.size() != 4u) return unknownValue();
+            if (widthOfValue(instruction[3]) == 64u) return wideOf(instruction[3], depth);
+            const auto pair = definition(instruction[3], spv::OpCompositeConstruct, 5u);
+            return pair.empty() ? unknownValue() : composed(pair[3], pair[4]);
+        }
+        case spv::OpShiftLeftLogical: {
+            if (instruction.size() != 5u) return unknownValue();
+            const auto amount = definition(instruction[4]);
+            const auto shift = amount.empty() ? std::nullopt : constantOf(amount);
+            if (!shift.has_value()) return unknownValue();
+            const auto value = wideOf(instruction[3], depth);
+            if (value.kind == BaseKind::Pending) return {};
+            if (*shift == 32u && value.kind == BaseKind::Low) return {BaseKind::High, value.halves, {}};
+            return *shift < 32u && offsetLike(value.kind) ? offsetValue() : unknownValue();
+        }
+        case spv::OpIAdd:
+        case spv::OpBitwiseOr:
+        case spv::OpBitwiseXor:
+            return instruction.size() == 5u ? sumBases(wideOf(instruction[3], depth), wideOf(instruction[4], depth)) : unknownValue();
+        case spv::OpISub: {
+            if (instruction.size() != 5u) return unknownValue();
+            const auto left = wideOf(instruction[3], depth);
+            const auto right = wideOf(instruction[4], depth);
+            if (pending(left, right)) return {};
+            if (left.kind == BaseKind::Bases && offsetLike(right.kind)) return left;
+            if ((offsetLike(left.kind) && offsetLike(right.kind)) || (left.kind == BaseKind::Bases && right.kind == BaseKind::Bases)) return offsetValue();
+            return unknownValue();
+        }
+        case spv::OpBitwiseAnd: {
+            if (instruction.size() != 5u) return unknownValue();
+            for (std::size_t side = 3; side < 5u; ++side) {
+                const auto mask = definition(instruction[side == 3u ? 4u : 3u]);
+                const auto bits = mask.empty() ? std::nullopt : constantOf(mask);
+                if (!bits.has_value()) continue;
+                const auto value = wideOf(instruction[side], depth);
+                if (value.kind == BaseKind::Pending) return {};
+                if (value.kind == BaseKind::Bases) return *bits >> 32u == std::numeric_limits<std::uint32_t>::max() ? value : offsetValue();
+                return offsetLike(value.kind) ? offsetValue() : unknownValue();
+            }
+            const auto left = wideOf(instruction[3], depth);
+            const auto right = wideOf(instruction[4], depth);
+            if (pending(left, right)) return {};
+            return offsetLike(left.kind) && offsetLike(right.kind) ? offsetValue() : unknownValue();
+        }
+        case spv::OpIMul:
+        case spv::OpUDiv:
+        case spv::OpSDiv:
+        case spv::OpUMod:
+        case spv::OpSRem:
+        case spv::OpSMod:
+        case spv::OpShiftRightLogical:
+        case spv::OpShiftRightArithmetic:
+        case spv::OpNot:
+        case spv::OpSNegate: {
+            bool waiting = false;
+            for (std::size_t at = 3; at < instruction.size(); ++at) {
+                const auto value = wideOf(instruction[at], depth);
+                if (value.kind == BaseKind::Pending) waiting = true;
+                else if (!offsetLike(value.kind)) return unknownValue();
+            }
+            return waiting ? BaseValue{} : offsetValue();
+        }
+        case spv::OpGroupNonUniformBroadcastFirst:
+            return instruction.size() == 5u ? wideOf(instruction[4], depth) : unknownValue();
+        case spv::OpGroupNonUniformBroadcast:
+            return instruction.size() == 6u ? wideOf(instruction[4], depth) : unknownValue();
+        case spv::OpSelect:
+            return instruction.size() == 6u ? joinBases(wideOf(instruction[4], depth), wideOf(instruction[5], depth)) : unknownValue();
+        case spv::OpPhi: {
+            BaseValue result;
+            for (std::size_t at = 3; at + 1u < instruction.size(); at += 2u) result = joinBases(result, wideOf(instruction[at], depth));
+            return result;
+        }
+        default:
+            return unknownValue();
+        }
+    }
+
     Instruction words;
     std::uint32_t current = None;
     std::uint32_t extendedSet = 0;
@@ -688,6 +1198,19 @@ private:
     std::unordered_map<std::uint32_t, std::vector<Site>> calls;
     std::unordered_map<std::uint32_t, std::unordered_map<std::uint32_t, bool>> facts;
     std::unordered_map<std::uint64_t, Interval> values;
+    std::unordered_map<std::uint32_t, std::uint32_t> descriptorSets;
+    std::unordered_map<std::uint32_t, std::uint32_t> descriptorBindings;
+    std::unordered_map<std::uint32_t, std::uint32_t> specIds;
+    std::unordered_map<std::uint32_t, std::pair<BaseValue, std::uint32_t>> wideValues;
+    std::unordered_map<std::uint32_t, NarrowMemo> narrowValues;
+    std::vector<std::uint32_t> narrowTouched;
+    std::optional<std::unordered_set<std::uint32_t>> writtenVariables;
+    std::uint32_t round = 0;
+    std::uint32_t narrowPass = 0;
+    std::size_t visits = 0;
+    bool grew = false;
+    bool narrowGrew = false;
+    bool gaveUp = false;
 };
 
 }
@@ -695,6 +1218,18 @@ private:
 bool StoreProofEnabled() {
     static const bool enabled = std::getenv("APS5_PROVE_STORES") != nullptr;
     return enabled;
+}
+
+bool NarrowAddressStoresEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_NARROW_ADDRESS_STORES");
+        return value != nullptr && std::string_view(value) != "0";
+    }();
+    return enabled;
+}
+
+std::optional<std::vector<StoreBase>> SpirvStoreBases(std::span<const std::uint32_t> words) {
+    return StoreProof(words).Bases();
 }
 
 bool SpirvStoresOutsideGuestMemory(std::span<const std::uint32_t> words) {

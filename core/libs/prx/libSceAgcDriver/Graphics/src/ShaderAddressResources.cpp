@@ -7,9 +7,11 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cstring>
 #include <cstdlib>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -112,6 +114,25 @@ bool faultReportOnlyCached(const ShaderRecompiler::SharedSpirv& spirv, std::uint
     std::lock_guard lock(mutex);
     known.emplace(key, reportOnly);
     return reportOnly;
+}
+
+std::optional<std::vector<StoreBase>> storeBasesCached(const ShaderRecompiler::SharedSpirv& spirv) {
+    static std::mutex mutex;
+    static std::map<std::pair<std::uint64_t, std::uint64_t>, std::optional<std::vector<StoreBase>>> known;
+    const auto hash = spirv.ContentHash();
+    const std::pair key{hash.low, hash.high};
+    {
+        std::lock_guard lock(mutex);
+        if (const auto found = known.find(key); found != known.end()) return found->second;
+    }
+    auto bases = SpirvStoreBases(spirv.Words());
+    std::lock_guard lock(mutex);
+    return known.emplace(key, std::move(bases)).first->second;
+}
+
+bool replacedSpecialization(std::uint32_t id) {
+    namespace Specialization = ShaderRecompiler::PipelineSpecialization;
+    return Specialization::IsAtomicLockTable(id) || id == Specialization::MeshLayerBase || id == Specialization::MeshLayerCount || id == Specialization::StorePages || (id >= Specialization::WorkgroupOffsetBase && id < Specialization::WorkgroupOffsetBase + Specialization::WorkgroupOffsetWords);
 }
 
 }
@@ -226,6 +247,58 @@ void ShaderResources::checkAddressBindings(std::span<const CompiledShader> shade
         const bool tableFaultsOnly = std::any_of(shader.program->bindings.begin(), shader.program->bindings.end(), [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::ImageTableMap; });
         faultChecks = faultChecks || tables != 0 || (faults != 0 && (!tableFaultsOnly || shader.program->imageTableFaults != 0 || shader.program->poisonedSrtReads != 0 || shader.program->windowLaneGuards != 0 || shader.program->descriptorFaults != 0 || shader.program->splitStateLanes != 0 || loopGuarded));
     }
+}
+
+void ShaderResources::collectStoreBases(std::span<const CompiledShader> shaders) {
+    storeBases.reset();
+    if (!NarrowAddressStoresEnabled() || !usesBda || bdaReadOnly) return;
+    std::vector<std::uint64_t> result;
+    for (const auto& shader : shaders) {
+        Require(shader.program != nullptr, "missing compiled shader");
+        const bool table = std::any_of(shader.program->bindings.begin(), shader.program->bindings.end(), [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable; });
+        if (!table || !storesThroughAddressesCached(shader.program->spirv)) continue;
+        const auto bases = storeBasesCached(shader.program->spirv);
+        if (!bases.has_value()) return;
+        for (const auto& base : *bases) {
+            const auto low = storeBaseWord(shader, base.low);
+            const auto high = storeBaseWord(shader, base.high);
+            if (!low.has_value() || !high.has_value()) return;
+            const auto address = std::uint64_t{*high} << 32u | *low;
+            if (std::find(result.begin(), result.end(), address) == result.end()) result.push_back(address);
+        }
+    }
+    storeBases = std::move(result);
+}
+
+std::optional<std::uint32_t> ShaderResources::storeBaseWord(const CompiledShader& shader, const StoreBaseWord& word) const {
+    const auto& program = *shader.program;
+    if (word.source == StoreBaseWord::Source::Constant) return word.index;
+    auto element = word.index;
+    if (word.specialized) {
+        if (replacedSpecialization(word.specId)) return std::nullopt;
+        const auto found = std::find_if(program.specialization.begin(), program.specialization.end(), [&](const ShaderRecompiler::PipelineSpecializationConstant& constant) { return constant.id == word.specId; });
+        if (found == program.specialization.end()) return std::nullopt;
+        element += found->value;
+    }
+    if (word.source == StoreBaseWord::Source::Push) {
+        const auto& push = program.pushConstants;
+        const auto pushDataBytes = program.stencilReferences.empty() ? push.size() : std::min<std::size_t>(push.size(), program.stencilReferenceDword * sizeof(std::uint32_t));
+        const auto byte = std::uint64_t{element} * 4u;
+        if (byte < shader.pushConstantOffset || byte + 4u > std::uint64_t{shader.pushConstantOffset} + pushDataBytes) return std::nullopt;
+        const bool patched = std::any_of(allocations.begin(), allocations.end(), [&](const Allocation& allocation) { return allocation.pushByte >= 0 && static_cast<std::uint64_t>(allocation.pushByte) >= byte && static_cast<std::uint64_t>(allocation.pushByte) < byte + 4u; });
+        if (patched) return std::nullopt;
+        std::uint32_t value = 0;
+        std::memcpy(&value, push.data() + (byte - shader.pushConstantOffset), sizeof(value));
+        return value;
+    }
+    const auto binding = std::find_if(program.bindings.begin(), program.bindings.end(), [&](const ShaderRecompiler::DescriptorBinding& candidate) { return candidate.descriptorSet == word.set && candidate.binding == word.binding; });
+    if (binding == program.bindings.end() || (binding->role != ShaderRecompiler::DescriptorRole::ShaderData && binding->role != ShaderRecompiler::DescriptorRole::FlattenedSrt) || element >= binding->guestDescriptor.size()) return std::nullopt;
+    const auto held = std::find_if(bindings.begin(), bindings.end(), [&](const Binding& candidate) { return candidate.layout.binding == binding->binding; });
+    if (held == bindings.end() || held->allocations.size() != 1u) return std::nullopt;
+    const auto data = static_cast<std::int64_t>(held->allocations.front());
+    const bool patched = std::any_of(allocations.begin(), allocations.end(), [&](const Allocation& allocation) { return allocation.dataAllocation == data && allocation.dataByte / 4u == element; });
+    if (patched) return std::nullopt;
+    return binding->guestDescriptor[element];
 }
 
 void ShaderResources::prepareSplit(std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots) {

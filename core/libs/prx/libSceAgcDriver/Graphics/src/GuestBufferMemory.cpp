@@ -12775,7 +12775,7 @@ std::vector<AddressRange> MergeByBegin(const std::vector<AddressRange>& left, co
 
 std::vector<ShaderRecompiler::BdaAbi::Range> GuestBufferMemory::AddressRanges() const {
     auto ranges = inPlaceAddressRanges();
-    if (coherentReads.empty()) return ranges;
+    if (coherentReads.empty()) return narrowStores(std::move(ranges));
     std::vector<ShaderRecompiler::BdaAbi::Range> result;
     result.reserve(ranges.size() + coherentReads.size() * 2u);
     std::size_t first = 0;
@@ -12793,6 +12793,35 @@ std::vector<ShaderRecompiler::BdaAbi::Range> GuestBufferMemory::AddressRanges() 
             part.begin = from;
             part.end = to;
             part.deviceAddress = read.mirror + (from - read.begin);
+            part.permissions &= ~ShaderRecompiler::BdaAbi::Write;
+            result.push_back(part);
+            cursor = to;
+        }
+        AppendFrom(range, cursor, range.end, result);
+    }
+    return narrowStores(std::move(result));
+}
+
+std::vector<ShaderRecompiler::BdaAbi::Range> GuestBufferMemory::narrowStores(std::vector<ShaderRecompiler::BdaAbi::Range> ranges) const {
+    if (!storeWindow.has_value() || storeBlocked.empty()) return ranges;
+    std::vector<ShaderRecompiler::BdaAbi::Range> result;
+    result.reserve(ranges.size() + storeBlocked.size() * 2u);
+    for (const auto& range : ranges) {
+        if ((range.permissions & ShaderRecompiler::BdaAbi::Write) == 0u) {
+            result.push_back(range);
+            continue;
+        }
+        auto cursor = range.begin;
+        auto blocked = std::partition_point(storeBlocked.begin(), storeBlocked.end(), [&](const auto& candidate) { return candidate.second <= range.begin; });
+        for (; blocked != storeBlocked.end() && blocked->first < range.end; ++blocked) {
+            const auto from = std::max(cursor, blocked->first);
+            const auto to = std::min(range.end, blocked->second);
+            if (from >= to) continue;
+            AppendFrom(range, cursor, from, result);
+            auto part = range;
+            part.begin = from;
+            part.end = to;
+            part.deviceAddress += from - range.begin;
             part.permissions &= ~ShaderRecompiler::BdaAbi::Write;
             result.push_back(part);
             cursor = to;
@@ -12914,7 +12943,8 @@ std::optional<GuestBufferMemory::CachedTable> GuestBufferMemory::CachedAddressTa
     if (space == nullptr) return std::nullopt;
     Require(uploaded && !committed, "guest GPU address ranges are not available");
     const bool substituted = !coherentReads.empty();
-    if (writes.empty() && regions.empty() && !substituted) return CachedTable{space->serial, space->ranges.get(), space->ranges};
+    const bool narrowed = storeWindow.has_value() && !storeBlocked.empty();
+    if (writes.empty() && regions.empty() && !substituted && !narrowed) return CachedTable{space->serial, space->ranges.get(), space->ranges};
     if (tableRanges != nullptr) return CachedTable{tableSerial, tableRanges.get(), tableRanges};
     const auto& spaceRanges = *space->ranges;
     const bool inWritable = regions.empty() && std::all_of(writes.begin(), writes.end(), [&](const auto& written) {
@@ -12924,7 +12954,7 @@ std::optional<GuestBufferMemory::CachedTable> GuestBufferMemory::CachedAddressTa
         }
         return true;
     });
-    if (inWritable && !substituted) return CachedTable{space->serial, space->ranges.get(), space->ranges};
+    if (inWritable && !substituted && !narrowed) return CachedTable{space->serial, space->ranges.get(), space->ranges};
     std::vector<ShaderRecompiler::BdaAbi::Range> own;
     own.reserve(regions.size());
     for (const auto& region : regions) own.push_back(addressRange(region));
@@ -12936,6 +12966,10 @@ std::optional<GuestBufferMemory::CachedTable> GuestBufferMemory::CachedAddressTa
     if (substituted) {
         key.push_back(~std::uint64_t{0});
         for (const auto& read : coherentReads) key.insert(key.end(), {read.begin, read.end, read.mirror, read.importDelta});
+    }
+    if (narrowed) {
+        key.push_back(~std::uint64_t{1});
+        for (const auto& [begin, end] : *storeWindow) key.insert(key.end(), {begin, end});
     }
     static const bool verify = std::getenv("APS5_VERIFY_BDA_TABLES") != nullptr;
     const auto adopt = [&] {
@@ -13620,6 +13654,61 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> GuestBufferMemory::DeviceRe
 }
 
 void GuestBufferMemory::AddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>>& result) const {
+    reachRanges(result);
+    if (!storeWindow.has_value()) return;
+    const auto& window = *storeWindow;
+    std::erase_if(result, [&](const auto& range) {
+        const auto run = std::partition_point(window.begin(), window.end(), [&](const auto& candidate) { return candidate.second < range.second; });
+        return run == window.end() || run->first > range.first;
+    });
+}
+
+void GuestBufferMemory::NarrowAddressStores(std::span<const std::uint64_t> bases) {
+    Require(uploaded && !committed, "guest GPU address ranges are not available");
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> reach;
+    reachRanges(reach);
+    std::erase_if(reach, [](const auto& range) { return range.second <= range.first; });
+    std::sort(reach.begin(), reach.end());
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> runs;
+    for (const auto& range : reach) {
+        if (!runs.empty() && range.first <= runs.back().second) runs.back().second = std::max(runs.back().second, range.second);
+        else runs.push_back(range);
+    }
+    std::vector<bool> reached(runs.size(), false);
+    for (const auto base : bases) {
+        const auto run = std::partition_point(runs.begin(), runs.end(), [&](const auto& candidate) { return candidate.second < base; });
+        if (run != runs.end() && run->first <= base) reached[static_cast<std::size_t>(run - runs.begin())] = true;
+    }
+    auto declared = writes;
+    std::sort(declared.begin(), declared.end());
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> covered;
+    for (const auto& interval : declared) {
+        if (!covered.empty() && interval.first <= covered.back().second) covered.back().second = std::max(covered.back().second, interval.second);
+        else covered.push_back(interval);
+    }
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> window;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> blocked;
+    for (std::size_t index = 0; index < runs.size(); ++index) {
+        const auto& run = runs[index];
+        if (reached[index]) {
+            window.push_back(run);
+            continue;
+        }
+        auto cursor = run.first;
+        auto cover = std::partition_point(covered.begin(), covered.end(), [&](const auto& candidate) { return candidate.second <= run.first; });
+        for (; cover != covered.end() && cover->first < run.second; ++cover) {
+            if (cover->first > cursor) blocked.emplace_back(cursor, cover->first);
+            cursor = std::max(cursor, cover->second);
+        }
+        if (cursor < run.second) blocked.emplace_back(cursor, run.second);
+    }
+    storeWindow = std::move(window);
+    storeBlocked = std::move(blocked);
+    tableRanges.reset();
+    tableSerial = 0;
+}
+
+void GuestBufferMemory::reachRanges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& result) const {
     result.clear();
     if (!uploaded || committed) return;
     if (space != nullptr) {
@@ -13633,7 +13722,7 @@ void GuestBufferMemory::AddressStores(std::vector<std::pair<std::uint64_t, std::
 }
 
 std::optional<GuestBufferMemory::SplitReads> GuestBufferMemory::SplitAddressStores() const {
-    if (!uploaded || committed || space == nullptr) return std::nullopt;
+    if (!uploaded || committed || space == nullptr || storeWindow.has_value()) return std::nullopt;
     std::call_once(space->storesOnce, [&] {
         auto stores = std::make_shared<Recorder::ReadList>();
         for (const auto& region : space->base) {

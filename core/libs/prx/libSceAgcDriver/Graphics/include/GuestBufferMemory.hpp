@@ -789,6 +789,8 @@ public:
     void DeviceReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const;
     void AddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const;
     std::optional<SplitReads> SplitAddressStores() const;
+    void NarrowAddressStores(std::span<const std::uint64_t> bases);
+    bool AddressStoresNarrowed() const { return storeWindow.has_value(); }
 
 private:
     struct Region {
@@ -944,6 +946,10 @@ private:
     void refreshCoherentReads(Recorder& recorder, bool reuse);
     bool coherentReadsCurrent() const;
     std::vector<ShaderRecompiler::BdaAbi::Range> inPlaceAddressRanges() const;
+    void reachRanges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const;
+    std::vector<ShaderRecompiler::BdaAbi::Range> narrowStores(std::vector<ShaderRecompiler::BdaAbi::Range> ranges) const;
+    std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> storeWindow;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> storeBlocked;
     void addAddressStoreSpans();
     bool joinPassShadows(Recorder& recorder, std::span<Region* const> copies);
     std::shared_ptr<Buffer> regionShadow(Region& region, bool addressable) const;
