@@ -785,6 +785,7 @@ private:
     std::optional<std::vector<std::uint64_t>> storeBases;
     StoreBaseRefusal storeRefusal = StoreBaseRefusal::NotRun;
     std::uint32_t storeRefusalDetail = 0;
+    std::string storeRefusalText;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> descriptorTables;
     bool spaceReuse = false;
     bool faultReportOnly = true;

@@ -253,6 +253,7 @@ void ShaderResources::collectStoreBases(std::span<const CompiledShader> shaders)
     storeBases.reset();
     storeRefusal = StoreBaseRefusal::NotRun;
     storeRefusalDetail = 0;
+    storeRefusalText.clear();
     const auto refuse = [&](StoreBaseRefusal reason, std::uint32_t detail) {
         storeRefusal = reason;
         storeRefusalDetail = detail;
@@ -265,7 +266,10 @@ void ShaderResources::collectStoreBases(std::span<const CompiledShader> shaders)
         const bool table = std::any_of(shader.program->bindings.begin(), shader.program->bindings.end(), [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable; });
         if (!table || !storesThroughAddressesCached(shader.program->spirv)) continue;
         const auto analysis = storeBasesCached(shader.program->spirv);
-        if (!analysis.bases.has_value()) return refuse(analysis.refusal, analysis.detail);
+        if (!analysis.bases.has_value()) {
+            storeRefusalText = analysis.text;
+            return refuse(analysis.refusal, analysis.detail);
+        }
         for (const auto& base : *analysis.bases) {
             StoreBaseRefusal why = StoreBaseRefusal::Other;
             std::uint32_t detail = 0;
@@ -288,7 +292,7 @@ std::optional<std::uint32_t> ShaderResources::storeBaseWord(const CompiledShader
         return std::nullopt;
     };
     const auto& program = *shader.program;
-    if (word.source == StoreBaseWord::Source::Constant) return word.index;
+    if (word.source == StoreBaseWord::Source::Constant) return word.index & word.mask;
     auto element = word.index;
     if (word.specialized) {
         if (replacedSpecialization(word.specId)) return refuse(StoreBaseRefusal::Specialization, word.specId);
@@ -305,7 +309,7 @@ std::optional<std::uint32_t> ShaderResources::storeBaseWord(const CompiledShader
         if (patched) return refuse(StoreBaseRefusal::Patched, 1u);
         std::uint32_t value = 0;
         std::memcpy(&value, push.data() + (byte - shader.pushConstantOffset), sizeof(value));
-        return value;
+        return value & word.mask;
     }
     const auto binding = std::find_if(program.bindings.begin(), program.bindings.end(), [&](const ShaderRecompiler::DescriptorBinding& candidate) { return candidate.descriptorSet == word.set && candidate.binding == word.binding; });
     if (binding == program.bindings.end()) return refuse(StoreBaseRefusal::Source, 0x100000u | word.binding);
@@ -316,7 +320,7 @@ std::optional<std::uint32_t> ShaderResources::storeBaseWord(const CompiledShader
     const auto data = static_cast<std::int64_t>(held->allocations.front());
     const bool patched = std::any_of(allocations.begin(), allocations.end(), [&](const Allocation& allocation) { return allocation.dataAllocation == data && allocation.dataByte / 4u == element; });
     if (patched) return refuse(StoreBaseRefusal::Patched, 2u);
-    return binding->guestDescriptor[element];
+    return binding->guestDescriptor[element] & word.mask;
 }
 
 void ShaderResources::prepareSplit(std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots) {

@@ -4,6 +4,9 @@
 #include "prx/libSceAgcDriver/Graphics/include/SpirvStoreProof.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "Recompiler.hpp"
+#include "RuntimeBufferDescriptors.hpp"
+#include "Optimization/RequestMemoryView.hpp"
+#include "Optimization/ResourceProgram.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -34,12 +37,18 @@ constexpr std::size_t SecondOffset = 2u * BlockBytes;
 constexpr std::uint32_t Initial = 0x3f800000u;
 constexpr std::uint32_t Stored = 0x22222222u;
 constexpr std::uint32_t Forwarded = 0x33333333u;
+constexpr std::uint32_t Described = 0x44444444u;
 constexpr std::size_t BaseOffset = BlockBytes / 2u;
 constexpr std::size_t QueryOffset = BaseOffset + 0x10000u;
 constexpr std::size_t TargetOffset = BlockBytes / 4u;
+constexpr std::size_t DescriptorOffset = BaseOffset + 0x2000u;
 
 alignas(256) constexpr std::array<std::uint32_t, 7> StoreGlobalCode{0x7e000208u, 0x7e020209u, 0x7e0402ffu, Stored, 0xdc708100u, 0x007d0200u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 10> StoreLoadedPointerCode{0x7e000208u, 0x7e020209u, 0xdc348000u, 0x027d0000u, 0xbf8c3f70u, 0x7e0802ffu, Forwarded, 0xdc708100u, 0x007d0402u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 6> StoreDescriptorCode{0x34020082u, 0x7e0402ffu, Described, 0xe0701000u, 0x80010201u, 0xbf810000u};
+constexpr std::uint32_t DescriptorLanes = 32;
+constexpr std::uint32_t DescriptorStride = 4;
+constexpr std::uint32_t RawWord3 = 0x31016facu;
 
 class GuestBlocks {
 public:
@@ -144,6 +153,47 @@ void StoreThroughLoadedPointer(AgcDriver::VulkanDevice& device, const GuestBlock
     Require(guest.Words(SecondOffset)[(TargetOffset + 0x100u) / 4u] == Forwarded, "narrow address stores: the store through the loaded pointer did not reach guest memory");
 }
 
+void StoreThroughDescriptor(AgcDriver::VulkanDevice& device, const GuestBlocks& guest, bool narrowed) {
+    const auto base = guest.First() + DescriptorOffset;
+    std::array<std::uint32_t, 16> userData{};
+    userData[4] = static_cast<std::uint32_t>(base);
+    userData[5] = static_cast<std::uint32_t>((base >> 32u) & 0xffffu) | (DescriptorStride << 16u);
+    userData[6] = DescriptorLanes * 4u;
+    userData[7] = RawWord3;
+    const std::array<ShaderRecompiler::MemoryRegion, 2> regions{{
+        {reinterpret_cast<std::uintptr_t>(StoreDescriptorCode.data()), std::as_bytes(std::span<const std::uint32_t>(StoreDescriptorCode))},
+        {static_cast<std::uintptr_t>(guest.First()), std::as_bytes(std::span<const std::uint32_t>(guest.Words(0), BlockBytes / 4u))},
+    }};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{DescriptorLanes, 1, 1}, 0u, {false, false, false}, false, 1};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(StoreDescriptorCode.data()), StoreDescriptorCode, 0, {}},
+        {DescriptorLanes, 0, userData, compute, std::nullopt, std::nullopt, regions},
+        device.ComputeTarget(DescriptorLanes),
+        {0, 0, 0, 128}
+    };
+    const auto handle = ShaderRecompiler::PrepareShader(request);
+    ShaderRecompiler::RequestMemoryView view(request.context.memory);
+    const auto runtime = view.MakeRuntime(request.context.userData, request.shader.codeAddress);
+    const auto capture = ShaderRecompiler::CaptureResources(request, runtime, *handle);
+    const auto result = ShaderRecompiler::MaterializeShader(request, *capture, *handle);
+    const auto bases = AgcDriver::Graphics::SpirvStoreBases(result->spirv.Words());
+    Require(bases.has_value() && bases->size() == 1u, "narrow address stores: the store through a buffer descriptor in user data does not resolve to one base");
+    Require((bases->front().high.mask & 0xffff0000u) == 0u, "narrow address stores: the descriptor base's high half keeps the stride bits");
+    device.Dispatch(*result, 1u, 1u, 1u, {}, request.shader.codeAddress);
+    const auto inside = PendingAt(guest.First() + QueryOffset);
+    Require(inside.reach && inside.writer == inside.open, "narrow address stores: a read inside the descriptor's block does not wait for the storing dispatch");
+    const auto outside = PendingAt(guest.Second() + TargetOffset);
+    if (narrowed) {
+        Require(!outside.reach && outside.writer == 0u, "narrow address stores: a read of the other block waits for a store through a descriptor in the first (serial " + std::to_string(outside.writer) + ")");
+    } else {
+        Require(outside.reach && outside.writer == outside.open, "narrow address stores: without the switch the descriptor store does not reach the whole space");
+    }
+    device.WaitIdle();
+    for (std::uint32_t lane = 0; lane < DescriptorLanes; ++lane) {
+        Require(guest.Words(DescriptorOffset)[lane] == Described, "narrow address stores: lane " + std::to_string(lane) + " of the store through a descriptor did not reach guest memory");
+    }
+}
+
 }
 
 int main() {
@@ -156,6 +206,7 @@ int main() {
         device->WaitIdle();
         StoreFromKnownBase(*device, guest, target, narrowed);
         StoreThroughLoadedPointer(*device, guest, target);
+        if (ShaderRecompiler::RuntimeBufferDescriptors::Requested()) StoreThroughDescriptor(*device, guest, narrowed);
         std::puts(narrowed ? "narrow address stores tests passed (narrowed)" : "narrow address stores tests passed (whole space)");
         return 0;
     } catch (const std::exception& error) {

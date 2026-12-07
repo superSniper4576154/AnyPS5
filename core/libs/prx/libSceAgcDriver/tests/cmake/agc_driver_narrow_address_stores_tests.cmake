@@ -1,10 +1,12 @@
 if(BUILD_TESTING)
     add_test(NAME agc_driver_narrow_address_stores_narrowed COMMAND agc_driver_narrow_address_stores_tests)
     add_test(NAME agc_driver_narrow_address_stores_whole COMMAND agc_driver_narrow_address_stores_tests)
-    set(narrow_address_stores_variants agc_driver_narrow_address_stores_narrowed agc_driver_narrow_address_stores_whole)
+    add_test(NAME agc_driver_narrow_address_stores_descriptors COMMAND agc_driver_narrow_address_stores_tests)
+    set(narrow_address_stores_variants agc_driver_narrow_address_stores_narrowed agc_driver_narrow_address_stores_whole agc_driver_narrow_address_stores_descriptors)
     set_tests_properties(${narrow_address_stores_variants} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     set_tests_properties(agc_driver_narrow_address_stores_narrowed PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NARROW_ADDRESS_STORES=1")
     set_tests_properties(agc_driver_narrow_address_stores_whole PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1")
+    set_tests_properties(agc_driver_narrow_address_stores_descriptors PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NARROW_ADDRESS_STORES=1;APS5_RUNTIME_BUFFER_DESCRIPTORS=1")
     if(WIN32)
         set_tests_properties(${narrow_address_stores_variants} PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")

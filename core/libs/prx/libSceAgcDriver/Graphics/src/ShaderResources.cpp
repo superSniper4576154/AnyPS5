@@ -8905,14 +8905,14 @@ std::string refusalText(const std::array<std::uint64_t, static_cast<std::size_t>
     return text;
 }
 
-void noteStoreRefusal(std::uint64_t program, std::uint64_t variant, StoreBaseRefusal refusal, std::uint32_t detail) {
+void noteStoreRefusal(std::uint64_t program, std::uint64_t variant, StoreBaseRefusal refusal, std::uint32_t detail, const std::string& text) {
     static std::mutex mutex;
     static std::unordered_set<std::uint64_t> printed;
     {
         std::lock_guard lock(mutex);
         if (!printed.insert(program).second) return;
     }
-    AgcDriver::ProfilePrint_nid_no_patch("[narrow-refusal] program %016llx variant %016llx stays whole-space: %s (detail 0x%x)\n", static_cast<unsigned long long>(program), static_cast<unsigned long long>(variant), StoreBaseRefusalName(refusal), detail);
+    AgcDriver::ProfilePrint_nid_no_patch("[narrow-refusal] program %016llx variant %016llx stays whole-space: %s (detail 0x%x)%s%s\n", static_cast<unsigned long long>(program), static_cast<unsigned long long>(variant), StoreBaseRefusalName(refusal), detail, text.empty() ? "" : " ", text.c_str());
 }
 
 void countReachNotes(std::size_t ranges, bool shared, std::optional<std::uint64_t> narrowedBytes, StoreBaseRefusal refusal, std::uint32_t detail, std::chrono::steady_clock::time_point started) {
@@ -9085,7 +9085,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
                 recorder.NotePendingReach(reachable);
             }
             if (BuildProfiled()) {
-                if (!narrowedBytes.has_value() && storeRefusal != StoreBaseRefusal::Off) noteStoreRefusal(program, writerVariant, storeRefusal, storeRefusalDetail);
+                if (!narrowedBytes.has_value() && storeRefusal != StoreBaseRefusal::Off) noteStoreRefusal(program, writerVariant, storeRefusal, storeRefusalDetail, storeRefusalText);
                 countReachNotes(noted, split.has_value(), narrowedBytes, storeRefusal, storeRefusalDetail, started);
             }
         }

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace AgcDriver::Graphics {
@@ -23,6 +24,7 @@ struct StoreBaseWord {
     bool specialized = false;
     std::uint32_t specId = 0;
     std::uint32_t specDefault = 0;
+    std::uint32_t mask = 0xffffffffu;
 
     bool operator==(const StoreBaseWord& other) const = default;
 };
@@ -40,6 +42,7 @@ struct StoreBaseAnalysis {
     std::optional<std::vector<StoreBase>> bases;
     StoreBaseRefusal refusal = StoreBaseRefusal::None;
     std::uint32_t detail = 0;
+    std::string text;
 };
 
 const char* StoreBaseRefusalName(StoreBaseRefusal refusal);

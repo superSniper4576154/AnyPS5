@@ -13,6 +13,8 @@
 #include <cstdlib>
 #include <limits>
 #include <optional>
+#include <cstdio>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -181,6 +183,8 @@ struct BaseValue {
     std::vector<StoreBase> bases;
     StoreBaseRefusal reason = StoreBaseRefusal::None;
     std::uint32_t detail = 0;
+    std::vector<StoreBaseWord> lows;
+    std::vector<StoreBaseWord> highs;
 
     bool operator==(const BaseValue& other) const = default;
 };
@@ -270,7 +274,46 @@ BaseValue composeBases(const std::vector<StoreBaseWord>& lows, const std::vector
         }
         if (result.bases.empty() && lows.size() == 1u) result.bases.push_back({lows.front(), highs.front()});
     }
-    return result.bases.empty() ? unknownValue(StoreBaseRefusal::PairShape, 1u) : result;
+    if (!result.bases.empty()) return result;
+    auto refused = unknownValue(StoreBaseRefusal::PairShape, 1u);
+    refused.lows.assign(lows.begin(), lows.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(lows.size(), 4u)));
+    refused.highs.assign(highs.begin(), highs.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(highs.size(), 4u)));
+    return refused;
+}
+
+BaseValue maskedBy(BaseValue value, std::uint32_t mask) {
+    if (value.kind != BaseKind::Low) return value;
+    std::vector<StoreBaseWord> halves;
+    for (auto half : value.halves) {
+        if (half.source == StoreBaseWord::Source::Constant) half.index &= mask;
+        else half.mask &= mask;
+        addUnique(halves, half);
+    }
+    value.halves = std::move(halves);
+    return value;
+}
+
+std::string describeWord(const StoreBaseWord& word) {
+    char text[96];
+    const auto spec = word.specialized ? "spec" + std::to_string(word.specId) + "+" : std::string();
+    if (word.source == StoreBaseWord::Source::Constant) std::snprintf(text, sizeof(text), "0x%x", word.index);
+    else if (word.source == StoreBaseWord::Source::Push) std::snprintf(text, sizeof(text), "push[%s%u]", spec.c_str(), word.index);
+    else std::snprintf(text, sizeof(text), "set%u.binding%u[%s%u]", word.set, word.binding, spec.c_str(), word.index);
+    std::string result = text;
+    if (word.mask != 0xffffffffu) {
+        std::snprintf(text, sizeof(text), "&0x%x", word.mask);
+        result += text;
+    }
+    return result;
+}
+
+std::string describeHalves(const std::vector<StoreBaseWord>& lows, const std::vector<StoreBaseWord>& highs) {
+    if (lows.empty() && highs.empty()) return {};
+    std::string text = "low {";
+    for (std::size_t index = 0; index < lows.size(); ++index) text += (index == 0 ? "" : ", ") + describeWord(lows[index]);
+    text += "} high {";
+    for (std::size_t index = 0; index < highs.size(); ++index) text += (index == 0 ? "" : ", ") + describeWord(highs[index]);
+    return text + "}";
 }
 
 BaseValue sumBases(const BaseValue& left, const BaseValue& right) {
@@ -339,7 +382,11 @@ public:
             const auto& value = found->second.first;
             switch (value.kind) {
             case BaseKind::Bases: addAll(result, value.bases); continue;
-            case BaseKind::Unknown: return refuse(value.reason, value.detail);
+            case BaseKind::Unknown: {
+                auto refused = refuse(value.reason, value.detail);
+                refused.text = describeHalves(value.lows, value.highs);
+                return refused;
+            }
             case BaseKind::Offset: return refuse(value.reason != StoreBaseRefusal::None ? value.reason : StoreBaseRefusal::PairShape, value.reason != StoreBaseRefusal::None ? value.detail : 7u);
             case BaseKind::High: return refuse(StoreBaseRefusal::PairShape, 8u);
             case BaseKind::Low: return refuse(StoreBaseRefusal::PairShape, 9u);
@@ -1031,10 +1078,25 @@ private:
             if (const auto word = wordOf(instruction, why); word.has_value()) return {BaseKind::Low, {*word}, {}};
             return why;
         }
+        case spv::OpBitwiseAnd:
+            if (instruction.size() != 5u) return unknownValue();
+            for (std::size_t side = 3; side < 5u; ++side) {
+                const auto mask = definition(instruction[side == 3u ? 4u : 3u]);
+                const auto bits = mask.empty() ? std::nullopt : constantOf(mask);
+                if (bits.has_value()) return maskedBy(narrowOf(instruction[side], depth), static_cast<std::uint32_t>(*bits));
+            }
+            return either(instruction[3], instruction[4]);
+        case spv::OpBitFieldUExtract: {
+            const auto offset = instruction.size() == 6u ? definition(instruction[4]) : Instruction{};
+            const auto count = instruction.size() == 6u ? definition(instruction[5]) : Instruction{};
+            const auto first = offset.empty() ? std::nullopt : constantOf(offset);
+            const auto bits = count.empty() ? std::nullopt : constantOf(count);
+            if (first != std::optional<std::uint64_t>{0u} || !bits.has_value() || *bits == 0u || *bits > 32u) return lowValue(StoreBaseRefusal::PairShape, opcode);
+            return maskedBy(narrowOf(instruction[3], depth), *bits == 32u ? 0xffffffffu : (std::uint32_t{1} << *bits) - 1u);
+        }
         case spv::OpIAdd:
         case spv::OpISub:
         case spv::OpBitwiseOr:
-        case spv::OpBitwiseAnd:
         case spv::OpBitwiseXor:
             return instruction.size() == 5u ? either(instruction[3], instruction[4]) : unknownValue();
         case spv::OpCompositeExtract: {
