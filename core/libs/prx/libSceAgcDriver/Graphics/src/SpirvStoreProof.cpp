@@ -179,6 +179,8 @@ struct BaseValue {
     BaseKind kind = BaseKind::Pending;
     std::vector<StoreBaseWord> halves;
     std::vector<StoreBase> bases;
+    StoreBaseRefusal reason = StoreBaseRefusal::None;
+    std::uint32_t detail = 0;
 
     bool operator==(const BaseValue& other) const = default;
 };
@@ -216,24 +218,39 @@ bool offsetLike(BaseKind kind) {
     return kind == BaseKind::Offset || kind == BaseKind::Low;
 }
 
-BaseValue unknownValue() {
-    return {BaseKind::Unknown, {}, {}};
+BaseValue unknownValue(StoreBaseRefusal reason = StoreBaseRefusal::Other, std::uint32_t detail = 0) {
+    return {BaseKind::Unknown, {}, {}, reason, detail};
 }
 
 BaseValue offsetValue() {
     return {BaseKind::Offset, {}, {}};
 }
 
+BaseValue hinted(BaseValue value, const BaseValue& from) {
+    if (value.reason == StoreBaseRefusal::None) {
+        value.reason = from.reason;
+        value.detail = from.detail;
+    }
+    return value;
+}
+
+BaseValue refusedBy(const BaseValue& left, const BaseValue& right, StoreBaseRefusal reason, std::uint32_t detail) {
+    if (left.kind == BaseKind::Unknown) return left;
+    if (right.kind == BaseKind::Unknown) return right;
+    return unknownValue(reason, detail);
+}
+
 BaseValue joinBases(const BaseValue& left, const BaseValue& right) {
     if (left.kind == BaseKind::Pending) return right;
     if (right.kind == BaseKind::Pending) return left;
-    if (left.kind == BaseKind::Unknown || right.kind == BaseKind::Unknown) return unknownValue();
-    if (offsetLike(left.kind) && offsetLike(right.kind) && left.kind != right.kind) return offsetValue();
-    if (left.kind != right.kind) return unknownValue();
+    if (left.kind == BaseKind::Unknown) return left;
+    if (right.kind == BaseKind::Unknown) return right;
+    if (offsetLike(left.kind) && offsetLike(right.kind) && left.kind != right.kind) return hinted(hinted(offsetValue(), left), right);
+    if (left.kind != right.kind) return unknownValue(StoreBaseRefusal::PairShape, 2u);
     auto result = left;
     addAll(result.halves, right.halves);
     addAll(result.bases, right.bases);
-    return result;
+    return hinted(result, right);
 }
 
 bool pairsWith(const StoreBaseWord& low, const StoreBaseWord& high) {
@@ -253,11 +270,12 @@ BaseValue composeBases(const std::vector<StoreBaseWord>& lows, const std::vector
         }
         if (result.bases.empty() && lows.size() == 1u) result.bases.push_back({lows.front(), highs.front()});
     }
-    return result.bases.empty() ? unknownValue() : result;
+    return result.bases.empty() ? unknownValue(StoreBaseRefusal::PairShape, 1u) : result;
 }
 
 BaseValue sumBases(const BaseValue& left, const BaseValue& right) {
-    if (left.kind == BaseKind::Unknown || right.kind == BaseKind::Unknown) return unknownValue();
+    if (left.kind == BaseKind::Unknown) return left;
+    if (right.kind == BaseKind::Unknown) return right;
     if (left.kind == BaseKind::Pending || right.kind == BaseKind::Pending) return {};
     if (left.kind == BaseKind::Low && right.kind == BaseKind::High) return composeBases(left.halves, right.halves);
     if (left.kind == BaseKind::High && right.kind == BaseKind::Low) return composeBases(right.halves, left.halves);
@@ -277,8 +295,8 @@ BaseValue sumBases(const BaseValue& left, const BaseValue& right) {
     }
     if (left.kind == BaseKind::Low && right.kind == BaseKind::Offset) return left;
     if (right.kind == BaseKind::Low && left.kind == BaseKind::Offset) return right;
-    if (left.kind == BaseKind::Offset && right.kind == BaseKind::Offset) return offsetValue();
-    return unknownValue();
+    if (left.kind == BaseKind::Offset && right.kind == BaseKind::Offset) return hinted(hinted(offsetValue(), left), right);
+    return unknownValue(StoreBaseRefusal::PairShape, 3u);
 }
 
 class StoreProof {
@@ -291,35 +309,44 @@ public:
         return storesComeFromLookups() && lookupsMissGuestMemory();
     }
 
-    std::optional<std::vector<StoreBase>> Bases() {
-        if (!readable()) return std::nullopt;
+    StoreBaseAnalysis Bases() {
+        const auto refuse = [](StoreBaseRefusal reason, std::uint32_t detail) { return StoreBaseAnalysis{std::nullopt, reason, detail}; };
+        if (!readable()) return refuse(StoreBaseRefusal::NoAnalysis, 1u);
         markReachable();
-        if (!storesComeFromLookups()) return std::nullopt;
+        if (!storesComeFromLookups()) return refuse(StoreBaseRefusal::NoAnalysis, 2u);
         std::vector<std::uint32_t> roots;
         for (const auto lookup : writeLookups) {
             const auto found = calls.find(lookup);
             if (found == calls.end()) continue;
             for (const auto& call : found->second) {
                 if (!functionAt(call.block).reachable) continue;
-                if (call.instruction.size() != 7u) return std::nullopt;
+                if (call.instruction.size() != 7u) return refuse(StoreBaseRefusal::Other, 5u);
                 roots.push_back(call.instruction[4]);
             }
         }
         for (round = 1;; ++round) {
-            if (round > MaxBaseRounds) return std::nullopt;
+            if (round > MaxBaseRounds) return refuse(StoreBaseRefusal::GaveUp, 3u);
             grew = false;
             visits = 0;
             for (const auto root : roots) static_cast<void>(wideOf(root, 0u));
-            if (gaveUp) return std::nullopt;
+            if (gaveUp) return refuse(StoreBaseRefusal::GaveUp, gaveUpDetail);
             if (!grew) break;
         }
         std::vector<StoreBase> result;
         for (const auto root : roots) {
             const auto found = wideValues.find(root);
-            if (found == wideValues.end() || found->second.first.kind != BaseKind::Bases) return std::nullopt;
-            addAll(result, found->second.first.bases);
+            if (found == wideValues.end()) return refuse(StoreBaseRefusal::Other, 6u);
+            const auto& value = found->second.first;
+            switch (value.kind) {
+            case BaseKind::Bases: addAll(result, value.bases); continue;
+            case BaseKind::Unknown: return refuse(value.reason, value.detail);
+            case BaseKind::Offset: return refuse(value.reason != StoreBaseRefusal::None ? value.reason : StoreBaseRefusal::PairShape, value.reason != StoreBaseRefusal::None ? value.detail : 7u);
+            case BaseKind::High: return refuse(StoreBaseRefusal::PairShape, 8u);
+            case BaseKind::Low: return refuse(StoreBaseRefusal::PairShape, 9u);
+            case BaseKind::Pending: return refuse(StoreBaseRefusal::Other, 7u);
+            }
         }
-        return result;
+        return {std::move(result), StoreBaseRefusal::None, 0u};
     }
 
     bool StoresAt(std::uint32_t counter) {
@@ -883,16 +910,24 @@ private:
         return result;
     }
 
-    std::optional<StoreBaseWord> wordOf(Instruction load) {
-        if (load.size() < 4u || widthOf(load[1]) != 32u) return std::nullopt;
-        const auto chain = definition(load[3]);
-        if (chain.size() != 6u || (opcodeOf(chain) != spv::OpAccessChain && opcodeOf(chain) != spv::OpInBoundsAccessChain)) return std::nullopt;
+    std::optional<StoreBaseWord> wordOf(Instruction load, BaseValue& why) {
+        const auto refuse = [&](StoreBaseRefusal reason, std::uint32_t detail) {
+            why.reason = reason;
+            why.detail = detail;
+            return std::nullopt;
+        };
+        if (load.size() < 4u || widthOf(load[1]) != 32u) return refuse(StoreBaseRefusal::Other, 8u);
+        const auto pointer = definition(load[3]);
+        if (pointer.size() > 2u && physicalTypes.contains(pointer[1])) return refuse(StoreBaseRefusal::LoadedHigh, 2u);
+        const auto chain = pointer;
+        if (chain.size() != 6u || (opcodeOf(chain) != spv::OpAccessChain && opcodeOf(chain) != spv::OpInBoundsAccessChain)) return refuse(StoreBaseRefusal::Source, chain.empty() ? 0xffffu : 0x10000u | opcodeOf(chain));
         const auto variable = definition(chain[3]);
-        if (variable.size() < 4u || opcodeOf(variable) != spv::OpVariable) return std::nullopt;
+        if (variable.size() < 4u || opcodeOf(variable) != spv::OpVariable) return refuse(StoreBaseRefusal::Source, 0xfffeu);
         const auto member = definition(chain[4]);
-        if (member.empty() || constantOf(member) != std::optional<std::uint64_t>{0u}) return std::nullopt;
+        if (member.empty() || constantOf(member) != std::optional<std::uint64_t>{0u}) return refuse(StoreBaseRefusal::Source, 0xfffdu);
         const auto index = indexOf(chain[5], 0u);
-        if (!index.has_value() || written(chain[3])) return std::nullopt;
+        if (!index.has_value()) return refuse(StoreBaseRefusal::Index, variable[3]);
+        if (written(chain[3])) return refuse(StoreBaseRefusal::Source, 0xfffcu);
         StoreBaseWord word;
         word.index = index->offset;
         word.specialized = index->specialized;
@@ -905,13 +940,13 @@ private:
         }
         const auto set = descriptorSets.find(chain[3]);
         const auto binding = descriptorBindings.find(chain[3]);
-        if ((storage != spv::StorageClassStorageBuffer && storage != spv::StorageClassUniform) || set == descriptorSets.end() || binding == descriptorBindings.end()) return std::nullopt;
+        if ((storage != spv::StorageClassStorageBuffer && storage != spv::StorageClassUniform) || set == descriptorSets.end() || binding == descriptorBindings.end()) return refuse(StoreBaseRefusal::Source, storage);
         const bool aliasWritten = std::ranges::any_of(*writtenVariables, [&](std::uint32_t other) {
             const auto otherSet = descriptorSets.find(other);
             const auto otherBinding = descriptorBindings.find(other);
             return otherSet != descriptorSets.end() && otherBinding != descriptorBindings.end() && otherSet->second == set->second && otherBinding->second == binding->second;
         });
-        if (aliasWritten) return std::nullopt;
+        if (aliasWritten) return refuse(StoreBaseRefusal::Source, 0xfffcu);
         word.source = StoreBaseWord::Source::Buffer;
         word.set = set->second;
         word.binding = binding->second;
@@ -919,11 +954,17 @@ private:
     }
 
     static BaseValue capped(BaseValue value) {
-        return value.halves.size() > MaxBaseWords || value.bases.size() > MaxBaseWords ? unknownValue() : value;
+        return value.halves.size() > MaxBaseWords || value.bases.size() > MaxBaseWords ? unknownValue(StoreBaseRefusal::GaveUp, 1u) : value;
     }
 
-    static BaseValue lowValue() {
-        return {BaseKind::Low, {}, {}};
+    static BaseValue lowValue(StoreBaseRefusal reason, std::uint32_t detail) {
+        return {BaseKind::Low, {}, {}, reason, detail};
+    }
+
+    BaseValue giveUp(std::uint32_t detail) {
+        if (!gaveUp) gaveUpDetail = detail;
+        gaveUp = true;
+        return unknownValue(StoreBaseRefusal::GaveUp, detail);
     }
 
     BaseValue settledNarrow(std::uint32_t id) {
@@ -933,21 +974,17 @@ private:
             narrowGrew = false;
             narrowTouched.clear();
             const auto value = narrowOf(id, 0u);
-            if (gaveUp) return unknownValue();
+            if (gaveUp) return unknownValue(StoreBaseRefusal::GaveUp, gaveUpDetail);
             if (narrowGrew) continue;
             for (const auto touched : narrowTouched) narrowValues[touched].settled = true;
             return value;
         }
-        gaveUp = true;
-        return unknownValue();
+        return giveUp(4u);
     }
 
     BaseValue narrowOf(std::uint32_t id, std::uint32_t depth) {
         if (const auto found = narrowValues.find(id); found != narrowValues.end() && (found->second.settled || found->second.pass == narrowPass)) return found->second.value;
-        if (depth >= MaxBaseDepth || ++visits > MaxBaseVisits) {
-            gaveUp = true;
-            return unknownValue();
-        }
+        if (depth >= MaxBaseDepth || ++visits > MaxBaseVisits) return giveUp(depth >= MaxBaseDepth ? 5u : 6u);
         auto old = [&] {
             auto& entry = narrowValues[id];
             entry.pass = narrowPass;
@@ -971,27 +1008,29 @@ private:
         if (found != calls.end()) {
             for (const auto& call : found->second) {
                 if (!functionAt(call.block).reachable) continue;
-                if (call.instruction.size() != 4u + functions[index].parameters.size()) return unknownValue();
+                if (call.instruction.size() != 4u + functions[index].parameters.size()) return unknownValue(StoreBaseRefusal::Other, 1u);
                 called = true;
                 result = joinBases(result, narrowOf(call.instruction[4 + position], depth));
             }
         }
-        return called ? result : unknownValue();
+        return called ? result : unknownValue(StoreBaseRefusal::Other, 2u);
     }
 
     BaseValue computeNarrow(std::uint32_t id, std::uint32_t depth) {
         const auto instruction = definition(id);
-        if (instruction.size() < 3u) return unknownValue();
+        if (instruction.size() < 3u) return unknownValue(StoreBaseRefusal::Other, 3u);
         const auto opcode = static_cast<spv::Op>(opcodeOf(instruction));
         if (opcode == spv::OpFunctionParameter) return narrowParameter(id, depth);
         const auto width = widthOf(instruction[1]);
-        if (width == 0u || width > 32u) return unknownValue();
+        if (width == 0u || width > 32u) return unknownValue(StoreBaseRefusal::Other, 4u);
         if (const auto constant = constantOf(instruction); constant.has_value()) return {BaseKind::Low, {constantWord(*constant)}, {}};
         const auto either = [&](std::uint32_t left, std::uint32_t right) { return joinBases(narrowOf(left, depth), narrowOf(right, depth)); };
         switch (opcode) {
-        case spv::OpLoad:
-            if (const auto word = wordOf(instruction); word.has_value()) return {BaseKind::Low, {*word}, {}};
-            return lowValue();
+        case spv::OpLoad: {
+            BaseValue why = lowValue(StoreBaseRefusal::None, 0u);
+            if (const auto word = wordOf(instruction, why); word.has_value()) return {BaseKind::Low, {*word}, {}};
+            return why;
+        }
         case spv::OpIAdd:
         case spv::OpISub:
         case spv::OpBitwiseOr:
@@ -999,9 +1038,8 @@ private:
         case spv::OpBitwiseXor:
             return instruction.size() == 5u ? either(instruction[3], instruction[4]) : unknownValue();
         case spv::OpCompositeExtract: {
-            if (instruction.size() != 5u || instruction[4] != 0u) return lowValue();
             const auto pair = definition(instruction[3]);
-            if (pair.size() != 5u || (opcodeOf(pair) != spv::OpIAddCarry && opcodeOf(pair) != spv::OpISubBorrow)) return lowValue();
+            if (instruction.size() != 5u || instruction[4] != 0u || pair.size() != 5u || (opcodeOf(pair) != spv::OpIAddCarry && opcodeOf(pair) != spv::OpISubBorrow)) return lowValue(StoreBaseRefusal::PairShape, pair.empty() ? spv::OpCompositeExtract : 0x10000u | opcodeOf(pair));
             return either(pair[3], pair[4]);
         }
         case spv::OpSelect:
@@ -1014,22 +1052,19 @@ private:
         case spv::OpCopyObject:
         case spv::OpBitcast:
             if (instruction.size() != 4u) return unknownValue();
-            return widthOfValue(instruction[3]) == 32u ? narrowOf(instruction[3], depth) : lowValue();
+            return widthOfValue(instruction[3]) == 32u ? narrowOf(instruction[3], depth) : lowValue(StoreBaseRefusal::PairShape, opcode);
         case spv::OpGroupNonUniformBroadcastFirst:
             return instruction.size() == 5u ? narrowOf(instruction[4], depth) : unknownValue();
         case spv::OpGroupNonUniformBroadcast:
             return instruction.size() == 6u ? narrowOf(instruction[4], depth) : unknownValue();
         default:
-            return lowValue();
+            return lowValue(opcode == spv::OpFunctionCall ? StoreBaseRefusal::LoadedHigh : StoreBaseRefusal::PairShape, opcode);
         }
     }
 
     BaseValue wideOf(std::uint32_t id, std::uint32_t depth) {
         if (const auto found = wideValues.find(id); found != wideValues.end() && found->second.second == round) return found->second.first;
-        if (depth >= MaxBaseDepth || ++visits > MaxBaseVisits) {
-            gaveUp = true;
-            return unknownValue();
-        }
+        if (depth >= MaxBaseDepth || ++visits > MaxBaseVisits) return giveUp(depth >= MaxBaseDepth ? 5u : 6u);
         auto old = [&] {
             auto& entry = wideValues[id];
             entry.second = round;
@@ -1052,31 +1087,34 @@ private:
         if (found != calls.end()) {
             for (const auto& call : found->second) {
                 if (!functionAt(call.block).reachable) continue;
-                if (call.instruction.size() != 4u + functions[index].parameters.size()) return unknownValue();
+                if (call.instruction.size() != 4u + functions[index].parameters.size()) return unknownValue(StoreBaseRefusal::Other, 1u);
                 called = true;
                 result = joinBases(result, wideOf(call.instruction[4 + position], depth));
             }
         }
-        return called ? result : unknownValue();
+        return called ? result : unknownValue(StoreBaseRefusal::Other, 2u);
     }
 
     BaseValue widened(std::uint32_t id) {
         const auto narrow = settledNarrow(id);
-        if (narrow.kind == BaseKind::Unknown) return unknownValue();
+        if (narrow.kind == BaseKind::Unknown) return narrow;
         if (narrow.kind == BaseKind::Low && !narrow.halves.empty()) return narrow;
-        return offsetValue();
+        return hinted(offsetValue(), narrow);
     }
 
     BaseValue composed(std::uint32_t low, std::uint32_t high) {
         const auto lows = settledNarrow(low);
         const auto highs = settledNarrow(high);
-        if (lows.kind != BaseKind::Low || highs.kind != BaseKind::Low || highs.halves.empty()) return unknownValue();
+        if (lows.kind == BaseKind::Unknown) return lows;
+        if (highs.kind == BaseKind::Unknown) return highs;
+        if (highs.kind != BaseKind::Low || highs.halves.empty()) return highs.reason != StoreBaseRefusal::None ? unknownValue(highs.reason, highs.detail) : unknownValue(StoreBaseRefusal::PairShape, 4u);
+        if (lows.kind != BaseKind::Low || lows.halves.empty()) return lows.reason != StoreBaseRefusal::None ? unknownValue(lows.reason, lows.detail) : unknownValue(StoreBaseRefusal::PairShape, 5u);
         return composeBases(lows.halves, highs.halves);
     }
 
     BaseValue computeWide(std::uint32_t id, std::uint32_t depth) {
         const auto instruction = definition(id);
-        if (instruction.size() < 3u) return unknownValue();
+        if (instruction.size() < 3u) return unknownValue(StoreBaseRefusal::Other, 3u);
         const auto opcode = static_cast<spv::Op>(opcodeOf(instruction));
         if (opcode == spv::OpFunctionParameter) return wideParameter(id, depth);
         if (const auto constant = constantOf(instruction); constant.has_value()) {
@@ -1084,7 +1122,7 @@ private:
             return {BaseKind::Bases, {}, {StoreBase{constantWord(*constant), constantWord(*constant >> 32u)}}};
         }
         const auto width = widthOf(instruction[1]);
-        if (width == 0u) return unknownValue();
+        if (width == 0u) return unknownValue(StoreBaseRefusal::Other, 9u);
         if (width != 64u) return offsetValue();
         const auto pending = [](const BaseValue& left, const BaseValue& right) { return left.kind == BaseKind::Pending || right.kind == BaseKind::Pending; };
         switch (opcode) {
@@ -1103,17 +1141,21 @@ private:
             if (instruction.size() != 4u) return unknownValue();
             if (widthOfValue(instruction[3]) == 64u) return wideOf(instruction[3], depth);
             const auto pair = definition(instruction[3], spv::OpCompositeConstruct, 5u);
-            return pair.empty() ? unknownValue() : composed(pair[3], pair[4]);
+            const auto source = definition(instruction[3]);
+            return pair.empty() ? unknownValue(source.size() > 2u && opcodeOf(source) == spv::OpLoad ? StoreBaseRefusal::LoadedHigh : StoreBaseRefusal::PairShape, source.empty() ? 0u : 0x10000u | opcodeOf(source)) : composed(pair[3], pair[4]);
         }
         case spv::OpShiftLeftLogical: {
             if (instruction.size() != 5u) return unknownValue();
             const auto amount = definition(instruction[4]);
             const auto shift = amount.empty() ? std::nullopt : constantOf(amount);
-            if (!shift.has_value()) return unknownValue();
+            if (!shift.has_value()) return unknownValue(StoreBaseRefusal::PairShape, 6u);
             const auto value = wideOf(instruction[3], depth);
             if (value.kind == BaseKind::Pending) return {};
+            if (value.kind == BaseKind::Unknown) return value;
             if (*shift == 32u && value.kind == BaseKind::Low) return {BaseKind::High, value.halves, {}};
-            return *shift < 32u && offsetLike(value.kind) ? offsetValue() : unknownValue();
+            if (*shift < 32u && offsetLike(value.kind)) return hinted(offsetValue(), value);
+            if (value.kind == BaseKind::Offset && value.reason != StoreBaseRefusal::None) return unknownValue(value.reason, value.detail);
+            return unknownValue(value.kind == BaseKind::Offset ? StoreBaseRefusal::LoadedHigh : StoreBaseRefusal::PairShape, value.kind == BaseKind::Offset ? 1u : 10u);
         }
         case spv::OpIAdd:
         case spv::OpBitwiseOr:
@@ -1126,7 +1168,7 @@ private:
             if (pending(left, right)) return {};
             if (left.kind == BaseKind::Bases && offsetLike(right.kind)) return left;
             if ((offsetLike(left.kind) && offsetLike(right.kind)) || (left.kind == BaseKind::Bases && right.kind == BaseKind::Bases)) return offsetValue();
-            return unknownValue();
+            return refusedBy(left, right, StoreBaseRefusal::PairShape, spv::OpISub);
         }
         case spv::OpBitwiseAnd: {
             if (instruction.size() != 5u) return unknownValue();
@@ -1137,12 +1179,12 @@ private:
                 const auto value = wideOf(instruction[side], depth);
                 if (value.kind == BaseKind::Pending) return {};
                 if (value.kind == BaseKind::Bases) return *bits >> 32u == std::numeric_limits<std::uint32_t>::max() ? value : offsetValue();
-                return offsetLike(value.kind) ? offsetValue() : unknownValue();
+                return offsetLike(value.kind) ? offsetValue() : refusedBy(value, value, StoreBaseRefusal::PairShape, spv::OpBitwiseAnd);
             }
             const auto left = wideOf(instruction[3], depth);
             const auto right = wideOf(instruction[4], depth);
             if (pending(left, right)) return {};
-            return offsetLike(left.kind) && offsetLike(right.kind) ? offsetValue() : unknownValue();
+            return offsetLike(left.kind) && offsetLike(right.kind) ? offsetValue() : refusedBy(left, right, StoreBaseRefusal::PairShape, spv::OpBitwiseAnd);
         }
         case spv::OpIMul:
         case spv::OpUDiv:
@@ -1158,7 +1200,7 @@ private:
             for (std::size_t at = 3; at < instruction.size(); ++at) {
                 const auto value = wideOf(instruction[at], depth);
                 if (value.kind == BaseKind::Pending) waiting = true;
-                else if (!offsetLike(value.kind)) return unknownValue();
+                else if (!offsetLike(value.kind)) return refusedBy(value, value, StoreBaseRefusal::PairShape, opcode);
             }
             return waiting ? BaseValue{} : offsetValue();
         }
@@ -1173,8 +1215,10 @@ private:
             for (std::size_t at = 3; at + 1u < instruction.size(); at += 2u) result = joinBases(result, wideOf(instruction[at], depth));
             return result;
         }
+        case spv::OpLoad:
+            return unknownValue(StoreBaseRefusal::LoadedHigh, 3u);
         default:
-            return unknownValue();
+            return unknownValue(opcode == spv::OpFunctionCall ? StoreBaseRefusal::LoadedHigh : StoreBaseRefusal::PairShape, 0x20000u | opcode);
         }
     }
 
@@ -1211,6 +1255,7 @@ private:
     bool grew = false;
     bool narrowGrew = false;
     bool gaveUp = false;
+    std::uint32_t gaveUpDetail = 0;
 };
 
 }
@@ -1228,8 +1273,33 @@ bool NarrowAddressStoresEnabled() {
     return enabled;
 }
 
-std::optional<std::vector<StoreBase>> SpirvStoreBases(std::span<const std::uint32_t> words) {
+const char* StoreBaseRefusalName(StoreBaseRefusal refusal) {
+    switch (refusal) {
+    case StoreBaseRefusal::None: return "none";
+    case StoreBaseRefusal::NotRun: return "not run";
+    case StoreBaseRefusal::Off: return "switch off";
+    case StoreBaseRefusal::NoAnalysis: return "no analysis";
+    case StoreBaseRefusal::LoadedHigh: return "loaded high half";
+    case StoreBaseRefusal::Index: return "index";
+    case StoreBaseRefusal::Source: return "source";
+    case StoreBaseRefusal::Patched: return "patched word";
+    case StoreBaseRefusal::PushRange: return "push range";
+    case StoreBaseRefusal::Specialization: return "specialization";
+    case StoreBaseRefusal::PairShape: return "pair shape";
+    case StoreBaseRefusal::GaveUp: return "gave up";
+    case StoreBaseRefusal::BaseOutside: return "base outside";
+    case StoreBaseRefusal::Other: return "other";
+    case StoreBaseRefusal::Count: break;
+    }
+    return "?";
+}
+
+StoreBaseAnalysis AnalyzeStoreBases(std::span<const std::uint32_t> words) {
     return StoreProof(words).Bases();
+}
+
+std::optional<std::vector<StoreBase>> SpirvStoreBases(std::span<const std::uint32_t> words) {
+    return AnalyzeStoreBases(words).bases;
 }
 
 bool SpirvStoresOutsideGuestMemory(std::span<const std::uint32_t> words) {

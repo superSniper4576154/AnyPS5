@@ -789,7 +789,7 @@ public:
     void DeviceReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const;
     void AddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const;
     std::optional<SplitReads> SplitAddressStores() const;
-    void NarrowAddressStores(std::span<const std::uint64_t> bases);
+    bool NarrowAddressStores(std::span<const std::uint64_t> bases);
     bool AddressStoresNarrowed() const { return storeWindow.has_value(); }
     void SplitByStoreWindow(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::vector<std::pair<std::uint64_t, std::uint64_t>>& inside, std::vector<std::pair<std::uint64_t, std::uint64_t>>& outside) const;
 

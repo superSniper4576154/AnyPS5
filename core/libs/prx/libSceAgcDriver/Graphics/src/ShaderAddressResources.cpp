@@ -116,18 +116,18 @@ bool faultReportOnlyCached(const ShaderRecompiler::SharedSpirv& spirv, std::uint
     return reportOnly;
 }
 
-std::optional<std::vector<StoreBase>> storeBasesCached(const ShaderRecompiler::SharedSpirv& spirv) {
+StoreBaseAnalysis storeBasesCached(const ShaderRecompiler::SharedSpirv& spirv) {
     static std::mutex mutex;
-    static std::map<std::pair<std::uint64_t, std::uint64_t>, std::optional<std::vector<StoreBase>>> known;
+    static std::map<std::pair<std::uint64_t, std::uint64_t>, StoreBaseAnalysis> known;
     const auto hash = spirv.ContentHash();
     const std::pair key{hash.low, hash.high};
     {
         std::lock_guard lock(mutex);
         if (const auto found = known.find(key); found != known.end()) return found->second;
     }
-    auto bases = SpirvStoreBases(spirv.Words());
+    auto analysis = AnalyzeStoreBases(spirv.Words());
     std::lock_guard lock(mutex);
-    return known.emplace(key, std::move(bases)).first->second;
+    return known.emplace(key, std::move(analysis)).first->second;
 }
 
 bool replacedSpecialization(std::uint32_t id) {
@@ -251,53 +251,71 @@ void ShaderResources::checkAddressBindings(std::span<const CompiledShader> shade
 
 void ShaderResources::collectStoreBases(std::span<const CompiledShader> shaders) {
     storeBases.reset();
-    if (!NarrowAddressStoresEnabled() || !usesBda || bdaReadOnly) return;
+    storeRefusal = StoreBaseRefusal::NotRun;
+    storeRefusalDetail = 0;
+    const auto refuse = [&](StoreBaseRefusal reason, std::uint32_t detail) {
+        storeRefusal = reason;
+        storeRefusalDetail = detail;
+    };
+    if (!usesBda || bdaReadOnly) return;
+    if (!NarrowAddressStoresEnabled()) return refuse(StoreBaseRefusal::Off, 0u);
     std::vector<std::uint64_t> result;
     for (const auto& shader : shaders) {
         Require(shader.program != nullptr, "missing compiled shader");
         const bool table = std::any_of(shader.program->bindings.begin(), shader.program->bindings.end(), [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable; });
         if (!table || !storesThroughAddressesCached(shader.program->spirv)) continue;
-        const auto bases = storeBasesCached(shader.program->spirv);
-        if (!bases.has_value()) return;
-        for (const auto& base : *bases) {
-            const auto low = storeBaseWord(shader, base.low);
-            const auto high = storeBaseWord(shader, base.high);
-            if (!low.has_value() || !high.has_value()) return;
+        const auto analysis = storeBasesCached(shader.program->spirv);
+        if (!analysis.bases.has_value()) return refuse(analysis.refusal, analysis.detail);
+        for (const auto& base : *analysis.bases) {
+            StoreBaseRefusal why = StoreBaseRefusal::Other;
+            std::uint32_t detail = 0;
+            const auto low = storeBaseWord(shader, base.low, why, detail);
+            if (!low.has_value()) return refuse(why, detail);
+            const auto high = storeBaseWord(shader, base.high, why, detail);
+            if (!high.has_value()) return refuse(why, detail);
             const auto address = std::uint64_t{*high} << 32u | *low;
             if (std::find(result.begin(), result.end(), address) == result.end()) result.push_back(address);
         }
     }
     storeBases = std::move(result);
+    refuse(StoreBaseRefusal::None, 0u);
 }
 
-std::optional<std::uint32_t> ShaderResources::storeBaseWord(const CompiledShader& shader, const StoreBaseWord& word) const {
+std::optional<std::uint32_t> ShaderResources::storeBaseWord(const CompiledShader& shader, const StoreBaseWord& word, StoreBaseRefusal& why, std::uint32_t& detail) const {
+    const auto refuse = [&](StoreBaseRefusal reason, std::uint32_t value) {
+        why = reason;
+        detail = value;
+        return std::nullopt;
+    };
     const auto& program = *shader.program;
     if (word.source == StoreBaseWord::Source::Constant) return word.index;
     auto element = word.index;
     if (word.specialized) {
-        if (replacedSpecialization(word.specId)) return std::nullopt;
+        if (replacedSpecialization(word.specId)) return refuse(StoreBaseRefusal::Specialization, word.specId);
         const auto found = std::find_if(program.specialization.begin(), program.specialization.end(), [&](const ShaderRecompiler::PipelineSpecializationConstant& constant) { return constant.id == word.specId; });
-        if (found == program.specialization.end()) return std::nullopt;
+        if (found == program.specialization.end()) return refuse(StoreBaseRefusal::Specialization, 0x80000000u | word.specId);
         element += found->value;
     }
     if (word.source == StoreBaseWord::Source::Push) {
         const auto& push = program.pushConstants;
         const auto pushDataBytes = program.stencilReferences.empty() ? push.size() : std::min<std::size_t>(push.size(), program.stencilReferenceDword * sizeof(std::uint32_t));
         const auto byte = std::uint64_t{element} * 4u;
-        if (byte < shader.pushConstantOffset || byte + 4u > std::uint64_t{shader.pushConstantOffset} + pushDataBytes) return std::nullopt;
+        if (byte < shader.pushConstantOffset || byte + 4u > std::uint64_t{shader.pushConstantOffset} + pushDataBytes) return refuse(StoreBaseRefusal::PushRange, element);
         const bool patched = std::any_of(allocations.begin(), allocations.end(), [&](const Allocation& allocation) { return allocation.pushByte >= 0 && static_cast<std::uint64_t>(allocation.pushByte) >= byte && static_cast<std::uint64_t>(allocation.pushByte) < byte + 4u; });
-        if (patched) return std::nullopt;
+        if (patched) return refuse(StoreBaseRefusal::Patched, 1u);
         std::uint32_t value = 0;
         std::memcpy(&value, push.data() + (byte - shader.pushConstantOffset), sizeof(value));
         return value;
     }
     const auto binding = std::find_if(program.bindings.begin(), program.bindings.end(), [&](const ShaderRecompiler::DescriptorBinding& candidate) { return candidate.descriptorSet == word.set && candidate.binding == word.binding; });
-    if (binding == program.bindings.end() || (binding->role != ShaderRecompiler::DescriptorRole::ShaderData && binding->role != ShaderRecompiler::DescriptorRole::FlattenedSrt) || element >= binding->guestDescriptor.size()) return std::nullopt;
+    if (binding == program.bindings.end()) return refuse(StoreBaseRefusal::Source, 0x100000u | word.binding);
+    if (binding->role != ShaderRecompiler::DescriptorRole::ShaderData && binding->role != ShaderRecompiler::DescriptorRole::FlattenedSrt) return refuse(StoreBaseRefusal::Source, 0x200000u | static_cast<std::uint32_t>(binding->role));
+    if (element >= binding->guestDescriptor.size()) return refuse(StoreBaseRefusal::Index, 0x300000u | (element & 0xfffffu));
     const auto held = std::find_if(bindings.begin(), bindings.end(), [&](const Binding& candidate) { return candidate.layout.binding == binding->binding; });
-    if (held == bindings.end() || held->allocations.size() != 1u) return std::nullopt;
+    if (held == bindings.end() || held->allocations.size() != 1u) return refuse(StoreBaseRefusal::Other, 10u);
     const auto data = static_cast<std::int64_t>(held->allocations.front());
     const bool patched = std::any_of(allocations.begin(), allocations.end(), [&](const Allocation& allocation) { return allocation.dataAllocation == data && allocation.dataByte / 4u == element; });
-    if (patched) return std::nullopt;
+    if (patched) return refuse(StoreBaseRefusal::Patched, 2u);
     return binding->guestDescriptor[element];
 }
 

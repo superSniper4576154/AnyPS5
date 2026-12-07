@@ -34,7 +34,17 @@ struct StoreBase {
     bool operator==(const StoreBase& other) const = default;
 };
 
+enum class StoreBaseRefusal : std::uint8_t { None, NotRun, Off, NoAnalysis, LoadedHigh, Index, Source, Patched, PushRange, Specialization, PairShape, GaveUp, BaseOutside, Other, Count };
+
+struct StoreBaseAnalysis {
+    std::optional<std::vector<StoreBase>> bases;
+    StoreBaseRefusal refusal = StoreBaseRefusal::None;
+    std::uint32_t detail = 0;
+};
+
+const char* StoreBaseRefusalName(StoreBaseRefusal refusal);
 bool NarrowAddressStoresEnabled();
+StoreBaseAnalysis AnalyzeStoreBases(std::span<const std::uint32_t> words);
 std::optional<std::vector<StoreBase>> SpirvStoreBases(std::span<const std::uint32_t> words);
 
 }

@@ -3845,7 +3845,10 @@ void ShaderResources::buildComplete() {
         timing.bindingsMs += phase(BuildPhase::Images);
         requireGuestBuffers();
         guestMemory.UploadFinish(usesBda, htileClear);
-        if (storeBases.has_value()) guestMemory.NarrowAddressStores(*storeBases);
+        if (storeBases.has_value() && !guestMemory.NarrowAddressStores(*storeBases)) {
+            storeBases.reset();
+            storeRefusal = StoreBaseRefusal::BaseOutside;
+        }
         timing.uploadMs += phase(BuildPhase::Upload);
         if (usesBda) bda = std::make_unique<BdaResources>(context, guestMemory, faultReportOnly);
         else if (usesFaultBuffer) bda = std::make_unique<BdaResources>(context, faultReportOnly);
@@ -8877,11 +8880,42 @@ struct ReachNoteCounters {
     std::uint64_t verified = 0;
     std::uint64_t narrowed = 0;
     std::uint64_t narrowedBytes = 0;
+    std::array<std::uint64_t, static_cast<std::size_t>(StoreBaseRefusal::Count)> refusals{};
+    std::map<std::uint32_t, std::uint64_t> sources;
     double ms = 0;
     std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
 };
 
-void countReachNotes(std::size_t ranges, bool shared, std::optional<std::uint64_t> narrowedBytes, std::chrono::steady_clock::time_point started) {
+std::string refusalText(const std::array<std::uint64_t, static_cast<std::size_t>(StoreBaseRefusal::Count)>& refusals, const std::map<std::uint32_t, std::uint64_t>& sources) {
+    std::string text;
+    for (std::size_t index = 0; index < refusals.size(); ++index) {
+        if (refusals[index] == 0) continue;
+        char part[96];
+        std::snprintf(part, sizeof(part), "%s %s %llu", text.empty() ? "; whole-space by first refusal:" : ",", StoreBaseRefusalName(static_cast<StoreBaseRefusal>(index)), static_cast<unsigned long long>(refusals[index]));
+        text += part;
+    }
+    if (!sources.empty()) {
+        text += "; source details:";
+        for (const auto& [detail, count] : sources) {
+            char part[64];
+            std::snprintf(part, sizeof(part), " 0x%x %llu", detail, static_cast<unsigned long long>(count));
+            text += part;
+        }
+    }
+    return text;
+}
+
+void noteStoreRefusal(std::uint64_t program, std::uint64_t variant, StoreBaseRefusal refusal, std::uint32_t detail) {
+    static std::mutex mutex;
+    static std::unordered_set<std::uint64_t> printed;
+    {
+        std::lock_guard lock(mutex);
+        if (!printed.insert(program).second) return;
+    }
+    AgcDriver::ProfilePrint_nid_no_patch("[narrow-refusal] program %016llx variant %016llx stays whole-space: %s (detail 0x%x)\n", static_cast<unsigned long long>(program), static_cast<unsigned long long>(variant), StoreBaseRefusalName(refusal), detail);
+}
+
+void countReachNotes(std::size_t ranges, bool shared, std::optional<std::uint64_t> narrowedBytes, StoreBaseRefusal refusal, std::uint32_t detail, std::chrono::steady_clock::time_point started) {
     static ReachNoteCounters counters;
     const auto now = std::chrono::steady_clock::now();
     ++counters.uses;
@@ -8890,10 +8924,14 @@ void countReachNotes(std::size_t ranges, bool shared, std::optional<std::uint64_
     counters.ranges += ranges;
     counters.narrowed += narrowedBytes.has_value() ? 1u : 0u;
     counters.narrowedBytes += narrowedBytes.value_or(0u);
+    if (!narrowedBytes.has_value()) {
+        ++counters.refusals[static_cast<std::size_t>(refusal)];
+        if (refusal == StoreBaseRefusal::Source) ++counters.sources[detail];
+    }
     counters.most = std::max<std::uint64_t>(counters.most, ranges);
     counters.ms += std::chrono::duration<double, std::milli>(now - started).count();
     if (now - counters.last < std::chrono::seconds(10)) return;
-    AgcDriver::ProfilePrint_nid_no_patch("[reach-notes] (10 s): %llu uses that store through addresses noted %llu ranges (%llu at most) in %.1f ms under the GPU mutex; %llu uses as a shared list (APS5_SHARED_REACH_NOTES), %llu verified; %llu uses narrowed to their store bases' ranges (%.1f MB noted), %llu whole-space (APS5_NARROW_ADDRESS_STORES)\n", static_cast<unsigned long long>(counters.uses), static_cast<unsigned long long>(counters.ranges), static_cast<unsigned long long>(counters.most), counters.ms, static_cast<unsigned long long>(counters.shared), static_cast<unsigned long long>(counters.verified), static_cast<unsigned long long>(counters.narrowed), static_cast<double>(counters.narrowedBytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(counters.uses - counters.narrowed));
+    AgcDriver::ProfilePrint_nid_no_patch("[reach-notes] (10 s): %llu uses that store through addresses noted %llu ranges (%llu at most) in %.1f ms under the GPU mutex; %llu uses as a shared list (APS5_SHARED_REACH_NOTES), %llu verified; %llu uses narrowed to their store bases' ranges (%.1f MB noted), %llu whole-space (APS5_NARROW_ADDRESS_STORES)%s\n", static_cast<unsigned long long>(counters.uses), static_cast<unsigned long long>(counters.ranges), static_cast<unsigned long long>(counters.most), counters.ms, static_cast<unsigned long long>(counters.shared), static_cast<unsigned long long>(counters.verified), static_cast<unsigned long long>(counters.narrowed), static_cast<double>(counters.narrowedBytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(counters.uses - counters.narrowed), refusalText(counters.refusals, counters.sources).c_str());
     counters = {};
 }
 
@@ -9046,7 +9084,10 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
                 }
                 recorder.NotePendingReach(reachable);
             }
-            if (BuildProfiled()) countReachNotes(noted, split.has_value(), narrowedBytes, started);
+            if (BuildProfiled()) {
+                if (!narrowedBytes.has_value() && storeRefusal != StoreBaseRefusal::Off) noteStoreRefusal(program, writerVariant, storeRefusal, storeRefusalDetail);
+                countReachNotes(noted, split.has_value(), narrowedBytes, storeRefusal, storeRefusalDetail, started);
+            }
         }
     }
     sections.Section(MarkReach);

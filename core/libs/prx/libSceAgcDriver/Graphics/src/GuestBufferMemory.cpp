@@ -13663,7 +13663,7 @@ void GuestBufferMemory::AddressStores(std::vector<std::pair<std::uint64_t, std::
     });
 }
 
-void GuestBufferMemory::NarrowAddressStores(std::span<const std::uint64_t> bases) {
+bool GuestBufferMemory::NarrowAddressStores(std::span<const std::uint64_t> bases) {
     Require(uploaded && !committed, "guest GPU address ranges are not available");
     std::vector<std::pair<std::uint64_t, std::uint64_t>> reach;
     reachRanges(reach);
@@ -13677,7 +13677,8 @@ void GuestBufferMemory::NarrowAddressStores(std::span<const std::uint64_t> bases
     std::vector<bool> reached(runs.size(), false);
     for (const auto base : bases) {
         const auto run = std::partition_point(runs.begin(), runs.end(), [&](const auto& candidate) { return candidate.second < base; });
-        if (run != runs.end() && run->first <= base) reached[static_cast<std::size_t>(run - runs.begin())] = true;
+        if (run == runs.end() || run->first > base) return false;
+        reached[static_cast<std::size_t>(run - runs.begin())] = true;
     }
     auto declared = writes;
     std::sort(declared.begin(), declared.end());
@@ -13706,6 +13707,7 @@ void GuestBufferMemory::NarrowAddressStores(std::span<const std::uint64_t> bases
     storeBlocked = std::move(blocked);
     tableRanges.reset();
     tableSerial = 0;
+    return true;
 }
 
 void GuestBufferMemory::SplitByStoreWindow(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::vector<std::pair<std::uint64_t, std::uint64_t>>& inside, std::vector<std::pair<std::uint64_t, std::uint64_t>>& outside) const {
