@@ -683,6 +683,90 @@ void RunBvhSplitBaseStaticTests() {
     }
 }
 
+void SetBdaSplitBaseLoops(bool loops) {
+    const char* text = loops ? "1" : "0";
+#ifdef _WIN32
+    AgcDriver::Graphics::Require(_putenv_s("APS5_BDA_SPLIT_BASE_LOOPS", text) == 0, "cannot set APS5_BDA_SPLIT_BASE_LOOPS");
+#else
+    AgcDriver::Graphics::Require(setenv("APS5_BDA_SPLIT_BASE_LOOPS", text, 1) == 0, "cannot set APS5_BDA_SPLIT_BASE_LOOPS");
+#endif
+}
+
+constexpr std::uint32_t CrowdingPairBases = 32u;
+constexpr std::uint32_t CrowdingPairReads = 3u;
+constexpr std::uint32_t CrowdingFirstScalar = 22u;
+constexpr std::uint32_t CrowdingFirstVector = 40u;
+
+std::vector<std::uint32_t> CrowdedBvhCode() {
+    static constexpr auto bvh = MakeBvhCode<true>();
+    constexpr std::size_t afterLoop = 53u;
+    std::vector<std::uint32_t> code(bvh.begin(), bvh.begin() + afterLoop);
+    for (std::uint32_t base = 0; base < CrowdingPairBases; ++base) {
+        code.push_back(0xf4040000u | ((CrowdingFirstScalar + 2u * base) << 6u));
+        code.push_back(0xfa000000u | (8u * base));
+    }
+    code.push_back(0xbf8cc07fu);
+    for (std::uint32_t base = 0; base < CrowdingPairBases; ++base) {
+        for (std::uint32_t read = 0; read < CrowdingPairReads; ++read) {
+            code.push_back(0xdc308000u | (0x40u * read));
+            code.push_back(((CrowdingFirstVector + read) << 24u) | ((CrowdingFirstScalar + 2u * base) << 16u) | 1u);
+        }
+        code.push_back(0xbf8c0070u);
+        for (std::uint32_t read = 0; read < CrowdingPairReads; ++read) code.push_back(0x4a000000u | (20u << 17u) | (20u << 9u) | (256u + CrowdingFirstVector + read));
+    }
+    code.insert(code.end(), bvh.begin() + afterLoop, bvh.end());
+    return code;
+}
+
+std::vector<std::uint32_t> CrowdedBvhModule(std::uint32_t split, bool loops, std::uint32_t wave) {
+    static const auto code = CrowdedBvhCode();
+    static constexpr std::array<std::uint32_t, 16> userData{0x30000000u, 0x2u, 0x400u, 0x31016facu, 0x30010000u, 0x2u, 0x400u, 0x31016facu, 0x00400000u, 0x80000002u, 0x6u, 0x0u, 0x00500000u, 0x80000002u, 0x6u, 0x0u};
+    static const auto pointers = [] {
+        std::array<std::uint32_t, 2u * CrowdingPairBases> words{};
+        for (std::uint32_t base = 0; base < CrowdingPairBases; ++base) {
+            words[2u * base] = 0x10000000u + 0x1000u * base;
+            words[2u * base + 1u] = 0x2u;
+        }
+        return words;
+    }();
+    static const std::array<ShaderRecompiler::MemoryRegion, 1> regions{{{0x230000000ull, std::as_bytes(std::span(pointers))}}};
+    SetBdaSplitBaseLoops(loops);
+    try {
+        auto words = SplitBaseModule(split, wave, code, userData, regions);
+        SetBdaSplitBaseLoops(false);
+        return words;
+    } catch (...) {
+        SetBdaSplitBaseLoops(false);
+        throw;
+    }
+}
+
+void RunBdaSplitBaseLoopRankTests() {
+    using AgcDriver::Graphics::Require;
+    const auto probe = [](const EntryCall& call) { return call.loop && call.callee == "probe_bda_pointer"; };
+    const auto loopProbes = [&](const std::vector<std::uint32_t>& module) {
+        std::vector<EntryCall> probes;
+        std::ranges::copy_if(EntryCalls(module), std::back_inserter(probes), probe);
+        return probes;
+    };
+    const auto searches = [](const std::vector<std::uint32_t>& module) { return std::ranges::count_if(EntryCalls(module), [](const EntryCall& call) { return call.callee == "bda_anchor_range"; }); };
+    const auto shallowest = [](const std::vector<EntryCall>& calls) { return std::ranges::min_element(calls, {}, &EntryCall::selections)->selections; };
+    for (const std::uint32_t wave : {32u, 64u}) {
+        const auto label = "a wave" + std::to_string(wave) + " BVH loop after " + std::to_string(CrowdingPairBases) + " straight-line base pairs read " + std::to_string(CrowdingPairReads) + " times each";
+        const auto plain = CrowdedBvhModule(0u, false, wave);
+        Require(WordsHash(CrowdedBvhModule(0u, true, wave)) == WordsHash(plain), label + " changed under APS5_BDA_SPLIT_BASE_LOOPS without APS5_BDA_SPLIT_BASE");
+        const auto counted = CrowdedBvhModule(2u, false, wave);
+        const auto ranked = CrowdedBvhModule(2u, true, wave);
+        const auto plainProbes = loopProbes(plain);
+        const auto countedProbes = loopProbes(counted);
+        const auto rankedProbes = loopProbes(ranked);
+        Require(plainProbes.size() >= 4u && countedProbes.size() == plainProbes.size() && rankedProbes.size() == plainProbes.size(), label + " changed the number of node probes in the loop: " + std::to_string(plainProbes.size()) + ", " + std::to_string(countedProbes.size()) + ", " + std::to_string(rankedProbes.size()));
+        Require(searches(counted) == 16 && searches(ranked) == 32, label + " does not fill 16 split bases ranked by read count and 32 ranked by loop nesting under APS5_BDA_SPLIT_BASE=2: " + std::to_string(searches(counted)) + " and " + std::to_string(searches(ranked)));
+        Require(shallowest(countedProbes) == shallowest(plainProbes), label + " kept a descriptor base ranked by read count alone, so the test no longer crowds it out");
+        Require(shallowest(rankedProbes) == shallowest(plainProbes) + 1u, label + " with APS5_BDA_SPLIT_BASE_LOOPS still probes a node in the loop outside a descriptor base range check");
+    }
+}
+
 std::vector<std::uint32_t> PairBaseModule(std::uint32_t mode, std::uint32_t wave) {
     static constexpr std::array<std::uint32_t, 2> userData{0x10000000u, 0x00000002u};
     static constexpr std::array<std::uint32_t, 2> pointer{0x10000000u + BdaSplitBasePointer, 0x00000002u};
@@ -862,6 +946,7 @@ void RunLeanVariantStaticTests() {
     RunDirectBdaCacheStaticTests();
     RunBdaSplitBaseStaticTests();
     RunBvhSplitBaseStaticTests();
+    RunBdaSplitBaseLoopRankTests();
     RunBdaPairBaseStaticTests();
     RunBdaArenaStaticTests();
     const auto normal = CensusOf(MakeBdaTestShader(0x1000, 32));

@@ -10,7 +10,10 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace ShaderRecompiler {
 
@@ -435,10 +438,60 @@ constexpr std::uint64_t BdaAnchorAddressLimit = ~std::uint64_t{0} << 32u;
 constexpr std::uint64_t BdaAnchorSpanLimit = std::uint64_t{1} << 62u;
 
 constexpr std::size_t MaxBdaSplitBases = 16;
+constexpr std::size_t MaxLoopRankedBdaSplitBases = 32;
 
 std::uint32_t BdaSplitBaseMode() {
     const char* text = std::getenv("APS5_BDA_SPLIT_BASE");
     return text != nullptr ? static_cast<std::uint32_t>(std::strtoul(text, nullptr, 0)) : 0u;
+}
+
+bool BdaSplitBaseLoops() {
+    const char* text = std::getenv("APS5_BDA_SPLIT_BASE_LOOPS");
+    return text != nullptr && std::strtoul(text, nullptr, 0) != 0u;
+}
+
+std::unordered_map<const IrBlock*, std::uint32_t> BdaLoopDepths(const SpirvEmitterState& state) {
+    std::unordered_map<const IrBlock*, std::uint32_t> depths;
+    const auto& blocks = state.program.BlockOrder();
+    const auto& info = state.program.Metadata().blockInfo;
+    if (blocks.size() != info.size()) return depths;
+    std::unordered_map<std::uint32_t, const IrBlock*> byId;
+    for (std::size_t index = 0; index < blocks.size(); ++index) byId.emplace(info[index].id, blocks[index]);
+    for (std::size_t index = 0; index < blocks.size(); ++index) {
+        const auto& terminator = info[index].terminator;
+        if (!terminator.loopHeader || blocks[index] == nullptr) continue;
+        const auto continueTarget = byId.find(terminator.continueBlock);
+        if (continueTarget == byId.end() || continueTarget->second == nullptr) continue;
+        const auto merge = byId.find(terminator.mergeBlock);
+        const IrBlock* mergeBlock = merge != byId.end() ? merge->second : nullptr;
+        const IrBlock* header = blocks[index];
+        std::unordered_set<const IrBlock*> reached{header};
+        std::vector<const IrBlock*> pending{header};
+        while (!pending.empty()) {
+            const IrBlock* block = pending.back();
+            pending.pop_back();
+            for (const IrBlock* next : block->Successors()) {
+                if (next != nullptr && next != mergeBlock && reached.insert(next).second) pending.push_back(next);
+            }
+        }
+        if (!reached.contains(continueTarget->second)) continue;
+        std::unordered_set<const IrBlock*> body{header, continueTarget->second};
+        pending.assign(1u, continueTarget->second);
+        while (!pending.empty()) {
+            const IrBlock* block = pending.back();
+            pending.pop_back();
+            if (block == header) continue;
+            for (const IrBlock* previous : block->Predecessors()) {
+                if (previous != nullptr && reached.contains(previous) && body.insert(previous).second) pending.push_back(previous);
+            }
+        }
+        for (const IrBlock* block : body) ++depths[block];
+    }
+    return depths;
+}
+
+std::uint64_t BdaLoopWeight(std::uint32_t depth) {
+    return std::uint64_t{1} << (4u * std::min(depth, 15u));
 }
 
 const IrValue* BdaReadHandle(const SpirvEmitterState& state, const IrValue& inst, bool routed = false) {
@@ -598,8 +651,30 @@ void CollectBdaSplitBases(SpirvEmitterState& state) {
         }
     }
     std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate& left, const Candidate& right) { return left.reads.size() > right.reads.size(); });
+    const bool loops = BdaSplitBaseLoops();
+    if (loops) {
+        const auto depths = BdaLoopDepths(state);
+        const auto weight = [&](const Candidate& candidate) {
+            std::uint64_t total = 0;
+            for (const auto& read : candidate.reads) {
+                const auto found = depths.find(read.first->Parent());
+                const auto add = BdaLoopWeight(found != depths.end() ? found->second : 0u);
+                total = add > std::numeric_limits<std::uint64_t>::max() - total ? std::numeric_limits<std::uint64_t>::max() : total + add;
+            }
+            return total;
+        };
+        std::vector<std::pair<std::uint64_t, Candidate>> weighted;
+        weighted.reserve(candidates.size());
+        for (auto& candidate : candidates) {
+            const auto total = weight(candidate);
+            weighted.emplace_back(total, std::move(candidate));
+        }
+        std::stable_sort(weighted.begin(), weighted.end(), [](const auto& left, const auto& right) { return left.first > right.first; });
+        candidates.clear();
+        for (auto& entry : weighted) candidates.push_back(std::move(entry.second));
+    }
     for (const auto& candidate : candidates) {
-        if (state.bdaSplitBases.size() == MaxBdaSplitBases) break;
+        if (state.bdaSplitBases.size() == (loops ? MaxLoopRankedBdaSplitBases : MaxBdaSplitBases)) break;
         const bool elsewhere = std::ranges::any_of(candidate.reads, [&](const auto& read) { return read.first->Parent() != candidate.low->Parent() && read.first->Parent() != candidate.high->Parent(); });
         if (candidate.reads.size() < 2u && (!elsewhere || candidate.pair)) continue;
         const auto index = state.bdaSplitBases.size();

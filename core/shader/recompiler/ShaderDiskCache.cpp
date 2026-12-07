@@ -2356,7 +2356,8 @@ std::uint64_t BdaCodegenSwitches() {
     const std::uint64_t counting = arena != 0u && value("APS5_BDA_ARENA_COUNT") != 0u ? 2u : 0u;
     const std::uint64_t direct = std::min<std::uint64_t>(value("APS5_DIRECT_BDA"), 4u) << 2u;
     const std::uint64_t split = std::min<std::uint64_t>(value("APS5_BDA_SPLIT_BASE"), 0xffffu) << 8u;
-    return arena | counting | direct | split;
+    const std::uint64_t loops = split != 0u && value("APS5_BDA_SPLIT_BASE_LOOPS") != 0u ? std::uint64_t{1} << 24u : 0u;
+    return arena | counting | direct | split | loops;
 }
 
 std::uint64_t SourceVersion() {
