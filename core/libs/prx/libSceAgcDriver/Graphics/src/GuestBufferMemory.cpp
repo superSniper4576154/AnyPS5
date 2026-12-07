@@ -13663,7 +13663,7 @@ void GuestBufferMemory::AddressStores(std::vector<std::pair<std::uint64_t, std::
     });
 }
 
-bool GuestBufferMemory::NarrowAddressStores(std::span<const std::uint64_t> bases) {
+bool GuestBufferMemory::NarrowAddressStores(std::span<const std::uint64_t> bases, std::string* outside) {
     Require(uploaded && !committed, "guest GPU address ranges are not available");
     std::vector<std::pair<std::uint64_t, std::uint64_t>> reach;
     reachRanges(reach);
@@ -13677,7 +13677,28 @@ bool GuestBufferMemory::NarrowAddressStores(std::span<const std::uint64_t> bases
     std::vector<bool> reached(runs.size(), false);
     for (const auto base : bases) {
         const auto run = std::partition_point(runs.begin(), runs.end(), [&](const auto& candidate) { return candidate.second < base; });
-        if (run == runs.end() || run->first > base) return false;
+        if (run == runs.end() || run->first > base) {
+            if (outside != nullptr) {
+                const auto text = [](const auto& range) {
+                    char span[48];
+                    std::snprintf(span, sizeof(span), "0x%llx-0x%llx", static_cast<unsigned long long>(range.first), static_cast<unsigned long long>(range.second));
+                    return std::string(span);
+                };
+                char head[64];
+                std::snprintf(head, sizeof(head), "base 0x%llx in no run (", static_cast<unsigned long long>(base));
+                *outside = head;
+                *outside += "previous " + (run == runs.begin() ? std::string("none") : text(*std::prev(run)));
+                *outside += ", next " + (run == runs.end() ? std::string("none") : text(*run));
+                *outside += ", " + std::to_string(runs.size()) + " runs) of bases {";
+                for (std::size_t index = 0; index < bases.size() && index < 8u; ++index) {
+                    char item[24];
+                    std::snprintf(item, sizeof(item), "%s0x%llx", index == 0 ? "" : ", ", static_cast<unsigned long long>(bases[index]));
+                    *outside += item;
+                }
+                *outside += bases.size() > 8u ? ", ...}" : "}";
+            }
+            return false;
+        }
         reached[static_cast<std::size_t>(run - runs.begin())] = true;
     }
     auto declared = writes;

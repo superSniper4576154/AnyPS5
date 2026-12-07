@@ -25,6 +25,8 @@ struct StoreBaseWord {
     std::uint32_t specId = 0;
     std::uint32_t specDefault = 0;
     std::uint32_t mask = 0xffffffffu;
+    bool arrayed = false;
+    std::uint32_t element = 0;
 
     bool operator==(const StoreBaseWord& other) const = default;
 };

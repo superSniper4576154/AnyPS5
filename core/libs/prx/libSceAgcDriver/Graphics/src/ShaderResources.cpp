@@ -3845,7 +3845,7 @@ void ShaderResources::buildComplete() {
         timing.bindingsMs += phase(BuildPhase::Images);
         requireGuestBuffers();
         guestMemory.UploadFinish(usesBda, htileClear);
-        if (storeBases.has_value() && !guestMemory.NarrowAddressStores(*storeBases)) {
+        if (storeBases.has_value() && !guestMemory.NarrowAddressStores(*storeBases, &storeRefusalText)) {
             storeBases.reset();
             storeRefusal = StoreBaseRefusal::BaseOutside;
         }

@@ -313,6 +313,7 @@ std::optional<std::uint32_t> ShaderResources::storeBaseWord(const CompiledShader
     }
     const auto binding = std::find_if(program.bindings.begin(), program.bindings.end(), [&](const ShaderRecompiler::DescriptorBinding& candidate) { return candidate.descriptorSet == word.set && candidate.binding == word.binding; });
     if (binding == program.bindings.end()) return refuse(StoreBaseRefusal::Source, 0x100000u | word.binding);
+    if (word.arrayed) return refuse(StoreBaseRefusal::Source, 0x400000u | static_cast<std::uint32_t>(binding->role));
     if (binding->role != ShaderRecompiler::DescriptorRole::ShaderData && binding->role != ShaderRecompiler::DescriptorRole::FlattenedSrt) return refuse(StoreBaseRefusal::Source, 0x200000u | static_cast<std::uint32_t>(binding->role));
     if (element >= binding->guestDescriptor.size()) return refuse(StoreBaseRefusal::Index, 0x300000u | (element & 0xfffffu));
     const auto held = std::find_if(bindings.begin(), bindings.end(), [&](const Binding& candidate) { return candidate.layout.binding == binding->binding; });

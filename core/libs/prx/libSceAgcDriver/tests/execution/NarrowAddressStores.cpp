@@ -8,6 +8,7 @@
 #include "Optimization/RequestMemoryView.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "VulkanTestDevice.hpp"
+#include <spirv/unified1/spirv.hpp>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -24,6 +25,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -153,6 +155,70 @@ void StoreThroughLoadedPointer(AgcDriver::VulkanDevice& device, const GuestBlock
     Require(guest.Words(SecondOffset)[(TargetOffset + 0x100u) / 4u] == Forwarded, "narrow address stores: the store through the loaded pointer did not reach guest memory");
 }
 
+std::vector<std::uint32_t> NestChains(std::span<const std::uint32_t> module) {
+    std::uint32_t bound = module[3];
+    std::unordered_map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> pointers;
+    std::unordered_map<std::uint32_t, std::uint32_t> firstMembers;
+    std::unordered_map<std::uint32_t, std::uint32_t> zeros;
+    std::unordered_map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> variables;
+    std::size_t functionsAt = 0;
+    for (std::size_t at = 5; at < module.size(); at += module[at] >> 16u) {
+        const auto opcode = module[at] & 0xffffu;
+        const auto count = module[at] >> 16u;
+        Require(count != 0u && at + count <= module.size(), "narrow address stores: malformed SPIR-V");
+        if (opcode == spv::OpTypePointer && count == 4u) pointers[module[at + 1]] = {module[at + 2], module[at + 3]};
+        if (opcode == spv::OpTypeStruct && count >= 3u) firstMembers[module[at + 1]] = module[at + 2];
+        if (opcode == spv::OpConstant && count == 4u && module[at + 3] == 0u) zeros[module[at + 2]] = module[at + 1];
+        if (opcode == spv::OpVariable && count >= 4u) variables[module[at + 2]] = {module[at + 3], module[at + 1]};
+        if (opcode == spv::OpFunction && functionsAt == 0u) functionsAt = at;
+    }
+    std::unordered_map<std::uint64_t, std::uint32_t> wanted;
+    for (const auto& [id, pointer] : pointers) wanted[std::uint64_t{pointer.first} << 32u | pointer.second] = id;
+    std::vector<std::uint32_t> added;
+    const auto pointerTo = [&](std::uint32_t storage, std::uint32_t type) {
+        const auto key = std::uint64_t{storage} << 32u | type;
+        if (const auto found = wanted.find(key); found != wanted.end()) return found->second;
+        const auto id = bound++;
+        added.insert(added.end(), {4u << 16u | spv::OpTypePointer, id, storage, type});
+        wanted.emplace(key, id);
+        return id;
+    };
+    std::vector<std::uint32_t> body;
+    std::size_t nested = 0;
+    for (std::size_t at = functionsAt; at < module.size(); at += module[at] >> 16u) {
+        const auto opcode = module[at] & 0xffffu;
+        const auto count = module[at] >> 16u;
+        const auto variable = count == 6u ? variables.find(module[at + 3]) : variables.end();
+        const bool storage = variable != variables.end() && (variable->second.first == spv::StorageClassPushConstant || variable->second.first == spv::StorageClassStorageBuffer);
+        if (opcode == spv::OpAccessChain && storage && zeros.contains(module[at + 4])) {
+            const auto block = firstMembers.find(pointers.at(variable->second.second).second);
+            if (block != firstMembers.end()) {
+                const auto inner = bound++;
+                body.insert(body.end(), {5u << 16u | spv::OpAccessChain, pointerTo(variable->second.first, block->second), inner, module[at + 3], module[at + 4]});
+                body.insert(body.end(), {5u << 16u | spv::OpAccessChain, module[at + 1], module[at + 2], inner, module[at + 5]});
+                ++nested;
+                continue;
+            }
+        }
+        body.insert(body.end(), module.begin() + static_cast<std::ptrdiff_t>(at), module.begin() + static_cast<std::ptrdiff_t>(at + count));
+    }
+    Require(functionsAt != 0u && nested != 0u, "narrow address stores: the storing program has no access chain to nest");
+    std::vector<std::uint32_t> words(module.begin(), module.begin() + static_cast<std::ptrdiff_t>(functionsAt));
+    words.insert(words.end(), added.begin(), added.end());
+    words.insert(words.end(), body.begin(), body.end());
+    words[3] = bound;
+    return words;
+}
+
+void NestedChainLoad(const GuestBlocks& guest, const ShaderRecompiler::SpirvTarget& target) {
+    const auto storer = Compile(StoreGlobalCode, BaseUserData(guest.First() + BaseOffset), target);
+    const auto direct = AgcDriver::Graphics::SpirvStoreBases(storer.spirv.Words());
+    Require(direct.has_value() && direct->size() == 1u, "narrow address stores: the store from a user data base does not resolve to one base");
+    const auto nested = NestChains(storer.spirv.Words());
+    const auto folded = AgcDriver::Graphics::SpirvStoreBases(nested);
+    Require(folded.has_value() && *folded == *direct, "narrow address stores: a base loaded through nested access chains does not fold to the same base");
+}
+
 void StoreThroughDescriptor(AgcDriver::VulkanDevice& device, const GuestBlocks& guest, bool narrowed) {
     const auto base = guest.First() + DescriptorOffset;
     std::array<std::uint32_t, 16> userData{};
@@ -206,6 +272,7 @@ int main() {
         device->WaitIdle();
         StoreFromKnownBase(*device, guest, target, narrowed);
         StoreThroughLoadedPointer(*device, guest, target);
+        NestedChainLoad(guest, target);
         if (ShaderRecompiler::RuntimeBufferDescriptors::Requested()) StoreThroughDescriptor(*device, guest, narrowed);
         std::puts(narrowed ? "narrow address stores tests passed (narrowed)" : "narrow address stores tests passed (whole space)");
         return 0;

@@ -250,7 +250,7 @@ BaseValue joinBases(const BaseValue& left, const BaseValue& right) {
     if (left.kind == BaseKind::Unknown) return left;
     if (right.kind == BaseKind::Unknown) return right;
     if (offsetLike(left.kind) && offsetLike(right.kind) && left.kind != right.kind) return hinted(hinted(offsetValue(), left), right);
-    if (left.kind != right.kind) return unknownValue(StoreBaseRefusal::PairShape, 2u);
+    if (left.kind != right.kind) return unknownValue(StoreBaseRefusal::PairShape, 2u | static_cast<std::uint32_t>(left.kind) << 8u | static_cast<std::uint32_t>(right.kind) << 12u);
     auto result = left;
     addAll(result.halves, right.halves);
     addAll(result.bases, right.bases);
@@ -258,7 +258,7 @@ BaseValue joinBases(const BaseValue& left, const BaseValue& right) {
 }
 
 bool pairsWith(const StoreBaseWord& low, const StoreBaseWord& high) {
-    return low.source != StoreBaseWord::Source::Constant && high.source == low.source && high.set == low.set && high.binding == low.binding && high.specialized == low.specialized && high.specId == low.specId && high.specDefault == low.specDefault && high.index == low.index + 1u;
+    return low.source != StoreBaseWord::Source::Constant && high.source == low.source && high.set == low.set && high.binding == low.binding && high.specialized == low.specialized && high.specId == low.specId && high.specDefault == low.specDefault && high.arrayed == low.arrayed && high.element == low.element && high.index == low.index + 1u;
 }
 
 BaseValue composeBases(const std::vector<StoreBaseWord>& lows, const std::vector<StoreBaseWord>& highs) {
@@ -298,6 +298,7 @@ std::string describeWord(const StoreBaseWord& word) {
     const auto spec = word.specialized ? "spec" + std::to_string(word.specId) + "+" : std::string();
     if (word.source == StoreBaseWord::Source::Constant) std::snprintf(text, sizeof(text), "0x%x", word.index);
     else if (word.source == StoreBaseWord::Source::Push) std::snprintf(text, sizeof(text), "push[%s%u]", spec.c_str(), word.index);
+    else if (word.arrayed) std::snprintf(text, sizeof(text), "set%u.binding%u[%u][%s%u]", word.set, word.binding, word.element, spec.c_str(), word.index);
     else std::snprintf(text, sizeof(text), "set%u.binding%u[%s%u]", word.set, word.binding, spec.c_str(), word.index);
     std::string result = text;
     if (word.mask != 0xffffffffu) {
@@ -462,6 +463,11 @@ private:
         case spv::OpTypePointer:
         case spv::OpTypeUntypedPointerKHR:
             if (size > 2 && instruction[2] == spv::StorageClassPhysicalStorageBuffer) physicalTypes.insert(instruction[1]);
+            if (size == 4) pointees[instruction[1]] = instruction[3];
+            return true;
+        case spv::OpTypeArray:
+        case spv::OpTypeRuntimeArray:
+            if (size > 2) arrayTypes.insert(instruction[1]);
             return true;
         case spv::OpFunction:
             return size == 5 && beginFunction(instruction[2]);
@@ -898,24 +904,56 @@ private:
         return instruction.size() > 2u ? widthOf(instruction[1]) : 0u;
     }
 
-    std::uint32_t rootOf(std::uint32_t pointer) const {
-        for (std::uint32_t step = 0; step < MaxBaseDepth; ++step) {
-            const auto instruction = definition(pointer);
-            if (instruction.size() < 4u) return pointer;
-            const auto opcode = opcodeOf(instruction);
-            if (opcode != spv::OpAccessChain && opcode != spv::OpInBoundsAccessChain && opcode != spv::OpPtrAccessChain && opcode != spv::OpInBoundsPtrAccessChain && opcode != spv::OpCopyObject) return pointer;
-            pointer = instruction[3];
+    void rootsOf(std::uint32_t pointer, std::unordered_set<std::uint32_t>& into, std::unordered_set<std::uint32_t>& seen) const {
+        std::vector<std::uint32_t> pending{pointer};
+        while (!pending.empty()) {
+            const auto id = pending.back();
+            pending.pop_back();
+            if (!seen.insert(id).second) continue;
+            const auto instruction = definition(id);
+            const auto opcode = instruction.size() > 2u ? opcodeOf(instruction) : 0u;
+            switch (opcode) {
+            case spv::OpAccessChain:
+            case spv::OpInBoundsAccessChain:
+            case spv::OpPtrAccessChain:
+            case spv::OpInBoundsPtrAccessChain:
+            case spv::OpCopyObject:
+            case spv::OpBitcast:
+                if (instruction.size() >= 4u) pending.push_back(instruction[3]);
+                else into.insert(id);
+                break;
+            case spv::OpSelect:
+                if (instruction.size() == 6u) pending.insert(pending.end(), {instruction[4], instruction[5]});
+                else into.insert(id);
+                break;
+            case spv::OpPhi:
+                for (std::size_t at = 3; at + 1u < instruction.size(); at += 2u) pending.push_back(instruction[at]);
+                break;
+            case spv::OpFunctionParameter: {
+                into.insert(id);
+                const auto [index, position] = parameterOf.at(id);
+                const auto found = calls.find(functions[index].id);
+                if (found == calls.end()) break;
+                for (const auto& call : found->second) {
+                    if (4u + position < call.instruction.size()) pending.push_back(call.instruction[4 + position]);
+                }
+                break;
+            }
+            default:
+                into.insert(id);
+                break;
+            }
         }
-        return pointer;
     }
 
     bool written(std::uint32_t variable) {
         if (!writtenVariables.has_value()) {
             writtenVariables.emplace();
-            for (const auto& site : stores) writtenVariables->insert(rootOf(PointerOperandStored(opcodeOf(site.instruction), site.instruction)));
+            std::unordered_set<std::uint32_t> seen;
+            for (const auto& site : stores) rootsOf(PointerOperandStored(opcodeOf(site.instruction), site.instruction), *writtenVariables, seen);
             for (const auto& [callee, sites] : calls) {
                 for (const auto& site : sites) {
-                    for (std::size_t at = 4; at < site.instruction.size(); ++at) writtenVariables->insert(rootOf(site.instruction[at]));
+                    for (std::size_t at = 4; at < site.instruction.size(); ++at) rootsOf(site.instruction[at], *writtenVariables, seen);
                 }
             }
         }
@@ -957,36 +995,104 @@ private:
         return result;
     }
 
-    std::optional<StoreBaseWord> wordOf(Instruction load, BaseValue& why) {
+    struct ChainPath {
+        std::uint32_t variable = 0;
+        std::vector<WordIndex> indices;
+    };
+
+    bool chainPaths(std::uint32_t pointer, const std::vector<WordIndex>& suffix, std::vector<ChainPath>& paths, std::uint32_t depth, StoreBaseRefusal& reason, std::uint32_t& detail) const {
+        const auto fail = [&](StoreBaseRefusal why, std::uint32_t code) {
+            reason = why;
+            detail = code;
+            return false;
+        };
+        if (depth >= MaxBaseDepth || paths.size() >= MaxBaseWords) return fail(StoreBaseRefusal::GaveUp, 7u);
+        const auto instruction = definition(pointer);
+        if (instruction.size() < 3u) return fail(StoreBaseRefusal::Source, 0xffffu);
+        const auto opcode = static_cast<spv::Op>(opcodeOf(instruction));
+        switch (opcode) {
+        case spv::OpVariable:
+            paths.push_back({pointer, suffix});
+            return true;
+        case spv::OpAccessChain:
+        case spv::OpInBoundsAccessChain: {
+            if (instruction.size() < 4u) return fail(StoreBaseRefusal::Source, 0x10000u | opcode);
+            std::vector<WordIndex> indices;
+            for (std::size_t at = 4; at < instruction.size(); ++at) {
+                const auto index = indexOf(instruction[at], 0u);
+                if (!index.has_value()) return fail(StoreBaseRefusal::Index, 0xfffbu);
+                indices.push_back(*index);
+            }
+            indices.insert(indices.end(), suffix.begin(), suffix.end());
+            return chainPaths(instruction[3], indices, paths, depth + 1u, reason, detail);
+        }
+        case spv::OpCopyObject:
+            if (instruction.size() != 4u) return fail(StoreBaseRefusal::Source, 0x10000u | opcode);
+            return chainPaths(instruction[3], suffix, paths, depth + 1u, reason, detail);
+        case spv::OpBitcast: {
+            const auto source = instruction.size() == 4u ? definition(instruction[3]) : Instruction{};
+            if (source.size() < 3u || source[1] != instruction[1]) return fail(StoreBaseRefusal::Source, 0x10000u | opcode);
+            return chainPaths(instruction[3], suffix, paths, depth + 1u, reason, detail);
+        }
+        case spv::OpSelect:
+            if (instruction.size() != 6u) return fail(StoreBaseRefusal::Source, 0x10000u | opcode);
+            return chainPaths(instruction[4], suffix, paths, depth + 1u, reason, detail) && chainPaths(instruction[5], suffix, paths, depth + 1u, reason, detail);
+        case spv::OpPhi:
+            for (std::size_t at = 3; at + 1u < instruction.size(); at += 2u) {
+                if (!chainPaths(instruction[at], suffix, paths, depth + 1u, reason, detail)) return false;
+            }
+            return true;
+        case spv::OpFunctionParameter: {
+            const auto [index, position] = parameterOf.at(pointer);
+            const auto found = calls.find(functions[index].id);
+            bool called = false;
+            if (found != calls.end()) {
+                for (const auto& call : found->second) {
+                    if (!functionAt(call.block).reachable) continue;
+                    if (call.instruction.size() != 4u + functions[index].parameters.size()) return fail(StoreBaseRefusal::Other, 1u);
+                    called = true;
+                    if (!chainPaths(call.instruction[4 + position], suffix, paths, depth + 1u, reason, detail)) return false;
+                }
+            }
+            return called || fail(StoreBaseRefusal::Other, 2u);
+        }
+        default:
+            return fail(StoreBaseRefusal::Source, 0x10000u | opcode);
+        }
+    }
+
+    std::optional<StoreBaseWord> wordAt(const ChainPath& path, BaseValue& why) {
         const auto refuse = [&](StoreBaseRefusal reason, std::uint32_t detail) {
             why.reason = reason;
             why.detail = detail;
             return std::nullopt;
         };
-        if (load.size() < 4u || widthOf(load[1]) != 32u) return refuse(StoreBaseRefusal::Other, 8u);
-        const auto pointer = definition(load[3]);
-        if (pointer.size() > 2u && physicalTypes.contains(pointer[1])) return refuse(StoreBaseRefusal::LoadedHigh, 2u);
-        const auto chain = pointer;
-        if (chain.size() != 6u || (opcodeOf(chain) != spv::OpAccessChain && opcodeOf(chain) != spv::OpInBoundsAccessChain)) return refuse(StoreBaseRefusal::Source, chain.empty() ? 0xffffu : 0x10000u | opcodeOf(chain));
-        const auto variable = definition(chain[3]);
-        if (variable.size() < 4u || opcodeOf(variable) != spv::OpVariable) return refuse(StoreBaseRefusal::Source, 0xfffeu);
-        const auto member = definition(chain[4]);
-        if (member.empty() || constantOf(member) != std::optional<std::uint64_t>{0u}) return refuse(StoreBaseRefusal::Source, 0xfffdu);
-        const auto index = indexOf(chain[5], 0u);
-        if (!index.has_value()) return refuse(StoreBaseRefusal::Index, variable[3]);
-        if (written(chain[3])) return refuse(StoreBaseRefusal::Source, 0xfffcu);
+        const auto variable = definition(path.variable);
+        if (variable.size() < 4u) return refuse(StoreBaseRefusal::Source, 0xfffeu);
+        const auto pointee = pointees.find(variable[1]);
+        const bool arrayed = pointee != pointees.end() && arrayTypes.contains(pointee->second);
+        const auto& indices = path.indices;
+        if (indices.size() != (arrayed ? 3u : 2u)) return refuse(StoreBaseRefusal::Source, (arrayed ? 0x30000u : 0x20000u) | static_cast<std::uint32_t>(std::min<std::size_t>(indices.size(), 0xffffu)));
+        if (arrayed && indices.front().specialized) return refuse(StoreBaseRefusal::Index, 0xfffau);
+        const auto& member = indices[indices.size() - 2u];
+        if (member.specialized || member.offset != 0u) return refuse(StoreBaseRefusal::Source, 0xfffdu);
+        if (written(path.variable)) return refuse(StoreBaseRefusal::Source, 0xfffcu);
+        const auto& index = indices.back();
         StoreBaseWord word;
-        word.index = index->offset;
-        word.specialized = index->specialized;
-        word.specId = index->specId;
-        word.specDefault = index->specDefault;
+        word.index = index.offset;
+        word.specialized = index.specialized;
+        word.specId = index.specId;
+        word.specDefault = index.specDefault;
+        word.arrayed = arrayed;
+        word.element = arrayed ? indices.front().offset : 0u;
         const auto storage = variable[3];
         if (storage == spv::StorageClassPushConstant) {
+            if (arrayed) return refuse(StoreBaseRefusal::Source, storage);
             word.source = StoreBaseWord::Source::Push;
             return word;
         }
-        const auto set = descriptorSets.find(chain[3]);
-        const auto binding = descriptorBindings.find(chain[3]);
+        const auto set = descriptorSets.find(path.variable);
+        const auto binding = descriptorBindings.find(path.variable);
         if ((storage != spv::StorageClassStorageBuffer && storage != spv::StorageClassUniform) || set == descriptorSets.end() || binding == descriptorBindings.end()) return refuse(StoreBaseRefusal::Source, storage);
         const bool aliasWritten = std::ranges::any_of(*writtenVariables, [&](std::uint32_t other) {
             const auto otherSet = descriptorSets.find(other);
@@ -998,6 +1104,35 @@ private:
         word.set = set->second;
         word.binding = binding->second;
         return word;
+    }
+
+    std::optional<std::vector<StoreBaseWord>> wordsOf(Instruction load, BaseValue& why) {
+        if (load.size() < 4u || widthOf(load[1]) != 32u) {
+            why.reason = StoreBaseRefusal::Other;
+            why.detail = 8u;
+            return std::nullopt;
+        }
+        const auto pointer = definition(load[3]);
+        if (pointer.size() > 2u && physicalTypes.contains(pointer[1])) {
+            why.reason = StoreBaseRefusal::LoadedHigh;
+            why.detail = 2u;
+            return std::nullopt;
+        }
+        std::vector<ChainPath> paths;
+        StoreBaseRefusal reason = StoreBaseRefusal::Other;
+        std::uint32_t detail = 0;
+        if (!chainPaths(load[3], {}, paths, 0u, reason, detail)) {
+            why.reason = reason;
+            why.detail = detail;
+            return std::nullopt;
+        }
+        std::vector<StoreBaseWord> result;
+        for (const auto& path : paths) {
+            const auto word = wordAt(path, why);
+            if (!word.has_value()) return std::nullopt;
+            addUnique(result, *word);
+        }
+        return result;
     }
 
     static BaseValue capped(BaseValue value) {
@@ -1075,7 +1210,7 @@ private:
         switch (opcode) {
         case spv::OpLoad: {
             BaseValue why = lowValue(StoreBaseRefusal::None, 0u);
-            if (const auto word = wordOf(instruction, why); word.has_value()) return {BaseKind::Low, {*word}, {}};
+            if (const auto words = wordsOf(instruction, why); words.has_value()) return {BaseKind::Low, *words, {}};
             return why;
         }
         case spv::OpBitwiseAnd:
@@ -1295,6 +1430,8 @@ private:
     std::vector<Site> stores;
     std::vector<Site> extensions;
     std::unordered_set<std::uint32_t> physicalTypes;
+    std::unordered_map<std::uint32_t, std::uint32_t> pointees;
+    std::unordered_set<std::uint32_t> arrayTypes;
     std::unordered_set<std::uint32_t> writeLookups;
     std::unordered_set<std::uint32_t> readLookups;
     std::unordered_set<std::uint32_t> storePageLookups;
