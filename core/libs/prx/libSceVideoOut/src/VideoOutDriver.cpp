@@ -134,6 +134,13 @@ VkSurfaceKHR createWindowSurface(void* context, VkInstance instance) {
     });
 }
 
+void pumpWindowEvents(void*) {
+    OnMainThread([] {
+        SDL_PumpEvents();
+        SDL_FlushEvent(SDL_MOUSEMOTION);
+    });
+}
+
 void windowDrawableSize(void* context, std::uint32_t* width, std::uint32_t* height) {
     OnMainThread([&] {
         if ((SDL_GetWindowFlags(static_cast<SDL_Window*>(context)) & SDL_WINDOW_MINIMIZED) != 0) {
@@ -803,7 +810,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
         });
         hdrProbe.Poll(window.Handle());
         const auto extensions = windowExtensions(window.Handle());
-        AgcDriverAttachWindow_nid_postfix({window.Handle(), extensions, &createWindowSurface, &windowDrawableSize, VIDEO_OUT_DEFAULT_WIDTH, VIDEO_OUT_DEFAULT_HEIGHT, nullptr});
+        AgcDriverAttachWindow_nid_postfix({window.Handle(), extensions, &createWindowSurface, &windowDrawableSize, VIDEO_OUT_DEFAULT_WIDTH, VIDEO_OUT_DEFAULT_HEIGHT, nullptr, &pumpWindowEvents});
         hdrGeneration = AgcDriver::CurrentHostHdr().generation;
     } catch (...) {
         hdrProbe.Release();

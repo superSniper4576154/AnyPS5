@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/NanSpeculationCounters.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include <algorithm>
 #include "prx/libSceAgcDriver/Execution/include/TracyZone.hpp"
@@ -65,19 +66,57 @@ void Driver::UnregisterVideoOutput(std::uint32_t handle, const std::shared_ptr<I
 
 void Driver::AttachWindow(const PresentationWindow& window) {
     CheckFailure();
-    std::unique_lock replacing(deviceReplacement);
-    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Present);
-    PerformanceTimer timing("Driver.AttachWindow");
-    std::lock_guard lock(GuestMemory::GpuMutex());
-    timing.Mark("gpu_mutex_wait");
-    if (device) {
-        require(device->Window() == nullptr, "a window is already attached to the device");
-        device->PrepareForReplacement();
-        replacedDevices.push_back(device);
-        timing.Mark("device_replacement");
+    std::shared_ptr<VulkanDevice> attached;
+    {
+        std::unique_lock replacing(deviceReplacement);
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Present);
+        PerformanceTimer timing("Driver.AttachWindow");
+        std::lock_guard lock(GuestMemory::GpuMutex());
+        timing.Mark("gpu_mutex_wait");
+        if (device) {
+            require(device->Window() == nullptr, "a window is already attached to the device");
+            device->PrepareForReplacement();
+            replacedDevices.push_back(device);
+            timing.Mark("device_replacement");
+        }
+        attached = std::make_shared<VulkanDevice>(&window);
+        device = attached;
+        timing.Mark("vulkan_device_create");
     }
-    device = std::make_shared<VulkanDevice>(&window);
-    timing.Mark("vulkan_device_create");
+    attached->PreloadRecordedPipelines([&](const ProgressScreen& screen) {
+        if (window.pumpEvents != nullptr) window.pumpEvents(window.context);
+        std::uint32_t drawableWidth = 0;
+        std::uint32_t drawableHeight = 0;
+        window.getDrawableSize(window.context, &drawableWidth, &drawableHeight);
+        {
+            GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Present);
+            std::lock_guard lock(GuestMemory::GpuMutex());
+            attached->Resize(drawableWidth, drawableHeight);
+            attached->ShowProgressScreen(&screen);
+        }
+        if (!attached->Presentable()) return;
+        attached->RetirePresents(0);
+        if (!attached->AcquireImage()) return;
+        bool submitted = false;
+        {
+            GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Present);
+            std::lock_guard lock(GuestMemory::GpuMutex());
+            submitted = attached->PresentClear(window.width, window.height, true);
+        }
+        if (!submitted) return;
+        attached->FinishPresent();
+        if (attached->PresentsOnOwnQueue()) {
+            attached->QueuePresent();
+        } else {
+            GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Present);
+            std::lock_guard lock(GuestMemory::GpuMutex());
+            attached->QueuePresent();
+        }
+    });
+    {
+        std::lock_guard lock(GuestMemory::GpuMutex());
+        attached->ShowProgressScreen(nullptr);
+    }
 }
 
 void Driver::TracePresent(std::uint32_t width, std::uint32_t height) {

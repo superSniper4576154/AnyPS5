@@ -1364,7 +1364,7 @@ std::uint64_t validTail(const std::filesystem::path& path, std::uint64_t from, s
 
 struct ReplayCounters {
     std::atomic<std::uint64_t> graphics{0}, compute{0}, present{0}, skipped{0}, rejected{0}, failed{0};
-    std::atomic<std::uint64_t> held{0}, heldPeak{0};
+    std::atomic<std::uint64_t> scheduled{0}, loads{0}, held{0}, heldPeak{0};
     std::atomic<std::uint32_t> threads{0};
     std::atomic<double> ms{0};
 };
@@ -1457,8 +1457,10 @@ private:
                     list(std::move(journal));
                     return;
                 }
-                const auto graphicsLimit = configured("APS5_PIPELINE_JOURNAL_ENTRIES", 4096u);
-                const auto computeLimit = configured("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", 1024u);
+                const char* preload = std::getenv("APS5_PRELOAD_PIPELINES");
+                const bool held = preload != nullptr && *preload != '\0';
+                const auto graphicsLimit = configured("APS5_PIPELINE_JOURNAL_ENTRIES", held ? std::numeric_limits<std::uint64_t>::max() : 4096u);
+                const auto computeLimit = configured("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", held ? std::numeric_limits<std::uint64_t>::max() : 1024u);
                 const auto compute = static_cast<std::uint64_t>(std::ranges::count_if(journal.entries, [](const LoadedEntry& entry) { return entry.kind == ComputeRecord; }));
                 const auto graphics = journal.entries.size() - compute;
                 auto graphicsLeft = graphics > graphicsLimit ? graphics - graphicsLimit : 0u;
@@ -1477,10 +1479,12 @@ private:
                     }
                     journal.entries = std::move(kept);
                 }
+                replayCounters().scheduled.fetch_add(journal.entries.size(), std::memory_order_relaxed);
                 loaded = std::move(journal);
             } catch (const std::exception& error) {
                 std::fprintf(stderr, "[pipeline-journal] cannot load %s: %s\n", Journal::Instance().Path().string().c_str(), error.what());
             }
+            replayCounters().loads.fetch_add(1, std::memory_order_release);
         });
         for (;;) {
             if (cancelled.load(std::memory_order_relaxed)) break;
@@ -1745,6 +1749,8 @@ PipelineJournalCounters PipelineJournalTotals() {
     totals.replaySkipped = replay.skipped.load(std::memory_order_relaxed);
     totals.replayRejected = replay.rejected.load(std::memory_order_relaxed);
     totals.replayFailed = replay.failed.load(std::memory_order_relaxed);
+    totals.replayScheduled = replay.scheduled.load(std::memory_order_relaxed);
+    totals.replayLoads = replay.loads.load(std::memory_order_acquire);
     totals.replayMs = replay.ms.load(std::memory_order_relaxed);
     totals.replayThreads = replay.threads.load(std::memory_order_relaxed);
     totals.replayHeldPeakBytes = replay.heldPeak.load(std::memory_order_relaxed);

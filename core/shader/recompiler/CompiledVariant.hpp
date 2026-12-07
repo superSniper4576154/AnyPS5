@@ -384,7 +384,11 @@ public:
         std::array<std::uint32_t, 8> words{};
     };
 
-    explicit RuntimeImageFieldTable(std::size_t count) : slots(count), mask(count, 0u) {}
+    explicit RuntimeImageFieldTable(std::size_t count, bool eager = false) : slots(count), mask(count, 0u), eager(eager) {}
+
+    [[nodiscard]] bool Eager() const {
+        return eager;
+    }
 
     [[nodiscard]] std::size_t Count() const {
         return slots.size();
@@ -436,6 +440,7 @@ public:
                 if (differs == 0u) continue;
                 if (slot.runtime == 0u) ++learned;
                 slot.runtime |= differs;
+                if (slot.known && eager) differs |= AllFields;
                 mask[index] = slot.runtime;
                 changed = true;
                 widened = true;
@@ -462,7 +467,7 @@ public:
                 const auto runtime = static_cast<std::uint8_t>(slot.runtime | stored.runtime);
                 const bool sawNull = slot.sawNull || stored.sawNull;
                 if (!slot.known) slot = stored;
-                slot.runtime = runtime;
+                slot.runtime = eager && slot.known && slot.eligible ? AllFields : runtime;
                 slot.sawNull = sawNull;
                 if (mask[index] != slot.runtime) widened = true;
                 mask[index] = slot.runtime;
@@ -513,6 +518,7 @@ private:
 struct CompiledVariant {
     BindingLayout layout;
     CompiledShaderInfo info;
+    bool eager = false;
     CompiledBindingLayout bindings;
     CompiledShaderArtifact artifact;
     std::shared_ptr<BufferSubstituteTable> substitutes;

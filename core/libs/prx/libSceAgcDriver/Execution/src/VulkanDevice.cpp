@@ -847,6 +847,7 @@ struct VulkanDevice::State {
     std::unique_ptr<PresentationUpscaler> upscaler;
     std::unique_ptr<PerformanceOverlay> keyboard;
     std::unique_ptr<PerformanceOverlay> padStatus;
+    std::optional<ProgressScreen> progressScreen;
     VkFormat surfaceFormat = VK_FORMAT_B8G8R8A8_UNORM;
     VkColorSpaceKHR surfaceColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     bool swapchainColorSpaces = false;
@@ -3249,6 +3250,72 @@ void VulkanDevice::WaitForComputeAheadReplay() {
     if (state->computeAhead != nullptr) state->computeAhead->Wait();
 }
 
+void VulkanDevice::ShowProgressScreen(const ProgressScreen* screen) {
+    if (screen != nullptr) state->progressScreen = *screen;
+    else state->progressScreen.reset();
+}
+
+void VulkanDevice::PreloadRecordedPipelines(const std::function<void(const ProgressScreen&)>& show) {
+    const char* text = std::getenv("APS5_PRELOAD_PIPELINES");
+    if (text == nullptr || *text == '\0') return;
+    const std::string_view mode(text);
+    if (mode != "journal" && mode != "all") throw std::runtime_error("APS5_PRELOAD_PIPELINES must be journal or all, not " + std::string(mode));
+    const auto limit = std::chrono::seconds(Graphics::PipelineSwitch("APS5_PRELOAD_PIPELINES_MAX_S", 0));
+    startJournalReplay();
+    const auto journal = state->journalReplay;
+    const auto ahead = mode == "all" ? state->computeAhead : nullptr;
+    const auto start = std::chrono::steady_clock::now();
+    const auto print = [&](const char* phase) {
+        const auto totals = Graphics::PipelineJournalTotals();
+        const auto counters = ahead != nullptr ? ahead->Counters() : ComputeAhead::ReplayCounters{};
+        const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        std::fprintf(stderr, "[preload] %s after %.1f s: journal %llu of %llu scheduled, %llu recorded (%llu graphics, %llu compute built, %llu present, %llu skipped, %llu rejected, %llu failed)%s; compute-ahead %s (%llu built, %llu present, %llu failed of %llu recipes)\n", phase, seconds,
+                     static_cast<unsigned long long>(totals.replayedGraphics + totals.replayedCompute + totals.replayPresent + totals.replaySkipped + totals.replayRejected + totals.replayFailed), static_cast<unsigned long long>(totals.replayScheduled), static_cast<unsigned long long>(totals.loadedRecipes),
+                     static_cast<unsigned long long>(totals.replayedGraphics), static_cast<unsigned long long>(totals.replayedCompute), static_cast<unsigned long long>(totals.replayPresent), static_cast<unsigned long long>(totals.replaySkipped),
+                     static_cast<unsigned long long>(totals.replayRejected), static_cast<unsigned long long>(totals.replayFailed), journal == nullptr ? ", no replay" : "", ahead == nullptr ? "not awaited" : "awaited",
+                     static_cast<unsigned long long>(counters.built), static_cast<unsigned long long>(counters.present), static_cast<unsigned long long>(counters.failed + counters.undecodable), static_cast<unsigned long long>(counters.recipes));
+        std::fflush(stderr);
+    };
+    const auto screen = [&] {
+        ProgressScreen shown;
+        shown.title = "BUILDING SHADERS";
+        if (journal != nullptr) {
+            const auto totals = Graphics::PipelineJournalTotals();
+            const auto status = totals.replayLoads == 0 ? std::string("LOADING") : totals.replayScheduled == 0 ? std::string("NONE FOR THIS SHADER VERSION") : std::string();
+            shown.bars.push_back({"RECORDED PIPELINES", totals.replayedGraphics + totals.replayedCompute + totals.replayPresent + totals.replaySkipped + totals.replayRejected + totals.replayFailed, totals.replayScheduled, status});
+        }
+        if (ahead != nullptr) {
+            const auto counters = ahead->Counters();
+            shown.bars.push_back({"COMPUTE RECIPES", counters.built + counters.present + counters.sameVersion + counters.failed + counters.undecodable, counters.recipes});
+        }
+        const auto seconds = static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start).count());
+        shown.notes.push_back(limit.count() != 0 ? std::to_string(seconds) + " S OF AT MOST " + std::to_string(limit.count()) + " S" : std::to_string(seconds) + " S");
+        shown.notes.push_back("THE GAME STARTS WHEN THESE ARE BUILT");
+        return shown;
+    };
+    const auto pending = [&] { return (journal != nullptr && !journal->Done()) || (ahead != nullptr && !ahead->Done()); };
+    print("waiting");
+    auto reported = start;
+    auto drawn = start - std::chrono::seconds(1);
+    while (pending()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (limit.count() != 0 && now - start >= limit) {
+            print("stopped waiting at APS5_PRELOAD_PIPELINES_MAX_S, the rest builds while the title runs,");
+            return;
+        }
+        if (now - reported >= std::chrono::seconds(5)) {
+            print("waiting");
+            reported = now;
+        }
+        if (show && now - drawn >= std::chrono::milliseconds(250)) {
+            show(screen());
+            drawn = now;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    print("done");
+}
+
 ComputeAhead::ReplayCounters VulkanDevice::ComputeAheadCounters() const {
     return state->computeAhead != nullptr ? state->computeAhead->Counters() : ComputeAhead::ReplayCounters{};
 }
@@ -4855,7 +4922,7 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
         plane = nullptr;
     }
     const auto planeSource = plane != nullptr ? OverlayPlaneSource(graphicsContext(), *plane) : PlaneSource{};
-    const auto systemLayout = SystemOverlayLayout(state->extent);
+    const auto systemLayout = state->progressScreen ? std::optional<OverlayLayout>(LayOutProgressScreen(*state->progressScreen, state->extent)) : SystemOverlayLayout(state->extent);
     const bool keyboard = systemLayout.has_value();
     const auto padStatusLines = PadStatusOverlayLines();
     const bool padStatusShown = PadStatusDrawn(padStatusLines.has_value(), keyboard);

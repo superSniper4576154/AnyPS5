@@ -278,6 +278,14 @@ void LearnedRuntimeImages(AgcDriver::VulkanDevice& device) {
         const auto output = BufferDescriptor(ImageOutput.data(), sizeof(ImageOutput));
         std::copy(image.begin(), image.end(), userData.begin());
         std::copy(output.begin(), output.end(), userData.begin() + 8);
+    Table eager(2u, true);
+    Require(eager.Eager() && !table.Eager(), "a table did not keep whether it reads image fields at run time from the first present T#");
+    Require(eager.Observe(first) == 1u && eager.Mask() == std::vector<std::uint8_t>{Table::AllFields, 0u} && eager.Generation() == 1u, "an eager table did not read every field of an eligible image at run time from its first present T#, or did for an ineligible one");
+    Require(eager.Observe(nulls) == 0u && eager.Observe(swizzled) == 0u && eager.Generation() == 1u, "a null T# or a differing swizzle changed an eager table that already reads them at run time");
+    Table eagerNullFirst(1u, true);
+    Require(eagerNullFirst.Observe(std::span(nulls).first(1u)) == 0u && eagerNullFirst.Mask() == std::vector<std::uint8_t>{0u}, "an eager table learned a field from a null T# before any present one");
+    Table eagerSeeded(2u, true);
+    Require(eagerSeeded.Seed(stored.front(), {}) && eagerSeeded.Mask() == std::vector<std::uint8_t>{Table::AllFields, 0u} && eagerSeeded.Generation() != 0u, "an eager table seeded with fields learned without it did not widen the eligible image");
         ImageOutput.fill(Fill);
         ShaderRecompiler::SrtRuntime runtime{};
         runtime.userData = userData;

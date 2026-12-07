@@ -27,6 +27,8 @@
 
 namespace AgcDriver {
 
+struct ProgressScreen;
+
 namespace Graphics {
 class StorageTexture;
 class TextureService;
@@ -90,6 +92,8 @@ public:
     void WaitForPipelineJournalReplay();
     std::uint64_t ComputePipelinesInFlight() const;
     void WaitForComputeAheadReplay();
+    void PreloadRecordedPipelines(const std::function<void(const ProgressScreen&)>& show);
+    void ShowProgressScreen(const ProgressScreen* screen);
     ComputeAhead::ReplayCounters ComputeAheadCounters() const;
     const Graphics::PipelineBinaries* PipelineBinaryStore() const;
     ComputeAhead::StoredPipelines StoreComputePipelines(const ShaderRecompiler::RecompileResult& shader, bool compile);

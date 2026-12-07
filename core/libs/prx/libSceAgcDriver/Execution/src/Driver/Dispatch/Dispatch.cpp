@@ -1134,7 +1134,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             timing.Mark("materialize");
             if (AsyncDrawCompile()) NoteDispatchRecorded(address);
             ComputeLookahead::NoteProgram(address, compiledResult->spirv.size());
-            if (!speculatingAhead() && ComputeAhead::ShouldRecord(key, compiledResult->spirv.size())) ComputeAhead::Record(OwnRecompileRequest(invocation.Request(), request.context.memory), address, *compiledResult);
+            if (!speculatingAhead() && ComputeAhead::ShouldRecord(key, *compiledResult)) ComputeAhead::Record(OwnRecompileRequest(invocation.Request(), request.context.memory), address, *compiledResult);
             if (profile && compiledResult->cacheHit) cacheHits.fetch_add(1, std::memory_order_relaxed);
             const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
             static std::atomic<double> totalMs{0};

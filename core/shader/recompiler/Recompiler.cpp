@@ -2919,11 +2919,23 @@ bool sameRuntimeFields(const ShaderInfo& info, std::span<const std::uint8_t> wan
     return true;
 }
 
+bool eagerRuntimeImages(const RecompileRequest& request) {
+    static const std::uint64_t threshold = [] {
+        const char* text = std::getenv("APS5_EAGER_RUNTIME_IMAGE_DWORDS");
+        if (text == nullptr || *text == '\0') return std::uint64_t{0};
+        char* end = nullptr;
+        const auto dwords = std::strtoull(text, &end, 10);
+        if (end == text || *end != '\0' || std::strchr(text, '-') != nullptr) throw std::runtime_error("ShaderRecompiler: APS5_EAGER_RUNTIME_IMAGE_DWORDS must be a whole number of guest code dwords");
+        return static_cast<std::uint64_t>(dwords);
+    }();
+    return threshold != 0u && request.shader.code.size() >= threshold;
+}
+
 std::shared_ptr<RuntimeImageFieldTable> learnedImageTable(SourceEntry& source, const RecompileRequest& request, std::size_t count) {
     if (!learnsRuntimeBufferFields(request) || GcnGuestShaders()) return nullptr;
     if (source.runtimeImageFields != nullptr) return count == 0u || source.runtimeImageFields->Count() == count ? source.runtimeImageFields : nullptr;
     if (count == 0u) return nullptr;
-    auto table = std::make_shared<RuntimeImageFieldTable>(count);
+    auto table = std::make_shared<RuntimeImageFieldTable>(count, eagerRuntimeImages(request));
     if (ShaderDiskCache::Enabled() && !DebugProbeActive()) {
         constexpr std::string_view tag = "runtime-image-fields";
         std::vector<std::byte> planKey;
@@ -2952,7 +2964,23 @@ bool learnsImageFields(const ShaderInfo& info, std::uint32_t index, std::uint32_
     return true;
 }
 
-void observeRuntimeImageFields(RuntimeImageFieldTable& table, const ShaderInfo& info, const ResourceSnapshot& snapshot) {
+void reportRuntimeImageWidening(const RuntimeImageFieldTable& table, const RecompileRequest& request, std::uint64_t generation) {
+    const auto slots = table.Slots();
+    std::string text;
+    std::size_t nullOnly = 0;
+    for (std::size_t index = 0; index < slots.size(); ++index) {
+        const auto& slot = slots[index];
+        if (slot.sawNull && !slot.known) ++nullOnly;
+        if (slot.runtime == 0u && !(slot.sawNull && !slot.known)) continue;
+        char entry[96];
+        std::snprintf(entry, sizeof(entry), " %zu:%s%s%s mode %u runtime %u", index, slot.known ? "k" : "-", slot.sawNull ? "n" : "-", slot.eligible ? "e" : "-", slot.mode, static_cast<unsigned>(slot.runtime));
+        text += entry;
+    }
+    std::fprintf(stderr, "[runtime-images] program 0x%llx (%zu code dwords, %s) widened to generation %llu: %zu slots, %zu seen only as null;%s\n", static_cast<unsigned long long>(request.shader.codeAddress), request.shader.code.size(), table.Eager() ? "eager" : "learned", static_cast<unsigned long long>(generation), slots.size(), nullOnly, text.c_str());
+}
+
+void observeRuntimeImageFields(RuntimeImageFieldTable& table, const ShaderInfo& info, const ResourceSnapshot& snapshot, const RecompileRequest& request) {
+    const auto before = table.Generation();
     std::vector<RuntimeImageFieldTable::Sample> samples(std::min({info.images.size(), snapshot.images.size(), info.runtimeImageModes.size()}));
     for (std::uint32_t index = 0; index < samples.size(); ++index) {
         const auto& image = info.images[index];
@@ -2969,6 +2997,7 @@ void observeRuntimeImageFields(RuntimeImageFieldTable& table, const ShaderInfo& 
         std::copy(descriptor.dwords.begin(), descriptor.dwords.begin() + 8, sample.words.begin());
     }
     if (const auto learned = table.Observe(samples); learned != 0u) RuntimeBufferDescriptors::Live().learnedImages.fetch_add(learned, std::memory_order_relaxed);
+    if (const auto after = table.Generation(); after != before) reportRuntimeImageWidening(table, request, after);
 }
 
 std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source, const RecompileRequest& request, bool& cacheHit, ShaderPreparationContext* preparation = nullptr) {
@@ -3075,7 +3104,7 @@ std::shared_ptr<const CompiledVariant> learnedVariant(SourceEntry& source, const
         observeRuntimeBufferFields(*table, variant->info.info, snapshot);
         teachSubstitutes(*variant, *table);
     }
-    if (images != nullptr) observeRuntimeImageFields(*images, variant->info.info, snapshot);
+    if (images != nullptr) observeRuntimeImageFields(*images, variant->info.info, snapshot, request);
     const bool buffersCurrent = table == nullptr || RuntimeBufferFieldsCurrent(*variant, table->Mask());
     const bool imagesCurrent = images == nullptr || RuntimeImageFieldsCurrent(*variant, images->Mask());
     if (buffersCurrent && imagesCurrent) return variant;
@@ -4173,7 +4202,7 @@ void LearnRuntimeBuffers(const RecompileRequest& request, const ResourceCapture&
         std::lock_guard lock(capture.source->mutex);
         images = learnedImageTable(*capture.source, request, capture.plan->info.images.size());
     }
-    if (images != nullptr) observeRuntimeImageFields(*images, capture.plan->info, capture.snapshot);
+    if (images != nullptr) observeRuntimeImageFields(*images, capture.plan->info, capture.snapshot, request);
 }
 
 std::shared_ptr<const SourceHandle> ResolveSource(const RecompileRequest& request) {

@@ -859,6 +859,69 @@ OverlayLayout LayOutOverlay(const OverlayContent& content, VkExtent2D extent, Ov
     return layout;
 }
 
+OverlayLayout LayOutProgressScreen(const ProgressScreen& screen, VkExtent2D extent) {
+    Graphics::Require(extent.width != 0 && extent.height != 0, "the progress screen needs a destination");
+    constexpr std::int32_t padding = 2 * OverlayMetrics::Padding;
+    constexpr std::int32_t gap = 4;
+    constexpr std::int32_t barHeight = OverlayMetrics::GlyphHeight + 2;
+    constexpr std::int32_t inner = ProgressScreenColumns * OverlayMetrics::Advance - 1;
+    constexpr std::int32_t width = inner + 2 * padding;
+    const auto bars = static_cast<std::int32_t>(screen.bars.size());
+    const auto notes = static_cast<std::int32_t>(screen.notes.size());
+    const auto height = 2 * padding + OverlayMetrics::LinePitch + gap + bars * (OverlayMetrics::LinePitch + barHeight + gap) + notes * OverlayMetrics::LinePitch;
+    const auto fit = std::min(static_cast<std::int32_t>(extent.width) * 3 / 4 / width, static_cast<std::int32_t>(extent.height) * 3 / 4 / height);
+    const auto scale = std::clamp(fit, 1, 8);
+    OverlayLayout layout;
+    layout.scale = scale;
+    const auto left = std::max(0, (static_cast<std::int32_t>(extent.width) - width * scale) / 2);
+    const auto top = std::max(0, (static_cast<std::int32_t>(extent.height) - height * scale) / 2);
+    layout.bounds = {left, top, width * scale, height * scale, static_cast<std::uint32_t>(OverlayColor::Panel)};
+    layout.rects.push_back(layout.bounds);
+    const auto rect = [&](std::int32_t x, std::int32_t y, std::int32_t w, std::int32_t h, OverlayColor color) {
+        if (w > 0 && h > 0) layout.rects.push_back({left + x * scale, top + y * scale, w * scale, h * scale, static_cast<std::uint32_t>(color)});
+    };
+    const auto text = [&](std::string_view line, std::int32_t row) {
+        const auto shown = OverlayText(line.substr(0, static_cast<std::size_t>(ProgressScreenColumns)));
+        for (std::size_t column = 0; column < shown.size(); ++column) {
+            const auto& glyph = OverlayGlyph(shown[column]);
+            const auto glyphLeft = padding + static_cast<std::int32_t>(column) * OverlayMetrics::Advance;
+            for (std::int32_t y = 0; y < OverlayMetrics::GlyphHeight; ++y) {
+                const auto bits = glyph[static_cast<std::size_t>(y)];
+                std::int32_t x = 0;
+                while (x < OverlayMetrics::GlyphWidth) {
+                    if ((bits & (0x10u >> x)) == 0) {
+                        ++x;
+                        continue;
+                    }
+                    auto end = x;
+                    while (end < OverlayMetrics::GlyphWidth && (bits & (0x10u >> end)) != 0) ++end;
+                    rect(glyphLeft + x, row + y, end - x, 1, OverlayColor::Text);
+                    x = end;
+                }
+            }
+        }
+    };
+    const auto columnsLeft = [](std::size_t used) { return used < static_cast<std::size_t>(ProgressScreenColumns) ? static_cast<std::size_t>(ProgressScreenColumns) - used : std::size_t{0}; };
+    auto row = padding;
+    text(screen.title, row);
+    row += OverlayMetrics::LinePitch + gap;
+    for (const auto& bar : screen.bars) {
+        const auto count = bar.status.empty() ? std::to_string(bar.done) + " / " + std::to_string(bar.total) : bar.status;
+        const auto label = bar.label.substr(0, columnsLeft(count.size() + 1));
+        text(label + std::string(columnsLeft(label.size() + count.size()), ' ') + count, row);
+        row += OverlayMetrics::LinePitch;
+        rect(padding, row, inner, barHeight, OverlayColor::Field);
+        const auto fraction = bar.total == 0 ? 0.0 : std::min(1.0, static_cast<double>(bar.done) / static_cast<double>(bar.total));
+        rect(padding + 1, row + 1, static_cast<std::int32_t>(fraction * static_cast<double>(inner - 2)), barHeight - 2, OverlayColor::Accent);
+        row += barHeight + gap;
+    }
+    for (const auto& note : screen.notes) {
+        text(note, row);
+        row += OverlayMetrics::LinePitch;
+    }
+    return layout;
+}
+
 std::array<std::array<float, 4>, OverlayColorCount> ColorblindOverlayPalette(std::array<std::array<float, 4>, OverlayColorCount> palette) {
     palette[static_cast<std::size_t>(OverlayColor::Graph)] = {0.34f, 0.71f, 0.91f, 1.0f};
     palette[static_cast<std::size_t>(OverlayColor::Accent)] = {0.90f, 0.62f, 0.00f, 1.0f};

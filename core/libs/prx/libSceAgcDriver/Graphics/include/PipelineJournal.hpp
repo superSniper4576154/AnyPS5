@@ -61,6 +61,8 @@ struct PipelineJournalCounters {
     std::uint64_t replaySkipped = 0;
     std::uint64_t replayRejected = 0;
     std::uint64_t replayFailed = 0;
+    std::uint64_t replayScheduled = 0;
+    std::uint64_t replayLoads = 0;
     double replayMs = 0;
     std::uint32_t replayThreads = 0;
     std::uint64_t replayHeldPeakBytes = 0;

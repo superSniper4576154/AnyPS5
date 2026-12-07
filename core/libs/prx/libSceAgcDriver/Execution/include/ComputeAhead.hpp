@@ -86,7 +86,7 @@ struct ReplayPlan {
 
 [[nodiscard]] std::filesystem::path Directory();
 
-[[nodiscard]] bool ShouldRecord(std::uint64_t key, std::size_t words);
+[[nodiscard]] bool ShouldRecord(std::uint64_t key, const ShaderRecompiler::RecompileResult& result);
 void Record(std::shared_ptr<const DriverDetail::OwnedRecompileRequest> request, std::uint64_t address, const ShaderRecompiler::RecompileResult& result);
 void Flush();
 

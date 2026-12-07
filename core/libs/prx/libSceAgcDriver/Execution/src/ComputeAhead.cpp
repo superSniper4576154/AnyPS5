@@ -646,10 +646,14 @@ std::filesystem::path Directory() {
 #endif
 }
 
-bool ShouldRecord(std::uint64_t key, std::size_t words) {
+bool ShouldRecord(std::uint64_t key, const ShaderRecompiler::RecompileResult& result) {
     const auto& settings = CurrentSettings();
+    const auto words = result.spirv.size();
     if (!settings.enabled || words < settings.minimumWords || words == 0) return false;
-    return Recorder::Instance().Remember(key);
+    const auto identity = Graphics::DescribedPipelineIdentity(result);
+    auto variant = (key ^ identity.low) * 0x9e3779b97f4a7c15ull;
+    variant = (variant ^ (variant >> 29u) ^ identity.high) * 0xc2b2ae3d27d4eb4full;
+    return Recorder::Instance().Remember(variant ^ (variant >> 31u));
 }
 
 void Record(std::shared_ptr<const DriverDetail::OwnedRecompileRequest> request, std::uint64_t address, const ShaderRecompiler::RecompileResult& result) {

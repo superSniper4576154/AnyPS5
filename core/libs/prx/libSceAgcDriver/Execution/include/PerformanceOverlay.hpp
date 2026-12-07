@@ -266,6 +266,22 @@ std::optional<std::uint64_t> ReadPhysicalMemoryBytes();
 std::int32_t OverlayScale(VkExtent2D extent, const OverlayContent& content, std::int32_t requested = 0);
 std::int32_t OverlayScaleRequest(const char* value);
 OverlayLayout LayOutOverlay(const OverlayContent& content, VkExtent2D extent, OverlayCorner corner);
+
+struct ProgressBar {
+    std::string label;
+    std::uint64_t done = 0;
+    std::uint64_t total = 0;
+    std::string status;
+};
+
+struct ProgressScreen {
+    std::string title;
+    std::vector<ProgressBar> bars;
+    std::vector<std::string> notes;
+};
+
+inline constexpr std::int32_t ProgressScreenColumns = 44;
+OverlayLayout LayOutProgressScreen(const ProgressScreen& screen, VkExtent2D extent);
 std::array<std::array<float, 4>, OverlayColorCount> OverlayPalette(VkFormat format, VkColorSpaceKHR colorSpace);
 std::array<std::array<float, 4>, OverlayColorCount> ColorblindOverlayPalette(std::array<std::array<float, 4>, OverlayColorCount> palette);
 
