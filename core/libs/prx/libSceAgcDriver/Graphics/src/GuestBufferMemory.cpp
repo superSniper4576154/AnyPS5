@@ -13708,6 +13708,29 @@ void GuestBufferMemory::NarrowAddressStores(std::span<const std::uint64_t> bases
     tableSerial = 0;
 }
 
+void GuestBufferMemory::SplitByStoreWindow(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::vector<std::pair<std::uint64_t, std::uint64_t>>& inside, std::vector<std::pair<std::uint64_t, std::uint64_t>>& outside) const {
+    inside.clear();
+    outside.clear();
+    if (!storeWindow.has_value()) {
+        inside.assign(ranges.begin(), ranges.end());
+        return;
+    }
+    const auto& window = *storeWindow;
+    for (const auto& [begin, end] : ranges) {
+        auto cursor = begin;
+        auto run = std::partition_point(window.begin(), window.end(), [&](const auto& candidate) { return candidate.second <= begin; });
+        for (; run != window.end() && run->first < end && cursor < end; ++run) {
+            const auto from = std::max(cursor, run->first);
+            const auto to = std::min(end, run->second);
+            if (from >= to) continue;
+            if (cursor < from) outside.emplace_back(cursor, from);
+            inside.emplace_back(from, to);
+            cursor = to;
+        }
+        if (cursor < end) outside.emplace_back(cursor, end);
+    }
+}
+
 void GuestBufferMemory::reachRanges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& result) const {
     result.clear();
     if (!uploaded || committed) return;

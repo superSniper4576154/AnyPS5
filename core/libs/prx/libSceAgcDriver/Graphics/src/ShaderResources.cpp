@@ -8949,7 +8949,13 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
     // one of them (the copy HLE) must not land before the recorded work read it.
     static const bool readOnlyLeaseSkip = std::getenv("APS5_NO_READ_ONLY_LEASE_SKIP") == nullptr;
     const auto kind = !guestMemory.HoldsLease() ? Recorder::ReadKind::DispatchElement : readOnlyLeaseSkip && usesBda && bdaReadOnly ? Recorder::ReadKind::AddressBasedReadOnly : Recorder::ReadKind::AddressBased;
-    if (auto split = guestMemory.SplitInPlaceReads()) {
+    if (kind == Recorder::ReadKind::AddressBased && readOnlyLeaseSkip && guestMemory.AddressStoresNarrowed()) {
+        Recorder::ReadList inside;
+        Recorder::ReadList outside;
+        guestMemory.SplitByStoreWindow(guestMemory.InPlaceReads(), inside, outside);
+        recorder.NotePendingReadsOwned(std::move(inside), Recorder::ReadKind::AddressBased);
+        recorder.NotePendingReadsOwned(std::move(outside), Recorder::ReadKind::AddressBasedReadOnly);
+    } else if (auto split = guestMemory.SplitInPlaceReads()) {
         recorder.NotePendingReadList(std::move(split->space), kind);
         recorder.NotePendingReadsOwned(std::move(split->own), kind);
     } else {
