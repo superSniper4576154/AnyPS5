@@ -110,20 +110,34 @@ void CheckNamedSystemFlexible() {
     Require(sceKernelMunmap(reinterpret_cast<uint64_t>(mapped), Length) == 0, "cannot unmap the named system flexible mapping");
 }
 
+void CheckFixedRemap() {
+    const auto map = ResolveSystemFlexible();
+    void* mapped = nullptr;
+    Require(map(&mapped, Length, 3, 0, "remapped") == 0 && mapped != nullptr, "the first system flexible mapping failed");
+    const auto trapped = reinterpret_cast<std::uintptr_t>(mapped) + PS5_PAGE_SIZE;
+    Require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(trapped, 64), "cannot trap reads inside the mapping");
+    constexpr int GuestMapFixed = 0x10;
+    void* again = mapped;
+    Require(map(&again, Length, 3, GuestMapFixed, "remapped") == 0 && again == mapped, "the fixed remap failed");
+    Require(resolves.load() == 1, "the fixed remap did not resolve the trap over the replaced range exactly once");
+    Require(sceKernelMunmap(reinterpret_cast<uint64_t>(mapped), Length) == 0, "cannot unmap the remapped range");
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected direct or system");
+        Require(argc == 2, "expected direct, system or remap");
         if (!GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(&Resolve)) return 77;
         GuestArena::GuestArenaSetAccessObserver_nid_postfix(&RearmInsideMutation);
         const std::string mode = argv[1];
         if (mode == "direct") CheckNamedDirect();
         else if (mode == "system") CheckNamedSystemFlexible();
+        else if (mode == "remap") CheckFixedRemap();
         else throw std::runtime_error("unknown mode");
         GuestArena::GuestArenaSetAccessObserver_nid_postfix(nullptr);
-        Require(rearms.load() == 1, "no arena access inside the mapping re-armed the slot trap");
-        Require(heldResolves.load() == 0, "a read trap over the output slot was resolved while the guest memory map lock was held");
+        Require(mode == "remap" || rearms.load() == 1, "no arena access inside the mapping re-armed the slot trap");
+        Require(heldResolves.load() == 0, "a read trap was resolved while the guest memory map lock was held");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
