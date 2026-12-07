@@ -1653,16 +1653,22 @@ struct DrawTimer {
     void phase(DrawPhase which) {
         if (!profile) return;
         const auto now = std::chrono::steady_clock::now();
-        us[which] += std::chrono::duration<double, std::micro>(now - phaseStart).count();
+        const auto spent = std::chrono::duration<double, std::micro>(now - phaseStart).count();
+        us[which] += spent;
+        AddDrawCommitStep(static_cast<DrawCommitStep>(which), spent);
         phaseStart = now;
     }
     void charge(DrawPhase which, std::chrono::steady_clock::time_point start) {
         if (!profile) return;
         const auto now = std::chrono::steady_clock::now();
-        us[which] += std::chrono::duration<double, std::micro>(now - start).count();
+        const auto spent = std::chrono::duration<double, std::micro>(now - start).count();
+        us[which] += spent;
+        AddDrawCommitStep(static_cast<DrawCommitStep>(which), spent);
         phaseStart += now - start;
     }
 };
+
+static_assert(static_cast<std::size_t>(DrawCommitStep::Validate) == PhaseValidate && static_cast<std::size_t>(DrawCommitStep::ReadTarget) == PhaseReadTarget && static_cast<std::size_t>(DrawCommitStep::Resources) == PhaseResources && static_cast<std::size_t>(DrawCommitStep::Record) == PhaseRecord && static_cast<std::size_t>(DrawCommitStep::Describe) == PhaseDescribe && static_cast<std::size_t>(DrawCommitStep::PrepareDepth) == PhaseCount);
 
 // One line per draw with the phases that took time (APS5_TRACE_DRAWS), and the 10 s totals.
 // `waitedBefore` is the thread's GPU waits at the draw's start and `ownWaitedMs` the draw's own
@@ -2762,9 +2768,33 @@ ResolvedResources resolveDrawResources(const Context& context, const State& stat
     }
     timer.phase(PhaseLookup);
     if (resolved.resources == nullptr) {
+        ShaderResources::BuildTiming before{};
+        if (timer.profile && ahead != nullptr && !ahead->settled && ahead->resources != nullptr) before = ahead->resources->Timing();
+        const auto aheadStart = timer.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (ahead != nullptr) resolved.resources = commitDrawAhead(context, state, draw, shaders, snapshots, indexBytes, recordable, *ahead);
-        if (resolved.resources == nullptr) resolved.resources = std::make_shared<ShaderResources>(context, shaders, state.color, static_cast<std::uint32_t>(state.colors.size()), draw.indexAddress, static_cast<std::size_t>(indexBytes), snapshots, recordable && drawStagingEnabled());
+        const bool fromAhead = resolved.resources != nullptr;
+        const auto aheadUs = timer.profile && ahead != nullptr ? std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - aheadStart).count() : 0.0;
+        if (!fromAhead) {
+            before = {};
+            resolved.resources = std::make_shared<ShaderResources>(context, shaders, state.color, static_cast<std::uint32_t>(state.colors.size()), draw.indexAddress, static_cast<std::size_t>(indexBytes), snapshots, recordable && drawStagingEnabled());
+        }
         resolved.built = &resolved.resources->Timing();
+        if (timer.profile) {
+            const auto& after = *resolved.built;
+            const auto images = std::max(0.0, after.bindingsMs - before.bindingsMs) * 1000.0;
+            const auto upload = std::max(0.0, after.uploadMs - before.uploadMs) * 1000.0;
+            const auto descriptors = std::max(0.0, after.descriptorsMs - before.descriptorsMs) * 1000.0;
+            const auto stageA = std::max(0.0, after.prepareMs - before.prepareMs) * 1000.0;
+            const auto stageB = std::max(0.0, after.completeMs - before.completeMs) * 1000.0;
+            const auto stageBOther = std::max(0.0, stageB - images - upload - descriptors);
+            AddDrawCommitStep(DrawCommitStep::ResourcesStageA, stageA);
+            AddDrawCommitStep(DrawCommitStep::ResourcesImages, images);
+            AddDrawCommitStep(DrawCommitStep::ResourcesUpload, upload);
+            AddDrawCommitStep(DrawCommitStep::ResourcesDescriptors, descriptors);
+            AddDrawCommitStep(DrawCommitStep::ResourcesStageBOther, stageBOther);
+            const auto nested = fromAhead ? stageA + images + upload + descriptors + stageBOther : 0.0;
+            AddDrawCommitStep(DrawCommitStep::ResourcesAhead, std::max(0.0, aheadUs - nested));
+        }
         outcome.addressBased = resolved.resources->HoldsLease();
         outcome.kind = outcome.addressBased ? KindBda : KindBuild;
         if (resolved.cacheable) countCache(&DrawProfile::cacheMisses);
@@ -3528,6 +3558,7 @@ private:
 
 void recordDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, DrawInputs& inputs, BorrowedDraw& record, DrawOutcome& outcome, DrawTimer& timer, double& ownWaitedMs, const DrawTraceContext* trace = nullptr) {
     const GuestMemory::GpuWaitScope waitScope("record draw");
+    DrawCommitStepLap steps(timer.profile);
     std::uint32_t subdraw = 0;
     auto* recorder = record.recorder;
     auto& resources = *record.resources;
@@ -3561,6 +3592,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         if (!gpuIndirect) return false;
         return (begin < args->arguments + args->RangeBytes() && args->arguments < end) || (args->countIndirect && begin < args->countAddress + 4 && args->countAddress < end);
     };
+    steps.Lap(DrawCommitStep::RecordSetup);
     if (recorder->HasQueuedKeyStores() && (resources.HoldsLease() || recorder->AnyQueuedKeyStore(touches))) {
         recorder->FlushKeyStores();
         outcome.keyStoresFlushed = true;
@@ -3570,7 +3602,9 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         recorder->FlushStores();
         outcome.storesFlushed = true;
     }
+    steps.Lap(DrawCommitStep::RecordStoreFlushes);
     const auto served = serveBindlessTables(context, *recorder, shaders);
+    steps.Lap(DrawCommitStep::RecordBindless);
     const bool keepHeapPass = served.heap && served.images.has_value() && Recorder::KeepRenderPass();
     const bool capture = CaptureInputsEnabled();
     const bool meshIndirect = state.stages.mesh && args != nullptr;
@@ -3612,9 +3646,12 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     const bool heapReadsTarget = std::any_of(heapSampled.begin(), heapSampled.end(), [&](const PassSampled& sampled) { return std::any_of(passAttachments.Span().begin(), passAttachments.Span().end(), [&](const PassAttachment& attachment) { return SampledOverlaps(sampled, attachment); }); });
     const bool heap = served.heap && (!keepHeapPass || heapReadsTarget);
     const bool unknownMemory = addressBased || resources.UsesAddressTable() || resources.HasCopiedWrites();
+    steps.Lap(DrawCommitStep::RecordAccessLists);
     static_cast<void>(StorageTexture::StoreDrawnLinearTouching("draw access", [&](std::uint64_t begin, std::uint64_t end) { return std::any_of(passReads.begin(), passReads.end(), [&](const auto& read) { return read.first < end && begin < read.second; }) || resources.WritesOverlap(begin, static_cast<std::size_t>(end - begin)); }, unknownMemory));
+    steps.Lap(DrawCommitStep::RecordLinearStores);
     const auto drawUse = resources.BeginDrawUse(*recorder);
     const auto drawBindings = resources.PrepareDrawBindings(*recorder, record.moved, false, drawUse != nullptr ? drawUse->record.get() : nullptr);
+    steps.Lap(DrawCommitStep::RecordBindings);
     static const bool addressReadPasses = std::getenv("APS5_NO_ADDRESS_READ_PASSES") == nullptr;
     const bool readOnlyBda = addressReadPasses && resources.BdaReadOnly();
     outcome.addressDraw = addressBased;
@@ -3689,7 +3726,9 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     const bool indirectForced = gpuIndirect && !(keptIndirect.has_value() && !keptIndirect->copy) && !hoistedMesh;
     const bool meshForced = meshIndirect && !keptMesh && !hoistedMesh;
     const std::array<bool, ForcedPassReasons> forcedBy{inputs.indexInputBehindGpuWrite, capture, readsTarget, indirectForced, meshForced, captured, heap, !record.staged.empty(), mergePass == MergePass::Stage, PixelFunctionLdsSubgroup(shaders) != 0u};
+    steps.Lap(DrawCommitStep::RecordSetup);
     const auto start = recorder->StartDrawPass(passKey, std::ranges::any_of(forcedBy, [](bool forced) { return forced; }), fenced, passAccess, parallelThis, keepHeapPass);
+    steps.Lap(DrawCommitStep::RecordPassStart);
     if (start.reason == PassBreak::Forced) CountForcedPass(forcedBy);
     if (record.spaceKeep != nullptr) *record.spaceKeep = reserveSpaceKeep(*recorder, resources);
     for (const auto& target : record.multisampleTargets) KeepMultisampleTarget_nid_no_patch(target);
@@ -3845,8 +3884,10 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw);
     }
     };
+    steps.Lap(DrawCommitStep::RecordSetup);
     if (parallelThis) {
         if (!continued) recordPassOpen(recording, true);
+        steps.Lap(DrawCommitStep::RecordPassOpen);
         auto& pool = DeviceRecordingPool(context);
         const auto depthFormat = pipeline->DepthFormat();
         const RecordingPool::Inheritance inheritance{depthFormat, HasStencil(depthFormat) ? depthFormat : VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT, pipeline->ColorSlotCount()};
@@ -3862,9 +3903,12 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         if (result.error != nullptr) std::rethrow_exception(result.error);
         recording.ExecuteCommands(context, 1, &result.commands);
         recorder->Keep(std::move(result.release));
+        steps.Lap(DrawCommitStep::RecordCommands);
     } else {
         recordPassOpen(recording, false);
+        steps.Lap(DrawCommitStep::RecordPassOpen);
         recordBody(recording);
+        steps.Lap(DrawCommitStep::RecordCommands);
     }
 
     recorder->EndGpuTiming(eachDrawTiming);
@@ -3904,6 +3948,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         recorder->Keep(merge->temporary);
         recorder->Keep(merge->target);
     }
+    steps.Lap(DrawCommitStep::RecordPassLeave);
     timer.phase(PhaseRecord);
     keepRecordedDraw(*recorder, record.resources, pipeline, framebuffer, inputs, record.targets, record.targetSlices, state.scissor, std::move(scratch), std::move(checkRecords), record.listed, record.completion, outcome, drawUse, record.spaceKeep != nullptr && *record.spaceKeep != nullptr ? record.spaceKeep->get() : nullptr);
     timer.phase(PhaseKeep);
@@ -4876,10 +4921,14 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     };
     if (!repeatedColors && !prepared.attachmentsFromMemo) prepareColors();
     const auto prepareDepth = [&] {
+        const DrawCommitStepScope depthStep(DrawCommitStep::PrepareDepth, profile);
         noteTargetMemo(TargetMemoEvent::DepthFallback);
         return DepthSurfaceViewWithStencilWriteIntent(context, *state.depth, state.depthWrite, state.stencilTest, writesStencilTarget(state), overwrittenStencil(state));
     };
-    auto depthView = memoServes ? repeatDepth(context, state, repeatedColors ? &targetProof : nullptr) : VkImageView{VK_NULL_HANDLE};
+    auto depthView = memoServes ? [&] {
+        const DrawCommitStepScope depthStep(DrawCommitStep::PrepareDepth, profile);
+        return repeatDepth(context, state, repeatedColors ? &targetProof : nullptr);
+    }() : VkImageView{VK_NULL_HANDLE};
     bool repeatedDepth = state.depth && depthView != VK_NULL_HANDLE;
     if (repeatedDepth) noteTargetMemo(TargetMemoEvent::DepthHit);
     if (state.depth && !repeatedDepth && !prepared.attachmentsFromMemo) depthView = prepareDepth();
@@ -4945,6 +4994,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     bool recordable = recordDraws && recorder != nullptr && dumpLimit == 0 && std::all_of(targets.begin(), targets.end(), [](const TargetBinding& binding) { return binding.resident != nullptr || binding.multisampled; });
     auto& resolved = prepared.resolved;
     resolved = resolveDrawResources(context, state, draw, shaders, snapshots, indexBytes, recordable, plan, outcome, timer, prepared.ahead);
+    DrawCommitStepLap pipelineSteps(profile);
     if (stopAfterResolve.load(std::memory_order_relaxed) != 0) {
         const auto stop = stopAfterResolve.exchange(0, std::memory_order_relaxed);
         if (stop == 1) return false;
@@ -5159,6 +5209,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         const auto built = resources->SetLayouts();
         Require(described.layouts.main == built.main && described.layouts.fragment == built.fragment && described.layouts.split == built.split && std::ranges::equal(described.mainKey, built.mainKey) && std::ranges::equal(described.fragmentKey, built.fragmentKey), "set layouts described from the shaders differ from the draw's");
     }
+    pipelineSteps.Lap(DrawCommitStep::PipelineChecks);
     auto& stencilReplay = prepared.stencilReplay;
     for (const auto reference : stencilReferences) {
         auto selected = pipelineState;
@@ -5195,6 +5246,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     }
     // Resident targets' views are stable while their storage image lives, so the framebuffer is
     // reused with the pipeline; a per-draw RenderTarget gets a framebuffer of its own.
+    pipelineSteps.Lap(DrawCommitStep::PipelineLookup);
     auto& owners = prepared.owners;
     owners.reserve(targets.size());
     auto& framebufferOwners = prepared.framebufferOwners;
@@ -5217,6 +5269,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         }
     }
     prepared.depthLocations = passDepthLocations(context, pipelineState, *pipeline);
+    pipelineSteps.Lap(DrawCommitStep::PipelineFramebuffer);
     timer.phase(PhasePipeline);
     APS5_LOG_CHARS_OUT_DEBUG("Pipeline created");
     if (VerifyDrawPlan()) requireDrawPlanRepeats(context, state, draw, shaders, plan);

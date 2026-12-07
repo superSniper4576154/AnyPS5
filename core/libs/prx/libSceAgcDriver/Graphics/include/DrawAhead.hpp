@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_DRAWAHEAD_HPP
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -60,6 +61,44 @@ void NoteDrawAheadWait(double us);
 void NoteDrawAheadMiss(DrawAheadMiss miss, double wastedUs = 0);
 void NoteDrawHold(double us);
 DrawAheadTotals DrawAheadCounts();
+
+enum class DrawCommitStep : std::size_t { Validate, Vertex, Setup, ReadTarget, Prepare, Lookup, Resources, Pipeline, Record, Keep, Sync, WriteBack, Describe, PrepareDepth, HtileStoreBack, ResourcesAhead, ResourcesStageA, ResourcesImages, ResourcesUpload, ResourcesDescriptors, ResourcesStageBOther, PipelineChecks, PipelineLookup, PipelineFramebuffer, RecordSetup, RecordStoreFlushes, RecordBindless, RecordAccessLists, RecordLinearStores, RecordBindings, RecordPassStart, RecordPassOpen, RecordCommands, RecordPassLeave, Count };
+inline constexpr std::size_t DrawCommitStepCount = static_cast<std::size_t>(DrawCommitStep::Count);
+using DrawCommitSteps = std::array<double, DrawCommitStepCount>;
+
+bool DrawCommitProfiling();
+void AddDrawCommitStep(DrawCommitStep step, double us);
+DrawCommitSteps TakeDrawCommitSteps();
+
+class DrawCommitStepLap {
+public:
+    explicit DrawCommitStepLap(bool on) : on(on), last(on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
+    void Lap(DrawCommitStep step) {
+        if (!on) return;
+        const auto now = std::chrono::steady_clock::now();
+        AddDrawCommitStep(step, std::chrono::duration<double, std::micro>(now - last).count());
+        last = now;
+    }
+
+private:
+    bool on;
+    std::chrono::steady_clock::time_point last;
+};
+
+class DrawCommitStepScope {
+public:
+    explicit DrawCommitStepScope(DrawCommitStep step, bool on = DrawCommitProfiling()) : step(step), on(on), start(on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
+    DrawCommitStepScope(const DrawCommitStepScope&) = delete;
+    DrawCommitStepScope& operator=(const DrawCommitStepScope&) = delete;
+    ~DrawCommitStepScope() {
+        if (on) AddDrawCommitStep(step, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count());
+    }
+
+private:
+    DrawCommitStep step;
+    bool on;
+    std::chrono::steady_clock::time_point start;
+};
 
 }
 

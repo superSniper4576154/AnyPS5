@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
 
 namespace AgcDriver::Graphics {
 
@@ -143,6 +144,28 @@ void NoteDrawHold(double us) {
     Counters().holds.fetch_add(1, std::memory_order_relaxed);
     Counters().holdNs.fetch_add(Nanoseconds(us), std::memory_order_relaxed);
     Report();
+}
+
+namespace {
+
+DrawCommitSteps& threadDrawCommitSteps() {
+    thread_local DrawCommitSteps steps{};
+    return steps;
+}
+
+}
+
+bool DrawCommitProfiling() {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    return profile;
+}
+
+void AddDrawCommitStep(DrawCommitStep step, double us) {
+    threadDrawCommitSteps()[static_cast<std::size_t>(step)] += us;
+}
+
+DrawCommitSteps TakeDrawCommitSteps() {
+    return std::exchange(threadDrawCommitSteps(), DrawCommitSteps{});
 }
 
 DrawAheadTotals DrawAheadCounts() {

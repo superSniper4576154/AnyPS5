@@ -33,6 +33,7 @@
 #include <unordered_map>
 #include <atomic>
 #include <exception>
+#include <initializer_list>
 #include <mutex>
 #include <shared_mutex>
 #include <set>
@@ -65,6 +66,119 @@ DrawPipeline::Commit drawCommit(const std::shared_ptr<TCommit>& held, const std:
     if (job == nullptr) return [held] { (*held)({}); };
     return [held, job] { (*held)({job.get()}); };
 }
+
+enum CommitStep : std::size_t { CommitPrebuild, CommitSettle, CommitClaim, CommitMutexWait, CommitLabels, CommitNoteWriters, CommitDeviceCall, CommitAttachRecipe, CommitSubmit, CommitHeldOther, CommitStepCount };
+
+struct CommitSplit {
+    std::uint64_t commits = 0;
+    std::uint64_t recipeHits = 0;
+    std::uint64_t recipeRestarts = 0;
+    double heldMs = 0;
+    double maxHeldMs = 0;
+    double outsideMs = 0;
+    double gpuWaitMs = 0;
+    std::array<double, CommitStepCount> stepMs{};
+    Graphics::DrawCommitSteps graphicsUs{};
+    std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
+};
+
+CommitSplit& threadCommitSplit() {
+    thread_local CommitSplit split;
+    return split;
+}
+
+void reportCommitSplit(const CommitSplit& split) {
+    using Step = Graphics::DrawCommitStep;
+    const auto ms = [&](Step step) { return split.graphicsUs[static_cast<std::size_t>(step)] / 1000.0; };
+    const auto sum = [&](std::initializer_list<Step> steps) {
+        double total = 0;
+        for (const auto step : steps) total += ms(step);
+        return total;
+    };
+    const auto rest = [](double whole, double parts) { return std::max(0.0, whole - parts); };
+    const auto topLevel = sum({Step::Validate, Step::Vertex, Step::Setup, Step::ReadTarget, Step::Prepare, Step::Lookup, Step::Resources, Step::Pipeline, Step::Record, Step::Keep, Step::Sync, Step::WriteBack, Step::Describe});
+    const auto resourceParts = sum({Step::ResourcesAhead, Step::ResourcesStageA, Step::ResourcesImages, Step::ResourcesUpload, Step::ResourcesDescriptors, Step::ResourcesStageBOther});
+    const auto pipelineParts = sum({Step::PipelineChecks, Step::PipelineLookup, Step::PipelineFramebuffer});
+    const auto recordParts = sum({Step::RecordSetup, Step::RecordStoreFlushes, Step::RecordBindless, Step::RecordAccessLists, Step::RecordLinearStores, Step::RecordBindings, Step::RecordPassStart, Step::RecordPassOpen, Step::RecordCommands, Step::RecordPassLeave});
+    std::string text;
+    char item[768];
+    std::snprintf(item, sizeof(item), "[draw-commit] (10 s): %llu commits (%llu drawn from a recipe, %llu recipe restarts), held %.1f ms under the GPU mutex (max %.2f), %.1f ms outside; outside (ms): prebuild %.1f, settle targets %.1f, claim prepared %.1f, mutex wait %.1f", static_cast<unsigned long long>(split.commits), static_cast<unsigned long long>(split.recipeHits), static_cast<unsigned long long>(split.recipeRestarts), split.heldMs, split.maxHeldMs, split.outsideMs, split.stepMs[CommitPrebuild], split.stepMs[CommitSettle], split.stepMs[CommitClaim], split.stepMs[CommitMutexWait]);
+    text += item;
+    std::snprintf(item, sizeof(item), "; held by sub-phase (ms): labels %.1f, note writers %.1f, validate %.1f, vertex upload %.1f, setup %.1f, resident targets %.1f, prepare %.1f (depth target %.1f, other %.1f), resource lookup %.1f", split.stepMs[CommitLabels], split.stepMs[CommitNoteWriters], ms(Step::Validate), ms(Step::Vertex), ms(Step::Setup), ms(Step::ReadTarget), ms(Step::Prepare), ms(Step::PrepareDepth), rest(ms(Step::Prepare), ms(Step::PrepareDepth)), ms(Step::Lookup));
+    text += item;
+    std::snprintf(item, sizeof(item), ", resources %.1f (draw-ahead commit %.1f, stage A %.1f, B images %.1f, B upload %.1f, B descriptors %.1f, B bda+other %.1f, other %.1f), pipeline %.1f (checks+indirect %.1f, lookup/create %.1f, framebuffer %.1f, other %.1f)", ms(Step::Resources), ms(Step::ResourcesAhead), ms(Step::ResourcesStageA), ms(Step::ResourcesImages), ms(Step::ResourcesUpload), ms(Step::ResourcesDescriptors), ms(Step::ResourcesStageBOther), rest(ms(Step::Resources), resourceParts), ms(Step::Pipeline), ms(Step::PipelineChecks), ms(Step::PipelineLookup), ms(Step::PipelineFramebuffer), rest(ms(Step::Pipeline), pipelineParts));
+    text += item;
+    std::snprintf(item, sizeof(item), ", record %.1f (setup %.1f, store flushes %.1f, bindless %.1f, access lists %.1f, linear store-back %.1f, bindings %.1f, pass start %.1f, pass open %.1f, commands %.1f, pass leave %.1f, other %.1f)", ms(Step::Record), ms(Step::RecordSetup), ms(Step::RecordStoreFlushes), ms(Step::RecordBindless), ms(Step::RecordAccessLists), ms(Step::RecordLinearStores), ms(Step::RecordBindings), ms(Step::RecordPassStart), ms(Step::RecordPassOpen), ms(Step::RecordCommands), ms(Step::RecordPassLeave), rest(ms(Step::Record), recordParts));
+    text += item;
+    std::snprintf(item, sizeof(item), ", keep+completion %.1f, sync %.1f, write-back %.1f, describe %.1f, device other %.1f, attach recipe %.1f, submit %.1f, other %.1f; nested in those: GPU waits %.1f, HTILE store-back %.1f\n", ms(Step::Keep), ms(Step::Sync), ms(Step::WriteBack), ms(Step::Describe), rest(split.stepMs[CommitDeviceCall], topLevel), split.stepMs[CommitAttachRecipe], split.stepMs[CommitSubmit], split.stepMs[CommitHeldOther], split.gpuWaitMs, ms(Step::HtileStoreBack));
+    text += item;
+    AgcDriver::ProfilePrint_nid_no_patch("%s", text.c_str());
+}
+
+class CommitProfile {
+public:
+    explicit CommitProfile(bool on) : on(on) {
+        if (!on) return;
+        start = std::chrono::steady_clock::now();
+        lap = start;
+    }
+    CommitProfile(const CommitProfile&) = delete;
+    CommitProfile& operator=(const CommitProfile&) = delete;
+    ~CommitProfile() { end(); }
+    void Lap(CommitStep step) {
+        if (!on) return;
+        const auto now = std::chrono::steady_clock::now();
+        stepMs[step] += std::chrono::duration<double, std::milli>(now - lap).count();
+        lap = now;
+    }
+    void Locked() {
+        if (!on) return;
+        Lap(CommitMutexWait);
+        lockedAt = lap;
+        locked = true;
+        static_cast<void>(Graphics::TakeDrawCommitSteps());
+        waitedBefore = Graphics::Recorder::ThreadWaitedMs();
+    }
+    void Recipe(bool hit) {
+        if (!on) return;
+        ++(hit ? recipeHits : recipeRestarts);
+    }
+
+private:
+    void end() {
+        if (!on || !locked) return;
+        const auto now = std::chrono::steady_clock::now();
+        stepMs[CommitHeldOther] += std::chrono::duration<double, std::milli>(now - lap).count();
+        const auto heldMs = std::chrono::duration<double, std::milli>(now - lockedAt).count();
+        Graphics::NoteDrawHold(heldMs * 1000.0);
+        const auto waited = std::max(0.0, Graphics::Recorder::ThreadWaitedMs() - waitedBefore);
+        const auto graphics = Graphics::TakeDrawCommitSteps();
+        auto& split = threadCommitSplit();
+        ++split.commits;
+        split.recipeHits += recipeHits;
+        split.recipeRestarts += recipeRestarts;
+        split.heldMs += heldMs;
+        split.maxHeldMs = std::max(split.maxHeldMs, heldMs);
+        split.outsideMs += std::chrono::duration<double, std::milli>(lockedAt - start).count();
+        split.gpuWaitMs += waited;
+        for (std::size_t step = 0; step < CommitStepCount; ++step) split.stepMs[step] += stepMs[step];
+        for (std::size_t step = 0; step < Graphics::DrawCommitStepCount; ++step) split.graphicsUs[step] += graphics[step];
+        if (now - split.lastReport < std::chrono::seconds(10)) return;
+        reportCommitSplit(split);
+        split = {};
+        split.lastReport = now;
+    }
+
+    bool on;
+    bool locked = false;
+    std::uint64_t recipeHits = 0;
+    std::uint64_t recipeRestarts = 0;
+    double waitedBefore = 0;
+    std::chrono::steady_clock::time_point start;
+    std::chrono::steady_clock::time_point lap;
+    std::chrono::steady_clock::time_point lockedAt;
+    std::array<double, CommitStepCount> stepMs{};
+};
 
 bool TraceShaderCorrelation() {
     static const bool enabled = std::getenv("APS5_TRACE_SHADER_CORRELATION") != nullptr;
@@ -1764,20 +1878,18 @@ std::unique_ptr<Graphics::DrawAhead> Driver::prepareDraw(const std::shared_ptr<V
 }
 
 void Driver::commitDraw(std::shared_ptr<VulkanDevice> localDevice, std::uint32_t queue, const Graphics::State& graphics, const Pm4::DrawParameters& drawParameters, std::span<const Graphics::CompiledShader> stages, std::span<const Graphics::GuestMemorySnapshot> snapshots, const std::shared_ptr<const DrawRecipe>& recipe, const std::vector<std::shared_ptr<DispatchVariant>>& recipeStages, std::uint64_t drawKey, const std::shared_ptr<DrawEntry>& recipeDonor, VulkanDevice::DrawTraceContext trace, std::uint64_t shape, const std::vector<std::uint32_t>* contentKey, std::optional<std::uint64_t> borderColorTable, DrawPreparer::Job* preparing) {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    CommitProfile timing(profile);
     const auto* tracePtr = trace.token != 0 ? &trace : nullptr;
     if (localDevice != nullptr) localDevice->PrebuildGraphicsLibrariesOnFirstVisit(graphics.stages, stages);
+    timing.Lap(CommitPrebuild);
     if (localDevice != nullptr && recipe == nullptr) localDevice->SettleDrawTargetsUnlocked(graphics);
+    timing.Lap(CommitSettle);
     const auto ahead = preparing != nullptr ? DrawPreparer::Claim(*preparing) : nullptr;
+    timing.Lap(CommitClaim);
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Draw);
-    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
-    struct HoldTime {
-        std::chrono::steady_clock::time_point start{};
-        ~HoldTime() {
-            if (start != std::chrono::steady_clock::time_point{}) Graphics::NoteDrawHold(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count());
-        }
-    } held;
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
-    if (profile) held.start = std::chrono::steady_clock::now();
+    timing.Locked();
     if (auto current = device.Load(); current != nullptr && current != localDevice) {
         localDevice = std::move(current);
         if (ahead != nullptr && !ahead->settled) {
@@ -1788,19 +1900,30 @@ void Driver::commitDraw(std::shared_ptr<VulkanDevice> localDevice, std::uint32_t
     struct SubmitDue {
         Driver& driver;
         const std::shared_ptr<VulkanDevice>& device;
+        CommitProfile& timing;
         ~SubmitDue() noexcept(false) {
-            if (std::uncaught_exceptions() == 0) driver.submitDueAfterCommit(device.get());
+            if (std::uncaught_exceptions() != 0) return;
+            timing.Lap(CommitHeldOther);
+            driver.submitDueAfterCommit(device.get());
+            timing.Lap(CommitSubmit);
         }
-    } submitDue{*this, localDevice};
+    } submitDue{*this, localDevice, timing};
     recordLabelsForPacket(localDevice.get(), queue);
+    timing.Lap(CommitLabels);
     noteDrawWriters(stages, queue);
+    timing.Lap(CommitNoteWriters);
     if (recipe != nullptr) {
-        if (localDevice->DrawFromRecipe(graphics, drawParameters, stages, snapshots, recipe, tracePtr) == RecipeOutcome::Recorded) return;
+        const auto outcome = localDevice->DrawFromRecipe(graphics, drawParameters, stages, snapshots, recipe, tracePtr);
+        timing.Lap(CommitDeviceCall);
+        timing.Recipe(outcome == RecipeOutcome::Recorded);
+        if (outcome == RecipeOutcome::Recorded) return;
         VulkanDevice::NoteRecipe(VulkanDevice::RecipeEvent::Restart, VulkanDevice::RecipeKind::Draw);
     }
     std::shared_ptr<const DrawRecipe> built;
     localDevice->Draw(graphics, drawParameters, stages, snapshots, recipeStages.empty() ? nullptr : &built, tracePtr, shape, contentKey, borderColorTable, ahead.get());
+    timing.Lap(CommitDeviceCall);
     if (built != nullptr) attachDrawRecipe(drawKey, recipeStages, std::move(built), recipeDonor);
+    timing.Lap(CommitAttachRecipe);
 }
 
 }
