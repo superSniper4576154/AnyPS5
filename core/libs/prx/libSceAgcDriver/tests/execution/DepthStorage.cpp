@@ -254,7 +254,7 @@ void Run(Context context, std::uint8_t* block) {
     layeredDepth.dimension = TextureDimension::k2DArray;
     const auto arrayDepth = DepthSurfaceStorage(context, {}, layeredDepth, 0);
     Require(arrayDepth != nullptr && arrayDepth != depth, "a one-layer 2D array view of the depth plane was not taken for the depth surface as a storage image of its own");
-    ExpectFailure([&] { static_cast<void>(DepthSurfaceStoreBack(context, *depth)); }, "through a view that another view of the plane", "a store back through the 2D view that the one-layer 2D array view replaced was accepted");
+    Require(DepthSurfaceStoreBack(context, *depth), "a store back through the 2D view that the one-layer 2D array view replaced was refused");
     submit(recorder);
     readBack(*arrayDepth);
     Require(CountFloats(block, 0.5f) == Side * Side, "the one-layer 2D array view did not receive the depth plane");
@@ -385,8 +385,20 @@ void RunPairings(Context context, std::uint8_t* block) {
     Require(CountFloats(block, 0.75f) == Side * Side, "a storage image stored back went into an older pairing instead of the pairing that handed it out");
     auto layered = PlaneResource(address, Format32Float);
     layered.dimension = TextureDimension::k2DArray;
-    Require(DepthSurfaceStorage(context, {}, layered, 0) != nullptr, "a one-layer 2D array view of the depth plane was not taken");
-    ExpectFailure([&] { static_cast<void>(DepthSurfaceStoreBack(context, *depth)); }, "through a view that another view of the plane", "a store back through a replaced view was taken by an older pairing that covers the plane");
+    const auto arrayDepth = DepthSurfaceStorage(context, {}, layered, 0);
+    Require(arrayDepth != nullptr && arrayDepth != depth, "a one-layer 2D array view of the depth plane was not taken");
+    submit(recorder);
+    const std::array<std::uint32_t, 4> eighth{std::bit_cast<std::uint32_t>(0.125f), std::bit_cast<std::uint32_t>(0.125f), std::bit_cast<std::uint32_t>(0.125f), std::bit_cast<std::uint32_t>(0.125f)};
+    Require(depth->FillClear(eighth, StorageTexture::WholeImage, refusal), refusal != nullptr ? refusal : "the replaced storage image could not be filled");
+    Require(DepthSurfaceStoreBack(context, *depth), "a store back through the 2D view that the one-layer 2D array view replaced was refused");
+    submit(recorder);
+    Require(DepthSurfaceStorage(context, {}, layered, 0) == arrayDepth, "the one-layer 2D array view was not reused after the replaced view stored back");
+    submit(recorder);
+    readBack(*arrayDepth);
+    Require(CountFloats(block, 0.125f) == Side * Side, "the depth a replaced view stored back did not reach the plane");
+    Require(DepthSurfaceStoreBack(context, *depth), "a repeated store back through the same replaced view was refused");
+    ExpectFailure([&] { static_cast<void>(DepthSurfaceStoreBack(context, *arrayDepth)); }, "through two views of the plane", "a store back through the current view after a replaced view stored back without a load in between was accepted");
+    submit(recorder);
 }
 
 constexpr std::array<std::uint32_t, 16> RoundTripWords{0x3e800000u, 0x3f800000u, 0x00000000u, 0x80000000u, 0xbf000000u, 0x40000000u, 0x00000001u, 0x007fffffu, 0x807fffffu, 0x7f7fffffu, 0x7f800000u, 0xff800000u, 0x7fc00000u, 0x7fc12345u, 0x7f800001u, 0xffc00000u};

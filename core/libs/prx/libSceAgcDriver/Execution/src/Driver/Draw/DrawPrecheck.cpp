@@ -105,7 +105,14 @@ std::optional<DrawVerdict> Driver::precheckDraw(const QueueState& queue, const S
     static const bool traceIndirectEnabled = std::getenv("APS5_TRACE_INDIRECT_DRAWS") != nullptr;
     const auto reached = [&] {
         traceIndirect = traceIndirectEnabled;
-        if (traceIndirect && drawParameters.indirect) std::fprintf(stderr, "[draw] indirect packet %s args 0x%llx count %u reached\n", Pm4::Name(packet[0]).c_str(), static_cast<unsigned long long>(drawParameters.indirect->arguments), drawParameters.indirect->count);
+        if (traceIndirect && drawParameters.indirect) {
+            const auto& indirect = *drawParameters.indirect;
+            std::array<std::uint32_t, 5> words{};
+            if (GuestMemory::Accessible(reinterpret_cast<const void*>(indirect.arguments), sizeof(words))) GuestMemory::ReadCommittedUnsynced(indirect.arguments, std::as_writable_bytes(std::span(words)));
+            std::uint32_t countWord = 0;
+            if (indirect.countIndirect && indirect.countAddress != 0 && GuestMemory::Accessible(reinterpret_cast<const void*>(indirect.countAddress), 4)) GuestMemory::ReadCommittedUnsynced(indirect.countAddress, std::as_writable_bytes(std::span(&countWord, 1)));
+            std::fprintf(stderr, "[draw] indirect packet %s args 0x%llx count %u stride %u count indirect %d at 0x%llx (now %u), args now %08x %08x %08x %08x %08x\n", Pm4::Name(packet[0]).c_str(), static_cast<unsigned long long>(indirect.arguments), indirect.count, indirect.stride, indirect.countIndirect ? 1 : 0, static_cast<unsigned long long>(indirect.countAddress), countWord, words[0], words[1], words[2], words[3], words[4]);
+        }
     };
     PrecheckMemo* const memo = precheckMemoEnabled() ? &precheckMemo() : nullptr;
     RegisterFingerprints fingerprints;

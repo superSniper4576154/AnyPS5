@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelinePreload.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "ShaderCacheDirectory.hpp"
@@ -387,6 +388,7 @@ bool profiling() {
 }
 
 thread_local bool replayingHere = false;
+thread_local std::uint64_t replayingKey = 0;
 
 std::uint64_t configured(const char* name, std::uint64_t fallback, std::uint64_t maximum = std::numeric_limits<std::uint64_t>::max()) {
     const char* text = std::getenv(name);
@@ -560,6 +562,7 @@ struct LoadedModule {
     std::uint64_t payloadBytes = 0;
     std::uint64_t payloadHash = 0;
     std::uint32_t moduleBytes = 0;
+    std::uint64_t spirvWords = 0;
 };
 
 constexpr std::size_t ModuleHeaderBytes = 24u;
@@ -582,6 +585,17 @@ struct LoadedEntry {
     ShaderRecompiler::PipelineIdentity compute;
     bool pushConstants = false;
 };
+
+struct ComputeFilter {
+    std::mutex mutex;
+    std::function<bool(const ShaderRecompiler::PipelineIdentity&)> keep;
+    std::string reason;
+};
+
+ComputeFilter& computeFilter() {
+    static auto* filter = new ComputeFilter();
+    return *filter;
+}
 
 struct LoadedJournal {
     std::shared_ptr<const JournalFile> file;
@@ -829,8 +843,8 @@ public:
         return loaded;
     }
 
-    void RecordGraphics(const GraphicsPipelineRecipe& recipe, std::span<const CompiledShader> shaders) {
-        if (!Enabled() || !bound.load(std::memory_order_acquire)) return;
+    std::uint64_t RecordGraphics(const GraphicsPipelineRecipe& recipe, std::span<const CompiledShader> shaders) {
+        if (!Enabled() || !bound.load(std::memory_order_acquire)) return 0;
         Pending pending;
         pending.kind = GraphicsRecord;
         for (std::size_t index = 0; index < shaders.size() && index < recipe.stages.size(); ++index) {
@@ -839,7 +853,9 @@ public:
         }
         Writer writer(pending.payload);
         encodeRecipe(writer, recipe);
+        const auto key = ShaderRecompiler::HashBytes(pending.payload);
         enqueue(std::move(pending));
+        return key;
     }
 
     void RecordCompute(const ShaderRecompiler::RecompileResult& shader, bool pushConstants) {
@@ -964,7 +980,7 @@ private:
                         ShaderRecompiler::RecompileResult result;
                         std::vector<std::byte> module;
                         decoded = expandModule(payload, module) && ShaderRecompiler::ShaderDiskCache::DecodeResult(module, result) && (static_cast<ShaderRecompiler::ShaderStage>(stage) == ShaderRecompiler::ShaderStage::Compute ? DescribedPipelineIdentity(result) : result.Identity()) == identity;
-                        if (decoded) loaded.modules.emplace(identity, LoadedModule{static_cast<ShaderRecompiler::ShaderStage>(stage), payloadOffset, record.payloadBytes, record.payloadHash, static_cast<std::uint32_t>(module.size())});
+                        if (decoded) loaded.modules.emplace(identity, LoadedModule{static_cast<ShaderRecompiler::ShaderStage>(stage), payloadOffset, record.payloadBytes, record.payloadHash, static_cast<std::uint32_t>(module.size()), result.spirv.size()});
                         else ++dropped;
                     }
                     if (decoded) loaded.indexModules.insert(identity);
@@ -1384,6 +1400,8 @@ public:
     // name it. The pool is released with the replay, before the device's teardown resets it.
     Replay(Context context, PipelineJournalHooks hooks, unsigned threads, std::optional<PipelineJournalWork> given) : context(std::move(context)), hooks(std::move(hooks)), active(threads), work(std::move(given)) {
         started = std::chrono::steady_clock::now();
+        gate = work ? nullptr : PreloadConcurrency();
+        if (gate != nullptr) gate->AddWorkers(threads);
         replayCounters().threads.store(threads, std::memory_order_relaxed);
         replayCounters().heldPeak.store(0, std::memory_order_relaxed);
         workers.reserve(threads);
@@ -1425,6 +1443,21 @@ private:
         return item;
     }
 
+    static void filterCompute(LoadedJournal& journal) {
+        auto& filter = computeFilter();
+        std::function<bool(const ShaderRecompiler::PipelineIdentity&)> keep;
+        std::string reason;
+        {
+            std::lock_guard lock(filter.mutex);
+            keep = filter.keep;
+            reason = filter.reason;
+        }
+        if (!keep) return;
+        const auto before = journal.entries.size();
+        std::erase_if(journal.entries, [&](const LoadedEntry& entry) { return entry.kind == ComputeRecord && !keep(entry.compute); });
+        if (const auto left = before - journal.entries.size(); left != 0) std::fprintf(stderr, "[pipeline-journal] left out %zu compute pipelines: %s\n", left, reason.c_str());
+    }
+
     void list(LoadedJournal journal) {
         loaded = std::move(journal);
         for (const auto& entry : loaded.entries) items.push_back(describe(entry));
@@ -1453,6 +1486,7 @@ private:
         std::call_once(loadOnce, [&] {
             try {
                 auto journal = Journal::Instance().Load();
+                filterCompute(journal);
                 if (work) {
                     list(std::move(journal));
                     return;
@@ -1479,6 +1513,7 @@ private:
                     }
                     journal.entries = std::move(kept);
                 }
+                if (PreloadRequested()) arrangeForPreload(journal);
                 replayCounters().scheduled.fetch_add(journal.entries.size(), std::memory_order_relaxed);
                 loaded = std::move(journal);
             } catch (const std::exception& error) {
@@ -1496,6 +1531,10 @@ private:
             }
             const auto index = cursor.fetch_add(1, std::memory_order_relaxed);
             if (index >= loaded.entries.size()) break;
+            if (PreloadRequested()) {
+                replayForPreload(loaded.entries[index]);
+                continue;
+            }
             try {
                 static_cast<void>(replay(loaded.entries[index]));
             } catch (const std::exception& error) {
@@ -1504,6 +1543,7 @@ private:
                 if (reported.fetch_add(1) < 8) std::fprintf(stderr, "[pipeline-journal] replay failed: %s\n", error.what());
             }
         }
+        if (gate != nullptr) gate->RemoveWorker();
         if (active.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             loaded = LoadedJournal{};
             const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
@@ -1540,11 +1580,86 @@ private:
         std::uint64_t bytes;
     };
 
-    const char* replay(const LoadedEntry& entry) {
+    static std::uint64_t entryWords(const LoadedJournal& journal, const LoadedEntry& entry) {
+        const auto words = [&](const ShaderRecompiler::PipelineIdentity& identity) {
+            const auto module = journal.modules.find(identity);
+            return module == journal.modules.end() ? std::uint64_t{0} : module->second.spirvWords;
+        };
+        if (entry.kind == ComputeRecord) return words(entry.compute);
+        std::uint64_t total = 0;
+        for (const auto& stage : entry.graphics.stages) total += words(stage.identity);
+        return total;
+    }
+
+    static std::string preloadName(const LoadedEntry& entry) {
+        return "journal-" + PreloadHex(entry.key);
+    }
+
+    static void arrangeForPreload(LoadedJournal& journal) {
+        std::vector<LoadedEntry> kept;
+        kept.reserve(journal.entries.size());
+        std::uint64_t remembered = 0;
+        for (auto& entry : journal.entries) {
+            if (PreloadSkipped(preloadName(entry))) {
+                ++remembered;
+                continue;
+            }
+            kept.push_back(std::move(entry));
+        }
+        std::vector<PreloadOrderItem> items;
+        items.reserve(kept.size());
+        std::uint64_t ranked = 0;
+        std::uint64_t giants = 0;
+        std::uint64_t words = 0;
+        for (const auto& entry : kept) {
+            PreloadOrderItem item;
+            item.words = entryWords(journal, entry);
+            item.firstUse = entry.kind == ComputeRecord ? PreloadComputeFirstUse(entry.compute.low, entry.compute.high) : PreloadGraphicsFirstUse(entry.key);
+            if (item.firstUse) ++ranked;
+            if (item.words >= PreloadGiantWords) ++giants;
+            words += item.words;
+            items.push_back(item);
+        }
+        std::vector<LoadedEntry> ordered;
+        ordered.reserve(kept.size());
+        for (const auto index : PreloadOrder(items)) ordered.push_back(std::move(kept[index]));
+        journal.entries = std::move(ordered);
+        auto& progress = PreloadProgressState();
+        progress.Plan(journal.entries.size(), giants, words);
+        progress.Remembered(remembered);
+        std::fprintf(stderr, "[preload] journal: %zu pipelines (%llu giants of at least %llu SPIR-V words, %.1f million words), %llu in the order earlier runs first used them and the rest largest first; %llu skipped as failing in an earlier run\n", journal.entries.size(), static_cast<unsigned long long>(giants), static_cast<unsigned long long>(PreloadGiantWords), static_cast<double>(words) / 1e6, static_cast<unsigned long long>(ranked), static_cast<unsigned long long>(remembered));
+        std::fflush(stderr);
+    }
+
+    void replayForPreload(const LoadedEntry& entry) {
+        const PreloadGate::Hold hold(gate, cancelled);
+        const auto name = preloadName(entry);
+        const auto words = entryWords(loaded, entry);
+        PreloadBegin(name);
+        auto outcome = PreloadOutcome::Refused;
+        try {
+            bool built = false;
+            if (replay(entry, &built) == nullptr) outcome = built ? PreloadOutcome::Compiled : PreloadOutcome::Stored;
+        } catch (const std::exception& error) {
+            replayCounters().failed.fetch_add(1, std::memory_order_relaxed);
+            outcome = PreloadOutcome::Failed;
+            PreloadFailed(name, std::nullopt, *error.what() != '\0' ? error.what() : "unknown error");
+        }
+        PreloadEnd(name);
+        PreloadProgressState().Finish(words, outcome, std::chrono::steady_clock::now());
+    }
+
+    const char* replay(const LoadedEntry& entry, bool* built = nullptr) {
         struct Replaying {
-            Replaying() { replayingHere = true; }
-            ~Replaying() { replayingHere = false; }
-        } replaying;
+            explicit Replaying(std::uint64_t key) {
+                replayingHere = true;
+                replayingKey = key;
+            }
+            ~Replaying() {
+                replayingHere = false;
+                replayingKey = 0;
+            }
+        } replaying(entry.key);
         auto& counters = replayCounters();
         if (entry.kind == ComputeRecord) {
             const auto module = loaded.modules.find(entry.compute);
@@ -1558,7 +1673,9 @@ private:
                 counters.rejected.fetch_add(1, std::memory_order_relaxed);
                 return "the module cannot be read for this device";
             }
-            (hooks.compute(*result, entry.pushConstants) ? counters.compute : counters.present).fetch_add(1, std::memory_order_relaxed);
+            const bool made = hooks.compute(*result, entry.pushConstants);
+            (made ? counters.compute : counters.present).fetch_add(1, std::memory_order_relaxed);
+            if (built != nullptr) *built = made;
             return nullptr;
         }
         std::vector<const std::pair<const ShaderRecompiler::PipelineIdentity, LoadedModule>*> modules;
@@ -1601,6 +1718,7 @@ private:
         bool created = false;
         static_cast<void>(CachedPipeline(context, entry.graphics.state, entry.graphics.vertexInput, layouts.View(), shaders, entry.graphics.attachmentLayout, &created));
         (created ? counters.graphics : counters.present).fetch_add(1, std::memory_order_relaxed);
+        if (built != nullptr) *built = created;
         return nullptr;
     }
 
@@ -1616,6 +1734,7 @@ private:
     std::chrono::steady_clock::time_point started;
     std::optional<PipelineJournalWork> work;
     std::vector<PipelineJournalItem> items;
+    PreloadGate* gate = nullptr;
 };
 
 }
@@ -1736,6 +1855,10 @@ bool PipelineJournalReplaying() {
     return replayingHere;
 }
 
+std::uint64_t PipelineJournalReplayKey() {
+    return replayingKey;
+}
+
 std::filesystem::path PipelineJournalPath() {
     return Journal::Instance().Path();
 }
@@ -1757,8 +1880,15 @@ PipelineJournalCounters PipelineJournalTotals() {
     return totals;
 }
 
-void RecordGraphicsPipeline(const GraphicsPipelineRecipe& recipe, std::span<const CompiledShader> shaders) {
-    Journal::Instance().RecordGraphics(recipe, shaders);
+std::uint64_t RecordGraphicsPipeline(const GraphicsPipelineRecipe& recipe, std::span<const CompiledShader> shaders) {
+    return Journal::Instance().RecordGraphics(recipe, shaders);
+}
+
+void SetPipelineJournalComputeFilter(std::function<bool(const ShaderRecompiler::PipelineIdentity&)> filter, std::string reason) {
+    auto& stored = computeFilter();
+    std::lock_guard lock(stored.mutex);
+    stored.keep = std::move(filter);
+    stored.reason = std::move(reason);
 }
 
 void RecordComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants) {
@@ -1788,8 +1918,9 @@ std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties&
 
 std::shared_ptr<PipelineJournalReplay> StartPipelineJournalReplay(const Context& context, std::uint64_t deviceFingerprint, PipelineJournalHooks hooks, std::optional<PipelineJournalWork> work) {
     if (!Journal::Instance().Enabled() || !Journal::Instance().Bind(deviceFingerprint)) return nullptr;
-    const auto threads = work ? work->threads : static_cast<unsigned>(configured("APS5_PIPELINE_JOURNAL_THREADS", std::max(1u, std::thread::hardware_concurrency() / 2u), std::numeric_limits<unsigned>::max()));
+    auto threads = work ? work->threads : static_cast<unsigned>(configured("APS5_PIPELINE_JOURNAL_THREADS", std::max(1u, std::thread::hardware_concurrency() / 2u), std::numeric_limits<unsigned>::max()));
     if (threads == 0) return nullptr;
+    if (!work && PreloadRequested()) threads = std::max(threads, PreloadThreads());
     return std::make_shared<Replay>(context, std::move(hooks), threads, std::move(work));
 }
 

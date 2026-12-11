@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <SpirvBackend/SpirvEmitterInstructions.hpp>
 
@@ -33,6 +34,21 @@ std::string FailureText(const IrProgram& program) {
 
 [[noreturn]] void FailProgram(const IrProgram& program, const char* reason) {
     throw std::runtime_error(FailureText(program) + " reason=" + reason);
+}
+
+std::optional<std::string> WorkgroupMergeBlocker(const SpirvEmitterState& state, const ShaderWorkgroupInputInfo* workgroup, const SpirvTargetOptions& target) {
+    if (state.program.Resources().stage != IrShaderStage::Compute || workgroup == nullptr) return "the program is not a compute program";
+    if (state.program.WaveSize() != 32u) return "the guest wave is " + std::to_string(state.program.WaveSize()) + " lanes, not 32";
+    if (target.subgroupSize != 32u || workgroup->hostSubgroupSize != 32u) return "the host subgroup is not 32 lanes";
+    if (state.laneCount != 1u || state.spannedWave || state.splitSubgroup) return "a guest wave does not map to exactly one host subgroup";
+    const auto threads = std::max(workgroup->threadsNum[0], 1u) * std::max(workgroup->threadsNum[1], 1u) * std::max(workgroup->threadsNum[2], 1u);
+    if (threads != state.program.WaveSize()) return "the workgroup holds " + std::to_string(threads) + " threads, not one guest wave";
+    if (state.splitState) return "the program keeps split state per workgroup";
+    if (state.requirements.computeDerivatives) return "compute derivatives follow the workgroup layout";
+    if (LdsInDeviceMemory(state)) return "the program uses LDS";
+    if (ScratchPoolActive(state)) return "the scratch pool assigns slots per workgroup";
+    if (state.requirements.ldsLock) return "the program takes an LDS lock";
+    return std::nullopt;
 }
 
 const ShaderWorkgroupInputInfo* ShaderWorkgroupInputFor(const SpirvEmitterState& state) {
@@ -252,6 +268,34 @@ std::uint32_t SpirvValueEmitContext::Label(const IrBlock* block) const {
     throw std::runtime_error(FailureText(state.program) + " opcode=" + std::string(IrOpcodeName(inst.Opcode())) + " reason=" + reason);
 }
 
+std::optional<std::string> WorkgroupMergeRefusal(std::span<const std::uint32_t> words) {
+    if (words.size() < 5u || words[0] != spv::MagicNumber) return "the module is not SPIR-V";
+    std::unordered_map<std::uint32_t, std::uint32_t> constants;
+    for (std::size_t cursor = 5u; cursor < words.size();) {
+        const auto count = words[cursor] >> 16u;
+        if (count == 0u || count > words.size() - cursor) return "the module is malformed";
+        if ((words[cursor] & 0xffffu) == spv::OpConstant && count == 4u) constants.emplace(words[cursor + 2u], words[cursor + 3u]);
+        cursor += count;
+    }
+    const auto subgroupScope = [&](std::uint32_t id) {
+        const auto found = constants.find(id);
+        return found != constants.end() && found->second == spv::ScopeSubgroup;
+    };
+    for (std::size_t cursor = 5u; cursor < words.size(); cursor += words[cursor] >> 16u) {
+        const auto count = words[cursor] >> 16u;
+        const auto op = words[cursor] & 0xffffu;
+        if (op == spv::OpVariable && count >= 4u && words[cursor + 3u] == spv::StorageClassWorkgroup) return "the module declares workgroup-shared variable %" + std::to_string(words[cursor + 2u]);
+        if (op == spv::OpControlBarrier && count == 4u && !subgroupScope(words[cursor + 1u])) return "the module has a barrier wider than a subgroup";
+        const bool groupOperation = (op >= spv::OpGroupAll && op <= spv::OpGroupSMax) || (op >= spv::OpGroupNonUniformElect && op <= spv::OpGroupNonUniformQuadSwap) || op == spv::OpGroupNonUniformRotateKHR;
+        if (groupOperation && count >= 4u && !subgroupScope(words[cursor + 3u])) return "the module has a group operation wider than a subgroup";
+        if (op == spv::OpDecorate && count == 4u && words[cursor + 2u] == spv::DecorationBuiltIn) {
+            const auto builtin = words[cursor + 3u];
+            if (builtin == spv::BuiltInNumWorkgroups || builtin == spv::BuiltInWorkgroupSize || builtin == spv::BuiltInSubgroupId || builtin == spv::BuiltInNumSubgroups) return "the module reads built-in " + std::to_string(builtin) + ", which describes the host workgroup";
+        }
+    }
+    return std::nullopt;
+}
+
 std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const CompiledBindingLayout& bindings, const SpirvTargetOptions& target) const {
     return Emit(program, ShaderStageInputInfo {}, bindings, target);
 }
@@ -275,6 +319,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.supportedExtensions = target.supportedExtensions;
     state.nonConstantImageOffsets = target.nonConstantImageOffsets;
     state.shaderImageMinLod = target.shaderImageMinLod;
+    state.genericCompute = target.genericCompute;
     state.narrowSubgroupClock = target.narrowSubgroupClock;
     state.float64DenormPreserve = target.float64DenormPreserve;
     state.depthRangeRemap = target.depthRangeRemap;
@@ -354,7 +399,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     }
     state.waveLdsScope = WaveLdsScope(program, state.instructions, workgroup, state.laneCount);
     if (const char* guard = std::getenv("APS5_LOOP_GUARD")) state.loopGuardLimit = static_cast<std::uint32_t>(std::strtoul(guard, nullptr, 0));
-    state.bdaRangeCacheEntries = DirectBdaEntries();
+    state.bdaRangeCacheEntries = state.laneCount == 1u ? ((state.leanOverhead & BdaAbi::CodegenDirectBda) != 0u ? std::max<std::uint32_t>(DirectBdaEntries(), 4u) : DirectBdaEntries()) : 0u;
     // Stopped invocations would leave the wave LDS barriers incomplete.
     state.bdaStopsInvocations = state.waveLdsScope == 0 && BdaInvocationsMayStop(program, state.instructions) && program.Resources().stage != IrShaderStage::Mesh;
     state.meshWindowBuffer = target.meshWindowBuffer && program.Resources().stage == IrShaderStage::Mesh && program.Metadata().vectorWindowSize != 0u && state.laneCount * MeshWindowInvocations(state) * program.Metadata().vectorWindowSize <= MeshWindowSlotDwords;
@@ -365,13 +410,21 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     const bool waveOperations = state.laneCount != 1u || state.requirements.subgroupBallot || state.requirements.subgroupShuffle;
     const bool faults = program.Info().usesDma || program.Info().usesFaultBuffer;
     state.bdaFaultMasksWrites = state.bdaStopsInvocations && faults && (waveOperations || state.spannedWave) && program.Resources().stage != IrShaderStage::Pixel;
+    if (const auto factor = BdaAbi::WorkgroupMergeFactor(target.leanOverhead); factor > 1u) {
+        if (auto reason = WorkgroupMergeBlocker(state, workgroup, target)) throw WorkgroupMergeUnsupported(*reason);
+        state.workgroupMerge = factor;
+        state.tableIndexNonUniform = true;
+    }
     EmitModuleHeader(state, bindings);
     EmitProgram(state);
     state.module.EmitEntryPoint(ExecutionModelForStage(state.program.Resources().stage), state.mainFunc, "main", state.interfaceVariables);
     const std::size_t wordCount = state.module.FinalizedWords();
-    const bool returned = info == nullptr || wordCount <= target.wordLimit || state.spannedWave || ScratchPoolActive(state);
+    const bool returned = info == nullptr || wordCount <= target.wordLimit || state.spannedWave || ScratchPoolActive(state) || state.workgroupMerge != 0u;
     auto words = returned ? state.module.Finalize() : std::vector<std::uint32_t>();
     FlushSrtGuardRecordAtReturns(state.srtGuardFlush, state.mainFunc, words);
+    if (state.workgroupMerge != 0u) {
+        if (auto reason = WorkgroupMergeRefusal(words)) throw WorkgroupMergeUnsupported(*reason);
+    }
     if (info != nullptr) {
         info->keptPastUnreachable.clear();
         info->words = wordCount;

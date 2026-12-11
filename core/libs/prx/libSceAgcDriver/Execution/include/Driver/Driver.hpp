@@ -174,6 +174,7 @@ private:
     void checkStopping() const;
     std::uint32_t reserveEopFlip(const FlipInfo& info, std::uint32_t token);
     static bool& onWorkerThread();
+    static ShaderMemory::CaptureThread captureThread();
     static void copyCommands(Submission& submission, const std::uint32_t* guest, std::size_t words);
     static void copyRewindTail(Submission& tail, const std::uint32_t* guest, std::size_t words, std::span<const Submission::RewindReturn> returns);
     static constexpr std::size_t MaximumSegmentDepth = 64;

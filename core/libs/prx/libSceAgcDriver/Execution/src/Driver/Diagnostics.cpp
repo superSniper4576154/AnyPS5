@@ -257,6 +257,67 @@ DroppedDispatches& droppedDispatches() {
     return *dropped;
 }
 
+struct PipelineGateStorage {
+    std::atomic<std::uint64_t> ready{0};
+    std::atomic<std::uint64_t> blocked{0};
+    std::atomic<std::uint64_t> blockedNew{0};
+    std::atomic<std::uint64_t> blockedBuilding{0};
+    std::atomic<std::uint64_t> blockedMicroseconds{0};
+    std::atomic<std::uint64_t> preparationWaits{0};
+    std::atomic<std::uint64_t> preparationMicroseconds{0};
+    std::mutex mutex;
+    std::set<std::uint64_t> newPrograms;
+    std::chrono::steady_clock::time_point reported = std::chrono::steady_clock::now();
+    PipelineGateCounts last;
+};
+
+PipelineGateStorage& pipelineGate() {
+    static auto* gate = new PipelineGateStorage();
+    return *gate;
+}
+
+PipelineGateCounts readPipelineGate(PipelineGateStorage& gate) {
+    PipelineGateCounts counts;
+    counts.ready = gate.ready.load(std::memory_order_relaxed);
+    counts.blocked = gate.blocked.load(std::memory_order_relaxed);
+    counts.blockedNew = gate.blockedNew.load(std::memory_order_relaxed);
+    counts.blockedBuilding = gate.blockedBuilding.load(std::memory_order_relaxed);
+    counts.blockedMs = static_cast<double>(gate.blockedMicroseconds.load(std::memory_order_relaxed)) / 1000.0;
+    counts.preparationWaits = gate.preparationWaits.load(std::memory_order_relaxed);
+    counts.preparationWaitMs = static_cast<double>(gate.preparationMicroseconds.load(std::memory_order_relaxed)) / 1000.0;
+    std::lock_guard lock(gate.mutex);
+    counts.newPrograms = gate.newPrograms.size();
+    return counts;
+}
+
+void reportPipelineGate() {
+    auto& gate = pipelineGate();
+    const auto now = std::chrono::steady_clock::now();
+    PipelineGateCounts previous;
+    {
+        std::lock_guard lock(gate.mutex);
+        if (now - gate.reported < std::chrono::seconds(10)) return;
+        gate.reported = now;
+        previous = gate.last;
+    }
+    const auto counts = readPipelineGate(gate);
+    {
+        std::lock_guard lock(gate.mutex);
+        gate.last = counts;
+    }
+    std::fprintf(stderr, "[pipeline-gate] (10 s) %llu dispatches on a ready generic pipeline, %llu blocked for %.0f ms (%llu on new programs, %llu on programs still building ahead), %llu new programs, %llu waits of %.0f ms for shader preparation; since start %llu ready, %llu blocked for %.0f ms, %llu new programs\n",
+                 static_cast<unsigned long long>(counts.ready - previous.ready), static_cast<unsigned long long>(counts.blocked - previous.blocked), counts.blockedMs - previous.blockedMs, static_cast<unsigned long long>(counts.blockedNew - previous.blockedNew), static_cast<unsigned long long>(counts.blockedBuilding - previous.blockedBuilding),
+                 static_cast<unsigned long long>(counts.newPrograms - previous.newPrograms), static_cast<unsigned long long>(counts.preparationWaits - previous.preparationWaits), counts.preparationWaitMs - previous.preparationWaitMs,
+                 static_cast<unsigned long long>(counts.ready), static_cast<unsigned long long>(counts.blocked), counts.blockedMs, static_cast<unsigned long long>(counts.newPrograms));
+}
+
+void notePreparationWait(std::uint64_t microseconds) {
+    auto& gate = pipelineGate();
+    gate.preparationWaits.fetch_add(1, std::memory_order_relaxed);
+    gate.preparationMicroseconds.fetch_add(microseconds, std::memory_order_relaxed);
+    reportPipelineGate();
+}
+
 }
 
 BackgroundWaitScope::BackgroundWaitScope(BackgroundWaitKind kind) : kind(kind) {
@@ -271,6 +332,7 @@ BackgroundWaitScope::~BackgroundWaitScope() {
     HostThreadSlot<BackgroundWaitScope*, BackgroundWaitTag>::Set(previous);
     if (!blocked) return;
     const auto microseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(blockedFor).count());
+    if (kind == BackgroundWaitKind::Program) notePreparationWait(microseconds);
     auto& totals = backgroundWaitTotals();
     if (kind == BackgroundWaitKind::Draw) {
         totals.drawsWaited.fetch_add(1, std::memory_order_relaxed);
@@ -282,7 +344,8 @@ BackgroundWaitScope::~BackgroundWaitScope() {
 }
 
 bool BackgroundWaitDemanded() {
-    return AsyncDrawWait() && HostThreadSlot<BackgroundWaitScope*, BackgroundWaitTag>::Get() != nullptr;
+    const auto* scope = HostThreadSlot<BackgroundWaitScope*, BackgroundWaitTag>::Get();
+    return scope != nullptr && (scope->kind == BackgroundWaitKind::Program || AsyncDrawWait());
 }
 
 void NoteBackgroundJobFinished() {
@@ -295,6 +358,24 @@ void NoteBackgroundJobFinished() {
 
 bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, BackgroundWaitState& state, BackgroundJobCost cost) {
     auto* const scope = HostThreadSlot<BackgroundWaitScope*, BackgroundWaitTag>::Get();
+    if (scope != nullptr && scope->kind == BackgroundWaitKind::Program) {
+        const auto start = std::chrono::steady_clock::now();
+        auto& signal = backgroundJobSignal();
+        for (;;) {
+            {
+                std::lock_guard lock(mutex);
+                if (finished) break;
+            }
+            std::unique_lock lock(signal.mutex);
+            signal.changed.wait_for(lock, std::chrono::milliseconds(2));
+        }
+        const auto waited = std::chrono::steady_clock::now() - start;
+        if (waited > std::chrono::steady_clock::duration::zero()) {
+            scope->blocked = true;
+            scope->blockedFor += waited;
+        }
+        return true;
+    }
     const bool limited = AsyncDrawWait();
     std::chrono::steady_clock::time_point deadline;
     bool budgeted = false;
@@ -355,6 +436,34 @@ bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, BackgroundWaitS
     scope->blocked = true;
     scope->blockedFor += waited;
     return done;
+}
+
+bool GenericDispatch() {
+    return ShaderRecompiler::GenericComputeRequested();
+}
+
+PipelineGateCounts PipelineGateTotals() {
+    return readPipelineGate(pipelineGate());
+}
+
+void NotePipelineGateReady() {
+    pipelineGate().ready.fetch_add(1, std::memory_order_relaxed);
+    reportPipelineGate();
+}
+
+void NotePipelineGateBlocked(std::uint64_t address, std::size_t words, bool newProgram, std::chrono::microseconds blocked) {
+    auto& gate = pipelineGate();
+    gate.blocked.fetch_add(1, std::memory_order_relaxed);
+    (newProgram ? gate.blockedNew : gate.blockedBuilding).fetch_add(1, std::memory_order_relaxed);
+    gate.blockedMicroseconds.fetch_add(static_cast<std::uint64_t>(blocked.count()), std::memory_order_relaxed);
+    if (newProgram) {
+        std::lock_guard lock(gate.mutex);
+        gate.newPrograms.insert(address);
+    }
+    const auto ms = static_cast<double>(blocked.count()) / 1000.0;
+    if (newProgram) std::fprintf(stderr, "[pipeline-gate] blocked on new program 0x%llx (%zu words) for %.0f ms\n", static_cast<unsigned long long>(address), words, ms);
+    else if (ms >= 100.0) std::fprintf(stderr, "[pipeline-gate] blocked on program 0x%llx (%zu words), still building ahead, for %.0f ms\n", static_cast<unsigned long long>(address), words, ms);
+    reportPipelineGate();
 }
 
 BackgroundWaitCounts BackgroundWaitTotals() {

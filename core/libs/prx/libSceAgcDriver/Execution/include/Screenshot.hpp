@@ -5,11 +5,13 @@
 #include <cstdint>
 #include <filesystem>
 #include <span>
+#include <string>
 #include <string_view>
 
 namespace AgcDriver::Screenshot {
 
 void Request();
+std::string LocalTimestamp();
 bool Take();
 std::filesystem::path Write(std::string_view titleId, std::uint32_t width, std::uint32_t height, std::span<const std::byte> bgra);
 

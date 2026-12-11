@@ -36,13 +36,18 @@ void main() {
         value = parameters.result.words[index];
         before = parameters.snapshot.words[index];
         changed = differingBytes(value ^ before);
-        if (changed != 0u || parameters.always != 0u) atomicOr(lineChanged[lane / LineWords], 1u);
+        if (changed != 0u || (parameters.always & 1u) != 0u) atomicOr(lineChanged[lane / LineWords], 1u);
+        if (changed != 0u && (parameters.always & 2u) != 0u) parameters.snapshot.words[index] = value;
+    }
+    if ((parameters.always & 4u) != 0u) {
+        if (inside && changed != 0u) parameters.target.words[index] = value;
+        return;
     }
     barrier();
     if (!inside || lineChanged[lane / LineWords] == 0u) return;
     uint held = parameters.target.words[index];
     uint kept = differingBytes(held ^ before);
-    uint stored = parameters.always != 0u ? 0xffffffffu : changed & ~kept;
+    uint stored = (parameters.always & 1u) != 0u ? 0xffffffffu : changed & ~kept;
     parameters.target.words[index] = (held & ~stored) | (value & stored);
     if (uint64_t(parameters.counter) != 0ul && (changed & kept) != 0u) atomicAdd(parameters.counter.words[0], 1u);
 }

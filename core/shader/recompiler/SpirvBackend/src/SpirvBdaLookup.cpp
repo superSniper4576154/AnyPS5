@@ -4,8 +4,12 @@
 #include "SpirvBackend/SpirvMemory/SpirvConstants.hpp"
 #include <spirv/unified1/GLSL.std.450.h>
 #include "PipelineSpecialization.hpp"
+#include "SpirvBackend/SpirvRuntimeBuffer.hpp"
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <bit>
+#include <cstddef>
 #include <utility>
 #include <iterator>
 #include <initializer_list>
@@ -14,6 +18,14 @@
 namespace ShaderRecompiler {
 
 namespace {
+
+bool BdaLastRangeEnabled() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_BDA_LAST_RANGE");
+        return text != nullptr && std::strcmp(text, "1") == 0;
+    }();
+    return enabled && LeanBufferProgramActive();
+}
 
 std::uint32_t LoadFaultWord(SpirvEmitterState& state, std::uint32_t index) {
     const auto value = state.module.AllocateId();
@@ -205,11 +217,51 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
         }
         leaveIf(binary(spv::OpINotEqual, boolean, reason, constant(0u)), recordFaults ? reason : 0u);
     };
+    const bool lastRange = !rangeResult && BdaLastRangeEnabled();
+    const auto cacheType = lastRange ? state.module.Type(spv::OpTypeVector, u64, 3u) : 0u;
+    std::uint32_t cache = 0u;
+    if (lastRange) {
+        cache = state.module.DefineInitializedGlobalVariable(TypePointer(state, spv::StorageClassPrivate, cacheType), spv::StorageClassPrivate, state.module.Constant(spv::OpConstantComposite, cacheType, BdaConstant(state, ~std::uint64_t{0}), BdaConstant(state, 0u), BdaConstant(state, 0u)));
+        const auto cached = state.module.AllocateId();
+        state.module.AddFunction(spv::OpLoad, cacheType, cached, cache);
+        const auto part = [&](std::uint32_t component) {
+            const auto value = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, u64, value, cached, component);
+            return value;
+        };
+        const auto cachedBegin = part(0u);
+        const auto cachedBound = part(1u);
+        const auto cachedBase = part(2u);
+        const auto width = Unary(state, spv::OpUConvert, u64, bytes);
+        const auto accessEnd = binary(spv::OpIAdd, u64, address, width);
+        const auto translated = binary(spv::OpIAdd, u64, cachedBase, binary(spv::OpISub, u64, address, cachedBegin));
+        const auto translatedEnd = binary(spv::OpIAdd, u64, translated, width);
+        auto hit = binary(spv::OpLogicalAnd, boolean, binary(spv::OpINotEqual, boolean, bytes, constant(0)), binary(spv::OpUGreaterThan, boolean, accessEnd, address));
+        hit = binary(spv::OpLogicalAnd, boolean, hit, binary(spv::OpLogicalAnd, boolean, binary(spv::OpUGreaterThanEqual, boolean, address, cachedBegin), binary(spv::OpULessThanEqual, boolean, accessEnd, cachedBound)));
+        hit = binary(spv::OpLogicalAnd, boolean, hit, binary(spv::OpLogicalAnd, boolean, binary(spv::OpUGreaterThanEqual, boolean, translated, cachedBase), binary(spv::OpUGreaterThan, boolean, translatedEnd, translated)));
+        const auto taken = state.module.AllocateId();
+        const auto next = state.module.AllocateId();
+        state.module.AddFunction(spv::OpSelectionMerge, next, spv::SelectionControlMaskNone);
+        state.module.AddFunction(spv::OpBranchConditional, hit, taken, next);
+        EmitLabel(state, taken);
+        leave(translated);
+        EmitLabel(state, next);
+    }
     const auto length = state.module.AllocateId();
     state.module.AddFunction(spv::OpArrayLength, u32, length, state.bdaPagetableVariable, 0u);
     fail(binary(spv::OpULessThan, boolean, length, constant(4)), BdaAbi::FaultReason::InvalidTable);
     const auto count = BdaLoadWord(state, constant(1));
-    const auto available = binary(spv::OpISub, u32, length, constant(4));
+    const bool pageIndex = BdaAbi::PageIndexEnabled();
+    std::uint32_t indexed = 0u;
+    std::uint32_t indexWords = 0u;
+    if (pageIndex) {
+        const auto large = binary(spv::OpUGreaterThanEqual, boolean, length, constant(BdaAbi::PageIndexMinTableWords));
+        const auto trailerWord = [&](std::size_t offset, std::uint32_t small) { return Select(state, u32, large, binary(spv::OpISub, u32, length, constant(BdaAbi::PageIndexTrailerWords - BdaAbi::PageIndexTrailerWord(offset))), constant(small)); };
+        const auto magic = BdaLoadWord(state, trailerWord(offsetof(BdaAbi::PageIndexTrailer, magic), 3u));
+        indexed = binary(spv::OpLogicalAnd, boolean, large, binary(spv::OpIEqual, boolean, magic, constant(BdaAbi::PageIndexMagic)));
+        indexWords = Select(state, u32, indexed, BdaLoadWord(state, trailerWord(offsetof(BdaAbi::PageIndexTrailer, words), 2u)), constant(0));
+    }
+    const auto available = pageIndex ? binary(spv::OpISub, u32, binary(spv::OpISub, u32, length, constant(4)), indexWords) : binary(spv::OpISub, u32, length, constant(4));
     const auto end = binary(spv::OpIAdd, u64, address, Unary(state, spv::OpUConvert, u64, bytes));
     if (leanHeader) {
         failFirst({
@@ -249,6 +301,44 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
         leave(binary(spv::OpIAdd, u64, arenaDevice, arenaOffset));
         EmitLabel(state, next);
     }
+    auto searchLow = constant(0);
+    auto searchHigh = count;
+    if (pageIndex) {
+        const auto pair = TypeU32Vector(state, 2);
+        const auto vector = [&](std::uint32_t first, std::uint32_t second) {
+            const auto value = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeConstruct, pair, value, first, second);
+            return value;
+        };
+        const auto bounds = EmitValueOrDefaultIfCondition(state, indexed, pair, vector(constant(0), count), [&] {
+            const auto trailer = binary(spv::OpISub, u32, length, constant(BdaAbi::PageIndexTrailerWords));
+            const auto field = [&](std::size_t offset) { return BdaLoadWord(state, binary(spv::OpIAdd, u32, trailer, constant(BdaAbi::PageIndexTrailerWord(offset)))); };
+            const auto wide = [&](std::uint32_t value) { return Unary(state, spv::OpUConvert, u64, value); };
+            const auto chunkShift = field(offsetof(BdaAbi::PageIndexTrailer, chunkShift));
+            const auto chunks = wide(field(offsetof(BdaAbi::PageIndexTrailer, chunks)));
+            const auto base = binary(spv::OpBitwiseOr, u64, wide(field(offsetof(BdaAbi::PageIndexTrailer, baseLow))), binary(spv::OpShiftLeftLogical, u64, wide(field(offsetof(BdaAbi::PageIndexTrailer, baseHigh))), BdaConstant(state, 32u)));
+            const auto top = field(offsetof(BdaAbi::PageIndexTrailer, top));
+            const auto relative = binary(spv::OpISub, u64, address, base);
+            const auto below = binary(spv::OpULessThan, boolean, address, base);
+            const auto chunk = binary(spv::OpShiftRightLogical, u64, relative, wide(chunkShift));
+            const auto clamped = Unary(state, spv::OpUConvert, u32, Select(state, u64, binary(spv::OpULessThan, boolean, chunk, chunks), chunk, chunks));
+            const auto entry = BdaLoadWord(state, binary(spv::OpIAdd, u32, top, clamped));
+            const auto pageShift = binary(spv::OpBitwiseAnd, u32, entry, constant(BdaAbi::PageIndexShiftMask));
+            const auto pages = binary(spv::OpISub, u32, binary(spv::OpShiftLeftLogical, u32, constant(1), binary(spv::OpISub, u32, chunkShift, pageShift)), constant(1));
+            const auto page = binary(spv::OpBitwiseAnd, u32, Unary(state, spv::OpUConvert, u32, binary(spv::OpShiftRightLogical, u64, relative, wide(pageShift))), pages);
+            const auto word = binary(spv::OpIAdd, u32, binary(spv::OpShiftRightLogical, u32, entry, constant(BdaAbi::PageIndexShiftBits)), page);
+            const auto first = BdaLoadWord(state, word);
+            const auto last = BdaLoadWord(state, binary(spv::OpIAdd, u32, word, constant(1)));
+            return vector(Select(state, u32, below, constant(0), first), Select(state, u32, below, constant(0), last));
+        });
+        const auto part = [&](std::uint32_t component) {
+            const auto value = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, u32, value, bounds, component);
+            return value;
+        };
+        searchLow = part(0u);
+        searchHigh = part(1u);
+    }
     const auto header = state.module.AllocateId();
     const auto body = state.module.AllocateId();
     const auto continuation = state.module.AllocateId();
@@ -260,8 +350,8 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
     const auto upper = state.module.AllocateId();
     const auto newLow = state.module.AllocateId();
     const auto newHigh = state.module.AllocateId();
-    state.module.AddFunction(spv::OpPhi, u32, lower, constant(0), entryLabel, newLow, continuation);
-    state.module.AddFunction(spv::OpPhi, u32, upper, count, entryLabel, newHigh, continuation);
+    state.module.AddFunction(spv::OpPhi, u32, lower, searchLow, entryLabel, newLow, continuation);
+    state.module.AddFunction(spv::OpPhi, u32, upper, searchHigh, entryLabel, newHigh, continuation);
     const auto search = binary(spv::OpULessThan, boolean, lower, upper);
     state.module.AddFunction(spv::OpLoopMerge, merge, continuation, spv::LoopControlMaskNone);
     state.module.AddFunction(spv::OpBranchConditional, search, body, merge);
@@ -326,6 +416,14 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
         fail(binary(spv::OpLogicalOr, boolean, binary(spv::OpIEqual, boolean, pointer, BdaConstant(state, 0u)), unpaged), BdaAbi::FaultReason::StorePages);
         leave(pointer);
     } else {
+        if (lastRange) {
+            const auto last = binary(spv::OpUGreaterThanEqual, boolean, index, count);
+            const auto following = BdaLoadAddress(state, binary(spv::OpIAdd, u32, constant(4), binary(spv::OpIMul, u32, Select(state, u32, last, binary(spv::OpISub, u32, index, constant(1)), index), constant(8))));
+            const auto bound = Select(state, u64, binary(spv::OpLogicalOr, boolean, last, binary(spv::OpULessThan, boolean, finish, following)), finish, following);
+            const auto stored = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeConstruct, cacheType, stored, begin, bound, base);
+            state.module.AddFunction(spv::OpStore, cache, stored);
+        }
         leave(result);
     }
     EmitLabel(state, outerContinue);

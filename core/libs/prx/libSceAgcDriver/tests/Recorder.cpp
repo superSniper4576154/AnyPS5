@@ -1308,6 +1308,19 @@ void changedCopyTests(const Device& device, Recorder& recorder) {
     for (std::uint32_t i = 0; i < words; ++i) {
         Require(stored[i] == expected[i], "changed copy word " + std::to_string(i) + " after a lead: " + std::to_string(stored[i]) + ", expected " + std::to_string(expected[i]));
     }
+    std::memcpy(snapshot->Bytes().data(), uploaded.data(), words * 4u);
+    std::memcpy(target->Bytes().data(), held.data(), words * 4u);
+    Require(recorder.RecordChangedCopy(recorder.Commands(), result->DeviceAddress(), snapshot->DeviceAddress(), target->DeviceAddress(), words, 0, true), "the changed copy kernel is unavailable");
+    recorder.Submit();
+    device.WaitQueue();
+    recorder.Sync();
+    std::memcpy(stored.data(), target->Bytes().data(), words * 4u);
+    std::vector<std::uint32_t> updated(words);
+    std::memcpy(updated.data(), snapshot->Bytes().data(), words * 4u);
+    for (std::uint32_t i = 0; i < words; ++i) {
+        Require(stored[i] == expected[i], "changed copy word " + std::to_string(i) + " updating its snapshot: " + std::to_string(stored[i]) + ", expected " + std::to_string(expected[i]));
+        Require(updated[i] == shader[i], "changed copy snapshot word " + std::to_string(i) + ": " + std::to_string(updated[i]) + ", expected the shader's " + std::to_string(shader[i]));
+    }
 }
 
 void boundChangedCopyRun(const Device& device, const Context& context, const std::string& limit) {
@@ -1373,7 +1386,26 @@ void boundChangedCopyRun(const Device& device, const Context& context, const std
     std::uint32_t counted = 0;
     std::memcpy(&counted, counter->Bytes().data(), sizeof(counted));
     Require(counted == contested, "the bound changed copy with " + limit + " counted " + std::to_string(counted) + " words with bytes both sides changed, expected " + std::to_string(contested));
-    std::cout << "Bound changed copies store the shader's changed bytes over the target's own at unaligned offsets with " << limit << '\n';
+    std::memcpy(snapshot->Bytes().data() + snapshotOffset, uploaded.data(), words * 4u);
+    std::fill_n(reinterpret_cast<std::uint32_t*>(snapshot->Bytes().data()), snapshotOffset / 4u, guard);
+    std::memcpy(target->Bytes().data() + targetOffset, held.data(), words * 4u);
+    Require(recorder.RecordBoundChangedCopy(recorder.Commands(), {result->Handle(), resultOffset}, {snapshot->Handle(), snapshotOffset}, {target->Handle(), targetOffset}, words, VK_NULL_HANDLE, true), "the bound changed copy kernel is unavailable");
+    recorder.Submit();
+    device.WaitQueue();
+    recorder.Sync();
+    std::memcpy(stored.data(), target->Bytes().data() + targetOffset, words * 4u);
+    std::vector<std::uint32_t> updated(words);
+    std::memcpy(updated.data(), snapshot->Bytes().data() + snapshotOffset, words * 4u);
+    for (std::uint32_t i = 0; i < words; ++i) {
+        Require(stored[i] == expected[i], "bound changed copy word " + std::to_string(i) + " updating its snapshot with " + limit + ": " + std::to_string(stored[i]) + ", expected " + std::to_string(expected[i]));
+        Require(updated[i] == shader[i], "bound changed copy snapshot word " + std::to_string(i) + " with " + limit + ": " + std::to_string(updated[i]) + ", expected the shader's " + std::to_string(shader[i]));
+    }
+    for (VkDeviceSize offset = 0; offset < snapshotOffset; offset += 4) {
+        std::uint32_t word = 0;
+        std::memcpy(&word, snapshot->Bytes().data() + offset, sizeof(word));
+        Require(word == guard, "the bound changed copy wrote snapshot byte " + std::to_string(offset) + " ahead of its range");
+    }
+    std::cout << "Bound changed copies store the shader's changed bytes over the target's own at unaligned offsets with " << limit << ", and bring the snapshot up to the shader's bytes on request\n";
 }
 
 bool boundChangedCopyTests(const Device& device) {

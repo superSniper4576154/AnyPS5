@@ -2042,7 +2042,7 @@ std::unique_ptr<RegisteredPreparation> PlanRegisteredShader(const ShaderSnapshot
         }
     }
     plan->memory = {{{snapshot.codeAddress, std::as_bytes(std::span(snapshot.code))}, {snapshot.headerAddress, snapshot.header}}};
-    auto& request = plan->request.emplace(ShaderRecompiler::RecompileRequest{{stage, address, code, snapshot.headerAddress, snapshot.header}, {wave, firstUser, plan->userData, compute, pixel, vertex, plan->memory, RegisteredFloatMode(snapshot)}, stage == Stage::Compute ? device.ComputeTarget(wave) : device.Target(), {0, 0, 0, 128}, graphics});
+    auto& request = plan->request.emplace(ShaderRecompiler::RecompileRequest{{stage, address, code, snapshot.headerAddress, snapshot.header}, {wave, firstUser, plan->userData, compute, pixel, vertex, plan->memory, RegisteredFloatMode(snapshot)}, stage == Stage::Compute ? device.ComputeTarget(wave, address, code) : device.Target(), {0, 0, 0, 128}, graphics});
     if (graphics && graphics->mesh) request.layout.pushConstantSizeBytes = ShaderRecompiler::MeshDrawPushOffsetBytes;
     if (graphics && graphics->tessellation) request.layout.pushConstantSizeBytes = ShaderRecompiler::TessellationLevelPushOffsetBytes;
     if (pixel && device.GraphicsPipelineLibraries()) request.layout.pushConstantOffsetBytes = Graphics::FixedPushOffset(Stage::Fragment);
@@ -2371,6 +2371,37 @@ public:
         task();
     }
 
+    void SubmitCompute(std::function<void()> task, std::uint64_t build) {
+        {
+            std::unique_lock lock(mutex);
+            if (threads != 0 && !closed) {
+                const auto sequence = ++submitted;
+                Task queued{std::move(task), nullptr, sequence, true, 0};
+                queued.build = build;
+                tasks.push_back(std::move(queued));
+                unfinished.insert(sequence);
+                lock.unlock();
+                ready.notify_one();
+                return;
+            }
+        }
+        task();
+    }
+
+    bool PrioritizeBuild(std::uint64_t build) {
+        if (build == 0) return false;
+        bool startsNow = false;
+        {
+            std::lock_guard lock(mutex);
+            const auto found = std::ranges::find_if(tasks, [&](const Task& task) { return task.build == build; });
+            if (found == tasks.end()) return false;
+            std::rotate(tasks.begin(), found, std::next(found));
+            startsNow = budgetedRunning < budgetedLimit && running < threads;
+        }
+        ready.notify_all();
+        return startsNow;
+    }
+
     void SubmitBackground(std::function<void()> task) {
         {
             std::unique_lock lock(mutex);
@@ -2617,6 +2648,7 @@ private:
         std::uint64_t sequence = 0;
         bool budgeted = false;
         std::uint64_t program = 0;
+        std::uint64_t build = 0;
     };
 
     std::mutex mutex;
@@ -2747,8 +2779,13 @@ void PrioritizeLibraryPrebuilds(std::span<const std::uint64_t> programs) {
     if (auto* pool = RegistrationPreparePool::ExistingPrebuild(); pool != nullptr && !programs.empty()) pool->Prioritize(programs);
 }
 
-void SubmitComputePrebuild(std::function<void()> task) {
-    RegistrationPreparePool::Prebuild().Submit(std::move(task), nullptr, true);
+void SubmitComputePrebuild(std::function<void()> task, std::uint64_t build) {
+    RegistrationPreparePool::Prebuild().SubmitCompute(std::move(task), build);
+}
+
+bool PrioritizeComputePrebuild(std::uint64_t build) {
+    auto* pool = RegistrationPreparePool::ExistingPrebuild();
+    return pool != nullptr && pool->PrioritizeBuild(build);
 }
 
 void AwaitLibraryPrebuilds() {

@@ -2,8 +2,101 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include <cstdlib>
+#include <array>
+#include <chrono>
+#include <deque>
+#include <mutex>
+#include <unordered_set>
 
 namespace AgcDriver::DriverDetail {
+
+namespace {
+
+class RecentKeys {
+public:
+    explicit RecentKeys(std::size_t capacity) : capacity(capacity) {}
+    bool Contains(std::uint64_t key) const { return keys.contains(key); }
+    void Add(std::uint64_t key) {
+        if (!keys.insert(key).second) return;
+        order.push_back(key);
+        if (order.size() <= capacity) return;
+        keys.erase(order.front());
+        order.pop_front();
+    }
+    void Remove(std::uint64_t key) { keys.erase(key); }
+
+private:
+    std::size_t capacity;
+    std::unordered_set<std::uint64_t> keys;
+    std::deque<std::uint64_t> order;
+};
+
+struct DrawMissProfile {
+    std::mutex mutex;
+    RecentKeys seen{std::size_t{1} << 20u};
+    RecentKeys evicted{std::size_t{1} << 20u};
+    RecentKeys shapes{std::size_t{1} << 18u};
+    std::array<std::uint64_t, 5> lookups{};
+    std::array<std::uint64_t, 5> reported{};
+    std::uint64_t insertedVariants = 0, wordBytes = 0, metadataBytes = 0, totalBytes = 0;
+    std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
+};
+
+DrawMissProfile& drawMissProfile() {
+    static auto* profile = new DrawMissProfile();
+    return *profile;
+}
+
+}
+
+bool DrawMissesProfiled() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_PROFILE_DRAW_MISSES");
+        return text != nullptr && text[0] != '\0' && text[0] != '0';
+    }();
+    return enabled;
+}
+
+void NoteDrawKeyEvicted(std::uint64_t key) {
+    if (!DrawMissesProfiled()) return;
+    auto& profile = drawMissProfile();
+    std::lock_guard lock(profile.mutex);
+    profile.evicted.Add(key);
+}
+
+void NoteDrawVariantInsert(std::uint64_t wordBytes, std::uint64_t metadataBytes, std::uint64_t totalBytes) {
+    if (!DrawMissesProfiled()) return;
+    auto& profile = drawMissProfile();
+    std::lock_guard lock(profile.mutex);
+    ++profile.insertedVariants;
+    profile.wordBytes += wordBytes;
+    profile.metadataBytes += metadataBytes;
+    profile.totalBytes += totalBytes;
+}
+
+void NoteDrawKeyLookup(std::uint64_t key, std::uint64_t shape, bool found) {
+    if (!DrawMissesProfiled()) return;
+    auto& profile = drawMissProfile();
+    std::lock_guard lock(profile.mutex);
+    std::size_t kind = 0;
+    if (found) kind = 0;
+    else if (profile.evicted.Contains(key)) kind = 1;
+    else if (profile.seen.Contains(key)) kind = 2;
+    else if (shape != 0 && profile.shapes.Contains(shape)) kind = 3;
+    else kind = 4;
+    ++profile.lookups[kind];
+    if (found) profile.evicted.Remove(key);
+    profile.seen.Add(key);
+    if (shape != 0) profile.shapes.Add(shape);
+    const auto now = std::chrono::steady_clock::now();
+    if (now - profile.lastReport < std::chrono::seconds(10)) return;
+    profile.lastReport = now;
+    std::array<unsigned long long, 5> delta{};
+    for (std::size_t i = 0; i < delta.size(); ++i) delta[i] = profile.lookups[i] - profile.reported[i];
+    profile.reported = profile.lookups;
+    const auto per = [&](std::uint64_t bytes) { return profile.insertedVariants != 0 ? static_cast<double>(bytes) / static_cast<double>(profile.insertedVariants) : 0.0; };
+    AgcDriver::ProfilePrint_nid_no_patch("[draw-misses] (10 s) lookups by outcome: entry found %llu; no entry: key evicted earlier %llu, key looked up earlier but never inserted or inserted and evicted more than 2^20 keys ago %llu, new key of a shape seen before %llu, new key of a new shape %llu; (keys and shapes remembered: the last 2^20 / 2^18); inserted variants so far %llu at %.0f bytes each (%.0f of captured words, %.0f of compiled metadata on first reference)\n", delta[0], delta[1], delta[2], delta[3], delta[4], static_cast<unsigned long long>(profile.insertedVariants), per(profile.totalBytes), per(profile.wordBytes), per(profile.metadataBytes));
+}
 
 bool Driver::traceDrawCache() {
     static const bool trace = std::getenv("APS5_TRACE_DRAW_CACHE") != nullptr;

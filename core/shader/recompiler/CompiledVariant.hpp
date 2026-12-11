@@ -251,6 +251,18 @@ public:
 
     explicit RuntimeBufferFieldTable(std::size_t count) : slots(count), mask(count, 0u) {}
 
+    explicit RuntimeBufferFieldTable(std::vector<std::uint8_t> eagerFields) : slots(eagerFields.size()), mask(eagerFields), eagerFields(std::move(eagerFields)), eager(true) {
+        for (std::size_t index = 0; index < slots.size(); ++index) slots[index].runtime = this->eagerFields[index];
+    }
+
+    [[nodiscard]] std::vector<std::uint8_t> EagerFields() const {
+        return eagerFields;
+    }
+
+    [[nodiscard]] bool Eager() const {
+        return eager;
+    }
+
     [[nodiscard]] std::size_t Count() const {
         return slots.size();
     }
@@ -284,9 +296,9 @@ public:
                 if (!slot.known) {
                     slot = {true, slot.runtime, sample.word1, sample.word3, sample.tail, sample.misalignment};
                     changed = true;
-                    continue;
+                    if (!eager) continue;
                 }
-                std::uint8_t differs = 0;
+                std::uint8_t differs = eager ? eagerFields[index] : std::uint8_t{0};
                 if (slot.word1 != sample.word1) differs |= Word1;
                 if (slot.word3 != sample.word3) differs |= Word3;
                 if (sample.tailSpecialized && slot.tail != sample.tail) differs |= Tail;
@@ -320,7 +332,7 @@ public:
                 const auto& stored = known[index];
                 const auto runtime = static_cast<std::uint8_t>(slot.runtime | stored.runtime);
                 if (!slot.known) slot = stored;
-                slot.runtime = runtime;
+                slot.runtime = eager ? eagerFields[index] : runtime;
                 if (mask[index] != slot.runtime) widened = true;
                 mask[index] = slot.runtime;
             }
@@ -354,7 +366,22 @@ private:
     std::vector<std::uint8_t> mask;
     std::atomic<std::uint64_t> generation{0};
     std::function<void(const std::vector<std::uint32_t>&)> persist;
+    std::vector<std::uint8_t> eagerFields;
+    bool eager = false;
 };
+
+[[nodiscard]] inline std::uint8_t LearnableBufferFields(const BufferResource& buffer) {
+    auto fields = static_cast<std::uint8_t>(BufferRuntimeField::Word1 | BufferRuntimeField::Word3);
+    if (buffer.scalar) fields |= BufferRuntimeField::Tail;
+    if (!ReadsBaseMisalignmentAtRunTime(buffer)) fields |= BufferRuntimeField::Misalignment;
+    return fields;
+}
+
+[[nodiscard]] inline std::vector<std::uint8_t> LearnableBufferFields(std::span<const BufferResource> buffers) {
+    std::vector<std::uint8_t> fields(buffers.size());
+    for (std::size_t index = 0; index < buffers.size(); ++index) fields[index] = LearnableBufferFields(buffers[index]);
+    return fields;
+}
 
 class RuntimeImageFieldTable {
 public:
@@ -435,12 +462,12 @@ public:
                     differs |= Swizzle;
                 }
                 if (slot.known && slot.sawNull) differs |= Presence;
+                if (slot.known && eager) differs |= AllFields;
                 if (!slot.eligible) differs = 0u;
                 differs &= static_cast<std::uint8_t>(~slot.runtime);
                 if (differs == 0u) continue;
                 if (slot.runtime == 0u) ++learned;
                 slot.runtime |= differs;
-                if (slot.known && eager) differs |= AllFields;
                 mask[index] = slot.runtime;
                 changed = true;
                 widened = true;
@@ -513,12 +540,12 @@ private:
     std::vector<std::uint8_t> mask;
     std::atomic<std::uint64_t> generation{0};
     std::function<void(const std::vector<std::uint32_t>&)> persist;
+    bool eager = false;
 };
 
 struct CompiledVariant {
     BindingLayout layout;
     CompiledShaderInfo info;
-    bool eager = false;
     CompiledBindingLayout bindings;
     CompiledShaderArtifact artifact;
     std::shared_ptr<BufferSubstituteTable> substitutes;

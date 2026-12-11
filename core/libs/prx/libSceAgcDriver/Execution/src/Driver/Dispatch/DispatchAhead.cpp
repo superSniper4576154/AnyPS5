@@ -118,8 +118,8 @@ CoalescingWorkers& GroupWorkers() {
 }
 
 std::shared_ptr<AsyncSpeculation>& AsyncSlot() {
-    static thread_local std::shared_ptr<AsyncSpeculation> slot;
-    return slot;
+    static thread_local std::shared_ptr<AsyncSpeculation>* slot = nullptr;
+    return ShaderRecompiler::ThreadOwned(slot);
 }
 
 std::shared_ptr<AsyncSpeculation> EnsureAsync(bool scans, bool group) {
@@ -370,7 +370,7 @@ bool Driver::runGroupAhead(const Submission& submission, const QueueState& live,
                                                 ShaderRecompiler::RecompileRequest request{
                                                     {ShaderRecompiler::ShaderStage::Compute, address, std::span(registered->code).subspan(codeOffset), registered->headerAddress, registered->header},
                                                     {wave, 0, userData, compute, std::nullopt, std::nullopt, memory, DispatchFloatMode(*registered, state)},
-                                                    localDevice->ComputeTarget(wave, address),
+                                                    localDevice->ComputeTarget(wave, address, std::span(registered->code).subspan(codeOffset)),
                                                     {0, 0, 0, 128}
                                                 };
                                                 try { static_cast<void>(InvocationFor(*registered, codeOffset, request)); } catch (const std::exception&) {}
@@ -519,8 +519,8 @@ bool Driver::runGroupAhead(const Submission& submission, const QueueState& live,
 namespace {
 
 ComputeLookahead::SubmissionState& Speculation() {
-    static thread_local ComputeLookahead::SubmissionState state;
-    return state;
+    static thread_local ComputeLookahead::SubmissionState* state = nullptr;
+    return ShaderRecompiler::ThreadOwned(state);
 }
 
 bool AnyWorthResolving(const Submission& submission, const QueueState& live, std::size_t from, const ComputeLookahead::SubmissionState& state) {

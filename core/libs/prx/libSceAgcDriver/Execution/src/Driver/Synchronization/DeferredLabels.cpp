@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/GpuLabelSync.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "ThreadOwned.hpp"
@@ -268,6 +269,7 @@ bool Driver::capturedMemoryChanged(std::span<const ShaderRecompiler::MemoryRegio
             if (mark) compared[i].compared = true;
             continue;
         }
+        Graphics::GuestBufferMemory::FlushLazyCopyBacks(regions[i].guestAddress, regions[i].bytes.size(), true, "capture compare");
         const auto outcome = GuestMemory::CompareMapped(regions[i].guestAddress, regions[i].bytes);
         if (outcome == GuestMemory::Compare::Differs) return true;
         if (mark && outcome == GuestMemory::Compare::Equal) compared[i].compared = true;

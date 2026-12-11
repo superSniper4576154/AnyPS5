@@ -57,6 +57,7 @@ target_link_libraries(agc_performance_overlay_tests PRIVATE
         SDL2-static
         libc
 )
+target_include_directories(agc_performance_overlay_tests SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/3rdparty/stb)
 set_target_properties(agc_performance_overlay_tests PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_performance_overlay_tests)
 set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/PerformanceOverlay.cpp APPEND PROPERTY COMPILE_DEFINITIONS VK_ENABLE_BETA_EXTENSIONS)
@@ -84,13 +85,14 @@ if(BUILD_TESTING)
     add_test(NAME agc_performance_overlay COMMAND agc_performance_overlay_tests)
     add_test(NAME agc_performance_overlay_device_selection COMMAND agc_performance_overlay_tests device-selection)
     add_test(NAME agc_performance_overlay_device_selection_cpu COMMAND agc_performance_overlay_tests device-selection-cpu)
-    set_tests_properties(agc_performance_overlay agc_performance_overlay_device_selection PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    add_test(NAME agc_performance_overlay_progress_screen COMMAND agc_performance_overlay_tests progress-screen)
+    set_tests_properties(agc_performance_overlay agc_performance_overlay_device_selection agc_performance_overlay_progress_screen PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
     set_tests_properties(agc_performance_overlay_device_selection_cpu PROPERTIES TIMEOUT 30)
     if(ANYPS5_ENABLE_ASAN)
         set_tests_properties(agc_performance_overlay PROPERTIES TIMEOUT 120)
     endif()
     if(WIN32)
-        set_tests_properties(agc_performance_overlay_statistics agc_performance_overlay_statistics_configured_trace_count agc_keyboard_overlay agc_pad_status_overlay agc_performance_overlay agc_performance_overlay_device_selection agc_performance_overlay_device_selection_cpu PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_performance_overlay_statistics agc_performance_overlay_statistics_configured_trace_count agc_keyboard_overlay agc_pad_status_overlay agc_performance_overlay agc_performance_overlay_device_selection agc_performance_overlay_device_selection_cpu agc_performance_overlay_progress_screen PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()

@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
@@ -314,10 +315,112 @@ int RunWrongProof(std::uint32_t access, bool mapped) {
     std::_Exit(1);
 }
 
+struct FencedStoreReport {
+    StderrCapture* log = nullptr;
+    std::string address;
+    const std::uint32_t* htile = nullptr;
+    std::vector<std::uint32_t> before;
+};
+
+FencedStoreReport fencedStoreReport;
+
+void CheckFencedStoreReport(int) {
+    auto& report = fencedStoreReport;
+    const auto text = report.log->Finish();
+    const bool reported = text.find("store into fenced HTILE " + report.address) != std::string::npos && text.find("(APS5_HTILE_STORE_FENCE)") != std::string::npos;
+    const bool kept = std::equal(report.before.begin(), report.before.end(), report.htile);
+    std::puts(!reported ? "store proof: the store into a fenced HTILE was not reported" : !kept ? "store proof: the store into a fenced HTILE changed it" : "store proof: the store into a fenced HTILE was refused, reported and stopped");
+    std::fflush(stdout);
+    EndProcess(reported && kept ? 0 : 1);
+}
+
+int RunHtileFence() {
+    using AgcDriver::Graphics::Recorder;
+    Require(AgcDriver::Graphics::HtileStoreFenceEnabled(), "store proof: the HTILE fence case needs APS5_HTILE_STORE_FENCE");
+    const auto device = OpenVulkanTestDevice();
+    if (!device) return VulkanTestSkipped;
+    GuestBlock depth;
+    GuestBlock htile;
+    GuestBlock stored;
+    const AgcDriver::Graphics::DepthTarget target{depth.Address(), 0, {64, 32}, VK_FORMAT_D32_SFLOAT, 1.0f, 0, htile.Address(), false};
+    const auto htileBytes = static_cast<std::size_t>(AgcDriver::Graphics::HtileMetadataBytes(target.extent));
+    Require(htileBytes != 0u && htileBytes < BlockBytes, "store proof: the HTILE fixture does not leave part of its block outside the HTILE");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(AgcDriver::Graphics::DepthSurfaceView(device->graphicsContext(), target) != VK_NULL_HANDLE, "store proof: the depth surface over the fenced HTILE did not bind");
+    }
+    device->WaitIdle();
+    const auto code = Kernel(GlobalStore, [](Words&) {});
+    const auto program = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(code.data()));
+    const auto elsewhere = Compile(code, stored.Address(), device->Target());
+    Require(AgcDriver::Graphics::ShaderStoresThroughAddresses(elsewhere.spirv), "store proof: the unclamped global store is not an address-based store");
+    device->Dispatch(elsewhere, 1u, 1u, 1u, {}, program);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        const auto* recorder = Recorder::Active();
+        Require(recorder != nullptr, "store proof: no active recorder");
+        Require(recorder->PendingReachOverlaps(stored.Address(), BlockBytes), "store proof: the address-based store noted no reach over its own block");
+        Require(!recorder->PendingReachOverlaps(htile.Address(), htileBytes), "store proof: the reach note of an address-based store covers the fenced HTILE of a live depth surface");
+        Require(recorder->PendingReachOverlaps(htile.Address() + htileBytes, BlockBytes - htileBytes), "store proof: the reach note left out more of the HTILE's block than the HTILE");
+    }
+    device->WaitIdle();
+    Require(stored.First() != Initial, "store proof: the address-based store next to the fenced HTILE did not reach guest memory");
+    const auto* words = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(htile.Address()));
+    fencedStoreReport.address = Hex(htile.Address());
+    fencedStoreReport.htile = words;
+    fencedStoreReport.before.assign(words, words + htileBytes / 4u);
+    const auto into = Compile(code, htile.Address(), device->Target());
+    StderrCapture log;
+    fencedStoreReport.log = &log;
+    std::signal(SIGABRT, CheckFencedStoreReport);
+    device->Dispatch(into, 1u, 1u, 1u, {}, program);
+    device->WaitIdle();
+    log.Finish();
+    std::cerr << "store proof: the store into a fenced HTILE did not stop the run\n";
+    std::_Exit(1);
+}
+
+int RunHtileFenceLean() {
+    using AgcDriver::Graphics::Recorder;
+    Require(AgcDriver::Graphics::HtileStoreFenceEnabled(), "store proof: the lean HTILE fence case needs APS5_HTILE_STORE_FENCE");
+    const auto device = OpenVulkanTestDevice();
+    if (!device) return VulkanTestSkipped;
+    GuestBlock depth;
+    GuestBlock htile;
+    const AgcDriver::Graphics::DepthTarget target{depth.Address(), 0, {64, 32}, VK_FORMAT_D32_SFLOAT, 1.0f, 0, htile.Address(), false};
+    const auto htileBytes = static_cast<std::size_t>(AgcDriver::Graphics::HtileMetadataBytes(target.extent));
+    Require(htileBytes != 0u && htileBytes < BlockBytes, "store proof: the HTILE fixture does not leave part of its block outside the HTILE");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(AgcDriver::Graphics::DepthSurfaceView(device->graphicsContext(), target) != VK_NULL_HANDLE, "store proof: the depth surface over the HTILE did not bind");
+    }
+    device->WaitIdle();
+    const auto code = Kernel(GlobalStore, [](Words&) {});
+    const auto program = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(code.data()));
+    auto lean = device->Target();
+    lean.leanOverhead = ShaderRecompiler::BdaAbi::LeanFaultRecords;
+    const auto into = Compile(code, htile.Address(), lean);
+    Require((into.leanOverhead & ShaderRecompiler::BdaAbi::LeanFaultRecords) != 0u, "store proof: the lean variant does not drop fault records");
+    Require(AgcDriver::Graphics::ShaderStoresThroughAddresses(into.spirv), "store proof: the lean global store is not an address-based store");
+    device->Dispatch(into, 1u, 1u, 1u, {}, program);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        const auto* recorder = Recorder::Active();
+        Require(recorder != nullptr, "store proof: no active recorder");
+        Require(recorder->PendingReachOverlaps(htile.Address(), htileBytes), "store proof: a use whose variant drops fault records was fenced off the live HTILE");
+    }
+    device->WaitIdle();
+    Require(htile.First() != Initial, "store proof: the store of a use whose variant drops fault records was lost instead of reaching the unfenced HTILE");
+    std::puts("store proof: a use whose variant drops fault records is not fenced");
+    return 0;
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "htile-fence") return RunHtileFence();
+        if (argc == 2 && std::string_view(argv[1]) == "htile-fence-lean") return RunHtileFenceLean();
         if (argc == 3) {
             const std::string_view access(argv[1]);
             Require(access == "dword" || access == "byte" || access == "atomic", "store proof: unknown access");

@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 #include <span>
@@ -25,6 +26,7 @@ struct SpirvTargetOptions {
     std::span<const std::string_view> supportedExtensions;
     bool nonConstantImageOffsets = false;
     bool shaderImageMinLod = false;
+    bool genericCompute = false;
     bool narrowSubgroupClock = false;
     bool float64DenormPreserve = false;
     bool depthRangeRemap = false;
@@ -81,6 +83,12 @@ struct SpirvEmitInfo {
 struct SpannedWaveUnsupported : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
+
+struct WorkgroupMergeUnsupported : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+std::optional<std::string> WorkgroupMergeRefusal(std::span<const std::uint32_t> words);
 
 class SpirvEmitter {
 public:

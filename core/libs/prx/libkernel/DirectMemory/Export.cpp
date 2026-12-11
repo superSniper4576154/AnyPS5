@@ -1093,6 +1093,10 @@ bool APS5_VABI DirectMemoryAliased_nid_postfix(std::uintptr_t address, std::size
     return DirectMemoryAliased(address, bytes);
 }
 
+std::uint64_t APS5_VABI DirectMemoryAliasStamp_nid_postfix(std::uintptr_t address, std::size_t bytes) {
+    return DirectMemoryAliasStamp(address, bytes);
+}
+
 int APS5_VABI sceKernelMlock_nid_postfix(void* address, std::uint64_t length) {
     std::uintptr_t start = 0;
     std::uintptr_t end = 0;

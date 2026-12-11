@@ -1847,6 +1847,10 @@ public:
         _bypass.store(bypass, std::memory_order_release);
     }
 
+    void SetBypassObserver(void (*observer)(std::uintptr_t, std::uintptr_t)) {
+        _bypassObserver.store(observer, std::memory_order_release);
+    }
+
     void Trapped(std::uintptr_t begin, std::uintptr_t end, void (*trapped)(void*, std::uintptr_t, std::uintptr_t), void* context) {
         if (end <= begin || !_trapping.load(std::memory_order_acquire)) return;
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
@@ -1876,15 +1880,54 @@ public:
         if (held()) return true;
         for (const auto& [hostBegin, hostEnd] : _hostWrites)
             if (hostBegin < last && first < hostEnd) return false;
-        if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& other) { return other.first < last && first < other.last; })) return false;
-        if (!readWrite(first, last)) return false;
-        if (!protect(first, last, PAGE_NOACCESS)) {
-            protect(first, last, PAGE_READWRITE);
-            return false;
+        if (_sharedPages.load(std::memory_order_acquire)) {
+            if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& other) { return other.begin < end && begin < other.end; })) return false;
+            for (auto page = first; page < last; page += PageBytes) {
+                if (!closed(page) && !readWrite(page, page + PageBytes)) return false;
+            }
+            if (!protect(first, last, PAGE_NOACCESS)) {
+                for (auto page = first; page < last; page += PageBytes) {
+                    if (!closed(page)) protect(page, page + PageBytes, PAGE_READWRITE);
+                }
+                return false;
+            }
+        } else {
+            if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& other) { return other.first < last && first < other.last; })) return false;
+            if (!readWrite(first, last)) return false;
+            if (!protect(first, last, PAGE_NOACCESS)) {
+                protect(first, last, PAGE_READWRITE);
+                return false;
+            }
         }
         _traps.push_back(std::move(trap));
         _trapping.store(true, std::memory_order_release);
         return true;
+    }
+
+    void SetSharedPages(bool shared) {
+        _sharedPages.store(shared, std::memory_order_release);
+    }
+
+    int Refusal(std::uintptr_t begin, std::uintptr_t end) {
+        if (end <= begin) return 1;
+        if (_resolver.load(std::memory_order_acquire) == nullptr) return 2;
+        const auto first = pageStart(begin);
+        const auto last = pageEnd(end);
+        if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(first), last - first)) return 3;
+        if (GuestArena::WindowsMappings::Get().ProtectsItself(first, last - first)) return 4;
+        const std::lock_guard lock(_lock);
+        for (const auto& [hostBegin, hostEnd] : _hostWrites)
+            if (hostBegin < last && first < hostEnd) return 5;
+        const bool shared = _sharedPages.load(std::memory_order_acquire);
+        if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& other) { return shared ? other.begin < end && begin < other.end : other.first < last && first < other.last; })) return 6;
+        for (auto page = first; page < last; page += PageBytes) {
+            if (shared && closed(page)) continue;
+            MEMORY_BASIC_INFORMATION memory{};
+            if (VirtualQuery(reinterpret_cast<const void*>(page), &memory, sizeof(memory)) != sizeof(memory)) return 7;
+            if (memory.State != MEM_COMMIT) return 8;
+            if (memory.Protect != PAGE_READWRITE) return memory.Type == MEM_MAPPED ? 9 : 10;
+        }
+        return 0;
     }
 
     std::uint64_t Generation() const {
@@ -1907,16 +1950,25 @@ public:
         const KeepErrors keep;
         const auto page = pageStart(address);
         const auto self = GetCurrentThreadId();
+        bool opened = false;
+        bool bypassed = false;
         {
             const std::lock_guard lock(_lock);
             if (!closed(page)) return retryOpen(page);
             const auto bypass = _bypass.load(std::memory_order_acquire);
-            if (self == _resolverThread.load(std::memory_order_acquire) || ownedBy(page, self) || (bypass != nullptr && bypass())) {
+            const bool own = self == _resolverThread.load(std::memory_order_acquire) || ownedBy(page, self);
+            if (own || (bypass != nullptr && bypass())) {
                 for (auto& trap : _traps)
                     if (trap.first <= page && page < trap.last) trap.open[(page - trap.first) / PageBytes] = 1;
                 ++_generation;
-                return protect(page, page + PageBytes, PAGE_READWRITE);
+                opened = protect(page, page + PageBytes, PAGE_READWRITE);
+                bypassed = !own;
+                if (!bypassed) return opened;
             }
+        }
+        if (bypassed) {
+            if (const auto observer = _bypassObserver.load(std::memory_order_acquire)) observer(page, faultCode);
+            return opened;
         }
         Slot* slot = nullptr;
         while (slot == nullptr) {
@@ -2051,8 +2103,22 @@ private:
     static LONG CALLBACK fault(EXCEPTION_POINTERS* info) {
         const auto* record = info->ExceptionRecord;
         if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
+        faultCode = reinterpret_cast<std::uintptr_t>(record->ExceptionAddress);
+#if defined(__x86_64__)
+        faultStack = static_cast<std::uintptr_t>(info->ContextRecord->Rsp);
+#endif
         return Get().HandleFault(static_cast<std::uintptr_t>(record->ExceptionInformation[1])) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
     }
+
+    static inline thread_local std::uintptr_t faultCode = 0;
+    static inline thread_local std::uintptr_t faultStack = 0;
+
+public:
+    static std::uintptr_t FaultStack() {
+        return faultStack;
+    }
+
+private:
 
     void resolveLoop() {
         static_cast<void>(ThreadName::SetCurrent("read traps"));
@@ -2198,6 +2264,8 @@ private:
     std::atomic<bool> _trapping{false};
     std::atomic<void (*)(std::uintptr_t, std::uintptr_t)> _resolver{nullptr};
     std::atomic<bool (*)()> _bypass{nullptr};
+    std::atomic<void (*)(std::uintptr_t, std::uintptr_t)> _bypassObserver{nullptr};
+    std::atomic<bool> _sharedPages{false};
     std::once_flag _started;
     std::atomic<bool> _running{false};
     std::atomic<DWORD> _resolverThread{0};
@@ -2429,6 +2497,40 @@ void GuestWriteWatchSetReadTrapBypass_nid_postfix(bool (*bypass)()) {
     ReadTraps::Get().SetBypass(bypass);
 #else
     static_cast<void>(bypass);
+#endif
+}
+
+std::uintptr_t GuestWriteWatchFaultStack_nid_postfix() {
+#if defined(APS5_WINDOWS_READ_TRAPS)
+    return ReadTraps::FaultStack();
+#else
+    return 0;
+#endif
+}
+
+void GuestWriteWatchSetSharedTrapPages_nid_postfix(bool shared) {
+#if defined(APS5_WINDOWS_READ_TRAPS)
+    ReadTraps::Get().SetSharedPages(shared);
+#else
+    static_cast<void>(shared);
+#endif
+}
+
+int GuestWriteWatchTrapRefusal_nid_postfix(std::uintptr_t address, std::size_t bytes) {
+#if defined(APS5_WINDOWS_READ_TRAPS)
+    return bytes == 0 || address + bytes < address ? 1 : ReadTraps::Get().Refusal(address, address + bytes);
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+    return -1;
+#endif
+}
+
+void GuestWriteWatchSetReadTrapBypassObserver_nid_postfix(void (*observer)(std::uintptr_t page, std::uintptr_t code)) {
+#if defined(APS5_WINDOWS_READ_TRAPS)
+    ReadTraps::Get().SetBypassObserver(observer);
+#else
+    static_cast<void>(observer);
 #endif
 }
 

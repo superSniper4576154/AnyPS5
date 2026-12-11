@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineBinaries.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelinePreload.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MergePass.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PatchVertexLayer.hpp"
@@ -19,6 +20,7 @@
 #include "BindlessImageAbi.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
+#include "prx/libSceAgcDriver/Execution/include/TraceFile.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -29,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <list>
 #include <mutex>
 #include <spirv/unified1/GLSL.std.450.h>
@@ -133,6 +136,73 @@ void LogPipelineStatistics_nid_no_patch(const Context& context, VkPipeline pipel
         for (const auto& statistic : executable.statistics) append("[pipeline-stats] executable=%u %s=%s (%s)\n", index, statistic.name.c_str(), statistic.value.c_str(), statistic.description.c_str());
     }
     std::fputs(report.c_str(), stderr);
+}
+
+const char* ProgramSpirvDumpDirectory_nid_no_patch() {
+    static const char* directory = [] {
+        const char* text = std::getenv("APS5_PIPELINE_STATS_SPIRV");
+        return text != nullptr && *text != '\0' ? text : nullptr;
+    }();
+    return directory;
+}
+
+void NoteProgramPipelineStatistics_nid_no_patch(const Context& context, VkPipeline pipeline, std::uint64_t program, const ShaderRecompiler::RecompileResult& shader) {
+    if (const char* directory = ProgramSpirvDumpDirectory_nid_no_patch()) {
+        static auto* dumped = new std::pair<AgcDriver::Mutex, std::unordered_set<std::uint64_t>>;
+        bool first = false;
+        {
+            std::lock_guard lock(dumped->first);
+            first = dumped->second.insert(program).second;
+        }
+        if (first) {
+            char name[48];
+            std::snprintf(name, sizeof(name), "0x%llx.spv", static_cast<unsigned long long>(program));
+            const auto path = std::filesystem::path(directory) / name;
+            if (std::FILE* file = std::fopen(path.string().c_str(), "wb")) {
+                const auto words = shader.spirv.Words();
+                std::fwrite(words.data(), sizeof(std::uint32_t), words.size(), file);
+                std::fclose(file);
+            }
+        }
+    }
+    if (!context.pipelineExecutableInfo || pipeline == VK_NULL_HANDLE) return;
+    struct Shared {
+        AgcDriver::Mutex mutex;
+        std::unordered_set<std::uint64_t> seen;
+        std::FILE* file = nullptr;
+        bool failed = false;
+    };
+    static auto* shared = new Shared;
+    const auto key = reinterpret_cast<std::uint64_t>(pipeline) * 0x9e3779b97f4a7c15ull ^ program;
+    {
+        std::lock_guard lock(shared->mutex);
+        if (shared->failed || !shared->seen.insert(key).second) return;
+    }
+    const auto executables = PipelineStatistics_nid_no_patch(context, pipeline);
+    const auto hash = shader.spirv.ContentHash();
+    std::string rows;
+    std::array<char, 512> line{};
+    for (std::uint32_t index = 0; index < executables.size(); ++index) {
+        for (const auto& statistic : executables[index].statistics) {
+            std::snprintf(line.data(), line.size(), "0x%llx,%zu,%016llx%016llx,%u,%s,%s\n", static_cast<unsigned long long>(program), shader.spirv.size(), static_cast<unsigned long long>(hash.high), static_cast<unsigned long long>(hash.low), index, statistic.name.c_str(), statistic.value.c_str());
+            rows += line.data();
+        }
+    }
+    std::lock_guard lock(shared->mutex);
+    if (shared->file == nullptr && !shared->failed) {
+        const auto path = AgcDriver::TraceFile::Directory() / "aps5-pipeline-stats.csv";
+        shared->file = std::fopen(path.string().c_str(), "w");
+        if (shared->file == nullptr) {
+            shared->failed = true;
+            AgcDriver::ProfilePrint_nid_no_patch("[pipeline-stats] cannot open %s for writing; the per-program CSV is off\n", path.string().c_str());
+            return;
+        }
+        std::fputs("program,spirv_words,spirv_hash,executable,statistic,value\n", shared->file);
+        AgcDriver::ProfilePrint_nid_no_patch("[pipeline-stats] per-program pipeline statistics go to %s\n", path.string().c_str());
+    }
+    if (shared->file == nullptr) return;
+    std::fputs(rows.c_str(), shared->file);
+    std::fflush(shared->file);
 }
 
 bool HasStencil(VkFormat format) {
@@ -1686,6 +1756,8 @@ struct PipelineStore {
         std::uint64_t hash;
         std::vector<std::byte> key;
         std::shared_ptr<Pipeline> pipeline;
+        std::uint64_t journalKey = 0;
+        bool used = false;
     };
     AgcDriver::Mutex mutex;
     // Least recently used first.
@@ -1770,6 +1842,14 @@ void noteStoreReturn(PipelineStore& store, std::uint64_t hash) {
     ++store.returnsSinceCheck;
 }
 
+void noteFirstUse(PipelineStore& store, std::uint64_t hash) {
+    if (!PreloadRequested() || PipelineJournalReplaying()) return;
+    const auto found = store.index.find(hash);
+    if (found == store.index.end() || found->second->used || found->second->journalKey == 0) return;
+    found->second->used = true;
+    NoteGraphicsFirstUse(found->second->journalKey);
+}
+
 void reportPipelines(PipelineStore& store) {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     if (!profile) return;
@@ -1833,6 +1913,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
             ++store.hits;
             ++store.totals.hits;
             if (storeHash != nullptr) *storeHash = hash;
+            noteFirstUse(store, hash);
             return pipeline;
         }
         if (collision) {
@@ -1860,6 +1941,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         bool collision = false;
         if (auto raced = lookup(collision)) {
             if (storeHash != nullptr) *storeHash = hash;
+            noteFirstUse(store, hash);
             return raced;
         }
         if (collision) {
@@ -1879,7 +1961,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
             store.capacity = std::min(store.capacity * 2u, PipelineStore::MaximumEntries);
         }
         if (replaying) {
-            store.entries.push_front({context.device, context.bufferPool, context.bufferPool != nullptr, hash, std::vector<std::byte>(key.begin(), key.end()), pipeline});
+            store.entries.push_front({context.device, context.bufferPool, context.bufferPool != nullptr, hash, std::vector<std::byte>(key.begin(), key.end()), pipeline, PipelineJournalReplayKey(), false});
             store.index[hash] = store.entries.begin();
         } else {
             store.entries.push_back({context.device, context.bufferPool, context.bufferPool != nullptr, hash, std::vector<std::byte>(key.begin(), key.end()), pipeline});
@@ -1898,7 +1980,10 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         if (storeHash != nullptr && store.index.contains(hash)) *storeHash = hash;
     }
     if (created != nullptr) *created = true;
-    if (PipelineJournalEnabled() && !PipelineJournalReplaying() && state.tessellationCapture == nullptr && state.mergePass == MergePass::Shader) RecordGraphicsPipeline(MakeGraphicsPipelineRecipe(state, vertexInput, resources, shaders, attachmentLayout), shaders);
+    if (PipelineJournalEnabled() && !PipelineJournalReplaying() && state.tessellationCapture == nullptr && state.mergePass == MergePass::Shader) {
+        const auto journalKey = RecordGraphicsPipeline(MakeGraphicsPipelineRecipe(state, vertexInput, resources, shaders, attachmentLayout), shaders);
+        if (journalKey != 0) NoteGraphicsFirstUse(journalKey);
+    }
     return pipeline;
 }
 

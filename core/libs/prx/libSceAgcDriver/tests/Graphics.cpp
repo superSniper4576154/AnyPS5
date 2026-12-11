@@ -15875,7 +15875,8 @@ void recordedDrawRetentionTests() {
 
 void faultOnlyTemplateRecordTests() {
     const bool keep = std::getenv("APS5_KEEP_TEMPLATE_RECORDS") != nullptr;
-    const bool guarded = std::getenv("APS5_LOOP_GUARD") != nullptr;
+    const char* reuseText = std::getenv("APS5_LOOP_GUARD_REUSE");
+    const bool guarded = std::getenv("APS5_LOOP_GUARD") != nullptr && !(reuseText != nullptr && reuseText[0] != '\0' && reuseText[0] != '0');
     mock = MockVulkan{};
     auto context = mockContext();
     context.limits.maxStorageBufferRange = 1u << 27;
@@ -16347,6 +16348,20 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--stencil-ref-export") {
             stencilRefExportTests();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--join-straddle-head") {
+#ifdef _WIN32
+            _putenv_s("APS5_JOIN_STRADDLE_HEAD", "1");
+#else
+            setenv("APS5_JOIN_STRADDLE_HEAD", "1", 1);
+#endif
+            mock = MockVulkan{};
+            auto context = mockContext();
+            context.bufferDeviceAddress = true;
+            context.limits.maxStorageBufferRange = 1u << 27;
+            RunJoinStraddleHeadTests(context);
+            std::puts("join straddle head tests passed");
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--linear-volume-nonresident") {

@@ -288,8 +288,28 @@ struct ResidentShadowCounts {
     std::uint64_t aliasedMisses = 0;
     std::uint64_t gpuDirtyNotes = 0;
     std::uint64_t gpuWriteDrops = 0;
+    std::uint64_t residentSnapshots = 0;
+    std::uint64_t snapshotCopies = 0;
+    std::uint64_t pairsCaptured = 0;
+    std::uint64_t pairsUsed = 0;
+    std::uint64_t aliasStampMisses = 0;
+    std::uint64_t evictions = 0;
+    std::uint64_t copiedBack = 0;
+    std::uint64_t copiedBackBytes = 0;
+    std::uint64_t fromImport = 0;
+    std::uint64_t vramMade = 0;
+    std::uint64_t vramShared = 0;
+    std::uint64_t vramRefused = 0;
+    std::uint64_t vramLiveBytes = 0;
+    std::uint64_t captureWindow = 0;
+    std::uint64_t mismatches = 0;
+    std::uint64_t verified = 0;
+    std::uint64_t peerBytes = 0;
 };
 ResidentShadowCounts ResidentShadowCountsForTests();
+bool PersistentVramBuffers();
+bool ResidentCopyBackSnapshots();
+bool ResidentSnapshotPairs();
 
 struct PageCoherenceCounts {
     std::uint64_t builds = 0;
@@ -368,6 +388,8 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> StoredBufferSpans(std::vect
 void FinishLeaseWrites();
 bool LeaseWorkPending();
 bool LeaseWritesMayBePending();
+bool UploadsFinishLeaseWrites();
+std::uint64_t UploadLeaseFinishes();
 struct LeaseStats {
     std::uint64_t deferred = 0;
     std::uint64_t synced = 0;
@@ -649,6 +671,8 @@ public:
     void Upload(bool addressable);
     void UploadPrepare(bool addressable);
     void UploadFinish(bool addressable, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear = std::nullopt);
+    enum class UploadStage : std::uint8_t { PrepareMerge, PrepareMirrors, PrepareImports, PrepareCopies, FinishFlushes, FinishImports, FinishMirrorRefresh, FinishCopies, FinishLoopOther, FinishGpuCopies, FinishPublish, Count };
+    const std::array<std::uint64_t, static_cast<std::size_t>(UploadStage::Count)>& UploadStageMicroseconds() const { return uploadStageUs; }
     VkDescriptorBufferInfo Descriptor(std::uint64_t address, std::size_t bytes, std::uint32_t& adjustment) const;
     static std::uint64_t ViewBytes(std::uint64_t bytes, std::uint32_t adjustment);
     std::vector<ShaderRecompiler::BdaAbi::Range> AddressRanges() const;
@@ -704,6 +728,7 @@ public:
         return false;
     }
     void RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out) const;
+    void ProfileBacking(std::uint64_t program) const;
     bool HasHostGpuCopies() const {
         for (const auto& region : regions) if (region.gpuCopy && !region.deviceLocal) return true;
         return false;
@@ -712,6 +737,14 @@ public:
         for (const auto& region : regions) if (region.gpuCopy && region.deviceLocal) return true;
         return false;
     }
+    struct InputSnapshot {
+        std::uint64_t begin = 0;
+        std::uint64_t bytes = 0;
+        bool copied = false;
+        std::vector<std::byte> recorded;
+        std::shared_ptr<Buffer> gpu;
+    };
+    void RecordInputSnapshots(const Context& context, VkCommandBuffer commands, std::vector<InputSnapshot>& out, std::uint64_t maxBytes) const;
     void MarkStagedWrites() const;
     void NoteCarriedShadows(const Recorder& recorder) const;
     void NoteDeferredCaptures(const Recorder& recorder);
@@ -721,6 +754,36 @@ public:
     static void NoteGpuStore(std::uint64_t begin, std::uint64_t end, bool reach = false);
     static void NoteGpuReach(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static void NoteHostWrite(std::uintptr_t address, std::size_t bytes);
+    static void ObserveCpuAccess(std::uint64_t address, std::size_t bytes);
+    static void ObserveGpuReads(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uint8_t kind);
+    static void FlushLazyCopyBacks(std::uint64_t address, std::size_t bytes, bool cpu, const char* site = nullptr);
+    static std::size_t LazyCopyBacksHeld();
+    struct LazyCopyBackCounts {
+        std::uint64_t deferred = 0;
+        std::uint64_t refused = 0;
+        std::uint64_t flushedCpu = 0;
+        std::uint64_t flushedGpu = 0;
+        std::uint64_t flushedRefresh = 0;
+        std::uint64_t flushedPeer = 0;
+        std::uint64_t flushedBudget = 0;
+        std::uint64_t released = 0;
+        std::uint64_t bypassed = 0;
+    };
+    static LazyCopyBackCounts LazyCopyBackTotals();
+    static bool UnsafeNoCopyBackSkipsWait(std::uint64_t address, std::size_t bytes);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> PersistentShadowRanges() const;
+    using ReachToken = std::shared_ptr<std::atomic<bool>>;
+    static ReachToken NarrowReachToken();
+    class NarrowReachScope {
+    public:
+        explicit NarrowReachScope(const ReachToken& token);
+        ~NarrowReachScope();
+        NarrowReachScope(const NarrowReachScope&) = delete;
+        NarrowReachScope& operator=(const NarrowReachScope&) = delete;
+
+    private:
+        const ReachToken* previous;
+    };
     struct EpochUploadCounts {
         std::uint64_t shared = 0;
         std::uint64_t sharedBytes = 0;
@@ -747,17 +810,21 @@ public:
     // Whether registered allocations are pinned until write-back (address-based shaders): by this
     // build's own lease, or by the cached address space it holds.
     bool HoldsLease() const { return !lease.empty() || space != nullptr || leaseSource != nullptr; }
+    std::string DescribeRegions() const;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> RegionSpans() const;
+    bool HasSpace() const { return space != nullptr; }
     bool SpaceOnly() const;
     enum class SpaceOutside : std::uint8_t { None, NoSpace, Lease, LeaseSource, SparseMirrors, CopiedRanges, Writes, SnapshotCopies, LiveCopies, Staged, Mirrors, InPlace, Count };
     SpaceOutside OutsideSpace() const;
     std::shared_ptr<const void> ReleaseSpace();
     bool RetakeSpace();
+    static std::array<std::uint64_t, 5> RetakeRefusals();
+    static std::array<std::uint64_t, 9> RetakeRefusalsByMiss();
     bool SpaceHeld() const;
     void HoldSpaceThrough(std::uint64_t recorder, std::uint64_t serial);
     bool ReleaseCompletedSpace(std::uint64_t recorder, std::uint64_t completedThrough);
     static void ReleaseRetainedSpaces(std::uint64_t recorder, std::uint64_t completedThrough);
-    SnapshotService SnapshotsServedInPlace(std::span<const GuestMemorySnapshot> snapshots) const;
-    std::size_t CopiedBytes() const {
+    SnapshotService SnapshotsServedInPlace(std::span<const GuestMemorySnapshot> snapshots) const;    std::size_t CopiedBytes() const {
         std::size_t bytes = 0;
         for (const auto& region : regions) if (region.buffer != nullptr) bytes += static_cast<std::size_t>((region.bufferEnd != 0 ? region.bufferEnd : region.end) - region.begin);
         return bytes;
@@ -791,6 +858,9 @@ public:
     std::optional<SplitReads> SplitAddressStores() const;
     bool NarrowAddressStores(std::span<const std::uint64_t> bases, std::string* outside = nullptr);
     bool AddressStoresNarrowed() const { return storeWindow.has_value(); }
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> FenceRangesFor(std::vector<std::pair<std::uint64_t, std::uint64_t>> htiles) const;
+    void FenceStores(std::vector<std::pair<std::uint64_t, std::uint64_t>> fence);
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>>& FencedStores() const { return storeFence; }
     void SplitByStoreWindow(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::vector<std::pair<std::uint64_t, std::uint64_t>>& inside, std::vector<std::pair<std::uint64_t, std::uint64_t>>& outside) const;
 
 private:
@@ -839,6 +909,9 @@ private:
         bool copiedBack = false;
         std::shared_ptr<Buffer> shadowCopy;
         std::weak_ptr<Buffer> releasedShadowCopy;
+        std::shared_ptr<Buffer> residentSnapshot;
+        std::shared_ptr<Buffer> pairedSnapshot;
+        bool shadowFromResident = false;
         // An element the shader updates atomically lies inside (AddWritable's `atomic`).
         bool atomic = false;
         bool swept = false;
@@ -857,6 +930,9 @@ private:
         bool sharedShadow = false;
         bool epochHeld = false;
         std::shared_ptr<void> passShadow;
+        bool persistentVram = false;
+        std::uint64_t persistentFrom = 0;
+        std::uint64_t persistentAliasStamp = 0;
     };
 
     // How [begin, end) lies against the space's base regions.
@@ -916,6 +992,7 @@ private:
     // Independent of the import, so UploadPrepare and UploadFinish decide alike.
     bool stagingEligible(const Region& region, bool addressable) const;
     bool stagingWanted(const Region& region, bool addressable) const;
+    bool defaultStagingWanted(const Region& region) const;
     bool adaptiveInPlace(const Region& region, bool use) const;
     bool overlayCandidate(const Region& inside, bool readOnly) const;
     void resolveOverlays();
@@ -948,9 +1025,12 @@ private:
     bool coherentReadsCurrent() const;
     std::vector<ShaderRecompiler::BdaAbi::Range> inPlaceAddressRanges() const;
     void reachRanges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const;
+    void writableReach(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const;
     std::vector<ShaderRecompiler::BdaAbi::Range> narrowStores(std::vector<ShaderRecompiler::BdaAbi::Range> ranges) const;
+    std::vector<ShaderRecompiler::BdaAbi::Range> deviceHeaps(std::vector<ShaderRecompiler::BdaAbi::Range> ranges) const;
     std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> storeWindow;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> storeBlocked;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> storeFence;
     void addAddressStoreSpans();
     bool joinPassShadows(Recorder& recorder, std::span<Region* const> copies);
     std::shared_ptr<Buffer> regionShadow(Region& region, bool addressable) const;
@@ -973,6 +1053,8 @@ private:
         std::uint64_t generation;
         std::uint64_t note;
         std::uint64_t recorder;
+        std::uint64_t aliasStamp = 0;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> pending;
     };
     mutable std::vector<DeferredCapture> deferredCaptures;
     std::size_t declaredWrites = 0;
@@ -1012,6 +1094,7 @@ private:
     bool regionsSorted = false;
     bool regionsOverlap = false;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
+    std::array<std::uint64_t, static_cast<std::size_t>(UploadStage::Count)> uploadStageUs{};
     std::vector<std::pair<std::uint64_t, std::uint64_t>> reads;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> readsOverBase;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> servedInsideBase;

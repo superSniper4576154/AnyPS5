@@ -21,6 +21,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
+#include <charconv>
+#include <string_view>
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -746,13 +748,114 @@ bool SampledFromStorageEligible(const Context& context, const GuestTextureResour
     return StorageSegmentsServe(context, resource, guestBytes);
 }
 
+bool SampledImportTraced(std::uint64_t address) {
+    static const std::vector<std::uint64_t> traced = [] {
+        std::vector<std::uint64_t> parsed;
+        const char* text = std::getenv("APS5_TRACE_SAMPLED_IMPORT");
+        if (text == nullptr) return parsed;
+        if (std::string_view(text) == "all") {
+            parsed.push_back(0);
+            return parsed;
+        }
+        const std::string_view list(text);
+        std::size_t position = 0;
+        while (position < list.size()) {
+            const auto end = std::min(list.find(',', position), list.size());
+            const auto item = list.substr(position, end - position);
+            std::uint64_t value = 0;
+            const auto [last, error] = std::from_chars(item.data(), item.data() + item.size(), value, 16);
+            if (item.empty() || error != std::errc{} || last != item.data() + item.size()) throw std::runtime_error("APS5_TRACE_SAMPLED_IMPORT must be comma-separated hex surface addresses");
+            parsed.push_back(value);
+            position = end + 1;
+        }
+        return parsed;
+    }();
+    return !traced.empty() && (traced.front() == 0 || std::find(traced.begin(), traced.end(), address) != traced.end());
+}
+
+void TraceSampledRoute(const char* route, const GuestTextureResource& resource, std::uint64_t guestBytes, DccKeys keys, std::uint64_t mixedSignature, std::span<const std::byte> snapshot) {
+    if (!SampledImportTraced(resource.baseAddress) || SampledImportTraced(0x1u)) return;
+    const auto bytes = static_cast<std::size_t>(guestBytes != 0 ? guestBytes : 0);
+    std::vector<std::byte> guest;
+    std::span<const std::byte> hashed = snapshot;
+    const char* hashedWhat = "snapshot";
+    if (hashed.empty() && bytes != 0 && GuestMemory::Accessible(reinterpret_cast<const void*>(resource.baseAddress), bytes)) {
+        guest.resize(bytes);
+        GuestMemory::ReadCommittedUnsynced(resource.baseAddress, guest);
+        hashed = guest;
+        hashedWhat = "guest bytes now";
+    }
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    for (const auto byte : hashed) hash = (hash ^ static_cast<std::uint8_t>(byte)) * 0x100000001b3ull;
+    auto* recorder = Recorder::Active();
+    const bool texelsPending = recorder != nullptr && bytes != 0 && recorder->PendingWriteOverlaps(resource.baseAddress, bytes);
+    const bool keysPending = recorder != nullptr && resource.dccAddress != 0 && bytes != 0 && recorder->PendingWriteOverlaps(resource.dccAddress, DccKeyBytes(guestBytes));
+    std::uint64_t keyHash = 0xcbf29ce484222325ull;
+    if (resource.dccAddress != 0 && bytes != 0 && GuestMemory::Accessible(reinterpret_cast<const void*>(resource.dccAddress), DccKeyBytes(guestBytes))) {
+        std::vector<std::byte> keyBytes(DccKeyBytes(guestBytes));
+        GuestMemory::ReadCommittedUnsynced(resource.dccAddress, keyBytes);
+        for (const auto byte : keyBytes) keyHash = (keyHash ^ static_cast<std::uint8_t>(byte)) * 0x100000001b3ull;
+    }
+    std::fprintf(stderr, "[sampled-route] 0x%llx: %s, keys %s (mixed signature %llx), %s hash %016llx (%zu bytes), key bytes hash %016llx, texel writes pending %d, key writes pending %d\n", static_cast<unsigned long long>(resource.baseAddress), route, DccKeysName(keys), static_cast<unsigned long long>(mixedSignature), hashedWhat, static_cast<unsigned long long>(hash), hashed.size(), static_cast<unsigned long long>(keyHash), texelsPending, keysPending);
+}
+
+std::vector<std::uint64_t> SurfaceAddressList(const char* name) {
+    std::vector<std::uint64_t> parsed;
+    const char* text = std::getenv(name);
+    if (text == nullptr) return parsed;
+    const std::string_view list(text);
+    std::size_t position = 0;
+    while (position < list.size()) {
+        const auto end = std::min(list.find(',', position), list.size());
+        const auto item = list.substr(position, end - position);
+        std::uint64_t value = 0;
+        const auto [last, error] = std::from_chars(item.data(), item.data() + item.size(), value, 16);
+        if (item.empty() || error != std::errc{} || last != item.data() + item.size()) throw std::runtime_error(std::string(name) + " must be comma-separated hex surface addresses");
+        parsed.push_back(value);
+        position = end + 1;
+    }
+    std::sort(parsed.begin(), parsed.end());
+    return parsed;
+}
+
+bool SampledImportOnlyRefuses(std::uint64_t address) {
+    static const bool listed = std::getenv("APS5_SAMPLED_SURFACE_IMPORT_ONLY") != nullptr;
+    static const std::vector<std::uint64_t> only = SurfaceAddressList("APS5_SAMPLED_SURFACE_IMPORT_ONLY");
+    return listed && !std::binary_search(only.begin(), only.end(), address);
+}
+
+bool SampledImportSkipped(std::uint64_t address) {
+    if (SampledImportOnlyRefuses(address)) return true;
+    static const std::vector<std::uint64_t> skipped = [] {
+        std::vector<std::uint64_t> parsed;
+        const char* text = std::getenv("APS5_SAMPLED_SURFACE_IMPORT_SKIP");
+        if (text == nullptr) return parsed;
+        const std::string_view list(text);
+        std::size_t position = 0;
+        while (position < list.size()) {
+            const auto end = std::min(list.find(',', position), list.size());
+            const auto item = list.substr(position, end - position);
+            std::uint64_t value = 0;
+            const auto [last, error] = std::from_chars(item.data(), item.data() + item.size(), value, 16);
+            if (item.empty() || error != std::errc{} || last != item.data() + item.size()) throw std::runtime_error("APS5_SAMPLED_SURFACE_IMPORT_SKIP must be comma-separated hex surface addresses");
+            parsed.push_back(value);
+            position = end + 1;
+        }
+        std::sort(parsed.begin(), parsed.end());
+        return parsed;
+    }();
+    return !skipped.empty() && std::binary_search(skipped.begin(), skipped.end(), address);
+}
+
 bool ImportGpuWrittenSampledSurface(const Context& context, const GuestTextureResource& resource, std::uint64_t guestBytes) {
     static const bool disabled = std::getenv("APS5_NO_SAMPLED_SURFACE_IMPORT") != nullptr || std::getenv("APS5_NO_SAMPLED_FROM_STORAGE") != nullptr;
-    if (disabled || !sampledFromStorageForTest.load(std::memory_order_relaxed) || context.hostImportAlignment == 0 || guestBytes == 0) return false;
+    if (disabled || !sampledFromStorageForTest.load(std::memory_order_relaxed) || context.hostImportAlignment == 0 || guestBytes == 0 || SampledImportSkipped(resource.baseAddress)) return false;
     if (IsBlockCompressed(resource.format) || !StorageFormatAvailable(context, resource.format)) return false;
     const auto bytes = static_cast<std::size_t>(guestBytes);
     if (!Recorder::SnapshotWriteOverlaps(resource.baseAddress, bytes) && !HostImportOverlaps(context, resource.baseAddress, bytes)) return false;
-    return HostImportJoinedFor(context, resource.baseAddress, bytes) != nullptr && HostImportCovers(context, resource.baseAddress, bytes);
+    const bool imported = HostImportJoinedFor(context, resource.baseAddress, bytes) != nullptr && HostImportCovers(context, resource.baseAddress, bytes);
+    if (imported && SampledImportTraced(resource.baseAddress)) std::fprintf(stderr, "[sampled-import] 0x%llx: imported over a pending GPU write or a partial import (%ux%u format %u tile %d dcc 0x%llx)\n", static_cast<unsigned long long>(resource.baseAddress), resource.width, resource.height, resource.format, static_cast<int>(resource.tileMode), static_cast<unsigned long long>(resource.dccAddress));
+    return imported;
 }
 
 // Whether a sampled texture over a fast-cleared, storage-eligible surface views the cleared storage
@@ -1253,6 +1356,12 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     if ((!depthCompare || depthCopy) && !layerRows && source == nullptr && !clearThroughKeys && !residentLevels && (SampledFromStorageEligible(context, resource, guestBytes) || ImportGpuWrittenSampledSurface(context, resource, guestBytes))) {
 
         keys = scanKeys();
+        if (SampledImportTraced(address)) {
+            auto* recorder = Recorder::Active();
+            const bool keysPending = recorder != nullptr && resource.dccAddress != 0 && recorder->PendingWriteOverlaps(resource.dccAddress, DccKeyBytes(guestBytes));
+            const bool texelsPending = recorder != nullptr && recorder->PendingWriteOverlaps(address, bytes);
+            std::fprintf(stderr, "[sampled-import] 0x%llx: keys %s (mixed signature %llx), key writes pending %d, texel writes pending %d, snapshot write overlaps %d\n", static_cast<unsigned long long>(address), DccKeysName(keys->keys), static_cast<unsigned long long>(keys->mixedSignature), keysPending, texelsPending, Recorder::SnapshotWriteOverlaps(address, bytes));
+        }
         if (keys->keys == DccKeys::Uncompressed) {
             source = sampledStorageSource(context, resource, guestBytes);
             if (source != nullptr && depthCompare && !Texture::CanDepthCopyFrom(*source, resource)) source.reset();
@@ -1380,6 +1489,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
                 logLookup({it->texture.get(), resource, guestBytes, keys->keys, 0, it->source.get(), false, keys->mixedSignature});
                 reportTextureCounters();
                 if (profile) LookupOutcomes::Add(keys->keys != DccKeys::Uncompressed ? LookupOutcomes::SampledHitClearedView : LookupOutcomes::SampledHitView, start);
+                TraceSampledRoute("view hit", resource, guestBytes, keys->keys, keys->mixedSignature, {});
                 return it->texture;
             }
         } else if (source == nullptr && it->surfaceBytes == guestBytes && it->keys == keys->keys && it->mixedSignature == keys->mixedSignature && it->slabs == slabs && stillCommitted(slabs, it->slabs)) {
@@ -1455,6 +1565,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
                 logLookup(record);
                 reportTextureCounters();
                 if (profile) LookupOutcomes::Add(LookupOutcomes::SampledHitSnapshot, start);
+                TraceSampledRoute("snapshot hit", resource, guestBytes, keys->keys, keys->mixedSignature, it->bytes);
                 return it->texture;
             }
         }
@@ -1535,6 +1646,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         if (entry.bytes.size() > SnapshotCompareBytes && (entry.generation != 0 || entry.untracked[0] != 0)) parkSnapshot(cache, entry.bytes);
         counters.snapshots.fetch_add(1, std::memory_order_relaxed);
     }
+    TraceSampledRoute(source != nullptr ? "made view" : clear ? "made clear" : !gpuSources.empty() ? "made import copy" : "made snapshot", resource, guestBytes, keys->keys, keys->mixedSignature, entry.bytes);
     const auto budget = sampledBudget(context, cache);
     auto texture = entry.texture;
     const auto madeRecord = [&] {
@@ -3555,24 +3667,25 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
             if (storageBuffers > maxPipelineStorageBuffers) throw std::runtime_error(DescriptorLimitError("typed heaps exceed descriptor set storage buffer capacity", storageBuffers, maxPipelineStorageBuffers));
             updateAfterBind = true;
         }
-        timing.bindingsMs = phase(BuildPhase::Bindings);
+        timing.bindingsMs = buildSplitMs[0] = phase(BuildPhase::Bindings);
         if (split) {
             BindSplits().builds.fetch_add(1, std::memory_order_relaxed);
             BindSplits().bindingsNs.fetch_add(static_cast<std::uint64_t>(timing.bindingsMs * 1e6), std::memory_order_relaxed);
         }
         // For every build, locked ones included: their stage B then takes the fast path too, and the
         // collects cost the same wherever they run.
-        if (precollectImages()) phase(BuildPhase::Precollect);
+        if (precollectImages()) buildSplitMs[1] = phase(BuildPhase::Precollect);
         if (drawBuild && !usesBda && std::all_of(allocations.begin(), allocations.end(), [&](const Allocation& allocation) { return !allocation.guest || allocation.pushByte >= 0 || (allocation.dataAllocation >= 0 && allocation.dataByte < allocations[static_cast<std::size_t>(allocation.dataAllocation)].size); })) guestMemory.AllowAdjustedRegions();
         if (!drawAhead) {
             const BindSplitScope timed(split, BindSplit::RequiredBuffers);
             requireGuestBuffers();
         }
+        if (drawBuild && Recorder::NarrowStoringLeaseWaits()) Recorder::WaitStoringLeasesOverlapping(guestMemory.RegionSpans(), usesBda || guestMemory.HasSpace());
         {
             const BindSplitScope timed(split, BindSplit::UploadPrepare);
             guestMemory.UploadPrepare(usesBda);
         }
-        timing.uploadMs = phase(BuildPhase::Upload);
+        timing.uploadMs = buildSplitMs[2] = phase(BuildPhase::Upload);
         if (split) BindSplits().uploadNs.fetch_add(static_cast<std::uint64_t>(timing.uploadMs * 1e6), std::memory_order_relaxed);
         splitSets = SplitsSets(context, shaders);
         std::array<std::vector<VkDescriptorSetLayoutBinding>, 2> descriptions;
@@ -3694,7 +3807,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
             const bool shared = std::any_of(allocations.begin(), allocations.end(), [&](const Allocation& other) { return !other.writeOnly && other.size != 0 && other.address < end && begin < other.address + other.size; });
             if (!shared) writeOnlyRanges.emplace_back(begin, end);
         }
-        timing.descriptorsMs = phase(BuildPhase::Descriptors);
+        timing.descriptorsMs = buildSplitMs[3] = phase(BuildPhase::Descriptors);
         if (BuildProfiled()) {
             timing.prepareMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - stageStart).count();
             addBuildPhase(BuildPhase::StageA, timing.prepareMs);
@@ -3812,6 +3925,19 @@ ShaderRecompiler::PipelineIdentity DescribedPipelineIdentity(const ShaderRecompi
     return identity;
 }
 
+constexpr std::size_t DispatchKeepReasons = 15;
+constexpr std::uint8_t CopiedWritesKeepReason = 3;
+std::array<std::atomic<std::uint64_t>, DispatchKeepReasons * 2>& DispatchKeepMicroseconds();
+std::array<std::atomic<std::uint64_t>, 11>& KeptBuildPhases() {
+    static std::array<std::atomic<std::uint64_t>, 11> phases{};
+    return phases;
+}
+
+std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(GuestBufferMemory::UploadStage::Count)>& CopiedWriteUploadStages() {
+    static std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(GuestBufferMemory::UploadStage::Count)> stages{};
+    return stages;
+}
+
 void ShaderResources::buildComplete() {
     PerformanceTimer frameTiming("Resources.Complete");
     BuildLookups lookups;
@@ -3842,14 +3968,19 @@ void ShaderResources::buildComplete() {
         Require(textures.size() == plannedSampledImages && storageTextures.size() == plannedStorageImages, "image lookups disagree with the descriptor plan");
         resolveImageTables();
         Require(registeredImageViewsCurrent(registeredImageViews), "AGC graphics: registered image range changed during resource materialization");
-        timing.bindingsMs += phase(BuildPhase::Images);
+        timing.bindingsMs += (buildSplitMs[4] = phase(BuildPhase::Images));
         requireGuestBuffers();
         guestMemory.UploadFinish(usesBda, htileClear);
+        if (usesBda && !bdaReadOnly && faultChecks && !faultReportOnly && !faultsDropped && HtileStoreFenceEnabled()) {
+            htileFenceGeneration = LiveHtileGeneration();
+            guestMemory.FenceStores(htileFence());
+            htileFenced = true;
+        }
         if (storeBases.has_value() && !guestMemory.NarrowAddressStores(*storeBases, &storeRefusalText)) {
             storeBases.reset();
             storeRefusal = StoreBaseRefusal::BaseOutside;
         }
-        timing.uploadMs += phase(BuildPhase::Upload);
+        timing.uploadMs += (buildSplitMs[5] = phase(BuildPhase::Upload));
         if (usesBda) bda = std::make_unique<BdaResources>(context, guestMemory, faultReportOnly);
         else if (usesFaultBuffer) bda = std::make_unique<BdaResources>(context, faultReportOnly);
         if (usesBda && bdaReadOnly) bda->ForbidStores(std::move(storeFreeShaders));
@@ -3858,7 +3989,7 @@ void ShaderResources::buildComplete() {
         if (bda) bda->SetRuntimeImageShaders(std::move(runtimeImageShaders));
         runtimeImageShaders.clear();
         finishImageTables();
-        phase(BuildPhase::Bda);
+        buildSplitMs[6] = phase(BuildPhase::Bda);
         if (_set != VK_NULL_HANDLE || fragment.set != VK_NULL_HANDLE) {
             // One update call for the whole set: the info arrays are sized up front so every write's
             // pointer into them stays valid until the call.
@@ -3995,12 +4126,30 @@ void ShaderResources::buildComplete() {
             data.buffer->Bytes()[allocation.dataByte] = static_cast<std::byte>(allocation.adjustment);
             dataPatches.push_back({static_cast<std::size_t>(allocation.dataAllocation), allocation.dataByte, allocation.adjustment});
         }
-        timing.descriptorsMs += phase(BuildPhase::Descriptors);
+        timing.descriptorsMs += (buildSplitMs[7] = phase(BuildPhase::Descriptors));
         noteReusable();
         completed = true;
         if (BuildProfiled()) {
             timing.completeMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - stageStart).count();
             addBuildPhase(BuildPhase::StageB, timing.completeMs);
+            if (!drawBuild && keepReason < DispatchKeepReasons) {
+                DispatchKeepMicroseconds()[keepReason].fetch_add(static_cast<std::uint64_t>((timing.prepareMs + timing.completeMs) * 1000.0), std::memory_order_relaxed);
+                DispatchKeepMicroseconds()[DispatchKeepReasons + keepReason].fetch_add(static_cast<std::uint64_t>(timing.uploadMs * 1000.0), std::memory_order_relaxed);
+                if (keepReason == 0) {
+                    double split = 0;
+                    for (std::size_t index = 0; index < buildSplitMs.size(); ++index) {
+                        KeptBuildPhases()[index].fetch_add(static_cast<std::uint64_t>(buildSplitMs[index] * 1000.0), std::memory_order_relaxed);
+                        split += buildSplitMs[index];
+                    }
+                    KeptBuildPhases()[buildSplitMs.size()].fetch_add(static_cast<std::uint64_t>(std::max(0.0, timing.prepareMs + timing.completeMs - split) * 1000.0), std::memory_order_relaxed);
+                    KeptBuildPhases()[buildSplitMs.size() + 1].fetch_add(1, std::memory_order_relaxed);
+                    KeptBuildPhases()[buildSplitMs.size() + 2].fetch_add(usesBda ? 1 : 0, std::memory_order_relaxed);
+                }
+                if (keepReason == CopiedWritesKeepReason) {
+                    const auto& stages = guestMemory.UploadStageMicroseconds();
+                    for (std::size_t stage = 0; stage < stages.size(); ++stage) CopiedWriteUploadStages()[stage].fetch_add(stages[stage], std::memory_order_relaxed);
+                }
+            }
             reportDescriptorCaches();
         }
     } catch (...) {
@@ -4052,6 +4201,18 @@ bool LoopGuardEnabled() {
     return enabled;
 }
 
+bool LoopGuardReuse() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_LOOP_GUARD_REUSE");
+        return text != nullptr && text[0] != '\0' && text[0] != '0';
+    }();
+    return enabled;
+}
+
+bool LoopGuardRefusesReuse() {
+    return LoopGuardEnabled() && !LoopGuardReuse();
+}
+
 }
 
 std::optional<BorderColor> ShaderResources::readBorderColor(std::span<const std::uint32_t> words) {
@@ -4082,15 +4243,36 @@ std::array<std::atomic<std::uint64_t>, SpaceOutsideNames.size()>& SpaceOutsideCo
     return counts;
 }
 
+constexpr std::array<const char*, 15> DispatchKeepNames{"kept", "border color table", "htile clear", "copied writes", "multisample sources", "loop guard (address-based)", "address-based read-only space-only", "address-based read-only outside the space", "address-based writable", "lease held", "per-use textures", "large data refresh", "regions not collectable", "address-based read-only space-only with BDA fault checks", "loop guard (fault buffer only)"};
+
+std::array<std::atomic<std::uint64_t>, SpaceOutsideNames.size()>& DispatchOutsideCounts() {
+    static std::array<std::atomic<std::uint64_t>, SpaceOutsideNames.size()> counts{};
+    return counts;
+}
+
+std::array<std::atomic<std::uint64_t>, DispatchKeepNames.size()>& DispatchKeepCounts() {
+    static std::array<std::atomic<std::uint64_t>, DispatchKeepNames.size()> counts{};
+    return counts;
+}
+
+static_assert(DispatchKeepNames.size() == DispatchKeepReasons);
+
+}
+
+std::array<std::atomic<std::uint64_t>, DispatchKeepReasons * 2>& DispatchKeepMicroseconds() {
+    static std::array<std::atomic<std::uint64_t>, DispatchKeepReasons * 2> microseconds{};
+    return microseconds;
 }
 
 void ShaderResources::noteReusable() {
     const bool spaceOnly = guestMemory.SpaceOnly();
     const bool inPlaceSwitch = RuntimeSwitches::Set(RuntimeSwitch::SpaceInPlaceRegions);
-    const auto outside = drawBuild && usesBda && !spaceOnly && (inPlaceSwitch || BuildProfiled()) ? guestMemory.OutsideSpace() : GuestBufferMemory::SpaceOutside::None;
+    const bool writtenRegions = SpaceWrittenRegions();
+    const auto outside = (drawBuild || writtenRegions) && usesBda && !spaceOnly && (inPlaceSwitch || writtenRegions || BuildProfiled()) ? guestMemory.OutsideSpace() : GuestBufferMemory::SpaceOutside::None;
     std::vector<DirectRegion> ownRegions;
     bool ownReconcilable = false;
-    const bool inPlaceRegions = inPlaceSwitch && outside == GuestBufferMemory::SpaceOutside::InPlace && collectDirectRegions(guestMemory.DirectRegions(true), ownRegions, ownReconcilable);
+    const bool inPlaceKind = (inPlaceSwitch && outside == GuestBufferMemory::SpaceOutside::InPlace) || (writtenRegions && (outside == GuestBufferMemory::SpaceOutside::InPlace || outside == GuestBufferMemory::SpaceOutside::Writes));
+    const bool inPlaceRegions = inPlaceKind && collectDirectRegions(guestMemory.DirectRegions(true), ownRegions, ownReconcilable);
     const bool spaceServed = spaceOnly || inPlaceRegions;
     if (drawBuild && usesBda && BuildProfiled()) {
         std::size_t reason = 0;
@@ -4102,13 +4284,13 @@ void ShaderResources::noteReusable() {
             SpaceOutsideCounts()[static_cast<std::size_t>(outside)].fetch_add(1, std::memory_order_relaxed);
         } else if (guestMemory.HasCopiedWrites()) reason = 5;
         else if (!multisampleSources.empty()) reason = 6;
-        else if (bda != nullptr && LoopGuardEnabled()) reason = 7;
+        else if (bda != nullptr && LoopGuardRefusesReuse()) reason = 7;
         else if (readsBorderColorTable) reason = 8;
         else if (std::any_of(textures.begin(), textures.end(), [](const std::shared_ptr<Texture>& texture) { return texture != nullptr && texture->RefreshedPerUse(); })) reason = 9;
         else if (TemplateDataRefresh() && std::any_of(allocations.begin(), allocations.end(), [](const Allocation& allocation) { return allocation.buffer != nullptr && !allocation.guest && allocation.role != ShaderRecompiler::DescriptorRole::ImageTableMap && allocation.size > MaxRefreshBytes; })) reason = 10;
         SpaceRefusals()[reason].fetch_add(1, std::memory_order_relaxed);
     }
-    const bool spaceReusable = !htileClear.has_value() && drawBuild && usesBda && bdaReadOnly && !SpaceReuseDisabled() && spaceServed && !guestMemory.HasCopiedWrites() && multisampleSources.empty() && !(bda != nullptr && LoopGuardEnabled());
+    const bool spaceReusable = !htileClear.has_value() && (drawBuild || (DispatchSpaceReuse() && !(bda != nullptr && faultChecks && !LoopGuardReuse()))) && usesBda && bdaReadOnly && !SpaceReuseDisabled() && spaceServed && !guestMemory.HasCopiedWrites() && multisampleSources.empty() && !(bda != nullptr && LoopGuardRefusesReuse());
     // Taken whether or not the object turns out reusable: the lookups' records are this build's.
     captureValidation(spaceReusable);
     reusable = false;
@@ -4116,24 +4298,45 @@ void ShaderResources::noteReusable() {
     importsReconcilable = false;
     spaceReuse = false;
     directRegions.clear();
-    if (readsBorderColorTable) return;
-    if (!spaceReusable && (htileClear.has_value() || guestMemory.HasCopiedWrites() || HoldsLease() || usesBda || !multisampleSources.empty() || (bda != nullptr && LoopGuardEnabled()))) return;
+    keepReason = 0xffu;
+    const auto noteKeep = [&](std::size_t reason) {
+        keepReason = static_cast<std::uint8_t>(reason);
+        if (!drawBuild && BuildProfiled()) DispatchKeepCounts()[reason].fetch_add(1, std::memory_order_relaxed);
+    };
+    if (readsBorderColorTable) return noteKeep(1);
+    if (!spaceReusable && (htileClear.has_value() || guestMemory.HasCopiedWrites() || HoldsLease() || usesBda || !multisampleSources.empty() || (bda != nullptr && LoopGuardRefusesReuse()))) {
+        if (htileClear.has_value()) noteKeep(2);
+        else if (guestMemory.HasCopiedWrites()) noteKeep(3);
+        else if (!multisampleSources.empty()) noteKeep(4);
+        else if (bda != nullptr && LoopGuardRefusesReuse()) noteKeep(usesBda ? 5 : 14);
+        else if (usesBda && bdaReadOnly) {
+            const bool spaceOnlyBuild = guestMemory.SpaceOnly();
+            if (!spaceOnlyBuild && !drawBuild && BuildProfiled()) DispatchOutsideCounts()[static_cast<std::size_t>(guestMemory.OutsideSpace())].fetch_add(1, std::memory_order_relaxed);
+            noteKeep(!spaceOnlyBuild ? 7 : bda != nullptr && faultChecks ? 13 : 6);
+        }
+        else if (usesBda) noteKeep(8);
+        else noteKeep(9);
+        return;
+    }
     static const bool noPerUseTemplates = std::getenv("APS5_NO_PER_USE_TEXTURE_TEMPLATES") != nullptr;
     const bool perUse = std::any_of(textures.begin(), textures.end(), [](const std::shared_ptr<Texture>& texture) { return texture != nullptr && texture->RefreshedPerUse(); });
-    if (perUse && (noPerUseTemplates || spaceReusable || !recordsEveryTexture())) return;
+    if (perUse && (noPerUseTemplates || spaceReusable || !recordsEveryTexture())) return noteKeep(10);
     perUseTextures = perUse;
-    if (TemplateDataRefresh() && std::any_of(allocations.begin(), allocations.end(), [](const Allocation& allocation) { return allocation.buffer != nullptr && !allocation.guest && allocation.role != ShaderRecompiler::DescriptorRole::ImageTableMap && allocation.size > MaxRefreshBytes; })) return;
+    if (TemplateDataRefresh() && std::any_of(allocations.begin(), allocations.end(), [](const Allocation& allocation) { return allocation.buffer != nullptr && !allocation.guest && allocation.role != ShaderRecompiler::DescriptorRole::ImageTableMap && allocation.size > MaxRefreshBytes; })) return noteKeep(11);
     if (spaceReusable) {
+        keepReason = 0;
         spaceReuse = true;
         reusable = true;
         directRegions = std::move(ownRegions);
+        if (writtenRegions) importsReconcilable = ownReconcilable;
         return;
     }
     if (!collectDirectRegions(guestMemory.DirectRegions(), directRegions, importsReconcilable)) {
         directRegions.clear();
-        return;
+        return noteKeep(12);
     }
     reusable = true;
+    noteKeep(0);
 }
 
 bool ShaderResources::collectDirectRegions(const std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>>& regions, std::vector<DirectRegion>& out, bool& reconcilable) const {
@@ -4173,13 +4376,29 @@ std::uint64_t ShaderResources::DepthGuardRefusals() {
 bool ShaderResources::NeverReusable(std::span<const CompiledShader> shaders) {
     const bool loopGuard = LoopGuardEnabled();
     return std::any_of(shaders.begin(), shaders.end(), [loopGuard](const CompiledShader& shader) {
-        return shader.program != nullptr && std::any_of(shader.program->bindings.begin(), shader.program->bindings.end(), [&](const ShaderRecompiler::DescriptorBinding& binding) { return (binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable && (SpaceReuseDisabled() || ShaderStoresThroughAddresses(shader.program->spirv))) || (loopGuard && binding.role == ShaderRecompiler::DescriptorRole::FaultBuffer); });
+        return shader.program != nullptr && std::any_of(shader.program->bindings.begin(), shader.program->bindings.end(), [&](const ShaderRecompiler::DescriptorBinding& binding) { return (binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable && (SpaceReuseDisabled() || ShaderStoresThroughAddresses(shader.program->spirv))) || (loopGuard && !LoopGuardReuse() && binding.role == ShaderRecompiler::DescriptorRole::FaultBuffer); });
     });
 }
 
 bool ShaderResources::SpaceReuseDisabled() {
     static const bool disabled = std::getenv("APS5_NO_ADDRESS_DRAW_REUSE") != nullptr;
     return disabled;
+}
+
+bool ShaderResources::SpaceWrittenRegions() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_SPACE_WRITTEN_REGIONS");
+        return text != nullptr && text[0] != '\0' && text[0] != '0';
+    }();
+    return enabled;
+}
+
+bool ShaderResources::DispatchSpaceReuse() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_DISPATCH_SPACE_REUSE");
+        return text != nullptr && text[0] != '\0' && text[0] != '0';
+    }();
+    return enabled;
 }
 
 // APS5_PROFILE_DRAW: the per-device descriptor caches' counters, every 10 s.
@@ -4199,6 +4418,43 @@ void ShaderResources::reportDescriptorCaches() const {
     std::string outsides;
     for (std::size_t kind = 1; kind < SpaceOutsideNames.size(); ++kind) outsides += std::string(kind == 1 ? " " : ", ") + SpaceOutsideNames[kind] + " " + std::to_string(SpaceOutsideCounts()[kind].exchange(0, std::memory_order_relaxed));
     AgcDriver::ProfilePrint_nid_no_patch("[space-reuse] address-based draw builds (10 s) by the first reason their space is not reused:%s; regions outside the space by the first kind:%s%s\n", refusals.c_str(), outsides.c_str(), RuntimeSwitches::Set(RuntimeSwitch::SpaceInPlaceRegions) ? " (APS5_SPACE_IN_PLACE_REGIONS reuses in place)" : "");
+    std::string keeps;
+    for (std::size_t reason = 0; reason < DispatchKeepNames.size(); ++reason) keeps += std::string(reason == 0 ? " " : ", ") + DispatchKeepNames[reason] + " " + std::to_string(DispatchKeepCounts()[reason].exchange(0, std::memory_order_relaxed));
+    keeps += "; build ms (stages A+B) by the same reasons:";
+    for (std::size_t reason = 0; reason < DispatchKeepNames.size(); ++reason) {
+        char text[96];
+        std::snprintf(text, sizeof(text), "%s%s %.1f", reason == 0 ? " " : ", ", DispatchKeepNames[reason], static_cast<double>(DispatchKeepMicroseconds()[reason].exchange(0, std::memory_order_relaxed)) / 1000.0);
+        keeps += text;
+    }
+    keeps += "; of which guest memory upload ms:";
+    for (std::size_t reason = 0; reason < DispatchKeepNames.size(); ++reason) {
+        char text[96];
+        std::snprintf(text, sizeof(text), "%s%s %.1f", reason == 0 ? " " : ", ", DispatchKeepNames[reason], static_cast<double>(DispatchKeepMicroseconds()[DispatchKeepReasons + reason].exchange(0, std::memory_order_relaxed)) / 1000.0);
+        keeps += text;
+    }
+    {
+        constexpr std::array<const char*, static_cast<std::size_t>(GuestBufferMemory::UploadStage::Count)> stageNames{"prepare merge", "prepare mirrors", "prepare imports and shadows", "prepare CPU copies", "finish flushes", "finish import reconcile", "finish mirror refresh", "finish CPU copies", "finish import lookup and other", "finish GPU copies", "finish publish"};
+        constexpr std::array<const char*, 9> keptNames{"A bindings", "A precollect", "A upload", "A descriptors", "B images", "B upload", "B bda", "B descriptors", "other"};
+        const auto keptBuilds = KeptBuildPhases()[9].exchange(0, std::memory_order_relaxed);
+        const auto keptAddressBased = KeptBuildPhases()[10].exchange(0, std::memory_order_relaxed);
+        char head[96];
+        std::snprintf(head, sizeof(head), "; kept builds (%llu, %llu address-based) by phase (ms):", static_cast<unsigned long long>(keptBuilds), static_cast<unsigned long long>(keptAddressBased));
+        keeps += head;
+        for (std::size_t phase = 0; phase < keptNames.size(); ++phase) {
+            char text[64];
+            std::snprintf(text, sizeof(text), "%s%s %.1f", phase == 0 ? " " : ", ", keptNames[phase], static_cast<double>(KeptBuildPhases()[phase].exchange(0, std::memory_order_relaxed)) / 1000.0);
+            keeps += text;
+        }
+        keeps += "; copied-writes builds' upload by stage (ms):";
+        for (std::size_t stage = 0; stage < stageNames.size(); ++stage) {
+            char text[96];
+            std::snprintf(text, sizeof(text), "%s%s %.1f", stage == 0 ? " " : ", ", stageNames[stage], static_cast<double>(CopiedWriteUploadStages()[stage].exchange(0, std::memory_order_relaxed)) / 1000.0);
+            keeps += text;
+        }
+    }
+    keeps += "; read-only outside the space by the first kind:";
+    for (std::size_t kind = 1; kind < SpaceOutsideNames.size(); ++kind) keeps += std::string(kind == 1 ? " " : ", ") + SpaceOutsideNames[kind] + " " + std::to_string(DispatchOutsideCounts()[kind].exchange(0, std::memory_order_relaxed));
+    AgcDriver::ProfilePrint_nid_no_patch("[rescache] dispatch builds (10 s) by whether the resource cache keeps them, else the first reason it does not:%s\n", keeps.c_str());
     auto& totals = BindSplits();
     const auto builds = totals.builds.exchange(0, std::memory_order_relaxed);
     std::string parts;
@@ -4728,7 +4984,7 @@ void LastRecordIndices(std::span<const void* const> logged, std::span<const void
 
 bool ShaderResources::keepsTemplateRecords() const {
     static const bool always = std::getenv("APS5_KEEP_TEMPLATE_RECORDS") != nullptr;
-    return always || !(usesBda || (usesFaultBuffer && LoopGuardEnabled()));
+    return always || !(usesBda || (usesFaultBuffer && LoopGuardRefusesReuse()));
 }
 
 bool ShaderResources::recordsEveryTexture() const {
@@ -5554,8 +5810,37 @@ ShaderResources::IndexOutcome ShaderResources::indexRevalidate(std::span<const C
     return outcome(partial || !replaced.empty() ? IndexOutcome::Partial : IndexOutcome::Accepted);
 }
 
+std::vector<std::pair<std::uint64_t, std::uint64_t>> ShaderResources::htileFence() const {
+    auto htiles = LiveHtileRanges(context.device);
+    if (htileClear.has_value() && htileClear->second != 0u) {
+        const auto begin = htileClear->first;
+        const auto end = begin + static_cast<std::uint64_t>(htileClear->second);
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> kept;
+        kept.reserve(htiles.size() + 1u);
+        for (const auto& [from, to] : htiles) {
+            if (to <= begin || end <= from) {
+                kept.emplace_back(from, to);
+                continue;
+            }
+            if (from < begin) kept.emplace_back(from, begin);
+            if (end < to) kept.emplace_back(end, to);
+        }
+        htiles = std::move(kept);
+    }
+    return guestMemory.FenceRangesFor(std::move(htiles));
+}
+
+bool ShaderResources::htileFenceCurrent() {
+    if (!htileFenced) return true;
+    const auto generation = LiveHtileGeneration();
+    if (generation == htileFenceGeneration) return true;
+    if (htileFence() != guestMemory.FencedStores()) return false;
+    htileFenceGeneration = generation;
+    return true;
+}
+
 bool ShaderResources::Revalidate(std::span<const CompiledShader> shaders, ProofReport* report) {
-    if (!registeredImageViewsCurrent(registeredImageViews)) {
+    if (!registeredImageViewsCurrent(registeredImageViews) || !htileFenceCurrent()) {
         if (report != nullptr) *report = {ProofPath::Full, ProofFailure::Other};
         provedEpoch = 0;
         return false;
@@ -5997,6 +6282,8 @@ struct ChurnCounts {
     std::uint64_t sameKey = 0;
     std::uint64_t layout = 0;
     std::uint64_t drawWords = 0;
+    std::uint64_t labelled = 0;
+    std::uint64_t baseOnly = 0;
     KeyMissWindow window;
 };
 
@@ -6220,6 +6507,18 @@ void ResourceCache::noteMiss(const Key& key) {
             std::size_t at = 0;
             if (!chargeShaderKey(counts, key, at, key.size(), diff)) ++counts.layout;
         }
+        if (profile) {
+            ContentKeyDiff parts{};
+            if (ShaderResources::DiffContentKeys(previous, key, draw, parts)) {
+                const bool base = parts[static_cast<std::size_t>(ContentKeyComponent::BufferWord0)] || parts[static_cast<std::size_t>(ContentKeyComponent::BufferWord1)];
+                bool other = false;
+                for (std::size_t i = 0; i < parts.size(); ++i) {
+                    if (i != static_cast<std::size_t>(ContentKeyComponent::BufferWord0) && i != static_cast<std::size_t>(ContentKeyComponent::BufferWord1) && parts[i]) other = true;
+                }
+                ++counts.labelled;
+                if (base && !other) ++counts.baseOnly;
+            }
+        }
         if (trace) {
             ContentKeyDiff parts;
             ++counts.window.compared;
@@ -6254,6 +6553,8 @@ void ResourceCache::noteMiss(const Key& key) {
             }
         }
         std::snprintf(item, sizeof(item), "; layout %llu, draw target/index %llu, same key %llu (not inserted or evicted), first seen %llu", static_cast<unsigned long long>(churn.layout), static_cast<unsigned long long>(churn.drawWords), static_cast<unsigned long long>(churn.sameKey), static_cast<unsigned long long>(churn.firstSeen));
+        line += item;
+        std::snprintf(item, sizeof(item), "; of %llu misses compared by part, %llu differ only in V# base words (0/1)", static_cast<unsigned long long>(churn.labelled), static_cast<unsigned long long>(churn.baseOnly));
         line += item;
         AgcDriver::ProfilePrint_nid_no_patch("%s\n", line.c_str());
     };
@@ -8232,22 +8533,40 @@ void ShaderResources::finishImageTables() {
     bda->SetImageTables(std::move(faults), std::move(ranges));
 }
 
+const char* PresyncReasonName(PresyncReason reason) {
+    switch (reason) {
+    case PresyncReason::DccKeys: return "dcc keys";
+    case PresyncReason::BlockCompressed: return "block-compressed sampled";
+    case PresyncReason::NoStorageFormat: return "sampled without a storage format";
+    case PresyncReason::SampledNotImported: return "sampled not host-imported";
+    case PresyncReason::StorageNotImported: return "storage resource not host-imported";
+    case PresyncReason::ImageNotImported: return "storage image not host-imported";
+    case PresyncReason::Count: break;
+    }
+    return "unknown";
+}
+
 std::vector<PresyncSurface> ShaderResources::PresyncSurfaces() const {
     std::vector<PresyncSurface> surfaces;
     // A surface's lookup reads guest memory on the CPU unless it is served GPU-direct from a host
     // import: a storage image of imported memory uploads and refreshes from the import, and a
     // sampled texture of one views that image (SampledFromStorageEligible), so neither waits for
     // the producer.
+    const auto sampledReason = [&](std::uint32_t format) {
+        if (IsBlockCompressed(format)) return PresyncReason::BlockCompressed;
+        if (!StorageFormatAvailable(context, format)) return PresyncReason::NoStorageFormat;
+        return PresyncReason::SampledNotImported;
+    };
     const auto consider = [&](std::uint32_t format, std::uint64_t address, std::uint64_t guestBytes, bool sampled) {
         const bool gpuDirect = sampled ? SampledFromStorageEligible(context, format, address, guestBytes) : HostImportCovers(context, address, static_cast<std::size_t>(guestBytes));
-        if (!gpuDirect) surfaces.push_back({address, guestBytes, false});
+        if (!gpuDirect) surfaces.push_back({address, guestBytes, false, sampled ? sampledReason(format) : PresyncReason::StorageNotImported, format});
     };
     const auto considerResource = [&](const GuestTextureResource& resource, std::uint64_t guestBytes, bool sampled) {
         const bool gpuDirect = sampled ? SampledFromStorageEligible(context, resource, guestBytes) : HostImportCovers(context, resource.baseAddress, static_cast<std::size_t>(guestBytes)) || StorageSegmentsServe(context, resource, guestBytes);
-        if (!gpuDirect) surfaces.push_back({resource.baseAddress, guestBytes, false});
+        if (!gpuDirect) surfaces.push_back({resource.baseAddress, guestBytes, false, sampled ? sampledReason(resource.format) : PresyncReason::StorageNotImported, resource.format});
     };
     const auto considerImage = [&](const StorageTexture& image, std::uint64_t address, std::uint64_t guestBytes) {
-        if (!HostImportCovers(context, address, static_cast<std::size_t>(guestBytes)) && !StorageSegmentsServe(context, image)) surfaces.push_back({address, guestBytes, false});
+        if (!HostImportCovers(context, address, static_cast<std::size_t>(guestBytes)) && !StorageSegmentsServe(context, image)) surfaces.push_back({address, guestBytes, false, PresyncReason::ImageNotImported, image.Descriptor().format});
     };
     static const bool keyRanges = std::getenv("APS5_NO_DCC_PRESYNC") == nullptr;
     const auto considerKeys = [&](std::uint64_t dccAddress, std::uint64_t guestBytes) {
@@ -8490,7 +8809,8 @@ const char* ShaderResources::MoveRefusalName(MoveRefusal refusal) {
         case MoveRefusal::Inaccessible: return "unmapped";
         case MoveRefusal::Overlap: return "pending write";
         case MoveRefusal::Bindings: return "no bindings made";
-        case MoveRefusal::Count: break;
+        case MoveRefusal::AddressBased: return "address-based";
+        case MoveRefusal::Misaligned: return "misaligned for its view";        case MoveRefusal::Count: break;
     }
     return "?";
 }
@@ -8502,7 +8822,8 @@ std::optional<std::vector<ShaderResources::MovedBuffer>> ShaderResources::MovedD
         return std::optional<std::vector<MovedBuffer>>{};
     };
     std::vector<MovedBuffer> moved;
-    if (shader.program == nullptr || usesBda) return refuse(MoveRefusal::Shape);
+    if (shader.program == nullptr) return refuse(MoveRefusal::Shape);
+    if (usesBda) return refuse(MoveRefusal::AddressBased);
     if (_set == VK_NULL_HANDLE) return moved;
     for (const auto& binding : shader.program->bindings) {
         if (binding.role != ShaderRecompiler::DescriptorRole::GuestBuffers) continue;
@@ -8533,12 +8854,11 @@ std::optional<std::vector<ShaderResources::MovedBuffer>> ShaderResources::MovedD
                 inPlace = movedInPlace(*recorder, item, address, size, entry, false) && entry.adjustment == 0;
                 if (!inPlace) entry = MovedBuffer{kept->allocations[element], address, static_cast<std::size_t>(size)};
             }
-            if (!inPlace && (address & 3u) != (item.adjustment & 3u)) return refuse(MoveRefusal::Shape);
+            if (!inPlace && (address & 3u) != (item.adjustment & 3u)) return refuse(MoveRefusal::Misaligned);
             const auto begin = address - item.adjustment;
             const auto bytes = static_cast<std::size_t>(GuestBufferMemory::ViewBytes(size, item.adjustment));
             if (!inPlace && maxBytes != 0 && proof.bytes + bytes > maxBytes) return refuse(MoveRefusal::Limit);
-            if (!GuestMemory::Accessible(reinterpret_cast<const void*>(begin), bytes)) return refuse(MoveRefusal::Inaccessible);
-            const bool pending = recorder != nullptr ? recorder->PendingWriteOverlaps(begin, bytes) : Recorder::SnapshotWriteOverlaps(begin, bytes);
+            if (!GuestMemory::Accessible(reinterpret_cast<const void*>(begin), bytes)) return refuse(MoveRefusal::Inaccessible);            const bool pending = recorder != nullptr ? recorder->PendingWriteOverlaps(begin, bytes) : Recorder::SnapshotWriteOverlaps(begin, bytes);
             const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{begin, begin + bytes}}};
             if (guestMemory.WritesOverlap(begin, bytes) || pending || StorageTexture::AnyPendingOverlaps(range) || AnyShadowedOverlaps(begin, bytes)) return refuse(MoveRefusal::Overlap);
             moved.push_back(entry);
@@ -8651,6 +8971,7 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
             stamped = true;
         }
         VkDeviceSize offset = 0;
+        GuestBufferMemory::FlushLazyCopyBacks(begin, bytes, true, "draw snapshot");
         auto buffer = recorder.UnwrittenDrawSnapshot(begin, bytes, stamp, &offset);
         static const bool verifySnapshots = std::getenv("APS5_VERIFY_DRAW_SNAPSHOTS") != nullptr;
         if (verifySnapshots && buffer != nullptr) {
@@ -8982,6 +9303,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
     MarkSplit sections(BuildProfiled());
     if (bda != nullptr && program != 0) bda->NameProgram(program);
     if (bda != nullptr && recorder.Device() == context.device) bda->NoteUse(recorder.OpenSerial());
+    guestMemory.ProfileBacking(program);
     // The ranges this use reads in place through their host imports (read-only and written elements
     // alike, and an address-based build's whole leased heaps), before the writes: a CPU store into
     // one of them (the copy HLE) must not land before the recorded work read it.
@@ -9055,9 +9377,14 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
         recorder.NotePendingWrites(guestMemory.Writes());
         sections.Section(MarkWrites);
         if (usesBda && !bdaReadOnly) {
+            Require(htileFenceCurrent(), "APS5_HTILE_STORE_FENCE: a live depth surface HTILE changed between building this use and recording it, so its fence no longer covers the live HTILEs");
             const auto started = BuildProfiled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             std::size_t noted = 0;
             std::optional<std::uint64_t> narrowedBytes;
+            GuestBufferMemory::ReachToken reachToken;
+            if (bda != nullptr && faultChecks && !faultReportOnly) reachToken = GuestBufferMemory::NarrowReachToken();
+            if (reachToken != nullptr) reachTokens.assign(1, reachToken);
+            const GuestBufferMemory::NarrowReachScope reachScope(reachToken);
             auto split = Recorder::SharedReachNotes() ? guestMemory.SplitAddressStores() : std::nullopt;
             if (split.has_value()) {
                 if (Recorder::VerifiesReachNotes()) {
@@ -9084,6 +9411,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
                 }
                 recorder.NotePendingReach(reachable);
             }
+            if (Recorder::VerifiesWaitedWrites() && (bda == nullptr || !faultChecks || faultReportOnly)) recorder.NoteUnloggedReach();
             if (BuildProfiled()) {
                 if (!narrowedBytes.has_value() && storeRefusal != StoreBaseRefusal::Off) noteStoreRefusal(program, writerVariant, storeRefusal, storeRefusalDetail, storeRefusalText);
                 countReachNotes(noted, split.has_value(), narrowedBytes, storeRefusal, storeRefusalDetail, started);
@@ -9111,6 +9439,13 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program) {
 
 void ShaderResources::CheckFaults() const {
     if (bda) bda->CheckFault();
+}
+
+void ShaderResources::StampReachAfter(Recorder& recorder) {
+    if (reachTokens.empty()) return;
+    recorder.OnComplete([tokens = std::exchange(reachTokens, {})] {
+        for (const auto& token : tokens) token->store(true, std::memory_order_release);
+    });
 }
 
 void ShaderResources::WriteBackBuffers() {

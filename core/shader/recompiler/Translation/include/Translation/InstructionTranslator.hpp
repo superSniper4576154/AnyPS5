@@ -47,6 +47,7 @@ struct TranslateOptions {
     bool nativeFloat16Fma = false;
     bool float16HostNans = false;
     bool nativeInteger16 = false;
+    bool nanSpeculation = true;
     std::optional<ShaderFloatMode> floatMode;
     ShaderStageInputInfo inputInfo;
     const EmbeddedFetchPlan* embeddedFetch = nullptr;

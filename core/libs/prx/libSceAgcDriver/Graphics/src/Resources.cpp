@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CommitterActivity.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DeferredDestruction.hpp"
@@ -495,7 +496,10 @@ void CommandBatch::Wait() {
     if (!pending) return;
     PerformanceTimer timing("Graphics.Wait");
     const auto waitFences = context.Function<PFN_vkWaitForFences>("vkWaitForFences");
-    auto result = waitFences(context.device, 1, &fence, VK_TRUE, 5'000'000'000ULL);
+    auto result = [&] {
+        const CommitterActivity::GpuWaitScope committerWait;
+        return waitFences(context.device, 1, &fence, VK_TRUE, 5'000'000'000ULL);
+    }();
     if (result == VK_TIMEOUT) stalledWaits.fetch_add(1, std::memory_order_relaxed);
     for (int waited = 5; result == VK_TIMEOUT; waited += 5) {
         stalledSlices.fetch_add(1, std::memory_order_relaxed);

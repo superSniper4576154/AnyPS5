@@ -86,6 +86,26 @@ std::uint64_t ResidentUses() {
     return counts.fromResident + counts.keptResident;
 }
 
+void StaleShadowTest(std::uint32_t* data) {
+    const bool snapshots = AgcDriver::Graphics::ResidentCopyBackSnapshots();
+    const auto before = AgcDriver::Graphics::ResidentShadowCountsForTests();
+    Dispatch(IncrementCode.data(), data, RegionBytes);
+    Expect(data, 10, "stale shadow: a use of the resident region");
+    const auto served = AgcDriver::Graphics::ResidentShadowCountsForTests();
+    check(served.fromResident + served.keptResident > before.fromResident + before.keptResident, "stale shadow: the use did not take its resident shadow");
+    const bool copied = std::getenv("APS5_NO_RESOURCE_CACHE") != nullptr && std::getenv("APS5_ADOPT_RESIDENT_SHADOWS") == nullptr;
+    if (snapshots && copied) check(served.fromResident > before.fromResident && served.residentSnapshots > before.residentSnapshots, "with APS5_RESIDENT_COPY_BACK_SNAPSHOT and new builds the use did not copy its resident shadow and compare against it (copied " + std::to_string(served.fromResident - before.fromResident) + ", snapshots from shadows " + std::to_string(served.residentSnapshots - before.residentSnapshots) + ")");
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) std::atomic_ref<std::uint32_t>(data[lane]).store(9u + lane, std::memory_order_release);
+    const auto refreshBefore = AgcDriver::Graphics::ResidentShadowCountsForTests();
+    Dispatch(IncrementCode.data(), data, RegionBytes);
+    const auto refreshAfter = AgcDriver::Graphics::ResidentShadowCountsForTests();
+    check(refreshAfter.refreshed > refreshBefore.refreshed, "stale shadow: the use after CPU stores refreshed no resident shadow");
+    if (snapshots && copied) check(refreshAfter.residentSnapshots > refreshBefore.residentSnapshots, "with APS5_RESIDENT_COPY_BACK_SNAPSHOT the refreshed use did not compare against its resident shadow");
+    Expect(data, 10, "stale shadow: a shader result equal to the resident shadow's old bytes over CPU stores between uses");
+    check(Read(data, FarDword) == 0xdefu, "stale shadow: a byte the shader never touched changed");
+    std::printf("staging dirty blocks: a shader result equal to the resident shadow's old bytes reached guest memory over CPU stores%s\n", snapshots ? " (compare snapshots from resident shadows)" : "");
+}
+
 void AliasTest(bool later) {
     const std::string what = later ? "a view mapped after the capture" : "a view mapped before the capture";
     std::int64_t physical = 0;
@@ -161,6 +181,15 @@ int main() {
             check(counts.fromResident == beforeCounts.fromResident, "with APS5_ADOPT_RESIDENT_SHADOWS a new build still copied " + std::to_string(counts.fromResident - beforeCounts.fromResident) + " resident shadows into its own buffer");
             std::puts("staging dirty blocks: a new build bound the resident shadow without copying it");
         }
+        if (AgcDriver::Graphics::ResidentSnapshotPairs() && counts.fromResident == beforeCounts.fromResident) {
+            check(counts.pairsUsed > beforeCounts.pairsUsed, "with APS5_RESIDENT_SNAPSHOT_PAIRS a region used in place did not compare against its paired snapshot (pairs captured " + std::to_string(counts.pairsCaptured) + ", kept " + std::to_string(counts.keptResident - beforeCounts.keptResident) + ")");
+            check(counts.snapshotCopies == beforeCounts.snapshotCopies, "with APS5_RESIDENT_SNAPSHOT_PAIRS a region used in place still copied " + std::to_string(counts.snapshotCopies - beforeCounts.snapshotCopies) + " compare snapshots");
+            std::puts("staging dirty blocks: a region used in place compared against its paired snapshot instead of a snapshot copy");
+        }
+        if (AgcDriver::Graphics::ResidentCopyBackSnapshots() && counts.fromResident > beforeCounts.fromResident) {
+            check(counts.residentSnapshots > beforeCounts.residentSnapshots, "with APS5_RESIDENT_COPY_BACK_SNAPSHOT a region copied from its resident shadow made its own compare snapshot");
+            std::puts("staging dirty blocks: the copy-back compared against the resident shadow instead of a snapshot copy");
+        }
         check(ResidentUses() > before, "the second use of an unchanged written region did not take its resident shadow (captures " + std::to_string(counts.captures) + ", refusals " + std::to_string(counts.captureRefusals) + ", absent " + std::to_string(counts.absentMisses) + ", import " + std::to_string(counts.importMisses) + ", tracker " + std::to_string(counts.trackerMisses) + ")");
         const auto quiet = AgcDriver::Graphics::ResidentShadowCountsForTests().refreshedBytes - quietBefore;
         check(quiet == 0, "the second use of an unchanged written region copied " + std::to_string(quiet) + " bytes from its import");
@@ -222,6 +251,7 @@ int main() {
         check(single != 0 && listed == single, "a shared list marked " + std::to_string(listed) + " resident shadow ranges, the same ranges one by one " + std::to_string(single));
         Dispatch(IncrementCode.data(), data, RegionBytes);
         Expect(data, 9, "a use after a shared list of reached ranges");
+        StaleShadowTest(data);
         AliasTest(false);
         AliasTest(true);
 

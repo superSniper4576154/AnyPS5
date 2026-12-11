@@ -46,6 +46,12 @@ alignas(256) constexpr std::array<std::uint32_t, 10> TableCode{
     0x34020082u, 0xf40c0100u, 0xfa000000u, 0xbf8cc07fu, 0xe0301000u, 0x80010201u, 0xbf8c3f70u, 0xe0701000u, 0x80020201u, 0xbf810000u,
 };
 
+constexpr std::uint32_t PointerOffset = 0x4000u;
+
+alignas(256) constexpr std::array<std::uint32_t, 13> TwoLevelCode{
+    0x34020082u, 0xf4040080u, 0xfa000000u, 0xbf8cc07fu, 0xf40c0101u, 0xfa000000u, 0xbf8cc07fu, 0xe0301000u, 0x80010201u, 0xbf8c3f70u, 0xe0701000u, 0x80020201u, 0xbf810000u,
+};
+
 alignas(256) constexpr std::array<std::uint32_t, 6> IndexedCode{
     0xe0302000u, 0x80000200u, 0xbf8c3f70u, 0xe0702000u, 0x80010200u, 0xbf810000u,
 };
@@ -99,7 +105,7 @@ std::array<std::uint32_t, 4> Descriptor(const void* data, std::uint32_t records,
 
 bool Enabled() {
     const char* value = std::getenv("APS5_RUNTIME_BUFFER_DESCRIPTORS");
-    return value != nullptr && *value != '\0' && std::string(value) != "0" && std::string(value) != "learned";
+    return value != nullptr && *value != '\0' && std::string(value) != "0" && std::string(value) != "learned" && std::string(value) != "synced";
 }
 
 struct Program {
@@ -258,6 +264,25 @@ void Table(AgcDriver::VulkanDevice& device, GuestBlock& guest, bool runtime) {
     }
 }
 
+void TwoLevel(AgcDriver::VulkanDevice& device, GuestBlock& guest, bool runtime) {
+    Harness harness(device, guest, {"V# table behind a loaded pointer", TwoLevelCode});
+    const auto table = reinterpret_cast<std::uintptr_t>(guest.At(TableOffset));
+    std::memcpy(guest.At(PointerOffset), &table, sizeof(table));
+    const auto pointer = reinterpret_cast<std::uintptr_t>(guest.At(PointerOffset));
+    const std::array<std::uint32_t, 2> words{static_cast<std::uint32_t>(pointer), static_cast<std::uint32_t>(pointer >> 32u)};
+    std::uint32_t round = 0;
+    for (const auto input : InputOffsets) {
+        const auto in = Descriptor(guest.At(input), 128u, 0u, RawWord3);
+        const auto out = Descriptor(guest.At(OutputOffset), 128u, 0u, RawWord3);
+        std::memcpy(guest.At(TableOffset), in.data(), sizeof(in));
+        std::memcpy(guest.At(TableOffset + 16u), out.data(), sizeof(out));
+        const auto result = harness.Run(words);
+        const auto name = "two-level round " + std::to_string(round++);
+        harness.Expect(name, RawExpected(guest, input, 128u, 128u));
+        CheckShape(*result, "two-level V# table, " + name, runtime);
+    }
+}
+
 void Indexed(AgcDriver::VulkanDevice& device, GuestBlock& guest, bool runtime) {
     Harness harness(device, guest, {"indexed V#", IndexedCode});
     for (const auto& [inputRecords, outputRecords] : {std::pair{32u, 32u}, std::pair{13u, 32u}, std::pair{32u, 9u}, std::pair{0u, 32u}}) {
@@ -287,6 +312,53 @@ int main() {
         Require(ShaderRecompiler::RuntimeBufferDescriptors::Requested() == runtime, "runtime buffer descriptors: the recompiler reads the switch differently from the test");
         GuestBlock guest;
         Seed(guest);
+        if (ShaderRecompiler::RuntimeBufferDescriptors::SyncedRequested()) {
+            namespace Runtime = ShaderRecompiler::RuntimeBufferDescriptors;
+            if (std::getenv("APS5_RUNTIME_BUFFER_SYNCED_PROGRAMS") != nullptr) {
+                Require(Runtime::SyncedSelected(0x1064adf000ull) && Runtime::SyncedSelected(0x20ull) && !Runtime::SyncedSelected(0x30ull) && Runtime::SyncedPrograms() == 2u, "runtime buffer descriptors (synced, fixed list): the selection is not exactly the listed programs");
+                const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(InPlaceCode.data()));
+                const auto before = Runtime::Totals();
+                Require(!Runtime::SelectSynced(address) && !Runtime::SyncedSelected(address) && Runtime::SyncedPrograms() == 2u, "runtime buffer descriptors (synced, fixed list): a capture added a program to a fixed list");
+                InPlace(*device, guest, false);
+                Require(Runtime::Totals().programs == before.programs, "runtime buffer descriptors (synced, fixed list): an unlisted program took the run-time path");
+                std::puts("runtime buffer descriptor tests passed (synced, fixed list)");
+                return 0;
+            }
+            Runtime::ForgetSyncedForTest();
+            const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(InPlaceCode.data()));
+            const auto before = Runtime::Totals();
+            InPlace(*device, guest, false);
+            Require(Runtime::Totals().programs == before.programs, "runtime buffer descriptors (synced): a program nobody selected took the run-time path");
+            Require(Runtime::SelectSynced(address), "runtime buffer descriptors (synced): selecting a program did not add it");
+            Require(!Runtime::SelectSynced(address), "runtime buffer descriptors (synced): a program was selected twice");
+            Require(Runtime::SyncedSelected(address) && !Runtime::SyncedSelected(address + 4u) && Runtime::SyncedPrograms() == 1u, "runtime buffer descriptors (synced): the selection does not name exactly the selected program");
+            InPlace(*device, guest, true);
+            const auto selected = Runtime::Totals();
+            Require(selected.programs > before.programs, "runtime buffer descriptors (synced): the selected program did not take the run-time path");
+            Table(*device, guest, false);
+            Indexed(*device, guest, false);
+            Require(Runtime::Totals().programs == selected.programs, "runtime buffer descriptors (synced): unselected programs took the run-time path");
+            Require(Runtime::SelectSynced(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(TableCode.data()))), "runtime buffer descriptors (synced): selecting the V# table program did not add it");
+            if (Runtime::SyncedMaxDwords() < TableCode.size()) {
+                const auto capped = Runtime::Totals();
+                Table(*device, guest, false);
+                Require(Runtime::Totals().programs == capped.programs, "runtime buffer descriptors (synced): a selected program longer than APS5_RUNTIME_BUFFER_SYNCED_MAX_DWORDS took the run-time path");
+                std::puts("runtime buffer descriptor tests passed (synced, size cap)");
+                return 0;
+            }
+            const auto table = Runtime::Totals();
+            Table(*device, guest, true);
+            const auto deferred = Runtime::Totals();
+            Require(deferred.programs > table.programs && deferred.deferredLoads >= table.deferredLoads + 8u, "runtime buffer descriptors (synced): the selected V# table program did not load its eight V# words from guest memory at run time" + std::string(": ") + Runtime::Report(deferred, table));
+            TwoLevel(*device, guest, false);
+            Require(Runtime::SelectSynced(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(TwoLevelCode.data()))), "runtime buffer descriptors (synced): selecting the two-level program did not add it");
+            const auto twoLevel = Runtime::Totals();
+            TwoLevel(*device, guest, true);
+            const auto loaded = Runtime::Totals();
+            Require(loaded.deferredLoads >= twoLevel.deferredLoads + 10u, "runtime buffer descriptors (synced): the selected two-level program did not load the table pointer and its eight V# words on the GPU" + std::string(": ") + Runtime::Report(loaded, twoLevel));
+            std::puts("runtime buffer descriptor tests passed (synced)");
+            return 0;
+        }
         const auto before = ShaderRecompiler::RuntimeBufferDescriptors::Totals();
         InPlace(*device, guest, runtime);
         Table(*device, guest, runtime);

@@ -80,7 +80,7 @@ void PlanBuilder::Run() {
                     }
                 }
             }
-            if (IsDescriptorHandle(inst->Opcode()) && !(runtimeBuffers && inst->Opcode() == IrOpcode::GetBufferResource)) {
+            if (IsDescriptorHandle(inst->Opcode()) && !(runtimeBuffers && inst->Opcode() == IrOpcode::GetBufferResource) && !(runtimeBuffers && RuntimeBufferDescriptors::DeferringAll() && inst->Opcode() == IrOpcode::GetAddressResource)) {
                 for (std::size_t index = 0; index < inst->ArgumentCount(); index++) {
                     Collect(inst->Argument(index), 0);
                 }
@@ -89,7 +89,7 @@ void PlanBuilder::Run() {
     }
     for (IrValue* inst : loads) {
         if (IsRawRead(_program.Resources(), *inst) && inst->Argument(1)->Resolve()->HasImmediate() && RuntimeValidator(_program.Resources(), RuntimeValueType::Any).Run(inst)) {
-            if (runtimeBuffers && onlyBufferDescriptorWords(*inst, 0u)) {
+            if (runtimeBuffers && (RuntimeBufferDescriptors::DeferringAll() || onlyBufferDescriptorWords(*inst, 0u))) {
                 deferred.push_back(inst);
                 continue;
             }

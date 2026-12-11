@@ -389,7 +389,7 @@ void TwoViewsCase(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
     std::copy(first.begin(), first.end(), userData.begin() + 4);
     std::copy(second.begin(), second.end(), userData.begin() + 12);
     const auto program = Compile(device, StoreTwoViewsCode, userData);
-    ExpectRefusal([&] { device.Dispatch(program, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(StoreTwoViewsCode.data())); }, "through a view that another view of the plane", "a dispatch storing to two views of one depth plane");
+    ExpectRefusal([&] { device.Dispatch(program, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(StoreTwoViewsCode.data())); }, "through two views of the plane", "a dispatch storing to two views of one depth plane");
 }
 
 }

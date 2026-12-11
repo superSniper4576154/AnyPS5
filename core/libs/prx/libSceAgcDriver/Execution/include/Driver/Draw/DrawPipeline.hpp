@@ -112,6 +112,7 @@ private:
     void run();
     void rethrowFailure();
     void report(std::chrono::steady_clock::time_point now);
+    void reportCommitterStalls();
     void countWrites(const std::vector<Range>& writes, bool added);
     void releaseWatch(Watch& watch);
     void unpinWatch(Watch& watch);

@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "Recompiler.hpp"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -91,6 +92,8 @@ public:
         std::uint64_t missesAbsent = 0;
         std::uint64_t retainedHits = 0;
         std::uint64_t missNs = 0;
+        std::array<std::uint64_t, 4> missPartNs{};
+        std::uint64_t missesRepeated = 0;
     };
     static TableCacheStats TableCacheCounters();
     static void ClearTables(VkDevice device);
@@ -122,6 +125,7 @@ private:
     void markWrittenPages(const BdaResources& record) const;
     void checkStoreFault(const ShaderRecompiler::BdaAbi::Fault& report) const;
     [[noreturn]] void failStoreProof(std::uint64_t address, std::uint64_t bytes, const StoreFreeShader* shader, const char* outcome) const;
+    void checkFencedStore(const ShaderRecompiler::BdaAbi::Fault& report) const;
     void collectStorePages() const;
     void attachStorePages() const;
     void checkSrtGuard(const BdaResources& faults) const;
@@ -133,6 +137,8 @@ private:
     bool reportOnly = false;
     std::uint64_t program = 0;
     std::vector<StoreFreeShader> storeFreeShaders;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> storeFence;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> shadowedRanges;
     const TextureService* textureService = nullptr;
     std::uint64_t lastUse = 0;
     bool privateSlot = false;

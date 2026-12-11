@@ -49,6 +49,8 @@ private:
 
 Selector& Global();
 std::uint32_t Overhead(std::uint64_t program);
+std::uint32_t CodegenParts(std::uint64_t program);
+std::uint32_t WorkgroupMergeParts(std::uint64_t program);
 
 }
 

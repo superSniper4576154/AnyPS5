@@ -229,6 +229,7 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::materializeDraw
     };
     const auto capture = [&] {
         const LabProfile::ScopedElapsed captureTimer(LabProfile::DrawStageCaptureNs);
+        const ShaderMemory::CaptureKindScope captureKind(ShaderMemory::CaptureKind::Draw);
         const SampledReadScope sampling(evidenceReads);
         try {
             return CaptureInvocation(shaderMemory, *program.snapshot, program.codeOffset, request, invocation);

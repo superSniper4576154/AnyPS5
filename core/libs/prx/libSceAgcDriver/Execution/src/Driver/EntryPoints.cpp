@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Screenshot.hpp"
 #include "prx/libSceAgcDriver/TraceRevision.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelinePreload.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
 #include <algorithm>
@@ -123,6 +124,7 @@ extern "C" void AgcDriverUnlockVulkanLoader_nid_postfix() {
 }
 
 extern "C" void AgcDriverShutdown_nid_postfix() {
+    AgcDriver::Graphics::PreloadRunEnded();
     AgcDriver::Shutdown();
 }
 
@@ -299,6 +301,15 @@ extern "C" void AgcDriverResolveGraphicsStagesAbi_nid_postfix(std::span<const Sh
 }
 
 extern "C" void AgcDriverPrepareCommandWrite_nid_no_patch(std::uint64_t address, std::size_t bytes) {
+    static const bool fullSync = std::getenv("APS5_PREPARE_WRITE_FULL_SYNC") != nullptr;
+    if (fullSync) {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        if (auto* recorder = AgcDriver::Graphics::Recorder::Active(); recorder != nullptr && !recorder->Idle()) {
+            static std::atomic<std::uint64_t> busy{0};
+            if (busy.fetch_add(1, std::memory_order_relaxed) < 200) std::fprintf(stderr, "[prepare-write] 0x%zx bytes at 0x%llx written while recorded GPU work is unfinished\n", bytes, static_cast<unsigned long long>(address));
+            recorder->Sync();
+        }
+    }
     if (AgcDriver::Graphics::Recorder::SnapshotWriteOverlaps(address, bytes))
         AgcDriver::GuestMemory::FlushGpuWrites(address, bytes);
 }

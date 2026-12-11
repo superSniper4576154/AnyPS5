@@ -4,6 +4,8 @@
 #if ANYPS5_ENABLE_SPIRV_TOOLS
 #include "spirv-tools/libspirv.hpp"
 #endif
+#include <array>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
@@ -422,6 +424,64 @@ bool defines(std::span<const std::uint32_t> words, std::uint32_t id) {
     return false;
 }
 
+Module repeatedImageReads() {
+    Module module;
+    const auto vector = module.id();
+    const auto image = module.id();
+    const auto pointer = module.id();
+    const auto variable = module.id();
+    std::size_t types = 5;
+    while ((module.words[types] & 0xffffu) != spv::OpTypeVoid) types += module.words[types] >> 16u;
+    const std::array<std::uint32_t, 8> decorations{(4u << 16u) | spv::OpDecorate, variable, spv::DecorationDescriptorSet, 0u, (4u << 16u) | spv::OpDecorate, variable, spv::DecorationBinding, 2u};
+    module.words.insert(module.words.begin() + static_cast<std::ptrdiff_t>(types), decorations.begin(), decorations.end());
+    module.emit(spv::OpTypeVector, {vector, Uint, 4u});
+    module.emit(spv::OpTypeImage, {image, Uint, spv::Dim1D, 0u, 0u, 0u, 1u, spv::ImageFormatUnknown});
+    module.emit(spv::OpTypePointer, {pointer, spv::StorageClassUniformConstant, image});
+    module.emit(spv::OpVariable, {pointer, variable, spv::StorageClassUniformConstant});
+    module.begin();
+    const auto lane = module.lane();
+    const auto condition = module.binary(spv::OpULessThan, Bool, lane, Seven);
+    std::uint32_t total = Zero;
+    for (std::uint32_t copy = 0; copy < 3u; ++copy) {
+        const auto coordinate = module.binary(spv::OpIAdd, Uint, lane, copy == 0u ? One : Seven);
+        const auto then = module.id();
+        const auto merge = module.id();
+        const auto entry = module.current;
+        module.emit(spv::OpSelectionMerge, {merge, spv::SelectionControlMaskNone});
+        module.emit(spv::OpBranchConditional, {condition, then, merge});
+        module.emit(spv::OpLabel, {then});
+        const auto loaded = module.id();
+        const auto texel = module.id();
+        const auto component = module.id();
+        module.emit(spv::OpLoad, {image, loaded, variable});
+        module.emit(spv::OpImageFetch, {vector, texel, loaded, coordinate, spv::ImageOperandsLodMask, Zero});
+        module.emit(spv::OpCompositeExtract, {Uint, component, texel, 0u});
+        const auto computed = module.chain(component, 40u);
+        module.emit(spv::OpBranch, {merge});
+        module.emit(spv::OpLabel, {merge});
+        module.current = merge;
+        const auto result = module.id();
+        module.emit(spv::OpPhi, {Uint, result, computed, then, Zero, entry});
+        total = module.binary(spv::OpIAdd, Uint, total, result);
+    }
+    module.store(Zero, total);
+    module.end();
+    return module;
+}
+
+void imageReadsStayInline() {
+    const auto module = repeatedImageReads();
+    validate("image read input", module.words);
+    const auto outlined = ShaderRecompiler::OutlineRepeatedSpirvRegions(module.words);
+    validate("image read output", outlined);
+    require(count(outlined, spv::OpFunctionCall) >= 2u, "the repeated guarded image reads were not outlined without keepsImageReads");
+    const auto kept = ShaderRecompiler::OutlineRepeatedSpirvRegions(module.words, nullptr, false, true);
+    validate("image read kept output", kept);
+    require(count(kept, spv::OpFunctionCall) == 0u && count(kept, spv::OpImageFetch) == 3u, "a region holding an image read was outlined into a function with keepsImageReads, as generic compute modules ask");
+    const auto arms = ShaderRecompiler::OutlineRepeatedSpirvRegions(module.words, nullptr, true, true);
+    require(count(arms, spv::OpFunctionCall) == 0u, "a region holding an image read was outlined as a shared callee with keepsImageReads");
+}
+
 void deadConstants() {
     const auto first = deadConstantModule(5u);
     const auto second = deadConstantModule(212u);
@@ -484,6 +544,52 @@ void arms() {
     require(outlined.size() < module.words.size(), "outlining the arms did not shrink the module");
 }
 
+void hoisting() {
+    Module module;
+    module.begin();
+    const auto lane = module.lane();
+    const auto selector = module.binary(spv::OpBitwiseAnd, Uint, lane, Seven);
+    std::uint32_t cases[3] = {module.id(), module.id(), module.id()};
+    const auto merge = module.id();
+    module.emit(spv::OpSelectionMerge, {merge, spv::SelectionControlMaskNone});
+    module.emit(spv::OpSwitch, {selector, merge, 0u, cases[0], 1u, cases[1], 2u, cases[2]});
+    std::uint32_t values[3] = {};
+    std::uint32_t ends[3] = {};
+    for (std::uint32_t index = 0; index < 3u; ++index) {
+        module.emit(spv::OpLabel, {cases[index]});
+        module.current = cases[index];
+        const auto shared = module.binary(spv::OpBitwiseXor, Uint, module.binary(spv::OpIMul, Uint, lane, Seven), One);
+        const auto divided = module.binary(spv::OpUDiv, Uint, lane, Seven);
+        auto value = module.binary(spv::OpIAdd, Uint, module.binary(spv::OpIAdd, Uint, shared, divided), module.load(Output, lane));
+        if (index == 2u) value = module.guarded(module.binary(spv::OpULessThan, Bool, value, Seven), value, 0u);
+        if (index == 1u) value = module.binary(spv::OpIAdd, Uint, value, module.binary(spv::OpShiftLeftLogical, Uint, lane, One));
+        values[index] = value;
+        ends[index] = module.current;
+        module.emit(spv::OpBranch, {merge});
+    }
+    module.emit(spv::OpLabel, {merge});
+    const auto joined = module.id();
+    module.emit(spv::OpPhi, {Uint, joined, values[0], ends[0], values[1], ends[1], values[2], ends[2], Zero, First});
+    module.store(Zero, joined);
+    module.end();
+    validate("hoisting input", module.words);
+    ShaderRecompiler::SpirvHoistStats stats;
+    const auto hoisted = ShaderRecompiler::HoistSelectionDuplicates(module.words, &stats);
+    validate("hoisting output", hoisted);
+    require(stats.hoisted == 2u && stats.merged == 4u, "expected the multiply and the xor to move to the switch header and their four other copies to go, got " + std::to_string(stats.hoisted) + " moved and " + std::to_string(stats.merged) + " merged");
+    require(count(hoisted, spv::OpIMul) == 1u && count(hoisted, spv::OpBitwiseXor) == 1u, "the computation repeated in every case was not kept once");
+    require(count(hoisted, spv::OpUDiv) == 3u, "a division, which may not run speculatively, left its case");
+    require(count(hoisted, spv::OpShiftLeftLogical) == 1u && count(hoisted, spv::OpLoad) == count(module.words, spv::OpLoad), "a computation of one case or a load changed");
+    std::size_t multiply = 0;
+    std::size_t header = 0;
+    for (std::size_t cursor = 5; cursor < hoisted.size(); cursor += hoisted[cursor] >> 16u) {
+        if ((hoisted[cursor] & 0xffffu) == spv::OpIMul) multiply = cursor;
+        if ((hoisted[cursor] & 0xffffu) == spv::OpSelectionMerge && header == 0u) header = cursor;
+    }
+    require(multiply != 0u && multiply < header, "the shared multiply is not in the switch header");
+    require(ShaderRecompiler::HoistSelectionDuplicates(hoisted) == hoisted, "hoisting again changed a module with nothing left to hoist");
+}
+
 void combined() {
     const auto module = repeated(4u, false);
     const auto reduced = ShaderRecompiler::OutlineRepeatedSpirvRegions(ShaderRecompiler::EliminateRedundantSpirv(module.words));
@@ -497,9 +603,11 @@ int main() {
     redundancy();
     siblings();
     outline();
+    imageReadsStayInline();
     arms();
     inlineRequests();
     combined();
+    hoisting();
     deadConstants();
     if (failed) return EXIT_FAILURE;
     std::puts("spirv shrink tests passed");

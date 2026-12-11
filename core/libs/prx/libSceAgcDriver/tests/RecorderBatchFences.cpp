@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -407,6 +408,52 @@ void HeldFirstBatch(Mode mode) {
     ExpectNoLeaks(mode);
 }
 
+void DeferredFills(Mode mode) {
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    {
+        const auto recorder = Make(mode);
+        std::atomic<int> ran{0};
+        const auto atSubmit = std::make_shared<DeferredFill>([&] { ran += 1; });
+        recorder->DeferFill(atSubmit);
+        Expect(mode, ran == 0 && !atSubmit->Done(), "a deferred fill ran before its batch was submitted or its owner released the mutex");
+        Batch(*recorder, 0);
+        Expect(mode, ran == 1 && atSubmit->Done(), "a submit did not run the deferred fill of its batch");
+        Recorder::RunThreadFills();
+        Expect(mode, ran == 1, "the owner ran again a fill the submit had already run");
+        const auto byOwner = std::make_shared<DeferredFill>([&] { ran += 10; });
+        recorder->DeferFill(byOwner);
+        Recorder::RunThreadFills();
+        Expect(mode, ran == 11 && byOwner->Done(), "the owner did not run its deferred fill");
+        Batch(*recorder, 1);
+        Expect(mode, ran == 11, "a submit ran again a fill its owner had already run");
+        std::atomic<bool> started{false};
+        std::atomic<bool> release{false};
+        const auto racing = std::make_shared<DeferredFill>([&] {
+            started = true;
+            while (!release) std::this_thread::yield();
+            ran += 100;
+        });
+        recorder->DeferFill(racing);
+        std::thread owner([&] { racing->Run(); });
+        while (!started) std::this_thread::yield();
+        std::thread unblock([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            release = true;
+        });
+        Batch(*recorder, 2);
+        Expect(mode, ran == 111 && racing->Done(), "a submit did not wait for the fill another thread was running");
+        owner.join();
+        unblock.join();
+        Expect(mode, ran == 111, "a fill ran twice when its owner and a submit raced");
+        const auto counts = Recorder::DeferredFillCounts();
+        Expect(mode, counts.deferred >= 3 && counts.ranAtSubmit >= 1 && counts.ranByOwner >= 1, "the deferred fill counters missed a fill");
+        CompleteAll();
+        static_cast<void>(recorder->Reap());
+    }
+    ExpectNoLeaks(mode);
+}
+
 void PartialPrefix(Mode mode) {
     Begin(mode);
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -547,7 +594,7 @@ void KeptBytesSettle(Mode mode) {
     const bool lockedWait = std::getenv("APS5_LOCKED_KEPT_BYTES_WAIT") != nullptr;
     const bool expectSettle = mode != Mode::NoTimeline && !lockedWait;
     constexpr auto Budget = Recorder::KeptBytesBudget;
-    constexpr auto site = AgcDriver::GuestMemory::GpuLockSite::Dispatch;
+    const auto site = std::getenv("APS5_DRAW_KEPT_BYTES_SETTLE") != nullptr ? AgcDriver::GuestMemory::GpuLockSite::Draw : AgcDriver::GuestMemory::GpuLockSite::Dispatch;
     Begin(mode);
     auto& gpu = AgcDriver::GuestMemory::GpuMutex();
     std::lock_guard hold(gpu);
@@ -603,7 +650,7 @@ void KeptBytesSettleOpenBatch(Mode mode) {
     const bool earlySwitch = std::getenv("APS5_EARLY_KEPT_BYTES_SETTLE") != nullptr && std::getenv("APS5_LOCKED_KEPT_BYTES_WAIT") == nullptr;
     const bool expectEarly = mode != Mode::NoTimeline && earlySwitch;
     constexpr auto Budget = Recorder::KeptBytesBudget;
-    constexpr auto site = AgcDriver::GuestMemory::GpuLockSite::Dispatch;
+    const auto site = std::getenv("APS5_DRAW_KEPT_BYTES_SETTLE") != nullptr ? AgcDriver::GuestMemory::GpuLockSite::Draw : AgcDriver::GuestMemory::GpuLockSite::Dispatch;
     Begin(mode);
     auto& gpu = AgcDriver::GuestMemory::GpuMutex();
     std::lock_guard hold(gpu);
@@ -746,6 +793,7 @@ int main() {
             Configuration(mode);
             ReapCost(mode);
             HeldFirstBatch(mode);
+            DeferredFills(mode);
             PartialPrefix(mode);
             TimelineWaits(mode);
             LockedSyncThrough(mode);

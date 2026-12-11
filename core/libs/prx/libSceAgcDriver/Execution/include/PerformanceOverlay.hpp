@@ -118,16 +118,31 @@ private:
     std::size_t frameNext = 0;
 };
 
+enum class OverlayShape : std::uint32_t { Rect = 0, Line = 1, RoundedBox = 2, FadeDown = 3 };
+inline constexpr std::int32_t OverlaySubpixels = 16;
+
 struct OverlayRect {
     std::int32_t x = 0;
     std::int32_t y = 0;
     std::int32_t width = 0;
     std::int32_t height = 0;
     std::uint32_t color = 0;
+    OverlayShape shape = OverlayShape::Rect;
+    std::int32_t ax = 0;
+    std::int32_t ay = 0;
+    std::int32_t bx = 0;
+    std::int32_t by = 0;
+    std::int32_t radius = 0;
 };
 
 enum class OverlayColor : std::uint32_t { Background = 0, Text = 1, Graph = 2, Panel = 3, Key = 4, Accent = 5, Field = 6 };
 inline constexpr std::size_t OverlayColorCount = 7;
+using OverlayColors = std::array<std::array<float, 4>, OverlayColorCount>;
+
+std::uint32_t OverlayTint(OverlayColor color, double opacity);
+OverlayRect OverlayLine(double ax, double ay, double bx, double by, double radius, std::uint32_t color);
+OverlayRect OverlayRoundedBox(double left, double top, double width, double height, double radius, std::uint32_t color);
+OverlayRect OverlayFadeDown(std::int32_t left, std::int32_t top, std::int32_t width, std::int32_t height, std::uint32_t color);
 
 struct OverlayMetrics {
     static constexpr std::int32_t GlyphWidth = 5;
@@ -239,6 +254,7 @@ struct OverlayLayout {
     OverlayRect bounds;
     std::vector<OverlayRect> rects;
     std::int32_t scale = 1;
+    std::optional<OverlayColors> palette;
 };
 
 const std::array<std::uint8_t, OverlayMetrics::GlyphHeight>& OverlayGlyph(char character);
@@ -267,21 +283,29 @@ std::int32_t OverlayScale(VkExtent2D extent, const OverlayContent& content, std:
 std::int32_t OverlayScaleRequest(const char* value);
 OverlayLayout LayOutOverlay(const OverlayContent& content, VkExtent2D extent, OverlayCorner corner);
 
-struct ProgressBar {
-    std::string label;
-    std::uint64_t done = 0;
-    std::uint64_t total = 0;
-    std::string status;
-};
-
 struct ProgressScreen {
     std::string title;
-    std::vector<ProgressBar> bars;
-    std::vector<std::string> notes;
+    std::string subtitle;
+    double fraction = 0;
+    std::string status;
+    std::string activity;
+    std::string notice;
+    std::string toast;
+    double toastOpacity = 0;
+    std::string hint;
+    double seconds = 0;
+    bool ready = false;
+    double fade = 0;
 };
 
-inline constexpr std::int32_t ProgressScreenColumns = 44;
+bool ProgressFontHas(char32_t code);
+double ProgressTextWidth(std::string_view text, double capHeight);
+void DrawProgressText(std::vector<OverlayRect>& rects, std::string_view text, double left, double baseline, double capHeight, double weight, std::uint32_t color);
+std::string ProgressPercentText(double fraction);
+OverlayColors ProgressScreenColors();
 OverlayLayout LayOutProgressScreen(const ProgressScreen& screen, VkExtent2D extent);
+std::vector<std::uint8_t> RasterizeOverlayLayout(const OverlayLayout& layout, VkExtent2D extent);
+OverlayColors EncodeOverlayPalette(OverlayColors palette, VkFormat format, VkColorSpaceKHR colorSpace);
 std::array<std::array<float, 4>, OverlayColorCount> OverlayPalette(VkFormat format, VkColorSpaceKHR colorSpace);
 std::array<std::array<float, 4>, OverlayColorCount> ColorblindOverlayPalette(std::array<std::array<float, 4>, OverlayColorCount> palette);
 

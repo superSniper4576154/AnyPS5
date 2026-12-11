@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CriticalPath.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
@@ -962,6 +963,7 @@ void Driver::SubmitFlip(const FlipInfo& info) {
 }
 
 void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
+    if (CriticalPath::Recording()) CriticalPath::Record(CriticalPath::Kind::SubmitBegin, queue, cpuFlip ? 1u : 0u);
     const auto receivedAt = APS5_ENABLE_TIMING_LOG ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     CheckFailure();
     require(queue == 0 || (queue >= 0x20 && queue < SubmissionQueueEnd), "unsupported compute queue");
@@ -1058,8 +1060,11 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
         }
         if (!submission.flips.empty()) ++flipSubmissionsOfThread();
         if (submission.rewindTail != nullptr) noteTailRead(nullptr, queue, submission.rewindTail);
+        const auto submittedWords = submission.commands.size();
+        const bool submittedFlip = !submission.flips.empty();
         enqueue(std::move(submission));
         ++accepted;
+        if (CriticalPath::Recording()) CriticalPath::Record(CriticalPath::Kind::Submit, queue, accepted, submittedWords, submittedFlip ? 1u : 0u);
     }
     changed.notify_all();
     if (capture != nullptr) writeCaptured(*this, *capture, captured);
@@ -1083,6 +1088,7 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
         CheckFailure();
     }
     holdFlipBehindWork(earlierFlipWork);
+    if (CriticalPath::Recording()) CriticalPath::Record(CriticalPath::Kind::SubmitEnd, queue, cpuFlip ? 1u : 0u);
 }
 
 void Driver::SuspendPoint() {

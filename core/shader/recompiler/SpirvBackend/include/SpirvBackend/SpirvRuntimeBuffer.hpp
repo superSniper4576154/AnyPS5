@@ -7,6 +7,19 @@
 namespace ShaderRecompiler {
 
 void PlanFaultCheckDominators(SpirvEmitterState& state, const IrProgram& program);
+std::uint64_t LeanBufferSwitches();
+bool LeanBufferProgramActive();
+std::uint64_t LeanBufferKeyBits(std::uint64_t codeAddress);
+class LeanBufferProgramScope {
+public:
+    explicit LeanBufferProgramScope(std::uint64_t codeAddress);
+    ~LeanBufferProgramScope();
+    LeanBufferProgramScope(const LeanBufferProgramScope&) = delete;
+    LeanBufferProgramScope& operator=(const LeanBufferProgramScope&) = delete;
+
+private:
+    std::uint64_t previous;
+};
 std::uint32_t EmitRuntimeBufferLoad(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t components);
 void EmitRuntimeBufferStore(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t components);
 std::uint32_t EmitRuntimeScalarBufferLoad(SpirvValueEmitContext& context, const IrValue& instruction);

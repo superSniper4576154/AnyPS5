@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelinePreload.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "Optimization/RequestMemoryView.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
@@ -21,6 +22,7 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -55,6 +57,7 @@ constexpr std::uint32_t RecipeFormat = 1u;
 constexpr std::uint64_t MaximumTextBytes = 256ull << 20u;
 constexpr std::size_t MaximumKeys = 1u << 16u;
 constexpr const char* RecipeExtension = ".ahead";
+constexpr const char* ProgramFolder = "programs";
 
 static_assert(sizeof(RecipeHeader) == 88 && std::is_trivially_copyable_v<RecipeHeader>);
 
@@ -100,6 +103,20 @@ bool Valid(const RecipeHeader& header) {
     return header.magic == RecipeMagic && header.format == RecipeFormat && header.textBytes != 0 && header.textBytes <= MaximumTextBytes && header.payloadBytes != 0 && header.payloadBytes <= MaximumTextBytes;
 }
 
+bool RecordedByThisVersion(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) return false;
+    RecipeHeader header;
+    file.read(reinterpret_cast<char*>(&header), sizeof(header));
+    return file && Valid(header) && header.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion();
+}
+
+std::uint64_t IdentityName(const ShaderRecompiler::PipelineIdentity& identity) {
+    auto value = (identity.low ^ 0x9e3779b97f4a7c15ull) * 0xbf58476d1ce4e5b9ull;
+    value = (value ^ (value >> 31u) ^ identity.high) * 0x94d049bb133111ebull;
+    return value ^ (value >> 29u);
+}
+
 class Recorder {
 public:
     static Recorder& Instance() {
@@ -107,11 +124,11 @@ public:
         return *recorder;
     }
 
-    void Submit(std::shared_ptr<const DriverDetail::OwnedRecompileRequest> request, std::uint64_t address, std::uint64_t words, ShaderRecompiler::PipelineIdentity identity) {
+    void Submit(std::shared_ptr<const DriverDetail::OwnedRecompileRequest> request, std::uint64_t address, std::uint64_t words, ShaderRecompiler::PipelineIdentity identity, bool program) {
         const auto sequence = nextSequence.fetch_add(1, std::memory_order_relaxed);
         {
             std::lock_guard lock(mutex);
-            queue.push_back({std::move(request), address, words, identity, sequence});
+            queue.push_back({std::move(request), address, words, identity, sequence, program});
         }
         wake.notify_one();
     }
@@ -134,6 +151,7 @@ private:
         std::uint64_t words;
         ShaderRecompiler::PipelineIdentity identity;
         std::uint64_t sequence;
+        bool program;
     };
 
     Recorder() { Libc::StartHostThread([this] { run(); }).detach(); }
@@ -163,8 +181,14 @@ private:
     }
 
     void write(const Pending& pending) {
-        const auto directory = Directory();
-        if (directory.empty()) return;
+        const auto recipes = Directory();
+        if (recipes.empty()) return;
+        const auto directory = pending.program ? ProgramDirectory(recipes) : recipes;
+        std::string programName;
+        if (pending.program) {
+            programName = ProgramStem(ProgramCodeKey(pending.request->request), pending.identity);
+            if (RecordedByThisVersion(directory / (programName + RecipeExtension))) return;
+        }
         const auto text = ShaderRecompiler::RequestSerializer{}.Serialize(pending.request->request);
         if (text.empty() || text.size() > MaximumTextBytes) return;
         RecipeHeader header;
@@ -178,7 +202,7 @@ private:
         const auto bytes = EncodeRecipe(header, text);
         std::error_code error;
         std::filesystem::create_directories(directory, error);
-        const auto name = HexName(ShaderRecompiler::HashBytes(std::as_bytes(std::span(text.data(), text.size()))));
+        const auto name = pending.program ? programName : HexName(ShaderRecompiler::HashBytes(std::as_bytes(std::span(text.data(), text.size()))));
         const auto path = directory / (name + RecipeExtension);
         auto temporary = directory / (name + ".tmp." + std::to_string(ProcessRunId()) + "." + std::to_string(pending.sequence));
         {
@@ -249,6 +273,10 @@ public:
         counters.identityMatched = identityMatched.load(std::memory_order_relaxed);
         counters.identityDiffered = identityDiffered.load(std::memory_order_relaxed);
         counters.pruned = pruned.load(std::memory_order_relaxed);
+        counters.programs = programs.load(std::memory_order_relaxed);
+        counters.programRecipes = programRecipes.load(std::memory_order_relaxed);
+        counters.derived = derived.load(std::memory_order_relaxed);
+        counters.duplicates = duplicates.load(std::memory_order_relaxed);
         counters.heldPeakBytes = heldPeak.load(std::memory_order_relaxed);
         counters.ms = ms.load(std::memory_order_relaxed);
         return counters;
@@ -257,6 +285,8 @@ public:
 private:
     void start() {
         started = std::chrono::steady_clock::now();
+        gate = work ? nullptr : Graphics::PreloadConcurrency();
+        if (gate != nullptr) gate->AddWorkers(workerCount);
         workers.reserve(workerCount);
         for (unsigned index = 0; index < workerCount; ++index) workers.push_back(Libc::StartHostThread([this, index] { run(index); }));
     }
@@ -284,9 +314,15 @@ private:
             for (std::size_t index = 0; index < listed.size(); ++index) {
                 if (!removed.contains(index)) kept.push_back(std::move(listed[index]));
             }
-            const auto plan = PlanReplay(kept, ShaderRecompiler::ShaderDiskCache::SourceVersion(), settings);
-            for (const auto index : plan.order) order.push_back(kept[index]);
-            carryover = plan.carryover;
+            if (GenericPrograms()) {
+                planPrograms();
+            } else {
+                const auto plan = PlanReplay(kept, ShaderRecompiler::ShaderDiskCache::SourceVersion(), settings);
+                for (const auto index : plan.order) order.push_back(kept[index]);
+                carryover = plan.carryover;
+                if (carryover != 0) std::fprintf(stderr, "[compute-ahead] this recompiler recorded no recipe yet: the %zu newest recipes of source version %016llx go first, on %u threads at normal priority (APS5_COMPUTE_AHEAD_CARRYOVER=0 turns this off)\n", carryover, static_cast<unsigned long long>(plan.fromVersion), workerCount);
+            }
+            if (Graphics::PreloadRequested()) arrangeForPreload();
             recipes.store(order.size(), std::memory_order_relaxed);
             std::uint64_t bytes = 0;
             std::uint64_t slow = 0;
@@ -294,11 +330,128 @@ private:
                 bytes += file.bytes;
                 if (file.header.words >= settings.slowWords) ++slow;
             }
-            if (!order.empty()) std::fprintf(stderr, "[compute-ahead] %zu recipes (%.1f MiB, %llu of at least %llu SPIR-V words, %llu pruned) from %s; building them ahead on %u threads, at most %.0f MiB of SPIR-V at once\n", order.size(), static_cast<double>(bytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(slow), static_cast<unsigned long long>(settings.slowWords), static_cast<unsigned long long>(excess.size()), directory.string().c_str(), settings.threads, static_cast<double>(settings.budgetBytes) / (1024.0 * 1024.0));
-            if (carryover != 0) std::fprintf(stderr, "[compute-ahead] this recompiler recorded no recipe yet: the %zu newest recipes of source version %016llx go first, on %u threads at normal priority (APS5_COMPUTE_AHEAD_CARRYOVER=0 turns this off)\n", carryover, static_cast<unsigned long long>(plan.fromVersion), workerCount);
+            if (!order.empty()) std::fprintf(stderr, "[compute-ahead] %zu %s (%.1f MiB, %llu of at least %llu SPIR-V words, %llu pruned) from %s; building them ahead on %u threads, at most %.0f MiB of SPIR-V at once\n", order.size(), GenericPrograms() ? "generic programs" : "recipes", static_cast<double>(bytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(slow), static_cast<unsigned long long>(settings.slowWords), static_cast<unsigned long long>(excess.size()), directory.string().c_str(), settings.threads, static_cast<double>(settings.budgetBytes) / (1024.0 * 1024.0));
         } catch (const std::exception& error) {
             std::fprintf(stderr, "[compute-ahead] cannot list %s: %s\n", directory.string().c_str(), error.what());
         }
+    }
+
+    static std::string preloadName(const RecipeFile& file) {
+        return IsProgramRecipe(file.path) ? std::string(ProgramFolder) + "/" + file.path.stem().string() : file.path.stem().string();
+    }
+
+    bool coveredByJournal(const RecipeFile& file, std::uint64_t version) const {
+        return !settings.sameVersion && journalCovers && file.header.sourceVersion == version && (!GenericPrograms() || IsProgramRecipe(file.path));
+    }
+
+    void planPrograms() {
+        auto plan = PlanPrograms(directory, ShaderRecompiler::ShaderDiskCache::SourceVersion());
+        for (const auto& path : plan.superseded) {
+            std::error_code error;
+            std::filesystem::remove(path, error);
+        }
+        for (auto& source : plan.sources) order.push_back(std::move(source.file));
+        carryover = 0;
+        programs.store(order.size(), std::memory_order_relaxed);
+        programRecipes.store(plan.programRecipes, std::memory_order_relaxed);
+        derived.store(plan.derived, std::memory_order_relaxed);
+        pruned.fetch_add(plan.superseded.size(), std::memory_order_relaxed);
+        if (const auto split = VulkanDevice::GenericComputeSplit(); split.active) {
+            std::size_t selected = 0;
+            std::size_t unreadable = 0;
+            for (const auto& file : order) {
+                std::vector<std::byte> bytes;
+                Recipe recipe;
+                try {
+                    if (!ReadFile(file.path, bytes) || !DecodeRecipe(bytes, recipe)) throw std::runtime_error("unreadable");
+                    const auto deserialized = ShaderRecompiler::RequestSerializer{}.Deserialize(recipe.text);
+                    if (VulkanDevice::GenericComputeSelects(VulkanDevice::GenericProgramHash(deserialized.request.shader.code))) ++selected;
+                } catch (const std::exception&) {
+                    ++unreadable;
+                }
+            }
+            std::fprintf(stderr, "[generic-split] bits %u residue %llu%s: generic for %zu of %zu planned programs (%zu unreadable)\n", split.bits, static_cast<unsigned long long>(split.residue), split.invert ? " inverted" : "", selected, order.size(), unreadable);
+        }
+        std::fprintf(stderr, "[compute-ahead] APS5_GENERIC_COMPUTE: %zu programs, one generic pipeline each: %llu from program recipes, %llu derived from one of the %llu snapshot recipes of programs without a program recipe (%llu snapshot recipes of recorded programs left out); %zu program recipes of older recompilers superseded\n", order.size(), static_cast<unsigned long long>(plan.programRecipes), static_cast<unsigned long long>(plan.derived), static_cast<unsigned long long>(plan.snapshotRecipes), static_cast<unsigned long long>(plan.coveredSnapshots), plan.superseded.size());
+    }
+
+    bool claim(const ShaderRecompiler::RecompileResult& result) {
+        const auto identity = Graphics::DescribedPipelineIdentity(result);
+        std::lock_guard lock(claimMutex);
+        if (claimed.emplace(identity.low, identity.high).second) return true;
+        duplicates.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+
+    bool comparesIdentity(const RecipeFile& file) const {
+        return !GenericPrograms() || IsProgramRecipe(file.path);
+    }
+
+    void arrangeForPreload() {
+        const auto version = ShaderRecompiler::ShaderDiskCache::SourceVersion();
+        std::uint64_t remembered = 0;
+        std::uint64_t ranked = 0;
+        std::uint64_t giants = 0;
+        std::uint64_t words = 0;
+        std::uint64_t planned = 0;
+        const auto arrange = [&](std::size_t from, std::size_t to) {
+            std::vector<RecipeFile> kept;
+            std::vector<Graphics::PreloadOrderItem> items;
+            for (std::size_t at = from; at < to; ++at) {
+                auto& file = order[at];
+                if (Graphics::PreloadSkipped(preloadName(file))) {
+                    ++remembered;
+                    continue;
+                }
+                Graphics::PreloadOrderItem item;
+                item.words = file.header.words;
+                if (file.header.identityLow != 0 || file.header.identityHigh != 0) item.firstUse = Graphics::PreloadComputeFirstUse(file.header.identityLow, file.header.identityHigh);
+                if (!coveredByJournal(file, version)) {
+                    ++planned;
+                    words += item.words;
+                    if (item.words >= Graphics::PreloadGiantWords) ++giants;
+                    if (item.firstUse) ++ranked;
+                }
+                items.push_back(item);
+                kept.push_back(std::move(file));
+            }
+            std::vector<RecipeFile> arranged;
+            arranged.reserve(kept.size());
+            for (const auto index : Graphics::PreloadOrder(items)) arranged.push_back(std::move(kept[index]));
+            return arranged;
+        };
+        auto first = arrange(0, carryover);
+        auto rest = arrange(carryover, order.size());
+        carryover = first.size();
+        order = std::move(first);
+        order.insert(order.end(), std::make_move_iterator(rest.begin()), std::make_move_iterator(rest.end()));
+        recipes.store(order.size(), std::memory_order_relaxed);
+        auto& progress = Graphics::PreloadProgressState();
+        progress.Plan(planned, giants, words);
+        progress.Remembered(remembered);
+        std::fprintf(stderr, "[preload] compute %s: %llu to build (%llu giants of at least %llu SPIR-V words, %.1f million words), %llu in the order earlier runs first used them and the rest largest first; %llu skipped as failing in an earlier run\n", GenericPrograms() ? "programs (one generic pipeline each, APS5_GENERIC_COMPUTE)" : "recipes", static_cast<unsigned long long>(planned), static_cast<unsigned long long>(giants), static_cast<unsigned long long>(Graphics::PreloadGiantWords), static_cast<double>(words) / 1e6, static_cast<unsigned long long>(ranked), static_cast<unsigned long long>(remembered));
+        std::fflush(stderr);
+    }
+
+    void replayForPreload(const RecipeFile& file, std::uint64_t version) {
+        if (coveredByJournal(file, version)) {
+            sameVersion.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        const Graphics::PreloadGate::Hold hold(gate, cancelled);
+        const auto name = preloadName(file);
+        Graphics::PreloadBegin(name);
+        auto outcome = Graphics::PreloadOutcome::Refused;
+        try {
+            outcome = replay(file, version);
+            if (outcome == Graphics::PreloadOutcome::Failed) Graphics::PreloadFailed(name, file.header.address, "the recompiler returned no shader for the recipe");
+        } catch (const std::exception& error) {
+            failed.fetch_add(1, std::memory_order_relaxed);
+            outcome = Graphics::PreloadOutcome::Failed;
+            Graphics::PreloadFailed(name, file.header.address, *error.what() != '\0' ? error.what() : "unknown error");
+        }
+        Graphics::PreloadEnd(name);
+        Graphics::PreloadProgressState().Finish(file.header.words, outcome, std::chrono::steady_clock::now());
     }
 
     void run(unsigned index) {
@@ -317,6 +470,7 @@ private:
         bool lowered = false;
         if (carryover == 0) {
             if (extra) {
+                if (gate != nullptr) gate->RemoveWorker();
                 if (active.fetch_sub(1, std::memory_order_acq_rel) == 1) finish();
                 return;
             }
@@ -334,14 +488,19 @@ private:
                 lowerPriority();
                 lowered = true;
             }
+            if (Graphics::PreloadRequested()) {
+                replayForPreload(order[next], version);
+                continue;
+            }
             try {
-                replay(order[next], version);
+                static_cast<void>(replay(order[next], version));
             } catch (const std::exception& error) {
                 failed.fetch_add(1, std::memory_order_relaxed);
                 static std::atomic<unsigned> reported{0};
                 if (reported.fetch_add(1) < 8) std::fprintf(stderr, "[compute-ahead] %s failed: %s\n", order[next].path.filename().string().c_str(), error.what());
             }
         }
+        if (gate != nullptr) gate->RemoveWorker();
         if (active.fetch_sub(1, std::memory_order_acq_rel) == 1) finish();
     }
 
@@ -366,6 +525,7 @@ private:
         std::fprintf(stderr, "[compute-ahead] %llu recipes: %llu pipelines built ahead, %llu already present, %llu recorded by this recompiler left to the journal, %llu undecodable, %llu failed, in %.0f ms on %u threads; recorded identity matched %llu and differed %llu; at most %.1f MiB of SPIR-V held\n",
                      static_cast<unsigned long long>(counters.recipes), static_cast<unsigned long long>(counters.built), static_cast<unsigned long long>(counters.present), static_cast<unsigned long long>(counters.sameVersion), static_cast<unsigned long long>(counters.undecodable), static_cast<unsigned long long>(counters.failed),
                      counters.ms, settings.threads, static_cast<unsigned long long>(counters.identityMatched), static_cast<unsigned long long>(counters.identityDiffered), static_cast<double>(counters.heldPeakBytes) / (1024.0 * 1024.0));
+        if (GenericPrograms()) std::fprintf(stderr, "[compute-ahead] APS5_GENERIC_COMPUTE: %llu programs planned, %llu built, %llu already present, %llu with the generic pipeline of another program source\n", static_cast<unsigned long long>(counters.programs), static_cast<unsigned long long>(counters.built), static_cast<unsigned long long>(counters.present - std::min(counters.present, counters.duplicates)), static_cast<unsigned long long>(counters.duplicates));
     }
 
     struct Held {
@@ -381,32 +541,40 @@ private:
         std::uint64_t bytes;
     };
 
-    void replay(const RecipeFile& file, std::uint64_t version) {
-        if (!settings.sameVersion && journalCovers && file.header.sourceVersion == version) {
+    Graphics::PreloadOutcome replay(const RecipeFile& file, std::uint64_t version) {
+        if (coveredByJournal(file, version)) {
             sameVersion.fetch_add(1, std::memory_order_relaxed);
-            return;
+            return Graphics::PreloadOutcome::Refused;
         }
         std::vector<std::byte> bytes;
         Recipe recipe;
         if (!ReadFile(file.path, bytes) || !DecodeRecipe(bytes, recipe)) {
             undecodable.fetch_add(1, std::memory_order_relaxed);
-            return;
+            return Graphics::PreloadOutcome::Refused;
         }
         bytes = {};
         LearnSiblings(device, file);
         const auto rebuilt = Rebuild(device, recipe);
         if (rebuilt.result == nullptr) {
             failed.fetch_add(1, std::memory_order_relaxed);
-            return;
+            return Graphics::PreloadOutcome::Failed;
         }
-        if (rebuilt.identityKnown) (rebuilt.identityMatches ? identityMatched : identityDiffered).fetch_add(1, std::memory_order_relaxed);
+        if (rebuilt.identityKnown && comparesIdentity(file)) (rebuilt.identityMatches ? identityMatched : identityDiffered).fetch_add(1, std::memory_order_relaxed);
+        if (GenericPrograms()) {
+            if (!IsProgramRecipe(file.path) && rebuilt.generic) static_cast<void>(WriteProgramRecipe(directory, recipe, *rebuilt.result));
+            if (!claim(*rebuilt.result)) {
+                present.fetch_add(1, std::memory_order_relaxed);
+                return Graphics::PreloadOutcome::Stored;
+            }
+        }
         if (device.HasComputePipeline(*rebuilt.result)) {
             present.fetch_add(1, std::memory_order_relaxed);
-            return;
+            return Graphics::PreloadOutcome::Stored;
         }
         const Held held(*this, rebuilt.result->spirv.size() * sizeof(std::uint32_t));
         device.PrebuildComputePipeline(*rebuilt.result, recipe.header.address, &budget);
         built.fetch_add(1, std::memory_order_relaxed);
+        return Graphics::PreloadOutcome::Compiled;
     }
 
     void carryOut(const RecipeFile& file) {
@@ -421,7 +589,8 @@ private:
             LearnSiblings(device, file);
             const auto rebuilt = Rebuild(device, recipe);
             if (rebuilt.result == nullptr) throw std::runtime_error("the recompiler returned no result");
-            if (rebuilt.identityKnown) (rebuilt.identityMatches ? identityMatched : identityDiffered).fetch_add(1, std::memory_order_relaxed);
+            if (rebuilt.identityKnown && comparesIdentity(file)) (rebuilt.identityMatches ? identityMatched : identityDiffered).fetch_add(1, std::memory_order_relaxed);
+            if (GenericPrograms() && rebuilt.generic && work->compile && !IsProgramRecipe(file.path)) static_cast<void>(WriteProgramRecipe(file.path.parent_path(), recipe, *rebuilt.result));
             const auto& shader = *rebuilt.result;
             result.words = shader.spirv.size();
             result.identity = Graphics::DescribedPipelineIdentity(shader);
@@ -459,10 +628,13 @@ private:
     std::atomic<bool> finished{false};
     std::atomic<bool> cancelled{false};
     std::chrono::steady_clock::time_point started;
-    std::atomic<std::uint64_t> recipes{0}, sameVersion{0}, undecodable{0}, failed{0}, present{0}, built{0}, identityMatched{0}, identityDiffered{0}, pruned{0};
+    std::atomic<std::uint64_t> recipes{0}, sameVersion{0}, undecodable{0}, failed{0}, present{0}, built{0}, identityMatched{0}, identityDiffered{0}, pruned{0}, programs{0}, programRecipes{0}, derived{0}, duplicates{0};
+    std::mutex claimMutex;
+    std::set<std::pair<std::uint64_t, std::uint64_t>> claimed;
     std::atomic<std::uint64_t> held{0}, heldPeak{0};
     std::atomic<double> ms{0};
     std::optional<Work> work;
+    Graphics::PreloadGate* gate = nullptr;
 };
 
 }
@@ -646,9 +818,148 @@ std::filesystem::path Directory() {
 #endif
 }
 
-bool ShouldRecord(std::uint64_t key, const ShaderRecompiler::RecompileResult& result) {
+std::filesystem::path ProgramDirectory(const std::filesystem::path& recipes) {
+    return recipes.empty() ? recipes : recipes / ProgramFolder;
+}
+
+bool GenericPrograms() {
+    return ShaderRecompiler::GenericComputeRequested();
+}
+
+bool IsProgramRecipe(const std::filesystem::path& path) {
+    return path.parent_path().filename() == ProgramFolder && ProgramStemCodeKey(path.stem().string()).has_value();
+}
+
+std::uint64_t ProgramCodeKey(const ShaderRecompiler::RecompileRequest& request) {
+    std::vector<std::uint64_t> key;
+    ShaderRecompiler::BuildPreparedShaderKey(request, key);
+    key.push_back((request.context.convertedSamples ? 1u : 0u) | (request.context.layerRowSamples ? 2u : 0u) | (ShaderRecompiler::UnsignedPacked32ModesWanted(request.context) ? 4u : 0u));
+    auto hash = ShaderRecompiler::HashBytes(std::as_bytes(std::span(key)));
+    hash = ShaderRecompiler::HashBytes(std::as_bytes(request.shader.code), hash);
+    return ShaderRecompiler::HashBytes(request.shader.header, hash);
+}
+
+std::string ProgramStem(std::uint64_t codeKey, const ShaderRecompiler::PipelineIdentity& identity) {
+    return HexName(codeKey) + "-" + HexName(IdentityName(identity));
+}
+
+std::optional<std::uint64_t> ProgramStemCodeKey(std::string_view stem) {
+    if (stem.size() != 33 || stem[16] != '-') return std::nullopt;
+    const auto hex = [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); };
+    if (!std::ranges::all_of(stem.substr(0, 16), hex) || !std::ranges::all_of(stem.substr(17), hex)) return std::nullopt;
+    return std::strtoull(std::string(stem.substr(0, 16)).c_str(), nullptr, 16);
+}
+
+ProgramPlan PlanPrograms(const std::filesystem::path& recipes, std::uint64_t version) {
+    ProgramPlan plan;
+    const auto newer = [](const RecipeFile& a, const RecipeFile& b) {
+        if (a.header.runId != b.header.runId) return a.header.runId > b.header.runId;
+        if (a.header.sequence != b.header.sequence) return a.header.sequence < b.header.sequence;
+        return a.path < b.path;
+    };
+    std::map<std::uint64_t, std::vector<RecipeFile>> byCode;
+    for (auto& file : ListRecipes(ProgramDirectory(recipes))) {
+        const auto code = ProgramStemCodeKey(file.path.stem().string());
+        if (code) byCode[*code].push_back(std::move(file));
+    }
+    std::set<std::uint64_t> covered;
+    for (auto& [code, files] : byCode) {
+        std::ranges::sort(files, newer);
+        const auto current = std::ranges::find_if(files, [&](const RecipeFile& file) { return file.header.sourceVersion == version; });
+        const auto chosen = current != files.end() ? version : files.front().header.sourceVersion;
+        for (auto& file : files) {
+            if (file.header.sourceVersion != chosen) {
+                plan.superseded.push_back(file.path);
+                continue;
+            }
+            covered.insert(file.header.address);
+            ProgramSource source;
+            source.name = std::string(ProgramFolder) + "/" + file.path.stem().string();
+            source.program = true;
+            source.file = std::move(file);
+            plan.sources.push_back(std::move(source));
+            ++plan.programRecipes;
+        }
+    }
+    std::map<std::uint64_t, RecipeFile> byAddress;
+    for (auto& file : ListRecipes(recipes)) {
+        if (covered.contains(file.header.address)) {
+            ++plan.coveredSnapshots;
+            continue;
+        }
+        ++plan.snapshotRecipes;
+        auto [found, inserted] = byAddress.try_emplace(file.header.address, file);
+        if (!inserted && newer(file, found->second)) found->second = std::move(file);
+    }
+    for (auto& [address, file] : byAddress) {
+        ProgramSource source;
+        source.name = file.path.stem().string();
+        source.file = std::move(file);
+        plan.sources.push_back(std::move(source));
+        ++plan.derived;
+    }
+    OrderPrograms(plan.sources);
+    return plan;
+}
+
+void OrderPrograms(std::vector<ProgramSource>& sources) {
+    std::vector<Graphics::PreloadOrderItem> items;
+    items.reserve(sources.size());
+    for (const auto& source : sources) {
+        Graphics::PreloadOrderItem item;
+        item.words = source.file.header.words;
+        if (source.file.header.identityLow != 0 || source.file.header.identityHigh != 0) item.firstUse = Graphics::PreloadComputeFirstUse(source.file.header.identityLow, source.file.header.identityHigh);
+        items.push_back(item);
+    }
+    std::vector<ProgramSource> ordered;
+    ordered.reserve(sources.size());
+    for (const auto index : Graphics::PreloadOrder(items)) ordered.push_back(std::move(sources[index]));
+    sources = std::move(ordered);
+}
+
+std::function<bool(const ShaderRecompiler::PipelineIdentity&)> ProgramJournalFilter(const std::filesystem::path& recipes, std::uint64_t version) {
+    auto identities = std::make_shared<std::set<std::pair<std::uint64_t, std::uint64_t>>>();
+    for (const auto& file : ListRecipes(ProgramDirectory(recipes))) {
+        if (file.header.sourceVersion == version && ProgramStemCodeKey(file.path.stem().string())) identities->emplace(file.header.identityLow, file.header.identityHigh);
+    }
+    return [identities](const ShaderRecompiler::PipelineIdentity& identity) { return identities->contains({identity.low, identity.high}); };
+}
+
+bool WriteProgramRecipe(const std::filesystem::path& recipes, const Recipe& recipe, const ShaderRecompiler::RecompileResult& generic) {
+    try {
+        const auto directory = ProgramDirectory(recipes);
+        if (directory.empty()) return false;
+        const auto deserialized = ShaderRecompiler::RequestSerializer{}.Deserialize(recipe.text);
+        const auto identity = Graphics::DescribedPipelineIdentity(generic);
+        const auto name = ProgramStem(ProgramCodeKey(deserialized.request), identity);
+        const auto path = directory / (name + RecipeExtension);
+        if (RecordedByThisVersion(path)) return false;
+        auto header = recipe.header;
+        header.sourceVersion = ShaderRecompiler::ShaderDiskCache::SourceVersion();
+        header.runId = ProcessRunId();
+        header.words = generic.spirv.size();
+        header.identityLow = identity.low;
+        header.identityHigh = identity.high;
+        const auto bytes = EncodeRecipe(header, recipe.text);
+        std::error_code error;
+        std::filesystem::create_directories(directory, error);
+        if (!ShaderRecompiler::WriteFileAtomically(path, bytes)) throw std::runtime_error("cannot write " + path.string());
+        return true;
+    } catch (const std::exception& error) {
+        static std::atomic<unsigned> reported{0};
+        if (reported.fetch_add(1) < 4) std::fprintf(stderr, "[compute-ahead] cannot record a program recipe: %s\n", error.what());
+        return false;
+    }
+}
+
+bool ShouldRecord(std::uint64_t key, const ShaderRecompiler::RecompileResult& result, bool generic) {
     const auto& settings = CurrentSettings();
     const auto words = result.spirv.size();
+    if (GenericPrograms() && generic) {
+        if (!settings.enabled || words == 0) return false;
+        const auto identity = Graphics::DescribedPipelineIdentity(result);
+        return Recorder::Instance().Remember(IdentityName(identity) ^ 0x70726f6772616d00ull);
+    }
     if (!settings.enabled || words < settings.minimumWords || words == 0) return false;
     const auto identity = Graphics::DescribedPipelineIdentity(result);
     auto variant = (key ^ identity.low) * 0x9e3779b97f4a7c15ull;
@@ -656,9 +967,9 @@ bool ShouldRecord(std::uint64_t key, const ShaderRecompiler::RecompileResult& re
     return Recorder::Instance().Remember(variant ^ (variant >> 31u));
 }
 
-void Record(std::shared_ptr<const DriverDetail::OwnedRecompileRequest> request, std::uint64_t address, const ShaderRecompiler::RecompileResult& result) {
+void Record(std::shared_ptr<const DriverDetail::OwnedRecompileRequest> request, std::uint64_t address, const ShaderRecompiler::RecompileResult& result, bool generic) {
     if (request == nullptr) return;
-    Recorder::Instance().Submit(std::move(request), address, result.spirv.size(), Graphics::DescribedPipelineIdentity(result));
+    Recorder::Instance().Submit(std::move(request), address, result.spirv.size(), Graphics::DescribedPipelineIdentity(result), GenericPrograms() && generic);
 }
 
 void Flush() {
@@ -749,7 +1060,8 @@ void LearnRequest(ShaderRecompiler::RecompileRequest request) {
 void LearnRecipe(const VulkanDevice& device, const Recipe& recipe) {
     const auto deserialized = ShaderRecompiler::RequestSerializer{}.Deserialize(recipe.text);
     auto request = deserialized.request;
-    request.target = device.ComputeTarget(request.context.waveSize);
+    static_cast<void>(VulkanDevice::GenericComputeFor(request.shader.code, request.shader.codeAddress != 0 ? request.shader.codeAddress : recipe.header.address));
+    request.target = device.ComputeTarget(request.context.waveSize, 0, request.shader.code);
     if (!request.target.runtimeBufferFields) return;
     LearnRequest(request);
 }
@@ -774,8 +1086,10 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> MaterializeRequest(Shad
 Rebuilt Rebuild(const VulkanDevice& device, const Recipe& recipe) {
     const auto deserialized = ShaderRecompiler::RequestSerializer{}.Deserialize(recipe.text);
     auto request = deserialized.request;
-    request.target = device.ComputeTarget(request.context.waveSize);
+    static_cast<void>(VulkanDevice::GenericComputeFor(request.shader.code, request.shader.codeAddress != 0 ? request.shader.codeAddress : recipe.header.address));
+    request.target = device.ComputeTarget(request.context.waveSize, 0, request.shader.code);
     Rebuilt rebuilt;
+    rebuilt.generic = request.target.genericCompute;
     rebuilt.result = MaterializeRequest(request);
     if (rebuilt.result != nullptr && recipe.header.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion()) {
         const auto identity = Graphics::DescribedPipelineIdentity(*rebuilt.result);

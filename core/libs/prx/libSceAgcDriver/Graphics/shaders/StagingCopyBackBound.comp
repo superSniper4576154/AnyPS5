@@ -2,7 +2,7 @@
 
 layout(local_size_x = 64) in;
 layout(set = 0, binding = 0, std430) readonly buffer Result { uint words[]; } result;
-layout(set = 0, binding = 1, std430) readonly buffer Snapshot { uint words[]; } snapshot;
+layout(set = 0, binding = 1, std430) buffer Snapshot { uint words[]; } snapshot;
 layout(set = 0, binding = 2, std430) buffer Target { uint words[]; } target;
 layout(set = 0, binding = 3, std430) buffer Counter { uint words[]; } counter;
 layout(push_constant) uniform Parameters {
@@ -37,13 +37,18 @@ void main() {
         value = result.words[parameters.resultBase + index];
         before = snapshot.words[parameters.snapshotBase + index];
         changed = differingBytes(value ^ before);
-        if (changed != 0u || parameters.always != 0u) atomicOr(lineChanged[lane / LineWords], 1u);
+        if (changed != 0u || (parameters.always & 1u) != 0u) atomicOr(lineChanged[lane / LineWords], 1u);
+        if (changed != 0u && (parameters.always & 2u) != 0u) snapshot.words[parameters.snapshotBase + index] = value;
+    }
+    if ((parameters.always & 4u) != 0u) {
+        if (inside && changed != 0u) target.words[parameters.targetBase + index] = value;
+        return;
     }
     barrier();
     if (!inside || lineChanged[lane / LineWords] == 0u) return;
     uint held = target.words[parameters.targetBase + index];
     uint kept = differingBytes(held ^ before);
-    uint stored = parameters.always != 0u ? 0xffffffffu : changed & ~kept;
+    uint stored = (parameters.always & 1u) != 0u ? 0xffffffffu : changed & ~kept;
     target.words[parameters.targetBase + index] = (held & ~stored) | (value & stored);
     if (parameters.counting != 0u && (changed & kept) != 0u) atomicAdd(counter.words[0], 1u);
 }

@@ -2687,6 +2687,18 @@ std::shared_ptr<ShaderResources> commitDrawAhead(const Context& context, const S
 
 ResolvedResources resolveDrawResources(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, std::uint64_t indexBytes, bool recordable, const DrawPlan& plan, DrawOutcome& outcome, DrawTimer& timer, DrawAhead* ahead) {
     const GuestMemory::GpuWaitScope waitScope("draw resources");
+    const auto deferredIndex = Recorder::DeferredWaitAt("draw-resources");
+    if (Recorder::DrawsWaitForStoringLeases()) Recorder::WaitStoringLeasesBeforeDraw();
+    static const bool traceDeferred = std::getenv("APS5_TRACE_DEFER_GPU_WAIT") != nullptr;
+    if (traceDeferred) {
+        std::string variants;
+        for (const auto& shader : shaders) {
+            char text[48];
+            std::snprintf(text, sizeof(text), " %u:%llx", static_cast<unsigned>(shader.stage), static_cast<unsigned long long>(shader.program != nullptr ? shader.program->variantId : 0));
+            variants += text;
+        }
+        std::fprintf(stderr, "[defer-draw] indexed %d indirect %d count %u instances %u variants%s\n", draw.indexed ? 1 : 0, draw.indirect.has_value() ? 1 : 0, draw.indexCount, draw.instanceCount, variants.c_str());
+    }
     ResolvedResources resolved;
     APS5_LOG_CHARS_OUT_DEBUG("Creating ShaderResources");
     // A recordable draw whose stages' compiled content repeats an earlier one binds that build's
@@ -2803,6 +2815,7 @@ ResolvedResources resolveDrawResources(const Context& context, const State& stat
     if (reuse.has_value()) countAddressDrawReuse(*reuse);
     timer.phase(PhaseResources);
     APS5_LOG_CHARS_OUT_DEBUG("ShaderResources created");
+    if (traceDeferred && deferredIndex == 0 && resolved.resources != nullptr) std::fprintf(stderr, "[defer-draw-bindings] kind %zu reuse %d lease %d bda-readonly %d:%s |%s\n", static_cast<std::size_t>(outcome.kind), reuse.has_value() ? static_cast<int>(*reuse) : -1, resolved.resources->HoldsLease() ? 1 : 0, resolved.resources->BdaReadOnly() ? 1 : 0, resolved.resources->DescribeGuestRegions().c_str(), resolved.resources->Describe().c_str());
     return resolved;
 }
 
@@ -2974,7 +2987,8 @@ IndirectArguments planIndirectArguments(const Context& context, Recorder* record
     const bool rewritten = args->vertexRule == Rule::Constant || args->instanceRule == Rule::Constant;
     const auto bytes = static_cast<std::size_t>(args->RangeBytes());
     const auto* source = reinterpret_cast<const std::byte*>(args->arguments);
-    if (!args->countIndirect && bytes != 0 && !Recorder::SnapshotWriteOverlaps(args->arguments, bytes) && (recorder == nullptr || recorder->PendingLeaseSerial(args->arguments, bytes) == 0) && GuestMemory::Accessible(source, bytes, false)) {
+    static const bool snapshots = std::getenv("APS5_NO_INDIRECT_ARGUMENT_SNAPSHOTS") == nullptr;
+    if (snapshots && !args->countIndirect && bytes != 0 && !Recorder::SnapshotWriteOverlaps(args->arguments, bytes) && (recorder == nullptr || recorder->PendingLeaseSerial(args->arguments, bytes) == 0) && GuestMemory::Accessible(source, bytes, false)) {
         snapshot = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
         const auto out = snapshot->Bytes();
         std::memcpy(out.data(), source, bytes);
@@ -3145,11 +3159,13 @@ void keepRecordedDraw(Recorder& recorder, const std::shared_ptr<ShaderResources>
         });
         recorder.OnDiscard([resources, writers] { writers->erase(std::remove(writers->begin(), writers->end(), resources), writers->end()); });
         writers->push_back(resources);
+        resources->StampReachAfter(recorder);
         GuestMemory::BreakProofs();
     } else if (completion) {
         if (use != nullptr) recorder.OnComplete([resources, use] { resources->CompleteDrawUse(*use); });
         else if (resources->Reusable()) recorder.OnComplete([resources] { resources->CheckFaults(); });
         else recorder.OnComplete([resources] { resources->WriteBackBuffers(); });
+        resources->StampReachAfter(recorder);
     }
     InlineList<std::uint8_t, 8> storeFlags;
     for (std::size_t index = 0; index < residents.size(); ++index) storeFlags.EmplaceBack(0);
@@ -5148,7 +5164,8 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     const bool completion = prepared.completion = resources->NeedsCompletion();
     const bool copiedWrites = completion && resources->HasCopiedWrites();
     // A lease only forces the wait when deferred release is off.
-    const bool lease = resources->HoldsLease() && SyncLeaseWork();
+    static const bool syncLeaseDraws = std::getenv("APS5_SYNC_LEASE_DRAWS") != nullptr;
+    const bool lease = resources->HoldsLease() && (SyncLeaseWork() || syncLeaseDraws);
     outcome.completion = completion;
     outcome.recorded = recordable;
     // Whether the copied write-back is listed in DrawCopiedWriters instead of waited for.

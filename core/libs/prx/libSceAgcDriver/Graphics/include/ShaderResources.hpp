@@ -241,10 +241,15 @@ std::uint64_t SampledTexturesImported();
 std::uint64_t SampledLookupKeyScans();
 std::uint64_t SampledLookupKeyProofs();
 
+enum class PresyncReason : std::uint8_t { DccKeys, BlockCompressed, NoStorageFormat, SampledNotImported, StorageNotImported, ImageNotImported, Count };
+const char* PresyncReasonName(PresyncReason reason);
+
 struct PresyncSurface {
     std::uint64_t address;
     std::uint64_t bytes;
     bool dccKeys;
+    PresyncReason reason = PresyncReason::DccKeys;
+    std::uint32_t format = 0;
 };
 
 class ShaderResources {
@@ -277,8 +282,7 @@ public:
     bool SplitSets() const { return splitSets; }
     PipelineSetLayouts SetLayouts() const { return {_layout, fragment.layout, splitSets, layoutKey, fragmentLayoutKey}; }
     void RequireGuestBuffers() const { requireGuestBuffers(); }
-    void Bind(VkCommandBuffer commands, VkPipelineBindPoint bindPoint, VkPipelineLayout layout) const;
-    struct DrawBindings {
+    void Bind(VkCommandBuffer commands, VkPipelineBindPoint bindPoint, VkPipelineLayout layout) const;    struct DrawBindings {
         DrawBindings() = default;
         DrawBindings(const DrawBindings&) = delete;
         DrawBindings& operator=(const DrawBindings&) = delete;
@@ -322,7 +326,7 @@ public:
     std::shared_ptr<DrawBindings> PrepareDrawBindings(Recorder& recorder, std::span<const MovedBuffer> moved = {}, bool movedOnly = false, const BdaResources* faultRecord = nullptr) const;
     std::optional<std::vector<MovedBuffer>> MovedReadOnlyBuffers(std::span<const CompiledShader> shaders, Recorder& recorder, const ColorTarget* target, bool* patchedData = nullptr) const;
     static std::uint64_t BytesUpToTarget(std::uint64_t address, std::uint64_t bytes, std::uint64_t stride, const ColorTarget* target);
-    enum class MoveRefusal : std::size_t { None, Shape, NotGuest, Written, Limit, Inaccessible, Overlap, Bindings, Count };
+    enum class MoveRefusal : std::size_t { None, Shape, NotGuest, Written, Limit, Inaccessible, Overlap, Bindings, AddressBased, Misaligned, Count };
     struct MoveProof {
         MoveRefusal refusal = MoveRefusal::None;
         std::size_t buffers = 0;
@@ -330,8 +334,7 @@ public:
         std::size_t inPlace = 0;
     };
     static const char* MoveRefusalName(MoveRefusal refusal);
-    std::optional<std::vector<MovedBuffer>> MovedDispatchBuffers(const CompiledShader& shader, Recorder* recorder, std::size_t maxBytes, MoveProof& proof) const;
-    static std::size_t MaxDrawSnapshotBytes();
+    std::optional<std::vector<MovedBuffer>> MovedDispatchBuffers(const CompiledShader& shader, Recorder* recorder, std::size_t maxBytes, MoveProof& proof) const;    static std::size_t MaxDrawSnapshotBytes();
     static std::size_t DrawUploadLimit();
     void WriteBack();
     // Deferred completion: MarkGpuWrites registers the results the recorded work leaves on the GPU
@@ -339,6 +342,7 @@ public:
     // once the work completed.
     void MarkGpuWrites(Recorder& recorder, std::uint64_t program = 0);
     void WriteBackBuffers();
+    void StampReachAfter(Recorder& recorder);
     // Whether WriteBackBuffers has anything the CPU must see (copied written buffers, BDA faults).
     bool NeedsCompletion() const { return (bda != nullptr && faultChecks) || guestMemory.HasCopiedWrites(); }
     // Whether a written buffer was copied (its results reach guest memory by the CPU write-back).
@@ -346,6 +350,7 @@ public:
     bool HasGpuCopies() const { return guestMemory.HasGpuCopies(); }
     bool HasHostGpuCopies() const { return guestMemory.HasHostGpuCopies(); }
     bool HasStagedCopies() const { return guestMemory.HasStagedCopies(); }
+    void RecordInputSnapshots(const Context& context, VkCommandBuffer commands, std::vector<GuestBufferMemory::InputSnapshot>& out, std::uint64_t maxBytes) const { guestMemory.RecordInputSnapshots(context, commands, out, maxBytes); }
     const void* MemoryOwner() const { return &guestMemory; }
     void CopyBacksAfterRun(std::shared_ptr<ShaderResources> self) { afterRunSelf = std::move(self); }
     void RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out, bool dataWritten = true) const;
@@ -353,6 +358,8 @@ public:
     bool StorePages() const;
     bool SpaceReuse() const { return spaceReuse; }
     static bool SpaceReuseDisabled();
+    static bool DispatchSpaceReuse();
+    static bool SpaceWrittenRegions();
     bool BdaReadOnly() const { return usesBda && bdaReadOnly; }
     bool RetakeSpace() { return guestMemory.RetakeSpace(); }
     bool SpaceHeld() const { return guestMemory.SpaceHeld(); }
@@ -388,6 +395,7 @@ public:
     const std::vector<std::uint32_t>& FragmentLayoutKey() const { return fragmentLayoutKey; }
     // Debug aid: each bound guest resource with the fraction of sampled bytes that are nonzero.
     std::string Describe() const;
+    std::string DescribeGuestRegions() const { return guestMemory.DescribeRegions(); }
 
     // Reuse across dispatches of identical content (see the resource cache in VulkanDevice): the
     // key is everything a compute build consumes from its compiled shader (variant, and per binding
@@ -786,12 +794,14 @@ private:
     StoreBaseRefusal storeRefusal = StoreBaseRefusal::NotRun;
     std::uint32_t storeRefusalDetail = 0;
     std::string storeRefusalText;
+    std::vector<GuestBufferMemory::ReachToken> reachTokens;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> descriptorTables;
     bool spaceReuse = false;
     bool faultReportOnly = true;
     std::vector<std::uint64_t> multisampleSources;
     bool usesFaultBuffer = false;
     bool faultChecks = false;
+    bool faultsDropped = false;
     VkDescriptorSetLayout _layout = VK_NULL_HANDLE;
     // Whether the layout is this object's own (no cache) and destroyed with it.
     bool ownsLayout = false;
@@ -845,6 +855,10 @@ private:
     bool drawBuild = false;
     std::uint64_t dispatchThreads = 0;
     std::optional<std::pair<std::uint64_t, std::size_t>> htileClear;
+    bool htileFenced = false;
+    std::uint64_t htileFenceGeneration = 0;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> htileFence() const;
+    bool htileFenceCurrent();
     std::vector<std::shared_ptr<Texture>> textures;
     std::vector<bool> textureFirstLayer;
     std::unordered_set<std::size_t> arrayViewTextures;
@@ -876,6 +890,8 @@ private:
     std::vector<SamplerSource> samplerSources;
     bool readsBorderColorTable = false;
     bool reusable = false;
+    std::uint8_t keepReason = 0xffu;
+    std::array<double, 8> buildSplitMs{};
     bool perUseTextures = false;
     std::vector<DirectRegion> directRegions;
     std::vector<ValidatedSurface> validatedTextures;

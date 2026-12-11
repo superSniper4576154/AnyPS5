@@ -121,6 +121,59 @@ Selector& Global() {
     return selector;
 }
 
+std::uint32_t WorkgroupMergeParts(std::uint64_t program) {
+    struct Merge {
+        bool all = false;
+        std::set<std::uint64_t> programs;
+        std::uint32_t parts = 0;
+    };
+    static const Merge merge = [] {
+        Merge result;
+        const char* factor = std::getenv("APS5_MERGE_WORKGROUPS");
+        if (factor == nullptr || *factor == '\0' || std::string_view(factor) == "0" || std::string_view(factor) == "1") return result;
+        char* end = nullptr;
+        const auto value = std::strtoul(factor, &end, 10);
+        result.parts = ShaderRecompiler::BdaAbi::WorkgroupMergeParts(static_cast<std::uint32_t>(value));
+        if (end == factor || *end != '\0' || result.parts == 0u) throw std::runtime_error("APS5_MERGE_WORKGROUPS: '" + std::string(factor) + "' is not 2, 4 or 8");
+        const char* programs = std::getenv("APS5_MERGE_WORKGROUP_PROGRAMS");
+        if (programs == nullptr || *programs == '\0') {
+            result.all = true;
+            return result;
+        }
+        std::string list(programs);
+        for (auto& character : list) {
+            if (character == ';') character = ',';
+        }
+        result.programs = ParseAddresses(list.c_str(), "APS5_MERGE_WORKGROUP_PROGRAMS", result.all);
+        if (!result.all && result.programs.empty()) throw std::runtime_error("APS5_MERGE_WORKGROUP_PROGRAMS names no program");
+        return result;
+    }();
+    if (merge.parts == 0u || !(merge.all || merge.programs.contains(program))) return 0;
+    return merge.parts;
+}
+
+std::uint32_t CodegenParts(std::uint64_t program) {
+    struct Codegen {
+        bool all = false;
+        std::set<std::uint64_t> programs;
+        std::uint32_t parts = 0;
+    };
+    static const Codegen codegen = [] {
+        Codegen result;
+        const char* parts = std::getenv("APS5_CODEGEN_VARIANT_PARTS");
+        if (parts == nullptr || *parts == '\0') return result;
+        char* end = nullptr;
+        const auto value = std::strtoul(parts, &end, 0);
+        if (end == parts || *end != '\0' || (value & ~ShaderRecompiler::BdaAbi::CodegenAll) != 0) throw std::runtime_error("APS5_CODEGEN_VARIANT_PARTS: '" + std::string(parts) + "' is not a mask of 8 (direct BDA) and 16 (outlining off)");
+        result.programs = ParseAddresses(std::getenv("APS5_CODEGEN_VARIANT_PROGRAMS"), "APS5_CODEGEN_VARIANT_PROGRAMS", result.all);
+        if (value != 0 && !result.all && result.programs.empty()) throw std::runtime_error("APS5_CODEGEN_VARIANT_PARTS needs APS5_CODEGEN_VARIANT_PROGRAMS: hex program addresses or all");
+        result.parts = static_cast<std::uint32_t>(value);
+        return result;
+    }();
+    if (codegen.parts == 0 || !(codegen.all || codegen.programs.contains(program))) return 0;
+    return codegen.parts;
+}
+
 std::uint32_t Overhead(std::uint64_t program) {
     auto& selector = Global();
     if (!selector.Enabled()) return 0;

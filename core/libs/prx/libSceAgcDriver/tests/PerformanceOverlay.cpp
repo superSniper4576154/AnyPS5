@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PresentationUpscaler.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ToneMapLuminance.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelinePreload.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libc/include/General.hpp"
 #include <SDL_loadso.h>
@@ -17,6 +18,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -25,7 +28,13 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <vector>
+
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#define STB_IMAGE_WRITE_STATIC
+#define STBI_WRITE_NO_STDIO
+#include "stb_image_write.h"
 
 namespace {
 
@@ -1130,6 +1139,118 @@ void costReport(const Device& device, PerformanceOverlay& overlay) {
 
 }
 
+namespace {
+
+std::vector<std::uint32_t> drawProgressScreen(const Context& context, PerformanceOverlay& overlay, VkExtent2D extent, const AgcDriver::ProgressScreen& screen) {
+    const VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
+    Image destination(context, format, extent, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    Buffer readback(context, static_cast<std::size_t>(extent.width) * extent.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    {
+        CommandBatch batch(context);
+        const auto commands = batch.Handle();
+        transition(context, commands, destination.Handle(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+        const VkClearColorValue clear{};
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, destination.Handle(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear, 1, &range);
+        overlay.RecordRects(commands, 0, destination.Handle(), format, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, extent, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, AgcDriver::LayOutProgressScreen(screen, extent));
+        readImage(context, commands, destination, readback);
+        batch.SubmitAndWait();
+    }
+    overlay.Release(0);
+    return wordsOf(readback, extent);
+}
+
+void appendPngBytes(void* context, void* data, int size) {
+    auto& bytes = *static_cast<std::vector<unsigned char>*>(context);
+    const auto* const begin = static_cast<const unsigned char*>(data);
+    bytes.insert(bytes.end(), begin, begin + size);
+}
+
+void writeProgressPng(const std::filesystem::path& path, const std::vector<std::uint32_t>& pixels, VkExtent2D extent) {
+    std::vector<unsigned char> rgb(pixels.size() * 3);
+    for (std::size_t at = 0; at < pixels.size(); ++at) {
+        rgb[at * 3] = static_cast<unsigned char>(pixels[at] >> 16u);
+        rgb[at * 3 + 1] = static_cast<unsigned char>(pixels[at] >> 8u);
+        rgb[at * 3 + 2] = static_cast<unsigned char>(pixels[at]);
+    }
+    std::vector<unsigned char> encoded;
+    Require(stbi_write_png_to_func(&appendPngBytes, &encoded, static_cast<int>(extent.width), static_cast<int>(extent.height), 3, rgb.data(), static_cast<int>(extent.width) * 3) != 0, "the progress screen PNG cannot be encoded");
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    file.write(reinterpret_cast<const char*>(encoded.data()), static_cast<std::streamsize>(encoded.size()));
+    Require(static_cast<bool>(file), "cannot write " + path.string());
+}
+
+void progressScreenTest(const Context& context, PerformanceOverlay& overlay) {
+    using namespace AgcDriver::Graphics;
+    AgcDriver::ProgressScreen first;
+    first.title = PreloadTitleText(true);
+    first.subtitle = PreloadReasonText(true, false);
+    first.fraction = 0.42;
+    first.status = PreloadStatusText(1390, 3310, 300.0, true);
+    first.activity = PreloadActivityText(29, true, false);
+    first.hint = "Press Enter or A to play now";
+    first.seconds = 3.1;
+    auto warm = first;
+    warm.title = PreloadTitleText(false);
+    warm.subtitle.clear();
+    warm.fraction = 0.87;
+    warm.status = PreloadStatusText(2880, 3310, 6.0, true);
+    warm.activity = PreloadActivityText(0, true, false);
+    warm.seconds = 1.7;
+    auto starting = first;
+    starting.subtitle.clear();
+    starting.fraction = 0.03;
+    starting.status = PreloadStatusText(99, 3310, std::nullopt, true);
+    starting.seconds = 0.4;
+    auto failures = first;
+    failures.subtitle = PreloadReasonText(false, true);
+    failures.fraction = 0.64;
+    failures.status = PreloadStatusText(2118, 3310, 1500.0, true);
+    failures.notice = PreloadFailureText(3);
+    failures.toast = PreloadConcurrencyText(12, 24);
+    failures.toastOpacity = 1.0;
+    failures.seconds = 2.2;
+    auto ready = warm;
+    ready.fraction = 1.0;
+    ready.ready = true;
+    ready.status = "Ready";
+    ready.activity = "Starting game";
+    const std::vector<std::tuple<std::string, AgcDriver::ProgressScreen, VkExtent2D>> states{
+        {"ready", ready, {1920, 1080}},
+        {"first-launch", first, {1920, 1080}}, {"warm", warm, {1920, 1080}}, {"estimating", starting, {1920, 1080}}, {"failures-and-toast", failures, {1920, 1080}}, {"first-launch-720p", first, {1280, 720}}};
+    const char* folder = std::getenv("ANYPS5_PROGRESS_SCREEN_PNG");
+    for (const auto& [name, screen, extent] : states) {
+        const auto pixels = drawProgressScreen(context, overlay, extent, screen);
+        const auto at = [&](std::int32_t x, std::int32_t y) { return pixels[static_cast<std::size_t>(y) * extent.width + static_cast<std::size_t>(x)]; };
+        const auto corner = at(2, 2);
+        Require(channel(corner, 16) < 24 && channel(corner, 8) < 24 && channel(corner, 0) < 32, name + ": the background is near black, not " + Hex(corner));
+        const auto unit = std::min(extent.width / 1920.0, extent.height / 1080.0);
+        const auto column = std::min(860.0 * unit, extent.width * 0.86);
+        const auto barLeft = extent.width / 2.0 - column / 2.0;
+        const auto middle = static_cast<std::int32_t>(extent.height / 2);
+        const auto filled = at(static_cast<std::int32_t>(barLeft + 6.0 * unit + 2.0), middle);
+        Require(channel(filled, 0) > 180 && channel(filled, 0) > channel(filled, 16) + 60, name + ": the filled bar is the accent colour, not " + Hex(filled));
+        const auto barWidth = column - 22.0 * unit - AgcDriver::ProgressTextWidth("100%", std::max(19.0 * unit, 8.0));
+        const auto track = at(static_cast<std::int32_t>(barLeft + barWidth - 20.0 * unit), middle);
+        Require(screen.fraction >= 0.97 || channel(track, 0) < 90, name + ": the empty track is dark, not " + Hex(track));
+        bool title = false;
+        const auto titleTop = static_cast<std::int32_t>(extent.height / 2 - 170.0 * unit);
+        const auto titleBottom = static_cast<std::int32_t>(extent.height / 2 - 110.0 * unit);
+        for (std::int32_t y = titleTop; y < titleBottom && !title; ++y) {
+            for (std::int32_t x = 0; x < static_cast<std::int32_t>(extent.width) && !title; ++x) title = channel(at(x, y), 16) > 200 && channel(at(x, y), 8) > 200;
+        }
+        Require(title, name + ": the title is drawn in light text");
+        if (folder != nullptr && *folder != '\0') {
+            std::filesystem::create_directories(folder);
+            const auto path = std::filesystem::path(folder) / ("progress-" + name + ".png");
+            writeProgressPng(path, pixels, extent);
+            std::printf("wrote %s\n", path.string().c_str());
+        }
+    }
+}
+
+}
+
 void ColorblindPaletteChangesOnlyGraphAndAccent() {
     const auto base = AgcDriver::OverlayPalette(VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
     const auto blind = AgcDriver::ColorblindOverlayPalette(base);
@@ -1148,7 +1269,7 @@ int main(int argc, char** argv) {
     ColorblindPaletteChangesOnlyGraphAndAccent();
     try {
         const std::string_view mode = argc > 1 ? argv[1] : "";
-        Require(argc <= 2 && (mode.empty() || mode == "device-selection" || mode == "device-selection-cpu"), "unknown performance-overlay test mode");
+        Require(argc <= 2 && (mode.empty() || mode == "device-selection" || mode == "device-selection-cpu" || mode == "progress-screen"), "unknown performance-overlay test mode");
         if (mode == "device-selection-cpu") {
             deviceSelectionTests();
             return 0;
@@ -1167,6 +1288,12 @@ int main(int argc, char** argv) {
         device->VerifySelection();
         if (mode == "device-selection") return 0;
         const auto& context = device->GetContext();
+        if (mode == "progress-screen") {
+            PerformanceOverlay overlay(context, 1);
+            progressScreenTest(context, overlay);
+            std::cout << "progress screen tests passed\n";
+            return 0;
+        }
         {
             PerformanceOverlay keyboard(context, 1);
             PerformanceOverlay overlay(context, 1);

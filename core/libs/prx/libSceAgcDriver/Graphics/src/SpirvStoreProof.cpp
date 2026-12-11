@@ -171,6 +171,7 @@ constexpr std::uint32_t MaxBaseDepth = 256;
 constexpr std::uint32_t MaxBaseRounds = 32;
 constexpr std::size_t MaxBaseVisits = std::size_t{1} << 20u;
 constexpr std::size_t MaxBaseWords = 64;
+constexpr std::size_t MaxKeptConstants = 8;
 constexpr std::uint32_t MaxIndexDepth = 8;
 
 std::atomic<bool> provenForTest{false};
@@ -185,6 +186,7 @@ struct BaseValue {
     std::uint32_t detail = 0;
     std::vector<StoreBaseWord> lows;
     std::vector<StoreBaseWord> highs;
+    bool zero = false;
 
     bool operator==(const BaseValue& other) const = default;
 };
@@ -249,11 +251,14 @@ BaseValue joinBases(const BaseValue& left, const BaseValue& right) {
     if (right.kind == BaseKind::Pending) return left;
     if (left.kind == BaseKind::Unknown) return left;
     if (right.kind == BaseKind::Unknown) return right;
+    if (left.kind == BaseKind::Bases && right.kind == BaseKind::Offset && right.zero) return left;
+    if (right.kind == BaseKind::Bases && left.kind == BaseKind::Offset && left.zero) return right;
     if (offsetLike(left.kind) && offsetLike(right.kind) && left.kind != right.kind) return hinted(hinted(offsetValue(), left), right);
     if (left.kind != right.kind) return unknownValue(StoreBaseRefusal::PairShape, 2u | static_cast<std::uint32_t>(left.kind) << 8u | static_cast<std::uint32_t>(right.kind) << 12u);
     auto result = left;
     addAll(result.halves, right.halves);
     addAll(result.bases, right.bases);
+    result.zero = left.zero && right.zero;
     return hinted(result, right);
 }
 
@@ -275,9 +280,17 @@ BaseValue composeBases(const std::vector<StoreBaseWord>& lows, const std::vector
         if (result.bases.empty() && lows.size() == 1u) result.bases.push_back({lows.front(), highs.front()});
     }
     if (!result.bases.empty()) return result;
+    const bool smallHighs = std::ranges::all_of(highs, [](const StoreBaseWord& high) { return high.source == StoreBaseWord::Source::Constant || (high.mask & ~0xfu) == 0u; });
+    const bool absoluteHigh = highs.size() == 1u && highs.front().source == StoreBaseWord::Source::Constant && highs.front().index != 0u;
+    if (!highs.empty() && smallHighs && !absoluteHigh) return offsetValue();
     auto refused = unknownValue(StoreBaseRefusal::PairShape, 1u);
-    refused.lows.assign(lows.begin(), lows.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(lows.size(), 4u)));
-    refused.highs.assign(highs.begin(), highs.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(highs.size(), 4u)));
+    const auto shown = [](std::vector<StoreBaseWord> words) {
+        std::ranges::stable_partition(words, [](const StoreBaseWord& word) { return word.source != StoreBaseWord::Source::Constant; });
+        words.resize(std::min<std::size_t>(words.size(), 4u));
+        return words;
+    };
+    refused.lows = shown(lows);
+    refused.highs = shown(highs);
     return refused;
 }
 
@@ -385,7 +398,10 @@ public:
             case BaseKind::Bases: addAll(result, value.bases); continue;
             case BaseKind::Unknown: {
                 auto refused = refuse(value.reason, value.detail);
-                refused.text = describeHalves(value.lows, value.highs);
+                refused.text = "root %" + std::to_string(root);
+                if (joinRefusedAt != 0u) refused.text += " join %" + std::to_string(joinRefusedAt);
+                if (indexRefusedAt != 0u) refused.text += " index %" + std::to_string(indexRefusedAt);
+                if (const auto halves = describeHalves(value.lows, value.highs); !halves.empty()) refused.text += " " + halves;
                 return refused;
             }
             case BaseKind::Offset: return refuse(value.reason != StoreBaseRefusal::None ? value.reason : StoreBaseRefusal::PairShape, value.reason != StoreBaseRefusal::None ? value.detail : 7u);
@@ -1020,7 +1036,10 @@ private:
             std::vector<WordIndex> indices;
             for (std::size_t at = 4; at < instruction.size(); ++at) {
                 const auto index = indexOf(instruction[at], 0u);
-                if (!index.has_value()) return fail(StoreBaseRefusal::Index, 0xfffbu);
+                if (!index.has_value()) {
+                    if (indexRefusedAt == 0u) indexRefusedAt = instruction[at];
+                    return fail(StoreBaseRefusal::Index, 0xfffbu);
+                }
                 indices.push_back(*index);
             }
             indices.insert(indices.end(), suffix.begin(), suffix.end());
@@ -1136,6 +1155,16 @@ private:
     }
 
     static BaseValue capped(BaseValue value) {
+        const auto constant = [](const StoreBaseWord& word) { return word.source == StoreBaseWord::Source::Constant; };
+        if (static_cast<std::size_t>(std::ranges::count_if(value.halves, constant)) > MaxKeptConstants) {
+            std::vector<StoreBaseWord> constants;
+            std::vector<StoreBaseWord> kept;
+            for (const auto& half : value.halves) (constant(half) ? constants : kept).push_back(half);
+            std::ranges::sort(constants, {}, &StoreBaseWord::index);
+            constants.resize(MaxKeptConstants);
+            kept.insert(kept.end(), constants.begin(), constants.end());
+            value.halves = std::move(kept);
+        }
         return value.halves.size() > MaxBaseWords || value.bases.size() > MaxBaseWords ? unknownValue(StoreBaseRefusal::GaveUp, 1u) : value;
     }
 
@@ -1289,7 +1318,7 @@ private:
                 result = joinBases(result, wideOf(call.instruction[4 + position], depth));
             }
         }
-        return called ? result : unknownValue(StoreBaseRefusal::Other, 2u);
+        return called ? joinedAt(id, result) : unknownValue(StoreBaseRefusal::Other, 2u);
     }
 
     BaseValue widened(std::uint32_t id) {
@@ -1309,12 +1338,22 @@ private:
         return composeBases(lows.halves, highs.halves);
     }
 
+    BaseValue joinedAt(std::uint32_t id, BaseValue value) {
+        if (joinRefusedAt == 0u && value.kind == BaseKind::Unknown && value.reason == StoreBaseRefusal::PairShape && (value.detail & 0xffu) == 2u) joinRefusedAt = id;
+        return value;
+    }
+
     BaseValue computeWide(std::uint32_t id, std::uint32_t depth) {
         const auto instruction = definition(id);
         if (instruction.size() < 3u) return unknownValue(StoreBaseRefusal::Other, 3u);
         const auto opcode = static_cast<spv::Op>(opcodeOf(instruction));
         if (opcode == spv::OpFunctionParameter) return wideParameter(id, depth);
         if (const auto constant = constantOf(instruction); constant.has_value()) {
+            if (*constant == 0u) {
+                auto value = offsetValue();
+                value.zero = true;
+                return value;
+            }
             if (*constant <= std::numeric_limits<std::uint32_t>::max()) return offsetValue();
             return {BaseKind::Bases, {}, {StoreBase{constantWord(*constant), constantWord(*constant >> 32u)}}};
         }
@@ -1406,11 +1445,11 @@ private:
         case spv::OpGroupNonUniformBroadcast:
             return instruction.size() == 6u ? wideOf(instruction[4], depth) : unknownValue();
         case spv::OpSelect:
-            return instruction.size() == 6u ? joinBases(wideOf(instruction[4], depth), wideOf(instruction[5], depth)) : unknownValue();
+            return instruction.size() == 6u ? joinedAt(id, joinBases(wideOf(instruction[4], depth), wideOf(instruction[5], depth))) : unknownValue();
         case spv::OpPhi: {
             BaseValue result;
             for (std::size_t at = 3; at + 1u < instruction.size(); at += 2u) result = joinBases(result, wideOf(instruction[at], depth));
-            return result;
+            return joinedAt(id, result);
         }
         case spv::OpLoad:
             return unknownValue(StoreBaseRefusal::LoadedHigh, 3u);
@@ -1455,6 +1494,8 @@ private:
     bool narrowGrew = false;
     bool gaveUp = false;
     std::uint32_t gaveUpDetail = 0;
+    std::uint32_t joinRefusedAt = 0;
+    mutable std::uint32_t indexRefusedAt = 0;
 };
 
 }

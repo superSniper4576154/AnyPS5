@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CommitterActivity.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HandoffSpin.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PageDigest.hpp"
@@ -281,7 +282,16 @@ void TrimSubscriptionBumps(WriteSubscription& subscription, std::uint64_t genera
     subscription.bumps.erase(std::remove_if(subscription.bumps.begin(), subscription.bumps.end(), [generation](const auto& bump) { return bump.generation <= generation; }), subscription.bumps.end());
 }
 
+namespace {
+thread_local PendingObserver pendingObserver = nullptr;
+}
+
+void SetThreadPendingObserver(PendingObserver observer) {
+    pendingObserver = observer;
+}
+
 void NoteGpuPending(std::uint64_t address, std::size_t bytes) {
+    if (pendingObserver != nullptr) pendingObserver(address, bytes);
     bumpSubscriptions(address, bytes, WriteBumpSource::Pending);
 }
 
@@ -875,7 +885,10 @@ std::size_t ImagePagesSize() {
     return Pages().image.size;
 }
 
+std::atomic<void (*)(std::uint64_t, std::size_t)> remapObserver{nullptr};
+
 void ForgetPages(std::uintptr_t address, std::size_t bytes) {
+    if (const auto observer = remapObserver.load(std::memory_order_acquire); observer != nullptr) observer(address, bytes);
     bumpSubscriptions(address, bytes, WriteBumpSource::Forget);
     forgetCalls.fetch_add(1, std::memory_order_relaxed);
     forgetBytes.fetch_add(bytes, std::memory_order_relaxed);
@@ -1305,6 +1318,10 @@ std::uint64_t ForgetSerial() {
     return forgetSerial.load(std::memory_order_acquire);
 }
 
+void SetRemapObserver(void (*observer)(std::uint64_t address, std::size_t bytes)) {
+    remapObserver.store(observer, std::memory_order_release);
+}
+
 std::uint64_t ForgetStamp(std::uint64_t address, std::size_t bytes) {
     if (bytes == 0) return 0;
     const auto first = address / ForgetBlockBytes;
@@ -1348,6 +1365,21 @@ constexpr std::size_t ImportHashPagesPerThread = 1024;
 constexpr unsigned ImportHashThreads = 4;
 
 enum class StampKind : std::uint8_t { Cpu, Driver, ImportWindow, Fresh };
+
+bool StampRangeTraced(std::uint64_t address, std::uint64_t bytes) {
+    static const std::pair<std::uint64_t, std::uint64_t> traced = [] {
+        const char* text = std::getenv("APS5_TRACE_STAMP_RANGE");
+        if (text == nullptr) return std::pair<std::uint64_t, std::uint64_t>{0, 0};
+        char* end = nullptr;
+        const auto first = std::strtoull(text, &end, 16);
+        if (end == text || *end != '-') throw std::runtime_error("APS5_TRACE_STAMP_RANGE must be <hex begin>-<hex end>");
+        const char* rest = end + 1;
+        const auto last = std::strtoull(rest, &end, 16);
+        if (end == rest || *end != '\0' || last <= first) throw std::runtime_error("APS5_TRACE_STAMP_RANGE must be <hex begin>-<hex end>");
+        return std::pair<std::uint64_t, std::uint64_t>{first, last};
+    }();
+    return traced.second != 0 && address < traced.second && traced.first < address + bytes;
+}
 
 std::uint64_t HashPage(const std::byte* page) {
     constexpr std::uint64_t prime1 = 0x9E3779B185EBCA87ull;
@@ -2047,6 +2079,7 @@ struct WriteTracker {
     }
 
     void stamp(std::uint64_t block, std::uint64_t stampGeneration, StampKind kind) {
+        if (StampRangeTraced(blockBegin(block), WriteBlockBytes)) std::fprintf(stderr, "[stamp-range] block 0x%llx kind %u generation %llu site %s\n", static_cast<unsigned long long>(blockBegin(block)), static_cast<unsigned>(kind), static_cast<unsigned long long>(stampGeneration), ReadSiteName(CurrentReadSite()));
         const bool cpu = kind == StampKind::Cpu || kind == StampKind::ImportWindow;
         const bool stored = kind != StampKind::ImportWindow;
         auto& leaf = leafFor(block);
@@ -2142,6 +2175,7 @@ void watchPrivateMapping(std::uintptr_t address, std::size_t bytes, std::uint64_
     if (!tracker.watched || bytes == 0 || bytes > tracker.size || address < tracker.base || address - tracker.base > tracker.size - bytes) return;
     tracker.coverage.Restore(address, bytes, generation);
     ++tracker.generation;
+    if (StampRangeTraced(address, bytes)) std::fprintf(stderr, "[stamp-range] private mapping watched again 0x%llx+0x%zx generation %llu\n", static_cast<unsigned long long>(address), bytes, static_cast<unsigned long long>(tracker.generation));
     tracker.noteCpuStore(address, address + bytes, tracker.generation);
     for (auto block = tracker.blockOf(address); block <= tracker.blockOf(address + bytes - 1); ++block) {
         if (const auto& leaf = tracker.leaves[block / WriteTracker::LeafBlocks]; leaf != nullptr) leaf->hintBlocks[block % WriteTracker::LeafBlocks] = 0;
@@ -2895,6 +2929,7 @@ void beforeUnwatchUnproven(std::uint64_t address, std::size_t bytes) {
 void unwatchLocked(WriteTracker& tracker, std::uint64_t address, std::size_t bytes, WatchLoss loss = WatchLoss::Unwatched) {
     if (!tracker.watched) return;
 #ifdef _WIN32
+    if (StampRangeTraced(address, bytes)) std::fprintf(stderr, "[stamp-range] unwatch 0x%llx+0x%zx loss %u generation %llu site %s\n", static_cast<unsigned long long>(address), bytes, static_cast<unsigned>(loss), static_cast<unsigned long long>(tracker.generation), ReadSiteName(CurrentReadSite()));
     tracker.startHints(address, bytes);
     if (tracker.coverage.Exclude(address, bytes, GuestArena::GuestArenaCommitGeneration_nid_postfix(), loss)) {
         unwatchSerial.fetch_add(1, std::memory_order_release);
@@ -3041,6 +3076,7 @@ void Rewatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
         GuestArena::GuestArenaCompareWhenShared_nid_no_patch(static_cast<std::uintptr_t>(begin), bytes);
         if (!walkWrites(tracker, begin, end, StampKind::Cpu) || !tracker.coverage.Restore(begin, bytes)) continue;
         ++tracker.generation;
+        if (StampRangeTraced(begin, bytes)) std::fprintf(stderr, "[stamp-range] rewatched 0x%llx+0x%zx generation %llu site %s\n", static_cast<unsigned long long>(begin), bytes, static_cast<unsigned long long>(tracker.generation), ReadSiteName(CurrentReadSite()));
         tracker.noteCpuStore(begin, end, tracker.generation);
         tracker.notePages(tracker.rewatchPages, begin, end, tracker.generation);
         for (auto block = tracker.blockOf(begin); block <= tracker.blockOf(end - 1); ++block) {
@@ -3478,17 +3514,33 @@ static std::uint64_t markWritten(std::uint64_t address, std::size_t bytes, bool 
     return generation;
 }
 
+namespace {
+void traceLargeStamp(const char* kind, std::uint64_t address, std::size_t bytes, const void* caller) {
+    static const std::uint64_t minimum = [] {
+        const char* value = std::getenv("APS5_TRACE_STAMP_MIN_KIB");
+        return value != nullptr && value[0] != '\0' ? std::strtoull(value, nullptr, 10) << 10u : 0ull;
+    }();
+    if (minimum == 0 || bytes < minimum) return;
+    static std::atomic<int> traced{0};
+    if (traced.fetch_add(1, std::memory_order_relaxed) >= 400) return;
+    std::fprintf(stderr, "[stamp-trace] %s 0x%llx+0x%zx from +0x%llx\n", kind, static_cast<unsigned long long>(address), bytes, ModuleOffset(caller));
+}
+}
+
 std::uint64_t MarkWritten(std::uint64_t address, std::size_t bytes) {
+    traceLargeStamp("written", address, bytes, __builtin_return_address(0));
     ForgetKnownZero(address, bytes);
     return markWritten(address, bytes, true);
 }
 
 std::uint64_t MarkPossiblyWritten(std::uint64_t address, std::size_t bytes) {
+    traceLargeStamp("possibly written", address, bytes, __builtin_return_address(0));
     ForgetKnownZero(address, bytes);
     return markWritten(address, bytes, false);
 }
 
 std::uint64_t MarkPossiblyWritten(std::uint64_t address, std::size_t bytes, std::uint64_t& order) {
+    traceLargeStamp("possibly written", address, bytes, __builtin_return_address(0));
     ForgetKnownZero(address, bytes);
     return markWritten(address, bytes, false, &order);
 }
@@ -3643,6 +3695,14 @@ bool CpuWroteSince(std::uint64_t address, std::size_t bytes, std::uint64_t gener
     return tracker.watched && tracker.covers(address, bytes) && !tracker.cpuUnchanged(address, bytes, generation);
 }
 
+bool CpuUnchangedSinceCollected(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
+    if (bytes == 0u || generation == 0u || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
+    auto& tracker = Tracker();
+    const auto lock = lockTracker(tracker);
+    tracker.initialize();
+    return tracker.watched && tracker.covers(address, bytes) && tracker.cpuUnchanged(address, bytes, generation);
+}
+
 bool UnchangedSinceLastCollect(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
     if (bytes == 0u || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
     auto& tracker = Tracker();
@@ -3689,6 +3749,20 @@ bool ChangedBlocks(std::uint64_t address, std::size_t bytes, std::span<const std
         const auto generation = generations[k];
         changed[k] = generation == 0 || tracker.stampOf(block) > generation ? BlockWritten : BlockUnchanged;
         if (k < cpu.size()) cpu[k] = generation == 0 || tracker.cpuStampOf(block) > generation ? 1 : 0;
+    }
+    return true;
+}
+
+bool CpuStampsOnlyRefused(std::uint64_t address, std::size_t bytes, std::uint64_t since) {
+    auto& tracker = Tracker();
+    const auto lock = lockTracker(tracker);
+    tracker.initialize();
+    if (!tracker.watched || bytes == 0 || !tracker.covers(address, bytes)) return false;
+    for (auto block = tracker.blockOf(address); block <= tracker.blockOf(address + bytes - 1); ++block) {
+        const auto cpu = tracker.cpuStampOf(block);
+        if (cpu <= since) continue;
+        const auto found = tracker.refused.find(block);
+        if (found == tracker.refused.end() || found->second != cpu) return false;
     }
     return true;
 }
@@ -3998,6 +4072,21 @@ std::uint32_t OsThreadId() {
     return static_cast<std::uint32_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
 #endif
 }
+
+std::string OsThreadLabel(const char* name) {
+    std::string label = "thread " + std::to_string(OsThreadId());
+    std::string described = name != nullptr ? name : "";
+#ifdef _WIN32
+    using Describe = HRESULT(WINAPI*)(HANDLE, PWSTR*);
+    static const auto describe = reinterpret_cast<Describe>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription")));
+    PWSTR text = nullptr;
+    if (described.empty() && describe != nullptr && SUCCEEDED(describe(GetCurrentThread(), &text)) && text != nullptr) {
+        for (const auto* c = text; *c != 0; ++c) described.push_back(*c >= 0x20 && *c < 0x80 ? static_cast<char>(*c) : '?');
+        LocalFree(text);
+    }
+#endif
+    return described.empty() ? label : label + " (" + described + ")";
+}
 void StartGpuLockWatch(const GpuMutexType& mutex) {
     static std::once_flag once;
     std::call_once(once, [&mutex] {
@@ -4074,15 +4163,100 @@ bool GpuMutexType::fairTryLock() {
     return nextTicket.compare_exchange_strong(expected, serving + 1, std::memory_order_acquire, std::memory_order_relaxed);
 }
 
+namespace {
+
+thread_local bool lockPriorityThread = false;
+std::atomic<int> lockPriorityForTest{-1};
+
+struct PriorityTally {
+    std::atomic<std::uint64_t> priorityWaits{0};
+    std::atomic<std::uint64_t> priorityWaitNs{0};
+    std::atomic<std::uint64_t> heldBack{0};
+    std::atomic<std::uint64_t> heldBackNs{0};
+    std::atomic<std::uint64_t> handedBack{0};
+    std::atomic<std::uint64_t> triesRefused{0};
+};
+
+PriorityTally& priorityTally() {
+    static PriorityTally tally;
+    return tally;
+}
+
+std::uint64_t nsSince(std::chrono::steady_clock::time_point start) {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+}
+
+}
+
+int GpuLockPriorityLevel() {
+    static const int level = [] {
+        const char* text = std::getenv("APS5_COMMITTER_LOCK_PRIORITY");
+        return text != nullptr ? static_cast<int>(std::strtol(text, nullptr, 10)) : 0;
+    }();
+    const auto forced = lockPriorityForTest.load(std::memory_order_relaxed);
+    return FairGpuLock() ? 0 : forced >= 0 ? forced : level;
+}
+
+void SetGpuLockPriorityLevelForTest(int level) {
+    lockPriorityForTest.store(level, std::memory_order_relaxed);
+}
+
+void MarkGpuLockPriorityThread(int level) {
+    const auto enabled = GpuLockPriorityLevel();
+    lockPriorityThread = level > 0 && enabled >= level;
+}
+
+bool GpuLockPriorityThread() {
+    return lockPriorityThread;
+}
+
+GpuLockPriorityCounts TakeGpuLockPriorityCounts() {
+    auto& tally = priorityTally();
+    const auto take = [](std::atomic<std::uint64_t>& counter) { return counter.exchange(0, std::memory_order_relaxed); };
+    return {take(tally.priorityWaits), take(tally.priorityWaitNs), take(tally.heldBack), take(tally.heldBackNs), take(tally.handedBack), take(tally.triesRefused)};
+}
+
+void GpuMutexType::yieldToPriority() {
+    auto pending = priorityWaiters.load(std::memory_order_acquire);
+    if (pending == 0) return;
+    const auto start = std::chrono::steady_clock::now();
+    for (; pending != 0; pending = priorityWaiters.load(std::memory_order_acquire)) priorityWaiters.wait(pending, std::memory_order_acquire);
+    auto& tally = priorityTally();
+    tally.heldBack.fetch_add(1, std::memory_order_relaxed);
+    tally.heldBackNs.fetch_add(nsSince(start), std::memory_order_relaxed);
+}
+
 void GpuMutexType::enter() {
     if (HeldByThisThread()) return;
-    if (FairGpuLock() ? fairTryLock() : mutex.try_lock()) return;
+    if (FairGpuLock()) {
+        if (fairTryLock()) return;
+    } else if ((lockPriorityThread || priorityWaiters.load(std::memory_order_relaxed) == 0) && mutex.try_lock()) {
+        return;
+    }
     block();
 }
 
 void GpuMutexType::block() {
+    const CommitterActivity::Scope committerWait(CommitterActivity::Activity::MutexWait);
     waiters.fetch_add(1, std::memory_order_relaxed);
-    if (FairGpuLock()) {
+    if (!FairGpuLock() && lockPriorityThread) {
+        const auto start = std::chrono::steady_clock::now();
+        priorityWaiters.fetch_add(1, std::memory_order_acq_rel);
+        LockSpinning(mutex, HandoffSpinWindow());
+        priorityWaiters.fetch_sub(1, std::memory_order_acq_rel);
+        priorityWaiters.notify_all();
+        auto& tally = priorityTally();
+        tally.priorityWaits.fetch_add(1, std::memory_order_relaxed);
+        tally.priorityWaitNs.fetch_add(nsSince(start), std::memory_order_relaxed);
+    } else if (!FairGpuLock() && GpuLockPriorityLevel() > 0) {
+        for (;;) {
+            yieldToPriority();
+            LockSpinning(mutex, HandoffSpinWindow());
+            if (priorityWaiters.load(std::memory_order_acquire) == 0) break;
+            mutex.unlock();
+            priorityTally().handedBack.fetch_add(1, std::memory_order_relaxed);
+        }
+    } else if (FairGpuLock()) {
         const auto ticket = nextTicket.fetch_add(1, std::memory_order_relaxed);
         for (int spin = 0; spin < 256 && nowServing.load(std::memory_order_acquire) != ticket; ++spin) {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -4101,7 +4275,10 @@ void GpuMutexType::block() {
 }
 
 bool GpuMutexType::tryEnter() {
-    return HeldByThisThread() || (FairGpuLock() ? fairTryLock() : mutex.try_lock());
+    if (HeldByThisThread()) return true;
+    if (FairGpuLock()) return fairTryLock();
+    if (!lockPriorityThread && priorityWaiters.load(std::memory_order_relaxed) != 0) return false;
+    return mutex.try_lock();
 }
 
 void GpuMutexType::acquired() {
@@ -4119,6 +4296,7 @@ void GpuMutexType::acquired() {
 }
 
 bool GpuMutexType::try_lock() {
+    if (!lockPriorityThread && priorityWaiters.load(std::memory_order_relaxed) != 0 && !HeldByThisThread()) priorityTally().triesRefused.fetch_add(1, std::memory_order_relaxed);
     if (!GpuLockProfiled()) {
         if (!tryEnter()) return false;
         acquired();
@@ -4267,7 +4445,7 @@ void GpuMutexType::lock() {
         char counts[160];
         std::snprintf(counts, sizeof(counts), "; lock() %llu / try %llu / try failed %llu; locked GPU waits %llu / %.0f ms", static_cast<unsigned long long>(stats.acquisitions), static_cast<unsigned long long>(stats.tries), static_cast<unsigned long long>(stats.triesFailed), static_cast<unsigned long long>(stats.lockedGpuWaits), stats.lockedGpuWaitMs);
         holds += counts;
-        if (stats.tag == 0xffffffffu) AgcDriver::ProfilePrint_nid_no_patch("[lock] %s waited %.0f ms for the GPU mutex in %llu of %llu acquisitions (%.0f s); by site (acquisitions/waits, waited):%s%s\n", stats.holderColumn == PresenterColumn ? "presenter" : "untagged thread", stats.waitedMs, static_cast<unsigned long long>(stats.waits), static_cast<unsigned long long>(stats.acquisitions), interval, sites.c_str(), holds.c_str());
+        if (stats.tag == 0xffffffffu) AgcDriver::ProfilePrint_nid_no_patch("[lock] %s waited %.0f ms for the GPU mutex in %llu of %llu acquisitions (%.0f s); by site (acquisitions/waits, waited):%s%s\n", stats.holderColumn == PresenterColumn ? "presenter" : ("untagged " + OsThreadLabel(stats.name)).c_str(), stats.waitedMs, static_cast<unsigned long long>(stats.waits), static_cast<unsigned long long>(stats.acquisitions), interval, sites.c_str(), holds.c_str());
         else AgcDriver::ProfilePrint_nid_no_patch("[lock] queue 0x%x waited %.0f ms for the GPU mutex in %llu of %llu acquisitions (%.0f s); by site (acquisitions/waits, waited):%s%s\n", stats.tag, stats.waitedMs, static_cast<unsigned long long>(stats.waits), static_cast<unsigned long long>(stats.acquisitions), interval, sites.c_str(), holds.c_str());
         stats.waitedMs = 0;
         stats.waits = 0;
@@ -4444,6 +4622,7 @@ std::uint64_t KnownZeroMarks() {
 void MaterializeKnownZero(std::uint64_t address, std::size_t bytes) {
 #ifdef _WIN32
     GuestArena::GuestArenaKnownZero_nid_no_patch(static_cast<std::uintptr_t>(address), bytes, [](void*, std::uintptr_t first, std::uintptr_t last) {
+        if (StampRangeTraced(first, last - first)) std::fprintf(stderr, "[stamp-range] known-zero pages materialized 0x%llx-0x%llx\n", static_cast<unsigned long long>(first), static_cast<unsigned long long>(last));
         for (auto page = first; page < last; page += 4096) static_cast<void>(*reinterpret_cast<const volatile unsigned char*>(page));
     }, nullptr);
 #else

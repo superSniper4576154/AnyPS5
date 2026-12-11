@@ -7,6 +7,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <map>
@@ -126,13 +127,23 @@ StoreBaseAnalysis storeBasesCached(const ShaderRecompiler::SharedSpirv& spirv) {
         if (const auto found = known.find(key); found != known.end()) return found->second;
     }
     auto analysis = AnalyzeStoreBases(spirv.Words());
+    static const bool dumpRefused = std::getenv("APS5_DUMP_NARROW_REFUSED") != nullptr;
+    if (dumpRefused && !analysis.bases.has_value()) {
+        char path[96];
+        std::snprintf(path, sizeof(path), "narrow-refused-%016llx%016llx.spv", static_cast<unsigned long long>(hash.high), static_cast<unsigned long long>(hash.low));
+        const auto words = spirv.Words();
+        if (auto* file = std::fopen(path, "wb"); file != nullptr) {
+            std::fwrite(words.data(), sizeof(std::uint32_t), words.size(), file);
+            std::fclose(file);
+        }
+    }
     std::lock_guard lock(mutex);
     return known.emplace(key, std::move(analysis)).first->second;
 }
 
 bool replacedSpecialization(std::uint32_t id) {
     namespace Specialization = ShaderRecompiler::PipelineSpecialization;
-    return Specialization::IsAtomicLockTable(id) || id == Specialization::MeshLayerBase || id == Specialization::MeshLayerCount || id == Specialization::StorePages || (id >= Specialization::WorkgroupOffsetBase && id < Specialization::WorkgroupOffsetBase + Specialization::WorkgroupOffsetWords);
+    return Specialization::IsAtomicLockTable(id) || id == Specialization::MeshLayerBase || id == Specialization::MeshLayerCount || id == Specialization::StorePages || id == Specialization::WorkgroupMergeSingle || (id >= Specialization::WorkgroupOffsetBase && id < Specialization::WorkgroupOffsetBase + Specialization::WorkgroupOffsetWords);
 }
 
 }
@@ -244,6 +255,7 @@ void ShaderResources::checkAddressBindings(std::span<const CompiledShader> shade
         usesBda = usesBda || tables != 0;
         if (tables != 0 && storesThroughAddressesCached(shader.program->spirv)) bdaReadOnly = false;
         usesFaultBuffer = usesFaultBuffer || faults != 0;
+        faultsDropped = faultsDropped || (tables != 0 && (faults == 0 || (shader.program->leanOverhead & ShaderRecompiler::BdaAbi::LeanFaultRecords) != 0u));
         const bool tableFaultsOnly = std::any_of(shader.program->bindings.begin(), shader.program->bindings.end(), [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::ImageTableMap; });
         faultChecks = faultChecks || tables != 0 || (faults != 0 && (!tableFaultsOnly || shader.program->imageTableFaults != 0 || shader.program->poisonedSrtReads != 0 || shader.program->windowLaneGuards != 0 || shader.program->descriptorFaults != 0 || shader.program->splitStateLanes != 0 || loopGuarded));
     }

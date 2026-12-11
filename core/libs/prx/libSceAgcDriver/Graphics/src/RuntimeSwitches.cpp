@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <stdexcept>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
@@ -97,7 +98,7 @@ struct SwitchValues {
             std::getenv("APS5_NO_SNAPSHOT_DIGEST") != nullptr,
             std::getenv("APS5_SHORT_GPU_LOCK") != nullptr,
             std::getenv("APS5_EXACT_BARRIERS") != nullptr,
-            std::getenv("APS5_SUBMIT_WHEN_IDLE") != nullptr,
+            [] { const char* value = std::getenv("APS5_SUBMIT_WHEN_IDLE"); return value != nullptr && std::string_view(value) != "0"; }(),
             std::getenv("APS5_SUBMIT_UNLOCKED") != nullptr,
             std::getenv("APS5_KEEP_RENDER_PASS") != nullptr,
             std::getenv("APS5_REACH_NOTE_DEDUP") != nullptr,

@@ -259,9 +259,11 @@ int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        Run(*device, 0, 0);
         Run(*device, 2, 1);
         Run(*device, 3, 3);
         Run(*device, 1, 2);
+        RunPair(*device, 0);
         RunPair(*device, 1);
         RunPair(*device, 2);
         RunPair(*device, 3);

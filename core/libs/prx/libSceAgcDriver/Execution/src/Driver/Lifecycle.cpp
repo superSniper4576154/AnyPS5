@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/AsyncLog.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CriticalPath.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ComputeAhead.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libc/include/HostThread.hpp"
@@ -356,6 +357,7 @@ void Driver::stop() {
     DrawPipeline::Queue0().ReleaseRetired();
     DrawFinisher::Get().ReleaseRan();
     StopWorkerSampler();
+    CriticalPath::Stop();
     stopMemoryReport();
     StopAsyncLookahead();
     CloseRegistrationPreparation();
@@ -390,6 +392,7 @@ Driver::Driver() {
     });
     static_cast<void>(GuestMemory::TrackerGeneration());
     ShaderMemory::SetWaitedMsProvider(&Graphics::Recorder::ThreadWaitedMs);
+    if (ShaderMemory::ClassifiesSyncedWords()) ShaderMemory::SetCaptureThreadProvider(&Driver::captureThread);
     GuestMemory::SetWaitedMsProvider(&Graphics::Recorder::ThreadWaitedMs);
     try {
         LibcRegisterShutdown_nid_postfix([] { Driver::Get().Shutdown(); });
@@ -601,6 +604,12 @@ void Driver::checkStopping() const {
 bool& Driver::onWorkerThread() {
     static thread_local bool worker = false;
     return worker;
+}
+
+ShaderMemory::CaptureThread Driver::captureThread() {
+    if (onWorkerThread()) return epochQueue() == 0 ? ShaderMemory::CaptureThread::Queue0Worker : ShaderMemory::CaptureThread::OtherQueueWorker;
+    if (DrawFinisher::OnFinisherThread()) return ShaderMemory::CaptureThread::DrawFinisher;
+    return ShaderMemory::CaptureThread::Other;
 }
 
 }

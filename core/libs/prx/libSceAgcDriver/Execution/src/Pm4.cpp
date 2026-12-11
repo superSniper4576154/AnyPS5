@@ -1071,6 +1071,8 @@ DrawArguments ReadDrawArguments(const DrawParameters::IndirectDraw& indirect, st
     // Named for the [hooksync] attribution (the read goes through the flush hook).
     const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::IndirectArguments);
     GuestMemory::Read(indirect.arguments + static_cast<std::uint64_t>(record) * indirect.stride, std::as_writable_bytes(std::span(words)).first(indirect.recordBytes), 4);
+    static const bool traced = std::getenv("APS5_TRACE_INDIRECT_DRAWS") != nullptr;
+    if (traced) std::fprintf(stderr, "[draw] indirect args read on the CPU at 0x%llx record %u: %08x %08x %08x %08x %08x\n", static_cast<unsigned long long>(indirect.arguments), record, words[0], words[1], words[2], words[3], words[4]);
     if (indirect.recordBytes == 20) return {words[0], words[1], words[2], words[3], words[4]};
     return {words[0], words[1], words[2], 0, words[3]};
 }

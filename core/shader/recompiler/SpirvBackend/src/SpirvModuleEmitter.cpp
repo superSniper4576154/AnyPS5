@@ -2053,6 +2053,16 @@ void EmitProgram(SpirvEmitterState& state) {
         state.module.AddFunction(spv::OpReturn);
         EmitLabel(state, run);
     }
+    if (state.workgroupMerge != 0u) {
+        const auto running = EmitWorkgroupMergeRunning(state);
+        const auto stop = state.module.AllocateId();
+        const auto run = state.module.AllocateId();
+        state.module.AddFunction(spv::OpSelectionMerge, run, spv::SelectionControlMaskNone);
+        state.module.AddFunction(spv::OpBranchConditional, running, run, stop);
+        EmitLabel(state, stop);
+        state.module.AddFunction(spv::OpReturn);
+        EmitLabel(state, run);
+    }
     EmitLdsBufferBase(state);
     EmitScratchPoolAcquire(state);
     if (state.requirements.ldsLock) {

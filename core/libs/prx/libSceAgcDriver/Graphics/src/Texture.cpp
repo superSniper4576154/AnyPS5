@@ -2886,6 +2886,20 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) 
     const auto pendingBefore = PendingSerial();
     CompletePendingCpuWrites(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     if (descriptor.dccAddress != 0) CompletePendingCpuWrites(context, descriptor.dccAddress, DccKeyBytes(guestBytes));
+    static const std::string tracedRefreshes = [] {
+        const char* text = std::getenv("APS5_TRACE_SAMPLED_IMPORT");
+        return text != nullptr ? std::string(",") + text + "," : std::string();
+    }();
+    if (!tracedRefreshes.empty()) {
+        char key[32];
+        std::snprintf(key, sizeof(key), ",%llx,", static_cast<unsigned long long>(descriptor.baseAddress));
+        if (tracedRefreshes == ",all," || tracedRefreshes.find(key) != std::string::npos) {
+            auto* recorder = Recorder::Active();
+            const bool texelsPending = recorder != nullptr && recorder->PendingWriteOverlaps(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
+            const bool keysPending = recorder != nullptr && descriptor.dccAddress != 0 && recorder->PendingWriteOverlaps(descriptor.dccAddress, DccKeyBytes(guestBytes));
+            std::fprintf(stderr, "[sampled-import] 0x%llx refresh: proved %d, texel writes pending %d, key writes pending %d, own layers pending %d, uploaded keys %s\n", static_cast<unsigned long long>(descriptor.baseAddress), refreshProved() ? 1 : 0, texelsPending, keysPending, layerPending.Any() ? 1 : 0, DccKeysName(uploadedKeys));
+        }
+    }
     if (refreshProved()) {
         layerBehind.clear();
         if (epoch != 0) {
@@ -5825,8 +5839,15 @@ bool SharesTrapBlocks(const StorageTexture* other) {
 }
 #endif
 
+thread_local bool resolvingTrap = false;
+
 void ResolveLabelTrap(std::uintptr_t begin, std::uintptr_t end) {
     const auto bytes = static_cast<std::size_t>(end - begin);
+    const bool outer = std::exchange(resolvingTrap, true);
+    struct Restore {
+        bool previous;
+        ~Restore() { resolvingTrap = previous; }
+    } restore{outer};
     GuestMemory::FlushGpuWrites(begin, bytes);
     while (LabelTrapResolveWaits(begin, bytes)) {
         std::this_thread::sleep_for(std::chrono::microseconds(50));
@@ -5856,6 +5877,22 @@ void waitForIdlePublish(const char* reason) {
 
 }
 
+bool ReadTrapsReady() {
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    return LabelTrapsEnabled();
+#else
+    return false;
+#endif
+}
+
+bool ResolvingReadTrap() {
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    return resolvingTrap;
+#else
+    return false;
+#endif
+}
+
 namespace {
 
 bool& GpuOrderedFlush() {
@@ -5872,6 +5909,7 @@ bool& GpuOrderedSkipped() {
 
 bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, const StorageTexture* except, const char* reason, PublishScope scope, bool* published, bool waited, VkDevice device) {
     const GuestMemory::GpuWaitScope waitScope(reason != nullptr ? reason : "storage flush", address, bytes);
+    GuestBufferMemory::FlushLazyCopyBacks(address, bytes, false, reason);
     if (!FlushDepthPlanes(address, bytes).empty()) waitForIdlePublish(reason);
     if (published != nullptr) *published = false;
     const auto nothingToStore = [&] {
@@ -6725,9 +6763,20 @@ std::size_t StorageTexture::StoreDrawnLinear(const char* reason) {
     return stored;
 }
 
+bool StorageTexture::StoresLinearForAddressReads() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_STORE_LINEAR_FOR_ADDRESS_READS");
+        if (text == nullptr || text[0] == '\0' || std::strcmp(text, "0") == 0) return false;
+        if (std::strcmp(text, "1") == 0) return true;
+        throw std::runtime_error(std::string("APS5_STORE_LINEAR_FOR_ADDRESS_READS=") + text + ": expected 0 or 1");
+    }();
+    return enabled;
+}
+
 std::size_t StorageTexture::StoreDrawnLinearTouching(const char* reason, const std::function<bool(std::uint64_t, std::uint64_t)>& touches, bool all) {
     auto& pending = Pending();
-    if (pending.drawnCount.load(std::memory_order_acquire) == 0 || Recorder::InCompletion()) return 0;
+    const bool linear = all && StoresLinearForAddressReads();
+    if ((!linear && pending.drawnCount.load(std::memory_order_acquire) == 0) || Recorder::InCompletion()) return 0;
     std::vector<std::pair<std::uint64_t, std::size_t>> ranges;
     {
         std::lock_guard lock(pending.mutex);
@@ -6737,6 +6786,14 @@ std::size_t StorageTexture::StoreDrawnLinearTouching(const char* reason, const s
             const auto end = begin + entry.texture->guestBytes;
             if (!all && !touches(begin, end)) continue;
             ranges.emplace_back(begin, static_cast<std::size_t>(entry.texture->guestBytes));
+        }
+        if (linear) {
+            for (const auto* texture : pending.textures) {
+                if (!texture->dirty || texture->drawnListed || texture->descriptor.tileMode != TextureTileMode::kLinear) continue;
+                static const bool trace = std::getenv("APS5_TRACE_LINEAR_ADDRESS_STORES") != nullptr;
+                if (trace) std::fprintf(stderr, "[linear-store] 0x%llx+0x%llx %ux%u format %u, generation %llu, for %s\n", static_cast<unsigned long long>(texture->descriptor.baseAddress), static_cast<unsigned long long>(texture->guestBytes), texture->descriptor.width, texture->descriptor.height, texture->descriptor.format, static_cast<unsigned long long>(texture->generation), reason);
+                ranges.emplace_back(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes));
+            }
         }
     }
     if (ranges.empty()) return 0;
@@ -8761,7 +8818,18 @@ bool StorageTexture::cpuLeftUnchanged(std::uint32_t layer, std::uint64_t from, s
     std::array<std::uint8_t, 1> changed{};
     std::array<std::uint8_t, 1> cpu{};
     GuestMemory::ChangedBlocks(from, static_cast<std::size_t>(to - from), since, changed, cpu);
-    return cpu[0] == 0;
+    if (cpu[0] == 0) return true;
+    return StoresOverRefusedStamps() && GuestMemory::CpuStampsOnlyRefused(from, static_cast<std::size_t>(to - from), layerPendingSince[layer]);
+}
+
+bool StorageTexture::StoresOverRefusedStamps() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_STORE_OVER_REFUSED_STAMPS");
+        if (text == nullptr || text[0] == '\0' || std::strcmp(text, "0") == 0) return false;
+        if (std::strcmp(text, "1") == 0) return true;
+        throw std::runtime_error(std::string("APS5_STORE_OVER_REFUSED_STAMPS=") + text + ": expected 0 or 1");
+    }();
+    return enabled;
 }
 
 std::optional<std::vector<bool>> StorageTexture::withoutUnmapped(const std::vector<bool>& layers) {
@@ -8896,6 +8964,14 @@ void StorageTexture::writeBackLayers(const std::vector<bool>& layers) {
             const auto index = static_cast<std::size_t>((at - spanBegin) / block);
             const bool kept = keptAtUnwatchHolds(from, layer);
             const bool written = kept || unknown || (changedBlocks[index] == GuestMemory::BlockWritten && (compared[layer] || !edge || GuestMemory::StoredOver(from, static_cast<std::size_t>(to - from), unitBlockGeneration(layer, at))) && !cpuLeftUnchanged(layer, from, to, edge));
+            static const std::uint64_t tracedImage = [] {
+                const char* text = std::getenv("APS5_TRACE_KEEP_IMAGE");
+                return text != nullptr ? std::strtoull(text, nullptr, 16) : 0ull;
+            }();
+            if (tracedImage != 0 && tracedImage == descriptor.baseAddress) {
+                const bool baseline = original.size() == guestBytes || generationBaseline.size() == guestBytes;
+                std::fprintf(stderr, "[keep-trace] image 0x%llx unit %u block 0x%llx-0x%llx: refused-only CPU stamps %d, changed %u cpu %u edge %d compared %d kept-at-unwatch %d unknown %d baseline %d (original %d) same as baseline %d pending since %llu unit generation %llu block generation %llu -> %s\n", static_cast<unsigned long long>(descriptor.baseAddress), layer, static_cast<unsigned long long>(from), static_cast<unsigned long long>(to), GuestMemory::CpuStampsOnlyRefused(from, static_cast<std::size_t>(to - from), layerPendingSince[layer]) ? 1 : 0, static_cast<unsigned>(changedBlocks[index]), index < cpuBlocks.size() ? static_cast<unsigned>(cpuBlocks[index]) : 255u, edge ? 1 : 0, compared[layer] ? 1 : 0, kept ? 1 : 0, unknown ? 1 : 0, baseline ? 1 : 0, original.size() == guestBytes ? 1 : 0, baseline && unchangedSinceBaseline(from, to) ? 1 : 0, static_cast<unsigned long long>(layerPendingSince[layer]), static_cast<unsigned long long>(layerGeneration[layer]), static_cast<unsigned long long>(unitBlockGeneration(layer, at)), written ? "keeps guest bytes" : "stores");
+            }
             if (written && (!drawn.rect || (layerTracked && !kept && !unknown && cpuBlocks[index] == 0))) {
                 skippedAny = true;
                 skippedLayer[layer] = true;

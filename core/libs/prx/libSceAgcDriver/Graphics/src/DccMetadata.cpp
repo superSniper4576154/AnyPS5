@@ -571,6 +571,7 @@ DccKeys readDccKeys(std::uint64_t metaAddress, std::size_t count, bool& memoized
             recorder->SyncThrough(metaAddress, count);
         }
     }
+    if (GuestMemory::GpuMutex().HeldByThisThread()) GuestBufferMemory::FlushLazyCopyBacks(metaAddress, count, true);
     const auto* keys = reinterpret_cast<const std::uint8_t*>(metaAddress);
     const auto first = keys[0];
     const auto start = ScanProfileEnabled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -1311,6 +1312,7 @@ std::optional<DccKeys> WaitForKeyWriters(const GuestTextureResource& resource, s
     waits.synced.fetch_add(1, std::memory_order_relaxed);
     if (ScanProfileEnabled()) noteSyncedKeyWriter(waits, *recorder, metaAddress, count);
     Recorder::CountSync(2);
+    const Recorder::WaitedWriteScope verifyWaits(Recorder::WaitedWriteSite::DccKeys);
     recorder->SyncThrough(metaAddress, count);
     return std::nullopt;
 }

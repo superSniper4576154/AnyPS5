@@ -118,11 +118,38 @@ public:
         std::uint64_t calls, blocks, refused, words;
     };
     static VouchCounts Vouches();
+    struct SyncedWord {
+        std::uint64_t address = 0;
+        std::uint64_t nanoseconds = 0;
+        bool waited = false;
+        bool sync = false;
+        std::uint32_t value = 0;
+    };
+    enum class CaptureKind : std::uint8_t { Other, Dispatch, DispatchAhead, Lookahead, DispatchSplit, DataHitVerify, Draw, Count };
+    class CaptureKindScope {
+    public:
+        explicit CaptureKindScope(CaptureKind kind);
+        ~CaptureKindScope();
+        CaptureKindScope(const CaptureKindScope&) = delete;
+        CaptureKindScope& operator=(const CaptureKindScope&) = delete;
+
+    private:
+        CaptureKind previous;
+    };
+    enum class CaptureThread : std::uint8_t { Queue0Worker, OtherQueueWorker, DrawFinisher, Other, Count };
+    using CaptureThreadProvider = CaptureThread (*)();
+    static void SetCaptureThreadProvider(CaptureThreadProvider provider);
+    static bool ClassifiesSyncedWords();
     static bool Vouched(PendingWriteQuery pending, std::uint64_t address, std::uint64_t bytes, const ShaderRecompiler::SrtWriteStamp& stamp, bool uncached = false);
     static std::uint64_t descriptorScope(void* context, std::size_t bytes);
 
 private:
     std::shared_ptr<const ShaderRecompiler::ResourceCapture> capture(const ShaderRecompiler::RecompileRequest& request, const ShaderRecompiler::SourceHandle* handle, const ShaderRecompiler::PreparedShaderInvocation* invocation);
+    void classifySyncedWords(std::size_t syncedFrom, std::size_t rawFrom, const ShaderRecompiler::ResourceCapture* capture) const;
+    void selectSyncedProgram(std::size_t syncedFrom, const ShaderRecompiler::ResourceCapture* capture, std::uint64_t codeAddress, std::size_t codeDwords) const;
+    void flushUncountedReads();
+    std::uint64_t uncountedReads = 0;
+    std::shared_ptr<const ShaderRecompiler::ResourceCapture> captureWaitingOnFailureUnclassified(const ShaderRecompiler::RecompileRequest& request, const ShaderRecompiler::SourceHandle* handle, const ShaderRecompiler::PreparedShaderInvocation* invocation);
     std::shared_ptr<const ShaderRecompiler::ResourceCapture> captureWaitingOnFailure(const ShaderRecompiler::RecompileRequest& request, const ShaderRecompiler::SourceHandle* handle, const ShaderRecompiler::PreparedShaderInvocation* invocation);
     static constexpr std::size_t PageBytes = 4096;
     static constexpr std::size_t PageWords = PageBytes / sizeof(std::uint32_t);
@@ -213,6 +240,8 @@ private:
     std::uint32_t forceSync = 0;
     std::uint64_t branchReadsRefused = 0;
     bool waitBranches = false;
+    std::vector<SyncedWord> syncedWords;
+    std::vector<std::uint64_t> rawWords;
 };
 
 // The positions, among a dispatch-cache variant's stored words, of the pure flat-SRT leaves a

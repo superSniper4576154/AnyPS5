@@ -80,10 +80,12 @@ struct PipelineJournalCounters {
 [[nodiscard]] bool PipelineJournalEnabled();
 // True on a replay thread while it builds an entry: what it builds is already in the file.
 [[nodiscard]] bool PipelineJournalReplaying();
+[[nodiscard]] std::uint64_t PipelineJournalReplayKey();
 [[nodiscard]] std::filesystem::path PipelineJournalPath();
 [[nodiscard]] PipelineJournalCounters PipelineJournalTotals();
-void RecordGraphicsPipeline(const GraphicsPipelineRecipe& recipe, std::span<const CompiledShader> shaders);
+std::uint64_t RecordGraphicsPipeline(const GraphicsPipelineRecipe& recipe, std::span<const CompiledShader> shaders);
 void RecordComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
+void SetPipelineJournalComputeFilter(std::function<bool(const ShaderRecompiler::PipelineIdentity&)> filter, std::string reason);
 void FlushPipelineJournal();
 void ReportPipelineJournal();
 

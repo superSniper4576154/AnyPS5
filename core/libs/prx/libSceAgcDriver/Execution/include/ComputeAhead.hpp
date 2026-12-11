@@ -85,15 +85,42 @@ struct ReplayPlan {
 [[nodiscard]] ReplayPlan PlanReplay(std::span<const RecipeFile> files, std::uint64_t version, const Settings& settings);
 
 [[nodiscard]] std::filesystem::path Directory();
+[[nodiscard]] std::filesystem::path ProgramDirectory(const std::filesystem::path& recipes);
+[[nodiscard]] bool GenericPrograms();
+[[nodiscard]] bool IsProgramRecipe(const std::filesystem::path& path);
+[[nodiscard]] std::uint64_t ProgramCodeKey(const ShaderRecompiler::RecompileRequest& request);
+[[nodiscard]] std::string ProgramStem(std::uint64_t codeKey, const ShaderRecompiler::PipelineIdentity& identity);
+[[nodiscard]] std::optional<std::uint64_t> ProgramStemCodeKey(std::string_view stem);
 
-[[nodiscard]] bool ShouldRecord(std::uint64_t key, const ShaderRecompiler::RecompileResult& result);
-void Record(std::shared_ptr<const DriverDetail::OwnedRecompileRequest> request, std::uint64_t address, const ShaderRecompiler::RecompileResult& result);
+struct ProgramSource {
+    RecipeFile file;
+    std::string name;
+    bool program = false;
+};
+
+struct ProgramPlan {
+    std::vector<ProgramSource> sources;
+    std::vector<std::filesystem::path> superseded;
+    std::uint64_t programRecipes = 0;
+    std::uint64_t snapshotRecipes = 0;
+    std::uint64_t derived = 0;
+    std::uint64_t coveredSnapshots = 0;
+};
+
+[[nodiscard]] ProgramPlan PlanPrograms(const std::filesystem::path& recipes, std::uint64_t version);
+void OrderPrograms(std::vector<ProgramSource>& sources);
+[[nodiscard]] std::function<bool(const ShaderRecompiler::PipelineIdentity&)> ProgramJournalFilter(const std::filesystem::path& recipes, std::uint64_t version);
+bool WriteProgramRecipe(const std::filesystem::path& recipes, const Recipe& recipe, const ShaderRecompiler::RecompileResult& generic);
+
+[[nodiscard]] bool ShouldRecord(std::uint64_t key, const ShaderRecompiler::RecompileResult& result, bool generic);
+void Record(std::shared_ptr<const DriverDetail::OwnedRecompileRequest> request, std::uint64_t address, const ShaderRecompiler::RecompileResult& result, bool generic);
 void Flush();
 
 struct Rebuilt {
     std::shared_ptr<const ShaderRecompiler::RecompileResult> result;
     bool identityKnown = false;
     bool identityMatches = false;
+    bool generic = false;
 };
 
 [[nodiscard]] std::shared_ptr<const ShaderRecompiler::RecompileResult> MaterializeRequest(ShaderRecompiler::RecompileRequest request);
@@ -112,6 +139,10 @@ struct ReplayCounters {
     std::uint64_t identityMatched = 0;
     std::uint64_t identityDiffered = 0;
     std::uint64_t pruned = 0;
+    std::uint64_t programs = 0;
+    std::uint64_t programRecipes = 0;
+    std::uint64_t derived = 0;
+    std::uint64_t duplicates = 0;
     std::uint64_t heldPeakBytes = 0;
     double ms = 0;
 };

@@ -933,6 +933,7 @@ void RunLeanSelectorTests() {
     alternate.AddTiming(0x1234, false, 2.0);
     alternate.AddTiming(0x1234, true, 1.0);
     Require(alternate.Report().find("0x1234 x1 2000.0us / x1 1000.0us 50.0%") != std::string::npos, "the lean report did not compare the two variants: " + alternate.Report());
+    Require(Lean::CodegenParts(0x1000) == 0u, "the codegen variants applied without APS5_CODEGEN_VARIANT_PARTS");
 }
 
 }
@@ -952,6 +953,8 @@ void RunLeanVariantStaticTests() {
     const auto normal = CensusOf(MakeBdaTestShader(0x1000, 32));
     const auto lean = CensusOf(MakeBdaTestShader(0x1000, 32, 0, Abi::LeanAll));
     const auto records = CensusOf(MakeBdaTestShader(0x1000, 32, 0, Abi::LeanHeaderChecks));
+    const auto direct = CensusOf(MakeBdaTestShader(0x1000, 32, 0, Abi::CodegenDirectBda | Abi::CodegenNoOutline));
+    Require(direct.faultCalls == normal.faultCalls && direct.instructions == normal.instructions, "a codegen variant changed a program with no anchored address reads and no specialization");
     Require(normal.faultCalls != 0u && lean.faultCalls == 0u, "the lean BDA read still records report-only faults");
     Require(records.faultCalls == normal.faultCalls, "a lean build that keeps fault records dropped some");
     Require(lean.instructions.at("get_bda_pointer") + 20u <= normal.instructions.at("get_bda_pointer") && records.instructions.at("get_bda_pointer") < normal.instructions.at("get_bda_pointer"), "the lean address lookup is not smaller than the normal one");

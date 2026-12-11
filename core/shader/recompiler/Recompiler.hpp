@@ -452,6 +452,7 @@ struct SpirvTarget {
     std::uint32_t runtimeSpecializationMinWords = 100000u;
     bool runtimeBufferFields = false;
     std::uint32_t leanOverhead = 0;
+    bool genericCompute = false;
 };
 
 struct BindingLayout {
@@ -1028,6 +1029,7 @@ private:
 
 [[nodiscard]] SharedSpirv InternSpirv(std::vector<std::uint32_t> words);
 [[nodiscard]] RuntimeSpecializationMode RuntimeSpecializationRequested();
+[[nodiscard]] bool GenericComputeRequested();
 [[nodiscard]] std::uint32_t RuntimeSpecializationMinWords();
 
 struct VertexInput {

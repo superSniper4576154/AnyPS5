@@ -1556,7 +1556,10 @@ void EmitReadOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     if (VolumeSliceAddress(access)) {
         condition = Binary(state, spv::OpLogicalAnd, TypeBool(state), condition, VolumeSliceInRange(ctx, access, LoadSampledImageDescriptor(state, access.mem.resource), LodU32(ctx, access)));
     }
-    ctx.Define(access.inst, EmitValueOrDefaultIfCondition(state, condition, TypeU32Vector(state, 4), ConstantU32CompositeZero(state, 4), [&]() {
+    const bool deferred = state.deferTexel;
+    const auto texelType = deferred ? ImageVectorType(state, numericClass, 4) : TypeU32Vector(state, 4);
+    const auto texelZero = deferred ? state.module.Constant(spv::OpConstantNull, texelType) : ConstantU32CompositeZero(state, 4);
+    const auto result = EmitValueOrDefaultIfCondition(state, condition, texelType, texelZero, [&]() {
         const auto descriptor = LoadSampledImageDescriptor(state, access.mem.resource);
         const auto color = state.module.AllocateId();
         const auto coord = CoordU32(ctx, access);
@@ -1570,10 +1573,11 @@ void EmitReadOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
             state.module.AddFunction(spv::OpImageFetch, ImageVectorType(state, numericClass, 4), color, descriptor, coord, spv::ImageOperandsLodMask, LodU32(ctx, access));
         }
         if (access.mem.imagePacked) {
+            if (deferred) ctx.Fail(access.inst, "defers the conversion of a packed image read");
             return PackedImageTexel(ctx, access, color);
         }
         const auto alias = dimensionInfo.multisampled == 0u ? StorageReadAliasFor(state, access) : StorageReadAlias{};
-        if (alias.modes.empty()) return LoadedTexelResult(ctx, access, color, numericClass);
+        if (alias.modes.empty()) return deferred ? color : LoadedTexelResult(ctx, access, color, numericClass);
         const auto vector = ImageVectorType(state, numericClass, 4);
         const auto selector = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::StorageReadBase + access.mem.resource, 0u);
         const auto& modes = state.program.Info().runtimeImageModes[alias.image];
@@ -1582,8 +1586,14 @@ void EmitReadOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
             const auto chosen = Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, mode + 1u));
             texel = EmitValueOrDefaultIfCondition(state, chosen, vector, texel, [&]() { return StorageReadTexel(state, alias.image, modes[mode], coord, numericClass); });
         }
-        return LoadedTexelResult(ctx, access, texel, numericClass);
-    }));
+        return deferred ? texel : LoadedTexelResult(ctx, access, texel, numericClass);
+    });
+    if (!deferred) {
+        ctx.Define(access.inst, result);
+        return;
+    }
+    state.deferredTexel = result;
+    state.deferredTexelValid = condition;
 }
 
 std::uint32_t ImageSampleIndex(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
@@ -2479,6 +2489,7 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
     const auto emitSample = [&](std::uint32_t coord, std::uint32_t mask, const std::vector<std::uint32_t>& arguments, std::uint32_t sampleOpcode) {
         if (!mirrors) return emitDirectSample(coord, mask, arguments, sampleOpcode);
         const auto axes = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::MirrorUnnormalizedBase + mem.sampler, 0u);
+        if (state.genericCompute) return emitDirectSample(MirroredUnnormalizedCoord(ctx, setup, coord, axes), mask, arguments, sampleOpcode);
         const auto mirrored = Binary(state, spv::OpINotEqual, TypeBool(state), axes, ConstantU32(state, 0u));
         return EmitValueIfElse(state, mirrored, resultType, [&] {
             return emitDirectSample(MirroredUnnormalizedCoord(ctx, setup, coord, axes), mask, arguments, sampleOpcode);
@@ -2486,11 +2497,20 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
             return emitDirectSample(coord, mask, arguments, sampleOpcode);
         });
     };
-    const auto emitBiasedSample = [&](std::uint32_t coord, std::uint32_t mask, const std::vector<std::uint32_t>& arguments, std::uint32_t sampleOpcode) {
-        if (!AppliesLodBiasInShader(state.program.Info().samplers.at(mem.sampler))) return emitSample(coord, mask, arguments, sampleOpcode);
+    const auto emitBiasedSample = [&](std::uint32_t coord, std::uint32_t mask, const std::vector<std::uint32_t>& arguments, std::uint32_t sampleOpcode, std::uint32_t baseLevel = 0u) {
         const auto f32 = TypeF32(state);
+        const auto atBaseLevel = [&](std::vector<std::uint32_t> selected) {
+            if (baseLevel != 0u) selected.front() = Select(state, f32, baseLevel, ZeroF32(state), selected.front());
+            return selected;
+        };
+        if (!AppliesLodBiasInShader(state.program.Info().samplers.at(mem.sampler))) return emitSample(coord, mask, atBaseLevel(arguments), sampleOpcode);
         const auto selector = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::SamplerLodBiasBase + mem.sampler, 0u);
         const auto beyondLimit = Binary(state, spv::OpINotEqual, TypeBool(state), selector, ConstantU32(state, 0u));
+        if (state.genericCompute && (mask & spv::ImageOperandsLodMask) != 0u) {
+            auto selected = arguments;
+            selected.front() = Select(state, f32, beyondLimit, clampLod(Binary(state, spv::OpFAdd, f32, unclampedLod, Unary(state, spv::OpBitcast, f32, selector))), arguments.front());
+            return emitSample(coord, mask, atBaseLevel(std::move(selected)), sampleOpcode);
+        }
         return EmitValueIfElse(state, beyondLimit, resultType, [&] {
             const auto bias = Unary(state, spv::OpBitcast, f32, selector);
             auto biased = arguments;
@@ -2528,7 +2548,9 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
     if (baseLevelIfUnnormalized) {
         const auto selector = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::UnnormalizedBaseLevelBase + mem.sampler, 0u);
         const auto unnormalized = Binary(state, spv::OpINotEqual, TypeBool(state), selector, ConstantU32(state, 0u));
-        sample = EmitValueIfElse(state, unnormalized, resultType, [&] {
+        if (state.genericCompute && !hasOffset && operandMask == spv::ImageOperandsLodMask && opcode == spv::OpImageSampleExplicitLod) {
+            sample = emitBiasedSample(setup.coord, operandMask, operands, opcode, unnormalized);
+        } else sample = EmitValueIfElse(state, unnormalized, resultType, [&] {
             return emitSample(hasOffset ? FoldedOffsetCoord(ctx, access, setup) : setup.coord, spv::ImageOperandsLodMask, {ZeroF32(state)}, spv::OpImageSampleExplicitLod);
         }, [&] {
             return emitBiasedSample(setup.coord, operandMask, operands, opcode);
@@ -3802,6 +3824,128 @@ private:
     SpirvEmitterState& state;
 };
 
+ImageResource TexelConversionGroup(const ImageResource& mode) {
+    auto group = mode;
+    group.dimension = RdnaImageDimension::Unknown;
+    group.cube = false;
+    group.layerRows = false;
+    return group;
+}
+
+void EmitGroupedRead(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& memory, const std::vector<ImageResource>& modes, const std::vector<std::uint32_t>& group) {
+    auto& state = ctx.state;
+    const auto* address = ctx.ImageAddress(inst.Argument(1));
+    if (address == nullptr) ctx.Fail(inst, "has no image address");
+    const auto u32x4 = TypeU32Vector(state, 4);
+    const auto selector = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ImageBase + memory.resource * PipelineSpecialization::ImageWords, 0u);
+    const auto resultId = ctx.Result(inst);
+    ctx.definitions.Erase(&inst);
+    const bool exits = !state.continueTarget && !state.genericCompute;
+    const auto merge = state.module.AllocateId();
+    const auto invalid = exits ? state.module.AllocateId() : merge;
+    std::vector<std::uint32_t> incoming;
+    if (!exits) {
+        const auto undefined = state.module.AllocateId();
+        state.module.AddFunction(spv::OpUndef, TypeId(state, inst.Type()), undefined);
+        incoming.insert(incoming.end(), {undefined, state.currentLabel});
+    }
+    std::vector<std::uint32_t> labels(modes.size(), 0u);
+    std::vector<std::uint32_t> words{spv::OpSwitch, selector, invalid};
+    for (std::uint32_t index = 0u; index < modes.size(); ++index) {
+        if (group[index] == index) labels[index] = state.module.AllocateId();
+        words.insert(words.end(), {index, labels[group[index]]});
+    }
+    state.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+    state.module.AddFunction(words);
+    for (std::uint32_t first = 0u; first < modes.size(); ++first) {
+        if (group[first] != first) continue;
+        EmitLabel(state, labels[first]);
+        std::vector<std::uint32_t> members;
+        std::vector<std::uint32_t> memberLabels(modes.size(), 0u);
+        std::vector<std::uint32_t> innerWords{spv::OpSwitch, selector, 0u};
+        for (std::uint32_t index = first; index < modes.size(); ++index) {
+            if (group[index] != first) continue;
+            std::uint32_t reused = 0u;
+            for (const auto member : members) {
+                if (SameImageModeForInstruction(inst, memory, modes[member], modes[index])) {
+                    reused = memberLabels[member];
+                    break;
+                }
+            }
+            if (reused == 0u) {
+                members.push_back(index);
+                memberLabels[index] = state.module.AllocateId();
+            }
+            innerWords.insert(innerWords.end(), {index, reused != 0u ? reused : memberLabels[index]});
+        }
+        const auto& representative = modes[first];
+        if (members.size() == 1u) {
+            state.module.AddFunction(spv::OpBranch, memberLabels[first]);
+            EmitLabel(state, memberLabels[first]);
+            state.runtimeImage = &representative;
+            EmitImageMode(ctx, inst, representative);
+            incoming.insert(incoming.end(), {ctx.Def(&inst), state.currentLabel});
+            ctx.definitions.Erase(&inst);
+            state.module.AddFunction(spv::OpBranch, merge);
+            continue;
+        }
+        const auto texelType = ImageVectorType(state, representative.numericClass, 4);
+        const auto innerMerge = state.module.AllocateId();
+        const auto innerInvalid = exits ? state.module.AllocateId() : innerMerge;
+        innerWords[2] = innerInvalid;
+        std::vector<std::uint32_t> texels;
+        std::vector<std::uint32_t> valids;
+        if (!exits) {
+            const auto undefined = state.module.AllocateId();
+            state.module.AddFunction(spv::OpUndef, texelType, undefined);
+            texels.insert(texels.end(), {undefined, state.currentLabel});
+            valids.insert(valids.end(), {ConstantBool(state, false), state.currentLabel});
+        }
+        state.module.AddFunction(spv::OpSelectionMerge, innerMerge, spv::SelectionControlMaskNone);
+        state.module.AddFunction(innerWords);
+        for (const auto member : members) {
+            EmitLabel(state, memberLabels[member]);
+            state.runtimeImage = &modes[member];
+            state.deferTexel = true;
+            state.deferredTexel = 0u;
+            EmitImageMode(ctx, inst, modes[member]);
+            state.deferTexel = false;
+            if (state.deferredTexel == 0u) ctx.Fail(inst, "reads an image mode whose conversion cannot be shared with its other dimensions");
+            texels.insert(texels.end(), {state.deferredTexel, state.currentLabel});
+            valids.insert(valids.end(), {state.deferredTexelValid, state.currentLabel});
+            state.module.AddFunction(spv::OpBranch, innerMerge);
+        }
+        if (exits) {
+            EmitLabel(state, innerInvalid);
+            state.module.AddFunction(spv::OpUnreachable);
+        }
+        EmitLabel(state, innerMerge);
+        const auto texel = state.module.AllocateId();
+        std::vector<std::uint32_t> texelPhi{spv::OpPhi, texelType, texel};
+        texelPhi.insert(texelPhi.end(), texels.begin(), texels.end());
+        state.module.AddFunction(texelPhi);
+        const auto valid = state.module.AllocateId();
+        std::vector<std::uint32_t> validPhi{spv::OpPhi, TypeBool(state), valid};
+        validPhi.insert(validPhi.end(), valids.begin(), valids.end());
+        state.module.AddFunction(validPhi);
+        state.runtimeImage = &representative;
+        const ImageEmitAccess access{inst, memory, representative, *address};
+        const auto value = EmitValueOrDefaultIfCondition(state, valid, u32x4, ConstantU32CompositeZero(state, 4), [&]() { return LoadedTexelResult(ctx, access, texel, representative.numericClass); });
+        incoming.insert(incoming.end(), {value, state.currentLabel});
+        state.module.AddFunction(spv::OpBranch, merge);
+    }
+    state.runtimeImage = nullptr;
+    if (exits) {
+        EmitLabel(state, invalid);
+        state.module.AddFunction(spv::OpUnreachable);
+    }
+    EmitLabel(state, merge);
+    std::vector<std::uint32_t> phi{spv::OpPhi, TypeId(state, inst.Type()), resultId};
+    phi.insert(phi.end(), incoming.begin(), incoming.end());
+    state.module.AddFunction(phi);
+    ctx.definitions.Emplace(&inst, resultId);
+}
+
 void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
     auto& state = ctx.state;
     const auto& memory = ctx.Memory(inst);
@@ -3844,6 +3988,24 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
             EmitImageMode(ctx, inst, mode);
         }
     };
+    if (state.genericCompute && !tables && quadValid == 0u && inst.Opcode() == IrOpcode::ImageRead && !memory.imagePacked && memory.imageByElements == 0u && !GcnGuestShaders() && modes.size() > 1u) {
+        std::vector<std::uint32_t> group(modes.size());
+        bool shared = false;
+        for (std::uint32_t index = 0u; index < modes.size(); ++index) {
+            group[index] = index;
+            if (modes[index].depthBits && memory.dataBits == 16u) ctx.Fail(inst, "depth bits require a 32-bit image result");
+            for (std::uint32_t previous = 0u; previous < index; ++previous) {
+                if (group[previous] != previous || TexelConversionGroup(modes[previous]) != TexelConversionGroup(modes[index])) continue;
+                group[index] = previous;
+                shared |= !SameImageModeForInstruction(inst, memory, modes[previous], modes[index]);
+                break;
+            }
+        }
+        if (shared) {
+            EmitGroupedRead(ctx, inst, memory, modes, group);
+            return;
+        }
+    }
     if (modes.size() == 1u && !tables) {
         emitMode(modes.front());
         state.runtimeImage = nullptr;
@@ -3853,7 +4015,7 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
     const bool returnsValue = inst.Opcode() != IrOpcode::ImageWrite;
     const auto guardedId = returnsValue ? ctx.Result(inst) : 0u;
     ctx.definitions.Erase(&inst);
-    const bool exits = !state.continueTarget;
+    const bool exits = !state.continueTarget && !state.genericCompute;
     const auto guardMerge = samplerGuard != 0u ? state.module.AllocateId() : 0u;
     const auto guardSkip = samplerGuard != 0u ? state.module.AllocateId() : 0u;
     if (samplerGuard != 0u) {

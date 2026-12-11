@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CriticalPath.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionRing.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
@@ -172,7 +173,9 @@ void Driver::run(std::uint32_t id) noexcept {
     NameDriverThread(threadName);
 
     GuestMemory::TagGpuLockThread(id);
+    if (id == 0) GuestMemory::MarkGpuLockPriorityThread(2);
     StartWorkerSampler(id);
+    if (id == 0) CriticalPath::Start();
     Submission submission;
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     static const bool idleStore = std::getenv("APS5_NO_IDLE_STORE") == nullptr;

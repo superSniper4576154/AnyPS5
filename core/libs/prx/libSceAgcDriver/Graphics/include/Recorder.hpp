@@ -33,6 +33,20 @@ namespace AgcDriver::Graphics {
 class Buffer;
 class DeviceBuffer;
 
+class DeferredFill {
+public:
+    explicit DeferredFill(std::function<void()> work) : work(std::move(work)) {}
+    DeferredFill(const DeferredFill&) = delete;
+    DeferredFill& operator=(const DeferredFill&) = delete;
+    bool Run();
+    bool Done() const { return state.load(std::memory_order_acquire) == Finished; }
+
+private:
+    enum State : int { Pending, Running, Finished, Failed };
+    std::function<void()> work;
+    std::atomic<int> state{Pending};
+};
+
 class CommandState {
 public:
     enum Slot : std::uint32_t {
@@ -174,6 +188,8 @@ public:
     static bool DispatchOverlapEnabled();
     static void SetDispatchOrder(std::uint32_t queueKey, bool unordered);
     static std::uint32_t TakeDispatchOrder(bool& unordered);
+    static std::uint32_t TakeDispatchOrder(bool& unordered, bool& declaredUnordered);
+    static bool TrustRingOrder();
     static bool ExactBarriers();
     static bool KeepRenderPass();
     static constexpr std::uint32_t ExactQueueKey = 0xffffffffu;
@@ -181,15 +197,15 @@ public:
     static constexpr std::uint64_t RunAccessWritten = 1, RunAccessImage = 2, RunAccessBuffer = 4;
     using RunAccess = std::array<std::uint64_t, 3>;
     static std::uint32_t PeekUnorderedDispatch();
-    VkCommandBuffer OverlapCommands(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, VkAccessFlags* coveredAccess, bool& overlapped);
-    void DeferDispatchBarrier(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses);
+    VkCommandBuffer OverlapCommands(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, VkAccessFlags* coveredAccess, bool& overlapped, bool ringUnordered = false);
+    void DeferDispatchBarrier(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, bool ringUnordered = false);
     VkCommandBuffer RunCommands(std::uint32_t queueKey, const void* owner, std::span<const RunAccess> accesses, bool& inRun, VkAccessFlags* coveredAccess);
     void OpenBatch() { ensureOpen(); }
     bool RunOpen() const { return open != nullptr && open->deferredDispatchQueue != 0; }
     void AfterRun(std::function<void(Recorder&)> work);
     bool CloseRunOwing(const void* owner);
     struct OverlapStatistics {
-        std::uint64_t deferred, overlapped, flushed, hazards;
+        std::uint64_t deferred, overlapped, flushed, hazards, ringTrusted;
     };
     static OverlapStatistics OverlapCounts();
     enum class OverlapRefusal : std::uint8_t { Capable = 0, SplitLanes, NoOrder, Disabled, Indirect, ThreadGroup, WorkgroupMemory, Markers, GroupLimit, HostCopies, Count };
@@ -345,6 +361,21 @@ public:
     static bool VerifiesReachNotes();
     void NotePendingReachList(std::shared_ptr<const ReadList> ranges);
     static std::uint64_t ReachNotesDeduplicated();
+    enum class WaitedWriteSite : std::uint8_t { PresyncTexels, PresyncKeys, Htile, DccKeys, Count };
+    static bool VerifiesWaitedWrites();
+    class WaitedWriteScope {
+    public:
+        explicit WaitedWriteScope(WaitedWriteSite site);
+        ~WaitedWriteScope();
+        WaitedWriteScope(const WaitedWriteScope&) = delete;
+        WaitedWriteScope& operator=(const WaitedWriteScope&) = delete;
+    private:
+        int previous;
+    };
+    std::uint64_t NoteWaitedWrites(WaitedWriteSite site, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uint64_t serial) const;
+    static void TimeWaitedWrites(std::uint64_t ticket, double milliseconds);
+    static void NoteWrittenPagesForWaits(std::uint64_t begin, std::uint64_t end);
+    void NoteUnloggedReach();
     static bool CountsTableStores();
     static std::array<std::uint64_t, 7> TableStoreCountsForTest(std::uint64_t program);
     void NoteStoreTables(std::uint64_t program, std::vector<std::pair<std::uint64_t, std::uint64_t>> tables) const;
@@ -366,6 +397,7 @@ public:
     private:
         WriterSource previous;
     };
+    static WriterSource CurrentWriterSource();
     class WriterScope {
     public:
         explicit WriterScope(std::uint32_t queue);
@@ -415,6 +447,7 @@ public:
     bool PendingWriteOverlaps(std::uint64_t address, std::size_t bytes) const;
     bool PendingStoreOverlaps(std::uint64_t address, std::size_t bytes) const;
     bool PendingReachOverlaps(std::uint64_t address, std::size_t bytes) const;
+    static bool UnsafeReachSkip();
     // Whether no unfinished batch writes the range any more: no open-batch overlap, and every
     // overlapping in-flight batch's fence has signaled (its in-place GPU stores are final in host
     // memory; its completion stores are the caller's business, see VulkanDevice::CopyBuffer).
@@ -503,6 +536,15 @@ public:
     void Submit();
     void HoldNextSubmit(VkSemaphore semaphore, std::uint64_t value);
     bool SubmitHeld() const;
+    void DeferFill(std::shared_ptr<DeferredFill> fill);
+    static void RunThreadFills();
+    static bool DeferredTableFills();
+    struct DeferredFillStatistics {
+        std::uint64_t deferred;
+        std::uint64_t ranByOwner;
+        std::uint64_t ranAtSubmit;
+    };
+    static DeferredFillStatistics DeferredFillCounts();
     // Submits the open batch and returns the serial of the newest submitted batch (0 when nothing was
     // ever submitted); WaitSerial(serial) then covers all recorded work.
     std::uint64_t SubmitAndEpoch();
@@ -510,6 +552,7 @@ public:
     bool HasTimeline() const { return timeline != VK_NULL_HANDLE; }
     static bool SubmitsWhenIdle();
     static std::uint32_t IdleSubmitCommands();
+    static std::chrono::microseconds OpenWorkDeadline();
     bool SubmitWhenIdle();
     void CountCommand(VkCommandBuffer commands);
     std::uint32_t OpenCommands() const { return open != nullptr ? open->commandCount : 0; }
@@ -579,12 +622,12 @@ public:
     static std::uint64_t PrologueRefusals();
     static std::uint64_t WriterSplits();
     void SplitAfterWriter();
-    bool RecordChangedCopy(VkCommandBuffer commands, VkDeviceAddress result, VkDeviceAddress snapshot, VkDeviceAddress target, std::uint32_t dwords, VkDeviceAddress counter = 0);
+    bool RecordChangedCopy(VkCommandBuffer commands, VkDeviceAddress result, VkDeviceAddress snapshot, VkDeviceAddress target, std::uint32_t dwords, VkDeviceAddress counter = 0, bool updateSnapshot = false, bool blind = false);
     struct BoundWords {
         VkBuffer buffer = VK_NULL_HANDLE;
         VkDeviceSize offset = 0;
     };
-    bool RecordBoundChangedCopy(VkCommandBuffer commands, BoundWords result, BoundWords snapshot, BoundWords target, std::uint32_t dwords, VkBuffer counter = VK_NULL_HANDLE);
+    bool RecordBoundChangedCopy(VkCommandBuffer commands, BoundWords result, BoundWords snapshot, BoundWords target, std::uint32_t dwords, VkBuffer counter = VK_NULL_HANDLE, bool updateSnapshot = false, bool blind = false);
     std::uint64_t SamplesTotal();
     bool DumpSamples(VkDeviceAddress target, std::uint64_t address = 0, std::uint32_t blocks = 0xffffu);
     void NoteSampledDraw(VkCommandBuffer commands);
@@ -831,6 +874,16 @@ public:
     // The recorder of the current device, for code that only has guest addresses (the flush hook)
     // and for helpers that must not recycle resources the recorded work still uses.
     static Recorder* Active();
+    static void NoteDeferredWait(std::uint64_t serial);
+    static bool DrawsWaitForStoringLeases();
+    static int StoringLeaseWaitMode();
+    static void NoteStoringLease(std::uint64_t serial, std::uint64_t program = 0, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes = {}, bool whole = true);
+    static void WaitStoringLeasesBeforeDraw();
+    static bool StoringLeaseWaitPending();
+    static bool NarrowStoringLeaseWaits();
+    static void WaitStoringLeasesOverlapping(std::span<const std::pair<std::uint64_t, std::uint64_t>> reads, bool any);
+    static std::uint64_t StoringLeaseWaits();
+    static std::int64_t DeferredWaitAt(const char* site);
     bool RenderPassOpen() const;
     std::uint64_t RenderPassGeneration() const { return passGeneration; }
     VkDevice Device() const { return context.device; }
@@ -900,6 +953,7 @@ public:
     void EndGpuTiming(std::uint32_t index, std::uint64_t bytes = 0);
     void TagGpuTiming(std::uint32_t index, std::uint64_t tag);
     static int GpuTimingLevel();
+    static bool ExclusiveGpuTiming();
     static const char* TimingClassName(std::uint64_t key);
     // The key of the whole-batch range (first to last command; reported as "batch" on the [gputime]
     // line, apart from the per-program totals).
@@ -1007,6 +1061,7 @@ private:
     };
     static_assert(std::is_nothrow_move_constructible_v<SampleSegment> && std::is_nothrow_move_assignable_v<SampleSegment>);
     struct Batch {
+        std::vector<std::shared_ptr<DeferredFill>> fills;
         std::uint64_t sampleBatch = 0;
         std::vector<SampleSegment> foldedSamples;
         VkCommandBuffer commands = VK_NULL_HANDLE;
@@ -1043,6 +1098,7 @@ private:
             WriterSource source;
         };
         std::vector<ReachListNote> reachLists;
+        bool unloggedReach = false;
         // In-place reads (see NotePendingRead), dying with the batch: a finished batch's reads are done.
         struct Read {
             std::uint64_t begin;
@@ -1066,6 +1122,7 @@ private:
         bool submitted = false;
         bool guestWork = false;
         std::uint32_t commandCount = 0;
+        std::chrono::steady_clock::time_point firstCommandAt{};
         std::atomic<bool> submitStarted{false};
         // The GpuMutex queue tag of the thread that opened the batch, and when it was submitted
         // (the [syncwait] line reports what a wait's target and the batches ahead of it were).
@@ -1141,6 +1198,7 @@ private:
         std::uint32_t deferredDispatchQueue = 0;
         std::vector<const void*> deferredRun;
         std::vector<RunAccess> runAccess;
+        std::size_t runTrustFrom = 0;
         std::vector<std::function<void(Recorder&)>> afterRun;
         // The hazard tracker's accesses since its last simulated barrier (see NoteAccess).
         struct Tracker {
@@ -1250,6 +1308,7 @@ private:
     // BeginGpuTiming on the open batch without Commands() (RecordStore times its own run, which
     // Commands() would close).
     std::uint32_t beginTiming(std::uint64_t key);
+    void fenceTimedRange();
     VkCommandBuffer beginExtraCommands(const char* what);
     void splitBeforePass();
     bool startingPass = false;
@@ -1285,9 +1344,9 @@ private:
     // Opens a batch when none is open, without closing a store run (Commands() does both).
     void ensureOpen();
     void flushDeferredDispatch();
-    bool runConflict(std::span<const RunAccess> accesses) const;
+    bool runConflict(std::span<const RunAccess> accesses, std::size_t trustFrom, bool& trusted) const;
     enum class RunJoin : std::uint8_t { Refused, Joins, AfterHazardBarrier };
-    RunJoin joinsRun(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, bool hazardBarrier) const;
+    RunJoin joinsRun(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, bool hazardBarrier, bool ringUnordered, bool& trusted) const;
     void dropStaleHoldKept();
     // Records the run's pending store (vkCmdUpdateBuffer), if any.
     void flushPendingStore();
@@ -1386,6 +1445,7 @@ private:
     std::uint64_t reachNoteActivation = 0;
     std::uint64_t reachNotePublish = 0;
     std::unique_ptr<Batch> open;
+    void runBatchFills(Batch& batch);
     struct RetentionSlot {
         const void* object = nullptr;
         std::uint64_t epoch = 0;

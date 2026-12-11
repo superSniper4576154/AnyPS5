@@ -99,6 +99,7 @@ void AddUserSgprs(std::vector<std::uint32_t>& words, std::uint32_t count) {
 struct Counts {
     std::uint64_t joined = 0;
     std::uint64_t hazards = 0;
+    std::uint64_t trusted = 0;
 };
 
 Counts Submit(std::uint32_t queue, std::vector<std::uint32_t>& words) {
@@ -108,7 +109,7 @@ Counts Submit(std::uint32_t queue, std::vector<std::uint32_t>& words) {
     else check(sceAgcDriverSubmitAcb(queue, &packet) == 0, "the compute submission failed");
     AgcDriverWaitIdle_nid_postfix();
     const auto after = Recorder::OverlapCounts();
-    return {after.overlapped - before.overlapped, after.hazards - before.hazards};
+    return {after.overlapped - before.overlapped, after.hazards - before.hazards, after.ringTrusted - before.ringTrusted};
 }
 
 void Clear() {
@@ -232,6 +233,61 @@ void ExactRound(std::uint32_t queue, int round) {
     ExpectCounts(ChainAfterHazard(queue), 3, 1, name + ", independent writers after a read after write" + at);
 }
 
+void ExpectEither(const std::uint32_t* memory, std::uint32_t first, std::uint32_t second, const std::string& what) {
+    AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(memory), BufferBytes);
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+        const auto value = std::atomic_ref<std::uint32_t>(const_cast<std::uint32_t&>(memory[lane])).load(std::memory_order_acquire);
+        check(value == lane + first || value == lane + second, what + ": lane " + std::to_string(lane) + " is " + std::to_string(value) + ", expected " + std::to_string(lane + first) + " or " + std::to_string(lane + second));
+    }
+}
+
+Counts UnorderedWriters(std::uint32_t queue, bool flushed) {
+    Clear();
+    auto words = Header();
+    AddUserSgprs(words, 4);
+    AddBuffer(words, 0x240u, Targets[0]);
+    AddDispatch(words, StoreCodes[0]);
+    if (flushed) AddPartialFlush(words);
+    AddBuffer(words, 0x240u, Targets[0]);
+    AddDispatch(words, StoreCodes[1]);
+    const auto counts = Submit(queue, words);
+    const std::string kind = QueueName(queue) + (flushed ? ", writers of one buffer ordered by a partial flush" : ", writers of one buffer the ring left unordered");
+    if (flushed) Expect(Targets[0], 2, kind);
+    else ExpectEither(Targets[0], 1, 2, kind);
+    return counts;
+}
+
+Counts TrustAfterOrderedJoin(std::uint32_t queue) {
+    Clear();
+    auto words = Header();
+    AddUserSgprs(words, 4);
+    AddBuffer(words, 0x240u, Targets[0]);
+    AddDispatch(words, StoreCodes[0]);
+    AddPartialFlush(words);
+    AddBuffer(words, 0x240u, Targets[1]);
+    AddDispatch(words, StoreCodes[1]);
+    AddBuffer(words, 0x240u, Targets[0]);
+    AddDispatch(words, StoreCodes[2]);
+    const auto counts = Submit(queue, words);
+    const std::string kind = QueueName(queue) + ", a writer the ring left unordered after its previous dispatch but ordered after an earlier run member";
+    Expect(Targets[0], 3, kind + ", the rewritten buffer");
+    Expect(Targets[1], 2, kind + ", the disjoint buffer");
+    return counts;
+}
+
+void ExpectTrusted(const Counts& counts, std::uint64_t joined, std::uint64_t hazards, std::uint64_t trusted, const std::string& what) {
+    ExpectCounts(counts, joined, hazards, what);
+    check(counts.trusted == trusted, what + ": " + std::to_string(counts.trusted) + " joins over guest overlaps, expected " + std::to_string(trusted));
+}
+
+void TrustRound(std::uint32_t queue, int round) {
+    const auto at = ", round " + std::to_string(round + 1);
+    const auto name = QueueName(queue);
+    ExpectTrusted(UnorderedWriters(queue, false), 1, 0, 1, name + ", trusted ring order, unordered writers of one buffer" + at);
+    ExpectTrusted(UnorderedWriters(queue, true), 1, 1, 0, name + ", trusted ring order, writers ordered by a partial flush" + at);
+    ExpectTrusted(TrustAfterOrderedJoin(queue), 2, 1, 0, name + ", trusted ring order, ordered member earlier in the run" + at);
+}
+
 void DefaultRound(int round) {
     const auto at = ", round " + std::to_string(round + 1);
     ExpectCounts(DeclaredBuilds(ComputeQueue, true), 0, 0, "switch off, compute queue, dispatches ordered by partial flushes" + at);
@@ -254,6 +310,7 @@ void CountedRound(bool profiled) {
 
 int main(int argc, char** argv) {
     const bool counted = argc > 1 && std::strcmp(argv[1], "--counted") == 0;
+    const bool trust = argc > 1 && std::strcmp(argv[1], "--trust") == 0;
     try {
         {
             const auto probe = OpenVulkanTestDevice();
@@ -271,6 +328,20 @@ int main(int argc, char** argv) {
             CountedRound(std::getenv("APS5_PROFILE_DRAW") != nullptr);
             LibcRunShutdown_nid_postfix();
             std::puts("exact barriers: vkCmdPipelineBarrier calls counted");
+            return 0;
+        }
+        if (trust) {
+            check(Recorder::TrustRingOrder(), "--trust needs APS5_TRUST_RING_ORDER");
+            Assign(RuntimeSwitch::ExactBarriers, true);
+            for (int round = 0; round < 2; ++round) {
+                TrustRound(ComputeQueue, round);
+                TrustRound(GraphicsQueue, round);
+            }
+            Assign(RuntimeSwitch::ExactBarriers, false);
+            ExpectTrusted(DeclaredBuilds(GraphicsQueue, false), Builds - 1, 0, 0, "trusted ring order without exact barriers, graphics queue, unordered dispatches");
+            ExpectTrusted(UnorderedWriters(GraphicsQueue, false), 1, 0, 1, "trusted ring order without exact barriers, graphics queue, unordered writers of one buffer");
+            LibcRunShutdown_nid_postfix();
+            std::puts("exact barriers: dispatches the ring left unordered joined runs over guest overlaps, ordered ones kept their barriers");
             return 0;
         }
         for (int round = 0; round < 2; ++round) {

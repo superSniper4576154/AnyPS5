@@ -83,8 +83,7 @@ void Driver::AttachWindow(const PresentationWindow& window) {
         device = attached;
         timing.Mark("vulkan_device_create");
     }
-    attached->PreloadRecordedPipelines([&](const ProgressScreen& screen) {
-        if (window.pumpEvents != nullptr) window.pumpEvents(window.context);
+    attached->PreloadRecordedPipelines([&]() -> std::uint32_t { return window.pumpEvents != nullptr ? window.pumpEvents(window.context) : 0u; }, [&](const ProgressScreen& screen) {
         std::uint32_t drawableWidth = 0;
         std::uint32_t drawableHeight = 0;
         window.getDrawableSize(window.context, &drawableWidth, &drawableHeight);

@@ -55,12 +55,13 @@ public:
     PipelineBinaries(const PipelineBinaries&) = delete;
     PipelineBinaries& operator=(const PipelineBinaries&) = delete;
 
-    [[nodiscard]] VkResult Create(VkPipelineCache cache, PipelineCacheSynchronization* synchronization, const VkComputePipelineCreateInfo& info, VkPipeline* pipeline);
+    [[nodiscard]] VkResult Create(VkPipelineCache cache, PipelineCacheSynchronization* synchronization, const VkComputePipelineCreateInfo& info, VkPipeline* pipeline, std::uint64_t moduleSalt = 0);
     [[nodiscard]] VkResult Create(VkPipelineCache cache, PipelineCacheSynchronization* synchronization, const VkGraphicsPipelineCreateInfo& info, VkPipeline* pipeline);
-    [[nodiscard]] bool CreateFromStore(const VkComputePipelineCreateInfo& info, VkPipeline* pipeline);
+    [[nodiscard]] bool CreateFromStore(const VkComputePipelineCreateInfo& info, VkPipeline* pipeline, std::uint64_t moduleSalt = 0);
     void Flush();
     [[nodiscard]] PipelineBinaryCounters Counters() const;
     [[nodiscard]] const std::filesystem::path& Folder() const { return folder; }
+    [[nodiscard]] std::uint64_t PipelinesAtOpen() const { return pipelinesAtOpen; }
 
 private:
     class Handles;
@@ -73,7 +74,7 @@ private:
     template<typename TInfo>
     bool readKey(const TInfo& info, VkPipelineBinaryKeyKHR& key) const;
     template<typename TInfo>
-    VkResult create(VkPipelineCache cache, PipelineCacheSynchronization* synchronization, const TInfo& info, VkPipeline* pipeline);
+    VkResult create(VkPipelineCache cache, PipelineCacheSynchronization* synchronization, const TInfo& info, VkPipeline* pipeline, std::uint64_t moduleSalt);
     template<typename TInfo>
     VkResult createFrom(const TInfo& info, std::span<const VkPipelineBinaryKHR> binaries, VkPipeline* pipeline) const;
     template<typename TInfo>
@@ -103,6 +104,7 @@ private:
     bool driverCache = false;
     bool creationCacheControl = false;
     std::filesystem::path folder;
+    std::uint64_t pipelinesAtOpen = 0;
     std::unique_ptr<ShaderCachePack::PipelineBinaryStore> binaryStore;
     std::unique_ptr<SharedObjects> sharedObjects;
     std::mutex oldFileMutex;
@@ -119,7 +121,7 @@ private:
     std::thread worker;
 };
 
-[[nodiscard]] VkResult CreatePipeline(const Context& context, VkPipelineCache cache, const VkComputePipelineCreateInfo& info, VkPipeline* pipeline);
+[[nodiscard]] VkResult CreatePipeline(const Context& context, VkPipelineCache cache, const VkComputePipelineCreateInfo& info, VkPipeline* pipeline, std::uint64_t moduleSalt = 0);
 [[nodiscard]] VkResult CreatePipeline(const Context& context, VkPipelineCache cache, const VkGraphicsPipelineCreateInfo& info, VkPipeline* pipeline);
 
 }

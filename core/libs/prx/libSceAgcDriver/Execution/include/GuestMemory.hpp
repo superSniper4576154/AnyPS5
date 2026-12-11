@@ -142,6 +142,8 @@ bool SubscriptionBumpsSince(const WriteSubscription& subscription, std::uint64_t
 void TrimSubscriptionBumps(WriteSubscription& subscription, std::uint64_t generation);
 std::uint64_t WriteBlockOf(std::uint64_t address);
 void NoteGpuPending(std::uint64_t address, std::size_t bytes);
+using PendingObserver = void (*)(std::uint64_t address, std::size_t bytes);
+void SetThreadPendingObserver(PendingObserver observer);
 void NoteTextureReleased(std::uint64_t address);
 enum class WriteBumpSource : std::uint8_t { Cpu, Driver, Pending, Unwatch, Forget, Release, Import, Count };
 struct WriteIndexStats {
@@ -279,6 +281,7 @@ std::uint64_t UntrackedHint(std::uint64_t address, std::size_t bytes);
 // records, which share the title's label blocks. False when the arena is not write-watched.
 bool UnchangedSinceCollected(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 bool CpuWroteSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
+bool CpuUnchangedSinceCollected(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 bool UnchangedSinceLastCollect(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 bool StoreUnchangedSinceLastCollect(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 // Per 64 KiB tracker block of [address, address + bytes) (block 0 holds `address`): `changed[k]`
@@ -290,6 +293,7 @@ bool StoreUnchangedSinceLastCollect(std::uint64_t address, std::size_t bytes, st
 constexpr std::uint8_t BlockUnchanged = 0;
 constexpr std::uint8_t BlockWritten = 1;
 bool ChangedBlocks(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> generations, std::span<std::uint8_t> changed, std::span<std::uint8_t> cpu = {});
+bool CpuStampsOnlyRefused(std::uint64_t address, std::size_t bytes, std::uint64_t since);
 struct ChangedPageCounts {
     std::uint64_t blocks = 0;
     std::uint64_t pages = 0;
@@ -315,6 +319,7 @@ public:
     // (Recorder::SyncThrough for the flush hook) gives up no caller's hold.
     std::uint32_t DepthOnThisThread() const;
     std::uint32_t Waiters() const { return waiters.load(std::memory_order_relaxed); }
+    std::uint32_t PriorityWaiters() const { return priorityWaiters.load(std::memory_order_relaxed); }
 
 private:
     void enter();
@@ -322,8 +327,10 @@ private:
     bool tryEnter();
     bool fairTryLock();
     void acquired();
+    void yieldToPriority();
     Mutex mutex;
     std::atomic<std::uint32_t> waiters{0};
+    std::atomic<std::uint32_t> priorityWaiters{0};
     // APS5_FAIR_GPU_LOCK: a ticket lock instead of `mutex`, served in arrival order, so the compute
     // workers that release and retake the lock in a loop cannot keep the graphics committer out.
     std::atomic<std::uint32_t> nextTicket{0};
@@ -334,6 +341,19 @@ private:
     std::uint32_t depth = 0;
 };
 GpuMutexType& GpuMutex();
+int GpuLockPriorityLevel();
+void SetGpuLockPriorityLevelForTest(int level);
+void MarkGpuLockPriorityThread(int level);
+bool GpuLockPriorityThread();
+struct GpuLockPriorityCounts {
+    std::uint64_t priorityWaits = 0;
+    std::uint64_t priorityWaitNs = 0;
+    std::uint64_t heldBack = 0;
+    std::uint64_t heldBackNs = 0;
+    std::uint64_t handedBack = 0;
+    std::uint64_t triesRefused = 0;
+};
+GpuLockPriorityCounts TakeGpuLockPriorityCounts();
 std::function<bool()> YieldToGpuMutexWaiters(std::function<bool()> stop);
 // Called on the thread that just gave up its outermost hold, right after the mutex was released:
 // work the hold deferred to run without it (the recorder's release of the objects completed batches
@@ -419,6 +439,7 @@ std::string HostWriteReport();
 // value before consulting the page states and reading directly, and the same value after, knows
 // the states it consulted were current and no page it read changed its mapping meanwhile.
 std::uint64_t ForgetSerial();
+void SetRemapObserver(void (*observer)(std::uint64_t address, std::size_t bytes));
 std::uint64_t ForgetStamp(std::uint64_t address, std::size_t bytes);
 
 // Attribution of guest memory accesses (the [hooksync] line in Recorder.cpp and the read-site

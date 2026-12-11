@@ -982,6 +982,11 @@ void* GuestArenaMapAliasForImport_nid_no_patch(std::uintptr_t address, std::size
     return WindowsMappings::Get().MapAlias(address, bytes, boundsRefused);
 }
 
+void* GuestArenaMapAliasOverRunsForImport_nid_no_patch(std::uintptr_t address, std::size_t bytes, bool* boundsRefused) {
+    ForgetTrapsOverResidentRuns(address, bytes);
+    return WindowsMappings::Get().MapAliasOverRuns(address, bytes, boundsRefused);
+}
+
 void GuestArenaUnmapAlias_nid_postfix(void* alias) {
     WindowsMappings::Get().UnmapAlias(alias);
 }

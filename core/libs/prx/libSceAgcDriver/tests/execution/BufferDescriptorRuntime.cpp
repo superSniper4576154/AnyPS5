@@ -201,6 +201,65 @@ void LearnedRuntimeBufferTable() {
     Require(Descriptors::ParseMode("learned") == Descriptors::Mode::Learned && Descriptors::ParseMode("1") == Descriptors::Mode::Full, "APS5_RUNTIME_BUFFER_DESCRIPTORS=learned is not the learned mode, or 1 is not the full mode");
 }
 
+void EagerRuntimeBufferTable() {
+    using Table = ShaderRecompiler::RuntimeBufferFieldTable;
+    std::vector<Table::Sample> first(3u);
+    first[0] = {true, false, false, 0x00040000u, 0x31016facu, 1u, 2u};
+    first[1] = {true, true, true, 0x00000000u, 0x31016facu, 1u, 2u};
+    auto differing = first;
+    differing[0].word1 = 0x00080000u;
+    differing[1].tail = 3u;
+    differing[1].misalignment = 3u;
+    Table learned(3u);
+    std::vector<std::vector<std::uint32_t>> stored;
+    Require(!learned.Seed({}, [&](const std::vector<std::uint32_t>& words) { stored.push_back(words); }) && !learned.Eager(), "a table built without eager reads every field at run time");
+    Require(learned.Observe(first) == 0u && learned.Mask() == std::vector<std::uint8_t>(3u, 0u) && learned.Generation() == 0u && stored.size() == 1u, "a table built without eager read a field at run time from the first V# of a buffer");
+    const auto knownOnly = stored.back();
+    ShaderRecompiler::BufferResource readOnly;
+    readOnly.read = true;
+    auto scalarWritten = readOnly;
+    scalarWritten.scalar = true;
+    scalarWritten.written = true;
+    auto atomic = readOnly;
+    atomic.atomic = true;
+    const auto plain = static_cast<std::uint8_t>(Table::Word1 | Table::Word3);
+    const auto misaligned = static_cast<std::uint8_t>(plain | Table::Misalignment);
+    const std::vector<ShaderRecompiler::BufferResource> buffers{readOnly, scalarWritten, atomic};
+    Require(ShaderRecompiler::LearnableBufferFields(buffers) == std::vector<std::uint8_t>{plain, Table::AllFields, misaligned}, "the fields learning can mark were not word 1 and word 3 for every buffer, the tail only where scalar loads read it, and the misalignment only where the buffer is written");
+    const auto eligible = ShaderRecompiler::LearnableBufferFields(buffers);
+    Table eager(eligible);
+    std::vector<std::vector<std::uint32_t>> eagerStored;
+    Require(eager.Mask() == eligible && eager.Generation() == 0u, "an eager table did not read every field learning could mark for every buffer at run time before any V#");
+    Require(!eager.Seed({}, [&](const std::vector<std::uint32_t>& words) { eagerStored.push_back(words); }) && eager.Eager() && eager.Mask() == eligible, "a table did not keep that it reads every buffer field at run time from its first build");
+    Require(eager.Observe(first) == 0u && eager.Mask() == eligible && eager.Generation() == 0u, "a first V# changed the fields an eager table reads at run time");
+    Require(!eagerStored.empty() && eagerStored.back() == Table::Encode(eager.Slots()) && eager.Slots()[0].known && !eager.Slots()[2].known, "an eager table did not store the buffers it has seen");
+    Require(eager.Observe(differing) == 0u && eager.Observe(first) == 0u && eager.Generation() == 0u && eager.Slots()[0].word1 == first[0].word1, "a differing V# changed an eager table that already reads every field at run time");
+    Table eagerNullOnly(std::vector<std::uint8_t>{misaligned});
+    std::vector<Table::Sample> null(1u);
+    Require(eagerNullOnly.Observe(null) == 0u && eagerNullOnly.Observe(std::span(first).first(1u)) == 0u && eagerNullOnly.Mask() == std::vector<std::uint8_t>{misaligned} && eagerNullOnly.Generation() == 0u, "a null or a present V# changed the fields an eager table reads at run time");
+    Table eagerSeeded(eligible);
+    Require(eagerSeeded.Seed(knownOnly, {}) && eagerSeeded.Mask() == eligible && eagerSeeded.Generation() == 0u, "an eager table seeded with fields learned without it did not read every field learning could mark for every buffer");
+    auto everyField = eager.Slots();
+    for (auto& slot : everyField) slot.runtime = Table::AllFields;
+    Table eagerFromEvery(eligible);
+    Require(eagerFromEvery.Seed(Table::Encode(everyField), {}) && eagerFromEvery.Mask() == eligible, "an eager table seeded with every field of a buffer kept a field learning never marks");
+    Table learnedSeeded(3u);
+    Require(learnedSeeded.Seed(knownOnly, {}) && learnedSeeded.Mask() == std::vector<std::uint8_t>(3u, 0u) && learnedSeeded.Generation() == 0u, "a table built without eager widened a seeded buffer");
+    Table reseeded(3u);
+    Require(reseeded.Seed(eagerStored.back(), {}) && reseeded.Mask() == eager.Mask(), "fields an eager table read at run time were lost when stored and seeded without eager");
+    namespace Descriptors = ShaderRecompiler::RuntimeBufferDescriptors;
+    Require(Descriptors::ParseEagerDwords(nullptr) == 0u && Descriptors::ParseEagerDwords("") == 0u && Descriptors::ParseEagerDwords("0") == 0u && Descriptors::ParseEagerDwords("370000") == 370000u, "APS5_RUNTIME_BUFFER_DESCRIPTORS_WORDS was not read as a number of guest code dwords");
+    for (const char* bad : {"x", "12x", "-1", " ", "1.5"}) {
+        bool threw = false;
+        try {
+            static_cast<void>(Descriptors::ParseEagerDwords(bad));
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        Require(threw, std::string("APS5_RUNTIME_BUFFER_DESCRIPTORS_WORDS=") + bad + " was accepted");
+    }
+}
+
 void LearnedRuntimeImageTable() {
     using Table = ShaderRecompiler::RuntimeImageFieldTable;
     Table table(2u);
@@ -235,6 +294,14 @@ void LearnedRuntimeImageTable() {
     Require(reseeded.Seed(stored.back(), {}) && reseeded.Mask() == table.Mask() && reseeded.Generation() != 0u, "reseeding lost the learned image fields");
     Table nullFirst(1u);
     Require(nullFirst.Observe(std::span(nulls).first(1u)) == 0u && nullFirst.Observe(std::span(first).first(1u)) == 1u && nullFirst.Mask() == std::vector<std::uint8_t>{Table::Presence}, "a present T# after a null one was not learned as presence");
+    Table eager(2u, true);
+    Require(eager.Eager() && !table.Eager(), "a table did not keep whether it reads image fields at run time from the first present T#");
+    Require(eager.Observe(first) == 1u && eager.Mask() == std::vector<std::uint8_t>{Table::AllFields, 0u} && eager.Generation() == 1u, "an eager table did not read every field of an eligible image at run time from its first present T#, or did for an ineligible one");
+    Require(eager.Observe(nulls) == 0u && eager.Observe(swizzled) == 0u && eager.Generation() == 1u, "a null T# or a differing swizzle changed an eager table that already reads them at run time");
+    Table eagerNullFirst(1u, true);
+    Require(eagerNullFirst.Observe(std::span(nulls).first(1u)) == 0u && eagerNullFirst.Mask() == std::vector<std::uint8_t>{0u}, "an eager table learned a field from a null T# before any present one");
+    Table eagerSeeded(2u, true);
+    Require(eagerSeeded.Seed(stored.front(), {}) && eagerSeeded.Mask() == std::vector<std::uint8_t>{Table::AllFields, 0u} && eagerSeeded.Generation() != 0u, "an eager table seeded with fields learned without it did not widen the eligible image");
     ShaderRecompiler::CompiledVariant variant;
     variant.info.info.images.resize(2u);
     variant.info.info.imageRuntimeFields = {Table::Presence};
@@ -278,14 +345,6 @@ void LearnedRuntimeImages(AgcDriver::VulkanDevice& device) {
         const auto output = BufferDescriptor(ImageOutput.data(), sizeof(ImageOutput));
         std::copy(image.begin(), image.end(), userData.begin());
         std::copy(output.begin(), output.end(), userData.begin() + 8);
-    Table eager(2u, true);
-    Require(eager.Eager() && !table.Eager(), "a table did not keep whether it reads image fields at run time from the first present T#");
-    Require(eager.Observe(first) == 1u && eager.Mask() == std::vector<std::uint8_t>{Table::AllFields, 0u} && eager.Generation() == 1u, "an eager table did not read every field of an eligible image at run time from its first present T#, or did for an ineligible one");
-    Require(eager.Observe(nulls) == 0u && eager.Observe(swizzled) == 0u && eager.Generation() == 1u, "a null T# or a differing swizzle changed an eager table that already reads them at run time");
-    Table eagerNullFirst(1u, true);
-    Require(eagerNullFirst.Observe(std::span(nulls).first(1u)) == 0u && eagerNullFirst.Mask() == std::vector<std::uint8_t>{0u}, "an eager table learned a field from a null T# before any present one");
-    Table eagerSeeded(2u, true);
-    Require(eagerSeeded.Seed(stored.front(), {}) && eagerSeeded.Mask() == std::vector<std::uint8_t>{Table::AllFields, 0u} && eagerSeeded.Generation() != 0u, "an eager table seeded with fields learned without it did not widen the eligible image");
         ImageOutput.fill(Fill);
         ShaderRecompiler::SrtRuntime runtime{};
         runtime.userData = userData;
@@ -581,6 +640,11 @@ int main(int argc, char** argv) {
         PersistedVaryingSpecialization();
         LearnedRuntimeBufferTable();
         LearnedRuntimeImageTable();
+        EagerRuntimeBufferTable();
+        if (argc == 2 && std::string(argv[1]) == "--eager-runtime-buffers") {
+            std::puts("buffer descriptor eager run-time buffer field tests passed");
+            return 0;
+        }
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         for (std::uint32_t index = 0; index < InputBytes; ++index) Input[index] = static_cast<std::uint8_t>(index * 41u + 3u + (index >> 3u));

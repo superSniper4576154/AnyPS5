@@ -43,6 +43,7 @@ struct Options {
     bool validate = true;
     bool probedTarget = true;
     bool disableOptimization = false;
+    bool generic = false;
 };
 
 Options Parse(int argc, char** argv) {
@@ -78,6 +79,7 @@ Options Parse(int argc, char** argv) {
         else if (argument == "--no-validate") result.validate = false;
         else if (argument == "--compile-only-target") result.probedTarget = false;
         else if (argument == "--disable-optimization") result.disableOptimization = true;
+        else if (argument == "--generic") result.generic = true;
         else if (argument.starts_with("--")) throw std::runtime_error("unknown argument: " + std::string(argument));
         else result.sources.emplace_back(std::string(argument));
     }
@@ -278,23 +280,58 @@ std::string StatisticsJson(const std::vector<AgcDriver::PipelineExecutableStatis
 struct Row {
     std::string text;
     bool failed = false;
+    std::uint64_t address = 0;
+    std::string spirv;
+    std::string identity;
 };
+
+struct ProgramIdentities {
+    std::size_t recipes = 0;
+    std::size_t failed = 0;
+    std::set<std::string> spirv;
+    std::set<std::string> identities;
+};
+
+void RequestGenericCompute() {
+#ifdef _WIN32
+    if (_putenv_s("APS5_GENERIC_COMPUTE", "1") != 0) throw std::runtime_error("cannot set APS5_GENERIC_COMPUTE");
+#else
+    if (setenv("APS5_GENERIC_COMPUTE", "1", 1) != 0) throw std::runtime_error("cannot set APS5_GENERIC_COMPUTE");
+#endif
+    if (!ShaderRecompiler::GenericComputeRequested()) throw std::runtime_error("--generic: the recompiler did not take APS5_GENERIC_COMPUTE=1");
+}
+
+std::string ProgramText(std::uint64_t address) {
+    char text[24];
+    std::snprintf(text, sizeof(text), "0x%llx", static_cast<unsigned long long>(address));
+    return text;
+}
+
+std::string JsonList(const std::set<std::string>& values) {
+    std::string text = "[";
+    for (const auto& value : values) text += (text.size() > 1 ? "," : "") + Quote(value);
+    return text + "]";
+}
 
 Row ReplayOne(const AgcDriver::VulkanDevice& targetDevice, AgcDriver::VulkanDevice& device, const Options& options, const std::filesystem::path& path, std::uint32_t tag) {
     std::ostringstream row;
     row << std::fixed << std::setprecision(1) << "{\"recipe\":" << Quote(path.filename().string());
     bool failed = false;
+    std::uint64_t address = 0;
+    std::string spirvText;
+    std::string identityText;
     std::string phase = "read";
     try {
         const auto bytes = ReadFile(path);
         AgcDriver::ComputeAhead::Recipe recipe;
         if (!AgcDriver::ComputeAhead::DecodeRecipe(bytes, recipe)) throw std::runtime_error("undecodable recipe");
+        address = recipe.header.address;
         row << ",\"recorded_words\":" << recipe.header.words << ",\"address\":" << recipe.header.address;
         phase = "deserialize";
         const auto deserialized = ShaderRecompiler::RequestSerializer{}.Deserialize(recipe.text);
         auto request = deserialized.request;
         const auto wave = request.context.waveSize;
-        request.target = targetDevice.ComputeTarget(wave);
+        request.target = targetDevice.ComputeTarget(wave, 0, request.shader.code);
         const auto target = request.target;
         phase = "recompile";
         const auto started = std::chrono::steady_clock::now();
@@ -303,14 +340,18 @@ Row ReplayOne(const AgcDriver::VulkanDevice& targetDevice, AgcDriver::VulkanDevi
         if (result == nullptr) throw std::runtime_error("the recompiler returned no result");
         const auto words = result->spirv.Words();
         const auto identity = AgcDriver::Graphics::DescribedPipelineIdentity(*result);
+        const auto content = result->spirv.ContentHash();
+        spirvText = Hex(content.high, content.low);
+        identityText = Hex(identity.high, identity.low);
         const auto shape = Measure(words);
         const bool twoLane = wave == 64u && result->hostSubgroupSize == 32u && !result->fullSubgroups;
+        row << ",\"code_hash\":\"" << Hex(0, AgcDriver::VulkanDevice::GenericProgramHash(request.shader.code)) << "\"";
         row << ",\"wave\":" << wave << ",\"host_subgroup\":" << result->hostSubgroupSize << ",\"two_lane\":" << (twoLane ? "true" : "false")
             << ",\"words\":" << words.size() << ",\"functions\":" << shape.functions << ",\"blocks\":" << shape.blocks << ",\"main_blocks\":" << shape.entryBlocks
             << ",\"calls\":" << shape.calls << ",\"dont_inline\":" << shape.dontInline << ",\"bda_dont_inline\":[";
         for (std::size_t index = 0; index < shape.bdaDontInline.size(); ++index) row << (index != 0 ? "," : "") << Quote(shape.bdaDontInline[index]);
         row << "],\"hazard_27811\":" << (twoLane && !shape.bdaDontInline.empty() ? "true" : "false")
-            << ",\"identity\":" << Quote(Hex(identity.high, identity.low));
+            << ",\"identity\":" << Quote(identityText) << ",\"spirv_hash\":" << Quote(spirvText) << ",\"generic\":" << (target.genericCompute ? "true" : "false");
         if (recipe.header.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion()) row << ",\"identity_matches_recording\":" << (identity.low == recipe.header.identityLow && identity.high == recipe.header.identityHigh ? "true" : "false");
         else row << ",\"identity_matches_recording\":null";
         row << ",\"recompile_ms\":" << recompileMs;
@@ -347,14 +388,14 @@ Row ReplayOne(const AgcDriver::VulkanDevice& targetDevice, AgcDriver::VulkanDevi
         row << ",\"failed_phase\":" << Quote(phase) << ",\"error\":" << Quote(std::string(error.what()).substr(0, 2000));
     }
     row << "}";
-    return {row.str(), failed};
+    return {row.str(), failed, address, std::move(spirvText), std::move(identityText)};
 }
 
 }
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
-        std::cout << "agc_recipe_replay [--threads N] [--seed S] [--output FILE.jsonl] [--write-spirv DIR] [--program ADDRESS]... [--per-program N] [--deadline-s S] [--no-pipeline] [--no-validate] [--compile-only-target] [--disable-optimization] RECIPE.ahead|DIRECTORY...\n"
+        std::cout << "agc_recipe_replay [--threads N] [--seed S] [--output FILE.jsonl] [--write-spirv DIR] [--program ADDRESS]... [--per-program N] [--deadline-s S] [--no-pipeline] [--no-validate] [--compile-only-target] [--disable-optimization] [--generic] RECIPE.ahead|DIRECTORY...\n"
                      "Recompiles compute-ahead recipes with this build's recompiler (no game), measures the SPIR-V\n"
                      "(words, functions, blocks of the entry point, DontInline BDA helpers), validates it with spirv-val\n"
                      "when the tool was built with SPIRV-Tools, and times vkCreateComputePipelines on a module made\n"
@@ -372,11 +413,17 @@ int main(int argc, char** argv) {
                      "starts no recipe after S seconds; the summary counts the recipes it skipped. A line on stderr\n"
                      "names each recipe as it starts. --disable-optimization creates every pipeline with\n"
                      "VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT, as APS5_UNOPTIMIZED_COMPUTE_WORDS does for programs at\n"
-                     "least that many words long; each row prints the pipeline_flags it was created with.\n";
+                     "least that many words long; each row prints the pipeline_flags it was created with.\n"
+                     "--generic sets APS5_GENERIC_COMPUTE=1 before the recompiler starts, so every recipe is built in the\n"
+                     "generic compute mode; each row carries spirv_hash next to identity, and after the recipes one\n"
+                     "{\"program\":...} line per program address lists the distinct SPIR-V hashes and pipeline identities\n"
+                     "its recipes built. The summary counts the programs with more than one SPIR-V hash as\n"
+                     "generic_multiple_spirv, and the exit code is 2 when it is not 0.\n";
         return 0;
     }
     try {
         const auto options = Parse(argc, argv);
+        if (options.generic) RequestGenericCompute();
         std::set<std::uint64_t> missing;
         const auto recipes = SelectPrograms(Recipes(options.sources), options.programs, options.perProgram, missing);
         if (recipes.empty() && missing.empty()) throw std::runtime_error("no .ahead recipes found");
@@ -395,6 +442,7 @@ int main(int argc, char** argv) {
         std::atomic<std::size_t> next{0};
         std::atomic<unsigned> failures{0};
         std::atomic<std::size_t> skipped{0};
+        std::map<std::uint64_t, ProgramIdentities> programs;
         if (ShaderRecompiler::RuntimeBufferDescriptors::LearnedRequested()) {
             const auto learning = std::chrono::steady_clock::now();
             std::atomic<std::size_t> learnedNext{0};
@@ -436,6 +484,11 @@ int main(int argc, char** argv) {
                     const auto row = ReplayOne(targetDevice, device, options, recipes[job], options.seed * 2654435761u + static_cast<std::uint32_t>(job) + 1u);
                     if (row.failed) failures.fetch_add(1);
                     std::lock_guard lock(mutex);
+                    auto& program = programs[row.address];
+                    ++program.recipes;
+                    if (row.failed) ++program.failed;
+                    if (!row.spirv.empty()) program.spirv.insert(row.spirv);
+                    if (!row.identity.empty()) program.identities.insert(row.identity);
                     std::cout << row.text << '\n' << std::flush;
                     if (output) output << row.text << '\n' << std::flush;
                 }
@@ -443,11 +496,22 @@ int main(int argc, char** argv) {
         }
         for (auto& worker : workers) worker.join();
         const auto wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        std::size_t multipleSpirv = 0;
+        if (options.generic) {
+            for (const auto& [address, program] : programs) {
+                if (program.spirv.size() > 1u) ++multipleSpirv;
+                const auto line = "{\"program\":" + Quote(ProgramText(address)) + ",\"recipes\":" + std::to_string(program.recipes) + ",\"failed\":" + std::to_string(program.failed) + ",\"spirv_count\":" + std::to_string(program.spirv.size()) + ",\"identity_count\":" + std::to_string(program.identities.size()) + ",\"spirv\":" + JsonList(program.spirv) + ",\"identities\":" + JsonList(program.identities) + "}";
+                std::cout << line << '\n';
+                if (output) output << line << '\n';
+            }
+        }
         std::ostringstream summary;
         summary << std::fixed << std::setprecision(1) << "{\"summary\":true,\"recipes\":" << recipes.size() << ",\"skipped\":" << skipped.load() << ",\"failed\":" << failures.load() << ",\"threads\":" << threads << ",\"wall_s\":" << wall
                 << ",\"target\":" << (options.probedTarget ? "\"probed\"" : "\"compile-only\"") << ",\"validator\":" << (ANYPS5_RECIPE_REPLAY_VALIDATOR ? "true" : "false") << ",\"source_version\":" << ShaderRecompiler::ShaderDiskCache::SourceVersion();
         const char* directBda = std::getenv("APS5_DIRECT_BDA");
-        summary << ",\"direct_bda\":" << (directBda != nullptr ? Quote(directBda) : std::string("null")) << ",\"missing_programs\":[";
+        summary << ",\"direct_bda\":" << (directBda != nullptr ? Quote(directBda) : std::string("null")) << ",\"generic\":" << (options.generic ? "true" : "false");
+        if (options.generic) summary << ",\"generic_programs\":" << programs.size() << ",\"generic_multiple_spirv\":" << multipleSpirv;
+        summary << ",\"missing_programs\":[";
         std::size_t listed = 0;
         for (const auto program : missing) {
             char text[24];
@@ -457,7 +521,7 @@ int main(int argc, char** argv) {
         summary << "]}";
         std::cout << summary.str() << '\n';
         if (output) output << summary.str() << '\n';
-        return failures.load() == 0 && missing.empty() && skipped.load() == 0 ? 0 : 2;
+        return failures.load() == 0 && missing.empty() && skipped.load() == 0 && multipleSpirv == 0u ? 0 : 2;
     } catch (const std::exception& error) {
         std::cerr << "recipe replay: " << error.what() << '\n';
         return 1;

@@ -8,8 +8,10 @@ if(BUILD_TESTING)
     set_target_properties(agc_recorder_early_submit_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
     add_test(NAME agc_recorder_early_submit COMMAND agc_recorder_early_submit_tests)
     set_tests_properties(agc_recorder_early_submit PROPERTIES TIMEOUT 120)
+    add_test(NAME agc_recorder_open_work_deadline COMMAND agc_recorder_early_submit_tests --open-work-deadline)
+    set_tests_properties(agc_recorder_open_work_deadline PROPERTIES TIMEOUT 120)
     if(WIN32)
-        set_tests_properties(agc_recorder_early_submit PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_recorder_early_submit agc_recorder_open_work_deadline PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()

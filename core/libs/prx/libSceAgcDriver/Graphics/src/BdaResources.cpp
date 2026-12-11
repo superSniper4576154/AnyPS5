@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/LeanShaderVariant.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/SpirvStoreProof.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
@@ -18,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <list>
@@ -51,6 +53,8 @@ struct TableMemoryTally {
     std::atomic<std::uint64_t> refused{0};
     std::atomic<std::uint64_t> failed{0};
     std::atomic<std::uint64_t> cpuCopyBytes{0};
+    std::atomic<std::uint64_t> pageIndexed{0};
+    std::atomic<std::uint64_t> pageUnindexed{0};
     std::atomic<std::int64_t> retryAt{0};
     std::atomic<std::uint64_t> type{0};
     std::atomic<BdaResources::TableMemoryFault> fault{BdaResources::TableMemoryFault::None};
@@ -179,9 +183,28 @@ ArenaTally& ArenaTallies() {
     return tally;
 }
 
+bool sampledArenaSizes() {
+    static const bool sampled = [] {
+        const char* text = std::getenv("APS5_SAMPLED_BDA_ARENA_SIZES");
+        return text != nullptr && text[0] != '\0' && text[0] != '0';
+    }();
+    return sampled;
+}
+
+bool sizeArenaNow() {
+    if (!profileDraw()) return false;
+    if (!sampledArenaSizes()) return true;
+    static std::atomic<std::int64_t> nextSizing{0};
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    auto due = nextSizing.load(std::memory_order_relaxed);
+    return now >= due && nextSizing.compare_exchange_strong(due, now + 1000, std::memory_order_relaxed);
+}
+
 std::uint32_t arenaEntry(std::span<const ShaderRecompiler::BdaAbi::Range> ranges, bool arena) {
     if (!arena && !profileDraw()) return 0u;
-    const auto survey = surveyArena(ranges, profileDraw());
+    const bool sized = sizeArenaNow();
+    if (!arena && !sized && sampledArenaSizes()) return 0u;
+    const auto survey = surveyArena(ranges, sized);
     if (profileDraw()) {
         auto& tally = ArenaTallies();
         std::lock_guard lock(tally.mutex);
@@ -195,17 +218,116 @@ std::uint32_t arenaEntry(std::span<const ShaderRecompiler::BdaAbi::Range> ranges
     return arena ? survey.entry : 0u;
 }
 
+enum TableBuildPart : std::size_t { BuildIndex, BuildBuffer, BuildCopy, BuildSurvey, TableBuildPartCount };
+
+std::array<std::atomic<std::uint64_t>, TableBuildPartCount>& tableBuildNs() {
+    static std::array<std::atomic<std::uint64_t>, TableBuildPartCount> parts{};
+    return parts;
+}
+
+class TableBuildLap {
+public:
+    explicit TableBuildLap(TableBuildPart part) : part(part), start(profileDraw() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
+    ~TableBuildLap() {
+        if (start != std::chrono::steady_clock::time_point{}) tableBuildNs()[part].fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed);
+    }
+    TableBuildLap(const TableBuildLap&) = delete;
+    TableBuildLap& operator=(const TableBuildLap&) = delete;
+
+private:
+    TableBuildPart part;
+    std::chrono::steady_clock::time_point start;
+};
+
+bool tableSizeClasses() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_BDA_TABLE_SIZE_CLASSES");
+        return text != nullptr && text[0] != '\0' && text[0] != '0';
+    }();
+    return enabled;
+}
+
+bool directTableWrite() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_BDA_TABLE_DIRECT_WRITE");
+        return text != nullptr && text[0] != '\0' && text[0] != '0';
+    }();
+    return enabled;
+}
+
+bool wideTableHash() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_BDA_TABLE_WIDE_HASH");
+        return text != nullptr && text[0] != '\0' && text[0] != '0';
+    }();
+    return enabled;
+}
+
+bool sharedTableRanges() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_BDA_TABLE_SHARED_RANGES");
+        return text != nullptr && text[0] != '\0' && text[0] != '0';
+    }();
+    return enabled;
+}
+
+std::size_t hostTableBufferBytes(std::size_t bytes) {
+    return tableSizeClasses() ? std::max(bytes, BufferPool::Capacity(bytes)) : bytes;
+}
+
+std::shared_ptr<Buffer> timedDeviceTableBuffer(const Context& context, std::size_t bytes) {
+    const TableBuildLap lap(BuildBuffer);
+    return deviceTableBuffer(context, bytes);
+}
+
+std::uint32_t timedArenaEntry(std::span<const ShaderRecompiler::BdaAbi::Range> ranges, bool arena) {
+    const TableBuildLap lap(BuildSurvey);
+    return arenaEntry(ranges, arena);
+}
+
+std::vector<std::uint32_t> pageIndex(std::span<const ShaderRecompiler::BdaAbi::Range> ranges, std::size_t limit) {
+    namespace Abi = ShaderRecompiler::BdaAbi;
+    std::vector<std::uint32_t> words;
+    if (!Abi::PageIndexEnabled() || ranges.empty()) return words;
+    const TableBuildLap lap(BuildIndex);
+    auto& tally = TableMemoryTallies();
+    const auto rangeBytes = sizeof(Abi::Header) + ranges.size_bytes();
+    if (!Abi::BuildPageIndex(ranges.data(), ranges.size(), words) || rangeBytes + words.size() * sizeof(std::uint32_t) > limit) {
+        words.clear();
+        tally.pageUnindexed.fetch_add(1, std::memory_order_relaxed);
+        return words;
+    }
+    tally.pageIndexed.fetch_add(1, std::memory_order_relaxed);
+    return words;
+}
+
 }
 
 struct BdaTable {
-    BdaTable(const Context& context, std::span<const ShaderRecompiler::BdaAbi::Range> ranges, std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>> kept = nullptr) : bytes(sizeof(ShaderRecompiler::BdaAbi::Header) + ranges.size_bytes()), buffer(deviceTableBuffer(context, bytes)), deviceLocal(buffer != nullptr), arena(arenaEnabled()), arenaWord(arenaEntry(ranges, arena)) {
+    BdaTable(const Context& context, std::span<const ShaderRecompiler::BdaAbi::Range> ranges, std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>> kept = nullptr, bool deferredFill = false) : index(pageIndex(ranges, context.limits.maxStorageBufferRange)), bytes(sizeof(ShaderRecompiler::BdaAbi::Header) + ranges.size_bytes() + index.size() * sizeof(std::uint32_t)), buffer(timedDeviceTableBuffer(context, bytes)), deviceLocal(buffer != nullptr), arena(arenaEnabled()), paged(ShaderRecompiler::BdaAbi::PageIndexEnabled()), arenaWord(timedArenaEntry(ranges, arena)) {
         const ShaderRecompiler::BdaAbi::Header header{ShaderRecompiler::BdaAbi::Version, static_cast<std::uint32_t>(ranges.size()), sizeof(ShaderRecompiler::BdaAbi::Range), arenaWord};
         const bool direct = deviceLocal && kept != nullptr && kept->data() == ranges.data() && kept->size() == ranges.size();
-        if (deviceLocal && !direct) copy.resize(bytes);
-        else if (!deviceLocal) buffer = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Buffer::RangedUse{});
+        if (direct && deferredFill) {
+            source = std::move(kept);
+            deferred = true;
+            auto& tally = TableMemoryTallies();
+            tally.madeBytes.fetch_add(bytes, std::memory_order_relaxed);
+            tally.deviceMade.fetch_add(1, std::memory_order_relaxed);
+            tally.deviceTables.fetch_add(1, std::memory_order_relaxed);
+            tally.deviceBytes.fetch_add(bytes, std::memory_order_relaxed);
+            return;
+        }
+        if (deviceLocal && !direct) {
+            copy.resize(bytes);
+        } else if (!deviceLocal) {
+            const TableBuildLap lap(BuildBuffer);
+            buffer = std::make_shared<Buffer>(context, hostTableBufferBytes(bytes), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Buffer::RangedUse{});
+        }
+        const TableBuildLap copyLap(BuildCopy);
         auto* words = deviceLocal && !direct ? copy.data() : buffer->Bytes().data();
         std::memcpy(words, &header, sizeof(header));
         if (!ranges.empty()) std::memcpy(words + sizeof(header), ranges.data(), ranges.size_bytes());
+        if (!index.empty()) std::memcpy(words + sizeof(header) + ranges.size_bytes(), index.data(), index.size() * sizeof(std::uint32_t));
         auto& tally = TableMemoryTallies();
         tally.madeBytes.fetch_add(bytes, std::memory_order_relaxed);
         if (direct) source = std::move(kept);
@@ -232,28 +354,42 @@ struct BdaTable {
     BdaTable(const BdaTable&) = delete;
     BdaTable& operator=(const BdaTable&) = delete;
 
+    void WriteContents() const {
+        const ShaderRecompiler::BdaAbi::Header header{ShaderRecompiler::BdaAbi::Version, static_cast<std::uint32_t>(source->size()), sizeof(ShaderRecompiler::BdaAbi::Range), arenaWord};
+        auto* words = buffer->Bytes().data();
+        std::memcpy(words, &header, sizeof(header));
+        if (!source->empty()) std::memcpy(words + sizeof(header), source->data(), source->size() * sizeof(ShaderRecompiler::BdaAbi::Range));
+        if (!index.empty()) std::memcpy(words + sizeof(header) + source->size() * sizeof(ShaderRecompiler::BdaAbi::Range), index.data(), index.size() * sizeof(std::uint32_t));
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+
     std::span<const std::byte> Contents() const {
-        if (!deviceLocal) return buffer->Bytes();
+        if (!deviceLocal) return buffer->Bytes().first(bytes);
         if (source != nullptr) {
             std::call_once(copied, [this] {
                 const ShaderRecompiler::BdaAbi::Header header{ShaderRecompiler::BdaAbi::Version, static_cast<std::uint32_t>(source->size()), sizeof(ShaderRecompiler::BdaAbi::Range), arenaWord};
                 copy.resize(bytes);
                 std::memcpy(copy.data(), &header, sizeof(header));
                 if (!source->empty()) std::memcpy(copy.data() + sizeof(header), source->data(), source->size() * sizeof(ShaderRecompiler::BdaAbi::Range));
+                if (!index.empty()) std::memcpy(copy.data() + sizeof(header) + source->size() * sizeof(ShaderRecompiler::BdaAbi::Range), index.data(), index.size() * sizeof(std::uint32_t));
                 TableMemoryTallies().cpuCopyBytes.fetch_add(bytes, std::memory_order_relaxed);
             });
         }
         return copy;
     }
 
+    std::vector<std::uint32_t> index;
     std::size_t bytes;
     std::shared_ptr<Buffer> buffer;
     bool deviceLocal;
     bool arena;
+    bool paged;
     std::uint32_t arenaWord;
     std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>> source;
     mutable std::once_flag copied;
     mutable std::vector<std::byte> copy;
+    bool deferred = false;
+    std::weak_ptr<DeferredFill> pendingFill;
 };
 
 namespace {
@@ -306,6 +442,20 @@ void classifyFirstEntry(TableCache& cache, std::uint64_t hash, const std::vector
 TableCache& Tables() {
     static TableCache cache;
     return cache;
+}
+
+void noteMissedTable(BdaResources::TableCacheStats& stats, std::uint64_t hash) {
+    constexpr std::size_t remembered = 4096;
+    static std::deque<std::uint64_t> order;
+    static std::unordered_map<std::uint64_t, std::uint32_t> seen;
+    if (hash == 0) return;
+    if (seen.contains(hash)) ++stats.missesRepeated;
+    ++seen[hash];
+    order.push_back(hash);
+    if (order.size() <= remembered) return;
+    const auto oldest = order.front();
+    order.pop_front();
+    if (auto found = seen.find(oldest); found != seen.end() && --found->second == 0) seen.erase(found);
 }
 
 void releaseEntries(TableCache& cache, std::vector<std::shared_ptr<BdaTable>>& released) {
@@ -593,8 +743,40 @@ std::uint32_t BdaResources::StorePageSlots() {
     return slots;
 }
 
-BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memory, bool reportOnly) : reportOnly(reportOnly), textureService(context.textureService) {
+namespace {
+
+void deferTableFill(const Context& context, const std::shared_ptr<DeferredFill>& fill) {
+    if (fill == nullptr || fill->Done()) return;
+    auto* recorder = Recorder::Active();
+    if (recorder != nullptr && recorder->Device() == context.device && GuestMemory::GpuMutex().HeldByThisThread()) recorder->DeferFill(fill);
+    else fill->Run();
+}
+
+struct PendingTableFill {
+    explicit PendingTableFill(const Context& context) : context(context) {}
+    PendingTableFill(const PendingTableFill&) = delete;
+    PendingTableFill& operator=(const PendingTableFill&) = delete;
+    ~PendingTableFill() {
+        if (fill == nullptr) return;
+        try {
+            deferTableFill(context, fill);
+        } catch (...) {
+            try {
+                fill->Run();
+            } catch (...) {
+            }
+        }
+    }
+
+    const Context& context;
+    std::shared_ptr<DeferredFill> fill;
+};
+
+}
+
+BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memory, bool reportOnly) : reportOnly(reportOnly), storeFence(memory.FencedStores()), shadowedRanges(memory.PersistentShadowRanges()), textureService(context.textureService) {
     namespace Abi = ShaderRecompiler::BdaAbi;
+    PendingTableFill pending(context);
     static_assert(std::endian::native == std::endian::little);
     Require(Abi::FaultBufferBytes <= context.limits.maxStorageBufferRange, "BDA fault buffer exceeds storage buffer range limit");
     const auto spans = memory.AddressStoreSpans();
@@ -641,13 +823,14 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
         for (auto it = cache.entries.begin(); it != cache.entries.end(); ++it) {
             const auto key = std::pair{serial, guardSerial};
             if (std::find(it->spaceKeys.begin(), it->spaceKeys.end(), key) == it->spaceKeys.end()) continue;
-            if (auto shared = it->buffer.lock(); shared != nullptr && shared->arena == arenaEnabled()) {
+            if (auto shared = it->buffer.lock(); shared != nullptr && shared->arena == arenaEnabled() && shared->paged == ShaderRecompiler::BdaAbi::PageIndexEnabled()) {
                 tableBytes = shared->bytes;
                 tableGuardSerial = guardSerial;
                 ++cache.hits;
                 ++cache.classes.spaceTables;
                 retainEntry(cache, *it, shared, retain, released);
                 table = std::move(shared);
+                pending.fill = table->pendingFill.lock();
                 cache.entries.splice(cache.entries.begin(), cache.entries, it);
                 return;
             }
@@ -658,7 +841,16 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
     }
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto missStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    auto lapAt = missStart;
+    std::array<std::uint64_t, 4> missParts{};
+    const auto lap = [&](std::size_t part) {
+        if (!profile) return;
+        const auto now = std::chrono::steady_clock::now();
+        missParts[part] += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - lapAt).count());
+        lapAt = now;
+    };
     auto filtered = ExcludeMultisampleTargetRanges(context.device, addressRanges, guardSerial);
+    lap(0);
     tableGuardSerial = guardSerial;
     const auto& ranges = filtered.has_value() ? *filtered : addressRanges;
     Require(ranges.size() <= std::numeric_limits<std::uint32_t>::max(), "BDA table range count overflow");
@@ -667,15 +859,17 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
     Require(tableBytes <= context.limits.maxStorageBufferRange && ShaderRecompiler::BdaAbi::FaultBufferBytes <= context.limits.maxStorageBufferRange, "BDA descriptors exceed storage buffer range limit");
     auto& cache = Tables();
     const bool cheap = CheapComputePrepare();
-    std::uint64_t hash = cheap && tableCacheEnabled() ? hashRangesWide(ranges) : 0;
+    const bool wide = cheap || wideTableHash();
+    std::uint64_t hash = wide && tableCacheEnabled() ? hashRangesWide(ranges) : 0;
     if (tableCacheEnabled()) {
         std::lock_guard lock(cache.mutex);
         if (cache.device != context.device) {
             releaseEntries(cache, released);
             cache.device = context.device;
         }
-        if (!cheap) hash = hashRanges(ranges);
+        if (!wide) hash = hashRanges(ranges);
         hash ^= arenaEnabled() ? 0xa5e4a0b1c2d3e4f5ull : 0ull;
+        hash ^= ShaderRecompiler::BdaAbi::PageIndexEnabled() ? 0x9a6e1d3c5b7f2e41ull : 0ull;
         classifyFirstEntry(cache, hash, ranges);
         for (auto it = cache.entries.begin(); it != cache.entries.end();) {
             if (it->hash != hash) {
@@ -692,8 +886,9 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
                 it = cache.entries.erase(it);
                 continue;
             }
-            if (sameRanges(*it->ranges, ranges)) {
+            if (sameRanges(*it->ranges, ranges) && shared->paged == ShaderRecompiler::BdaAbi::PageIndexEnabled()) {
                 ++cache.hits;
+                tableBytes = shared->bytes;
                 if (serial != 0) {
                     const auto key = std::pair{serial, guardSerial};
                     auto found = std::find(it->spaceKeys.begin(), it->spaceKeys.end(), key);
@@ -703,6 +898,7 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
                 }
                 retainEntry(cache, *it, shared, retain, released);
                 table = std::move(shared);
+                pending.fill = table->pendingFill.lock();
                 cache.entries.splice(cache.entries.begin(), cache.entries, it);
                 return;
             }
@@ -710,28 +906,41 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
             ++it;
         }
     }
+    lap(1);
     Require(ShaderRecompiler::BdaAbi::RangesOrdered(ranges.data(), ranges.size()), "BDA table ranges do not ascend by begin");
     for (const auto& range : ranges) Require((range.permissions & ShaderRecompiler::BdaAbi::Write) == 0 || range.end <= ShaderRecompiler::BdaAbi::WrittenAddressLimit, "a writable BDA range ends past the addresses the written-page record can hold");
     std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>> kept;
-    if (cheap) {
+    lap(2);
+    const bool deferredFill = Recorder::DeferredTableFills();
+    if (cheap || directTableWrite() || deferredFill) {
         if (filtered.has_value()) kept = std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(std::move(*filtered));
         else if (cached.has_value()) {
             Require(cached->shared != nullptr && cached->shared.get() == cached->ranges, "a cached BDA table does not own its ranges");
             kept = cached->shared;
         } else kept = std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(std::move(built));
-        table = std::make_shared<BdaTable>(context, std::span<const ShaderRecompiler::BdaAbi::Range>(*kept), kept);
+        table = std::make_shared<BdaTable>(context, std::span<const ShaderRecompiler::BdaAbi::Range>(*kept), kept, deferredFill);
     } else {
         table = std::make_shared<BdaTable>(context, ranges);
     }
+    if (table->deferred) {
+        auto fill = std::make_shared<DeferredFill>([built = table] { built->WriteContents(); });
+        table->pendingFill = fill;
+        pending.fill = std::move(fill);
+    }
+    tableBytes = table->bytes;
+    lap(3);
     if (tableCacheEnabled()) {
         std::lock_guard lock(cache.mutex);
         ++cache.misses;
+        for (std::size_t part = 0; part < missParts.size(); ++part) cache.classes.missPartNs[part] += missParts[part];
+        if (profile) noteMissedTable(cache.classes, hash);
         ++(expiredMatch ? cache.classes.missesExpired : cache.classes.missesAbsent);
         if (cache.device != context.device) {
             releaseEntries(cache, released);
             cache.device = context.device;
         }
         auto cachedRanges = std::move(kept);
+        if (cachedRanges == nullptr && sharedTableRanges() && !filtered.has_value() && cached.has_value() && cached->shared != nullptr && cached->shared.get() == cached->ranges) cachedRanges = cached->shared;
         if (cachedRanges == nullptr) {
             if (!filtered.has_value() && cached.has_value()) cache.classes.entryCopyBytes += cached->ranges->size() * sizeof(ShaderRecompiler::BdaAbi::Range);
             cachedRanges = std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(filtered.has_value() ? std::move(*filtered) : cached.has_value() ? *cached->ranges : std::move(built));
@@ -779,11 +988,32 @@ void BdaResources::ReportTableMemory() {
     const auto delta = [&](std::uint64_t TableMemoryStats::*counter) { return static_cast<unsigned long long>(now.*counter - seen.*counter); };
     std::string type = "none";
     if (const auto found = TableMemoryTallies().type.load(std::memory_order_relaxed); found != 0) type = std::to_string((found & 0xffu) - 1) + " in heap " + std::to_string(found >> 8u & 0xffu) + " of " + std::to_string(found >> 16u) + " MiB";
-    AgcDriver::ProfilePrint_nid_no_patch("[bda-table] memory (10 s, APS5_BDA_TABLE_DEVICE_LOCAL=%d, device-local host-visible type used %s): made device-local %llu, in host memory %llu, %.1f MiB written; host fallbacks: no such type %llu, no headroom %llu, allocation failed %llu; live device-local %llu (%.1f MiB), host %llu (%.1f MiB)\n", deviceTablesEnabled() ? 1 : 0, type.c_str(), delta(&TableMemoryStats::deviceMade), delta(&TableMemoryStats::hostMade), static_cast<double>(now.madeBytes - seen.madeBytes) / 1048576.0, delta(&TableMemoryStats::unavailable), delta(&TableMemoryStats::refused), delta(&TableMemoryStats::failed), static_cast<unsigned long long>(now.deviceTables), static_cast<double>(now.deviceBytes) / 1048576.0, static_cast<unsigned long long>(now.hostTables), static_cast<double>(now.hostBytes) / 1048576.0);
+    static std::uint64_t indexedSeen = 0;
+    static std::uint64_t unindexedSeen = 0;
+    const auto indexed = TableMemoryTallies().pageIndexed.load(std::memory_order_relaxed);
+    const auto unindexed = TableMemoryTallies().pageUnindexed.load(std::memory_order_relaxed);
+    AgcDriver::ProfilePrint_nid_no_patch("[bda-table] memory (10 s, APS5_BDA_TABLE_DEVICE_LOCAL=%d, device-local host-visible type used %s): made device-local %llu, in host memory %llu, %.1f MiB written; host fallbacks: no such type %llu, no headroom %llu, allocation failed %llu; live device-local %llu (%.1f MiB), host %llu (%.1f MiB); APS5_BDA_PAGE_INDEX=%d: %llu tables indexed, %llu past the index cap searched whole\n", deviceTablesEnabled() ? 1 : 0, type.c_str(), delta(&TableMemoryStats::deviceMade), delta(&TableMemoryStats::hostMade), static_cast<double>(now.madeBytes - seen.madeBytes) / 1048576.0, delta(&TableMemoryStats::unavailable), delta(&TableMemoryStats::refused), delta(&TableMemoryStats::failed), static_cast<unsigned long long>(now.deviceTables), static_cast<double>(now.deviceBytes) / 1048576.0, static_cast<unsigned long long>(now.hostTables), static_cast<double>(now.hostBytes) / 1048576.0, ShaderRecompiler::BdaAbi::PageIndexEnabled() ? 1 : 0, static_cast<unsigned long long>(indexed - indexedSeen), static_cast<unsigned long long>(unindexed - unindexedSeen));
+    if (Recorder::DeferredTableFills()) {
+        const auto fills = Recorder::DeferredFillCounts();
+        AgcDriver::ProfilePrint_nid_no_patch("[bda-table] deferred fills (cumulative, APS5_BDA_TABLE_DEFERRED_FILL): %llu tables written after the build, %llu by their builder once it released the GPU mutex, %llu by a submit of their batch\n", static_cast<unsigned long long>(fills.deferred), static_cast<unsigned long long>(fills.ranByOwner), static_cast<unsigned long long>(fills.ranAtSubmit));
+    }
+    indexedSeen = indexed;
+    unindexedSeen = unindexed;
     seen = now;
     static TableCacheStats tablesSeen;
     const auto tables = TableCacheCounters();
     const auto misses = tables.misses - tablesSeen.misses;
+    if (misses != 0) {
+        const auto part = [&](std::size_t index) { return static_cast<double>(tables.missPartNs[index] - tablesSeen.missPartNs[index]) / 1000.0 / static_cast<double>(misses); };
+        static std::array<std::uint64_t, TableBuildPartCount> buildSeen{};
+        std::array<double, TableBuildPartCount> build{};
+        for (std::size_t index = 0; index < TableBuildPartCount; ++index) {
+            const auto now = tableBuildNs()[index].load(std::memory_order_relaxed);
+            build[index] = static_cast<double>(now - buildSeen[index]) / 1000.0 / static_cast<double>(misses);
+            buildSeen[index] = now;
+        }
+        AgcDriver::ProfilePrint_nid_no_patch("[bda-table] miss parts (10 s, us each): multisample filter %.1f, hash and lookup %.1f, range checks %.1f, table %.1f (page index %.1f, buffer %.1f, copy %.1f, arena survey %.1f), cache insert and rest %.1f; %llu of %llu misses repeat the hash of a table built among the last 4096 misses (APS5_BDA_TABLE_SIZE_CLASSES %s)\n", part(0), part(1), part(2), part(3), build[BuildIndex], build[BuildBuffer], build[BuildCopy], build[BuildSurvey], std::max(0.0, static_cast<double>(tables.missNs - tablesSeen.missNs) / 1000.0 / static_cast<double>(misses) - part(0) - part(1) - part(2) - part(3)), static_cast<unsigned long long>(tables.missesRepeated - tablesSeen.missesRepeated), static_cast<unsigned long long>(misses), tableSizeClasses() ? "on" : "off");
+    }
     AgcDriver::ProfilePrint_nid_no_patch("[bda-table] cache (10 s): %llu hits, %llu misses (%llu rebuilt a table whose owners were gone, %llu found none) at %.1f us each; APS5_RETAIN_BDA_TABLES %s: %llu hits on tables only the cache held\n", static_cast<unsigned long long>(tables.hits - tablesSeen.hits), static_cast<unsigned long long>(misses), static_cast<unsigned long long>(tables.missesExpired - tablesSeen.missesExpired), static_cast<unsigned long long>(tables.missesAbsent - tablesSeen.missesAbsent), misses != 0 ? static_cast<double>(tables.missNs - tablesSeen.missNs) / 1000.0 / static_cast<double>(misses) : 0.0, RuntimeSwitches::Set(RuntimeSwitch::RetainBdaTables) ? "on" : "off", static_cast<unsigned long long>(tables.retainedHits - tablesSeen.retainedHits));
     tablesSeen = tables;
 }
@@ -938,6 +1168,7 @@ void BdaResources::checkFault(const BdaResources& record) const {
     ShaderRecompiler::BdaAbi::Fault report{};
     std::memcpy(&report, record.faultBytes().data(), sizeof(report));
     checkStoreFault(report);
+    checkFencedStore(report);
     if (report.state == ShaderRecompiler::BdaAbi::FaultState::Empty) {
         Require(static_cast<std::uint32_t>(report.reason) == 0 && report.address == 0 && report.bytes == 0 && report.stage == 0 && report.instruction == 0 && report.claim == 0, "BDA fault record has data without publication");
         if (record.pagesOverflowed) Require(false, "the GPU stored to more pages of resident heap mirrors in one use than the " + std::to_string(record.pageSlots) + " store pages hold (APS5_BDA_STORE_PAGES)");
@@ -1099,14 +1330,147 @@ void BdaResources::checkStoreFault(const ShaderRecompiler::BdaAbi::Fault& report
     }
 }
 
+void BdaResources::checkFencedStore(const ShaderRecompiler::BdaAbi::Fault& report) const {
+    namespace Abi = ShaderRecompiler::BdaAbi;
+    if (storeFence.empty() || report.state != Abi::FaultState::Ready) return;
+    if ((report.reason == Abi::FaultReason::LoopLimit || report.reason == Abi::FaultReason::BindlessMiss) && Abi::OtherFaults(report) != 0u) {
+        std::ostringstream message;
+        message << "[htile-fence] program 0x" << std::hex << program << " stage " << std::dec << report.stage << " instruction 0x" << std::hex << report.instruction << ": the use recorded a kept fault (reason " << std::dec << static_cast<std::uint32_t>(report.reason) << ") and dropped later faults, so a store into a fenced HTILE (APS5_HTILE_STORE_FENCE) cannot be ruled out and the run stops\n";
+        std::fputs(message.str().c_str(), stderr);
+        std::fflush(stderr);
+        std::abort();
+    }
+    if (report.reason != Abi::FaultReason::Permission) return;
+    const auto bytes = std::max<std::uint64_t>(report.bytes, 1u);
+    const auto end = report.address > std::numeric_limits<std::uint64_t>::max() - bytes ? std::numeric_limits<std::uint64_t>::max() : report.address + bytes;
+    const auto found = std::partition_point(storeFence.begin(), storeFence.end(), [&](const auto& span) { return span.second <= report.address; });
+    if (found == storeFence.end() || found->first >= end) return;
+    std::ostringstream message;
+    message << "[htile-fence] program 0x" << std::hex << program << " stage " << std::dec << report.stage << " instruction 0x" << std::hex << report.instruction << ": store into fenced HTILE 0x" << report.address << "+0x" << report.bytes << " (APS5_HTILE_STORE_FENCE) of the live depth surface HTILE 0x" << found->first << "-0x" << found->second << " through an unbounded address; the fence refused it and CPU reads of the HTILE did not wait for this work, so the run stops\n";
+    std::fputs(message.str().c_str(), stderr);
+    std::fflush(stderr);
+    std::abort();
+}
+
+namespace {
+
+bool WrittenPredictionProfiled() {
+    static const bool profiled = std::getenv("APS5_PROFILE_WRITTEN_PREDICTION") != nullptr;
+    return profiled;
+}
+
+struct WrittenHistory {
+    std::deque<std::vector<std::uint64_t>> recent;
+    std::uint64_t uses = 0;
+    std::uint64_t hits = 0;
+    std::uint64_t repeats = 0;
+    std::uint64_t pages = 0;
+    std::uint64_t outside = 0;
+    std::uint64_t empty = 0;
+};
+
+struct WrittenPrediction {
+    AgcDriver::Mutex mutex;
+    std::unordered_map<std::uint64_t, WrittenHistory> programs;
+    std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
+};
+
+WrittenPrediction& Predictions() {
+    static WrittenPrediction state;
+    return state;
+}
+
+constexpr std::size_t PredictionUses = 4;
+
+void notePredictedPages(std::uint64_t program, std::vector<std::uint64_t> pages) {
+    std::sort(pages.begin(), pages.end());
+    pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+    auto& state = Predictions();
+    std::lock_guard lock(state.mutex);
+    auto& history = state.programs[program];
+    ++history.uses;
+    history.pages += pages.size();
+    if (pages.empty()) ++history.empty;
+    if (history.recent.size() == PredictionUses) {
+        std::vector<std::uint64_t> predicted;
+        for (const auto& use : history.recent) predicted.insert(predicted.end(), use.begin(), use.end());
+        std::sort(predicted.begin(), predicted.end());
+        predicted.erase(std::unique(predicted.begin(), predicted.end()), predicted.end());
+        std::uint64_t outside = 0;
+        for (const auto page : pages) {
+            if (!std::binary_search(predicted.begin(), predicted.end(), page)) ++outside;
+        }
+        if (outside == 0) ++history.hits;
+        history.outside += outside;
+        if (pages == history.recent.back()) ++history.repeats;
+    }
+    history.recent.push_back(std::move(pages));
+    if (history.recent.size() > PredictionUses) history.recent.pop_front();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - state.lastReport < std::chrono::seconds(10)) return;
+    state.lastReport = now;
+    std::vector<std::pair<std::uint64_t, const WrittenHistory*>> sorted;
+    sorted.reserve(state.programs.size());
+    std::uint64_t uses = 0, judged = 0, hits = 0;
+    for (const auto& [address, entry] : state.programs) {
+        sorted.emplace_back(address, &entry);
+        uses += entry.uses;
+        judged += entry.uses > PredictionUses ? entry.uses - PredictionUses : 0;
+        hits += entry.hits;
+    }
+    std::sort(sorted.begin(), sorted.end(), [](const auto& left, const auto& right) {
+        const bool leftWrote = left.second->empty != left.second->uses;
+        const bool rightWrote = right.second->empty != right.second->uses;
+        if (leftWrote != rightWrote) return leftWrote;
+        return left.second->uses > right.second->uses;
+    });
+    std::uint64_t silent = 0, silentUses = 0;
+    for (const auto& [address, entry] : sorted) {
+        if (entry->empty != entry->uses) continue;
+        ++silent;
+        silentUses += entry->uses;
+    }
+    char head[160];
+    std::snprintf(head, sizeof(head), " %llu programs (%llu uses) never wrote a page through the table;", static_cast<unsigned long long>(silent), static_cast<unsigned long long>(silentUses));
+    std::string text = head;
+    for (std::size_t index = 0; index < sorted.size() && index < 32; ++index) {
+        const auto& [address, entry] = sorted[index];
+        const auto checked = entry->uses > PredictionUses ? entry->uses - PredictionUses : 0;
+        char item[200];
+        std::snprintf(item, sizeof(item), " [0x%llx uses %llu: inside the last %zu uses' pages %.1f%%, same pages as the last use %.1f%%, %.1f pages per use, %.2f outside per checked use, %llu wrote nothing]", static_cast<unsigned long long>(address), static_cast<unsigned long long>(entry->uses), PredictionUses, checked != 0 ? 100.0 * static_cast<double>(entry->hits) / static_cast<double>(checked) : 0.0, checked != 0 ? 100.0 * static_cast<double>(entry->repeats) / static_cast<double>(checked) : 0.0, entry->uses != 0 ? static_cast<double>(entry->pages) / static_cast<double>(entry->uses) : 0.0, checked != 0 ? static_cast<double>(entry->outside) / static_cast<double>(checked) : 0.0, static_cast<unsigned long long>(entry->empty));
+        text += item;
+    }
+    text += " never wrote, every program by uses:";
+    for (const auto& [address, entry] : sorted) {
+        if (entry->empty != entry->uses) continue;
+        char item[48];
+        std::snprintf(item, sizeof(item), " 0x%llx x%llu", static_cast<unsigned long long>(address), static_cast<unsigned long long>(entry->uses));
+        text += item;
+    }
+    AgcDriver::ProfilePrint_nid_no_patch("[written-prediction] (cumulative) %zu address-storing programs, %llu uses, %llu checked against their previous %zu uses, %.1f%% wrote only pages those uses wrote; by program (those that wrote first, then most uses):%s\n", state.programs.size(), static_cast<unsigned long long>(uses), static_cast<unsigned long long>(judged), PredictionUses, judged != 0 ? 100.0 * static_cast<double>(hits) / static_cast<double>(judged) : 0.0, text.c_str());
+}
+
+}
+
 void BdaResources::markWrittenPages(const BdaResources& record) const {
     namespace Abi = ShaderRecompiler::BdaAbi;
     auto* words = reinterpret_cast<std::uint32_t*>(record.faultBytes().data());
     Require(words[Abi::WrittenOverflowWord] == 0, "more than " + std::to_string(Abi::WrittenPageSlots) + " chunks of " + std::to_string(Abi::WrittenChunkPages) + " pages stored to through the BDA table in one use are not implemented");
     const auto count = words[Abi::WrittenCountWord];
-    if (count == 0) return;
+    const bool predicted = WrittenPredictionProfiled() && program != 0 && storeFreeShaders.empty();
+    std::vector<std::uint64_t> usedPages;
+    if (predicted) {
+        for (const auto& page : record.storePages) usedPages.push_back(page.address >> Abi::WrittenPageShift);
+    }
+    if (count == 0) {
+        if (predicted) notePredictedPages(program, std::move(usedPages));
+        return;
+    }
     Require(Abi::ForEachWrittenRange(words, [&](std::uint64_t begin, std::size_t bytes) {
         const auto end = begin + bytes;
+        if (predicted) {
+            for (auto page = begin >> Abi::WrittenPageShift; page < (end + (1u << Abi::WrittenPageShift) - 1u) >> Abi::WrittenPageShift; ++page) usedPages.push_back(page);
+        }
         if (!storeFreeShaders.empty()) failStoreProof(begin, bytes, nullptr, "changed guest memory");
         for (const auto& [base, size] : imageTableRanges) {
             if (size != 0 && begin < base + size && base < end) {
@@ -1115,9 +1479,21 @@ void BdaResources::markWrittenPages(const BdaResources& record) const {
                 Require(false, message.str());
             }
         }
-        GuestMemory::MarkPossiblyWritten(begin, bytes);
-        writtenPages.emplace_back(begin, end);
+        auto cursor = begin;
+        auto shadowed = std::partition_point(shadowedRanges.begin(), shadowedRanges.end(), [&](const auto& range) { return range.second <= begin; });
+        const auto mark = [&](std::uint64_t from, std::uint64_t to) {
+            if (from >= to) return;
+            GuestMemory::MarkPossiblyWritten(from, static_cast<std::size_t>(to - from));
+            Recorder::NoteWrittenPagesForWaits(from, to);
+            writtenPages.emplace_back(from, to);
+        };
+        for (; shadowed != shadowedRanges.end() && shadowed->first < end && cursor < end; ++shadowed) {
+            mark(cursor, std::max(cursor, shadowed->first));
+            cursor = std::max(cursor, shadowed->second);
+        }
+        mark(cursor, end);
     }), "invalid BDA written-page record");
+    if (predicted) notePredictedPages(program, std::move(usedPages));
     for (std::uint32_t claim = 0; claim < count; ++claim) {
         const auto slot = words[Abi::WrittenListWord + claim];
         words[Abi::WrittenSlotsWord + 2 * slot] = 0;

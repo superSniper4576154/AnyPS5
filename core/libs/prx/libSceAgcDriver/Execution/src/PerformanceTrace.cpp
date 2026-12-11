@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CriticalPath.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/TraceFile.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
@@ -231,6 +232,7 @@ double seconds(Clock::duration elapsed) {
 
 void PerformanceTrace::BindThread(const char* name, std::size_t capacity) {
     if (local != nullptr) return;
+    if (CriticalPath::Enabled()) CriticalPath::NameThread(name);
     if (!Configured()) {
         localName = name;
         return;
@@ -351,6 +353,7 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
     }
     const auto present = state.present++;
     const auto edge = state.window ? state.window->Present(present, now - state.first) : TraceWindow::Edge::None;
+    if (CriticalPath::Enabled()) CriticalPath::NotePresent(now, present, edge == TraceWindow::Edge::Open);
     if (state.interval) {
         if (!state.intervalOpen) {
             OpenInterval(now, present);

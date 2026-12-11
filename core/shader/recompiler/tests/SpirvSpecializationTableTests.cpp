@@ -254,6 +254,25 @@ void selectsObservedValues(std::uint32_t version, bool vulkan12) {
     require(threw, "a constant that cannot be read at run time is refused instead of lowered");
 }
 
+void readsRow(std::uint32_t version, bool vulkan12) {
+    const Module module(version);
+    const std::vector<std::uint32_t> ids{ModeSpec, EnabledSpec, MinLodSpec};
+    const auto lowered = ShaderRecompiler::LowerSpecializationToRow(module.words, ids, TableSet, TableBinding);
+    require(lowered.lowered == ids && lowered.refused.empty(), "the row lowers exactly the requested constants");
+    require(count(lowered.words, spv::OpSpecConstant) == 1u && count(lowered.words, spv::OpSpecConstantTrue) == 0u && count(lowered.words, spv::OpSpecConstantFalse) == 0u, "only the refused constant stays a specialization constant in a row");
+    require(tableLoads(lowered.words, Helper) >= 1u && tableLoads(lowered.words, Main) >= 1u, "each function that uses a row constant reads it from the row");
+    require(count(lowered.words, spv::OpSelect) == count(module.words, spv::OpSelect), "a row adds no selection among configurations");
+    validate("row", lowered.words, vulkan12);
+    validate("row and specialized", ShaderRecompiler::SpecializeSpirv(lowered.words), vulkan12);
+    bool threw = false;
+    try {
+        static_cast<void>(ShaderRecompiler::LowerSpecializationToRow(module.words, std::vector<std::uint32_t>{ModeSpec, LengthSpec}, TableSet, TableBinding));
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    require(threw, "a row refuses a constant that cannot be read at run time instead of folding it");
+}
+
 void prunesUnobservedCases() {
     const auto source = switchModule();
     validate("switch source", source, false);
@@ -282,6 +301,8 @@ int main() {
     selectsObservedValues(0x00010300u, false);
     selectsObservedValues(0x00010500u, true);
     prunesUnobservedCases();
+    readsRow(0x00010300u, false);
+    readsRow(0x00010500u, true);
     if (failed) return EXIT_FAILURE;
     std::puts("spirv specialization table tests passed");
     return EXIT_SUCCESS;

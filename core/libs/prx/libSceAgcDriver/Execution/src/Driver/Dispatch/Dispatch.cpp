@@ -39,6 +39,44 @@ namespace AgcDriver::DriverDetail {
 
 namespace {
 
+void AwaitGenericPipeline(const std::shared_ptr<VulkanDevice>& device, const ShaderRecompiler::RecompileResult& shader, std::uint64_t address, const std::function<void()>& check) {
+    using Ahead = VulkanDevice::PipelineAhead;
+    auto state = device->ComputePipelineAhead(shader);
+    if (state == Ahead::Built) {
+        NotePipelineGateReady();
+        return;
+    }
+    if (state == Ahead::Unavailable) return;
+    const bool newProgram = state == Ahead::Start;
+    const auto started = std::chrono::steady_clock::now();
+    static CompileBudget demandBudget(std::numeric_limits<std::uint64_t>::max());
+    const auto buildHere = [&] {
+        try {
+            device->PrebuildComputePipeline(shader, address, &demandBudget);
+        } catch (const std::exception&) {
+        }
+    };
+    bool boosted = false;
+    std::optional<std::chrono::steady_clock::time_point> poolGrace;
+    while (state == Ahead::Start || state == Ahead::Building) {
+        if (state == Ahead::Start) {
+            buildHere();
+        } else if (device->HasComputePipeline(shader)) {
+            if (!boosted) boosted = device->BoostComputePipelineBuilder(shader);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } else if (!poolGrace) {
+            poolGrace = std::chrono::steady_clock::now() + (PrioritizeComputePrebuild(ComputeLookahead::BuildKey(shader.spirv.ContentHash())) ? ComputeLookahead::PoolStartGrace() : std::chrono::milliseconds(0));
+        } else if (std::chrono::steady_clock::now() >= *poolGrace) {
+            buildHere();
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        check();
+        state = device->ComputePipelineAhead(shader);
+    }
+    NotePipelineGateBlocked(address, shader.spirv.size(), newProgram, std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started));
+}
+
 PlanPins& indirectPlanPins() {
     static PlanPins pins([] {
         const char* text = std::getenv("APS5_PIN_INDIRECT_PLANS");
@@ -233,6 +271,7 @@ struct DispatchShape {
 
 enum HeldStep : std::size_t { HeldCaptureCheck, HeldLabels, HeldNoteWriters, HeldDeviceCall, HeldAfterDevice, HeldStepCount };
 constexpr std::array<const char*, HeldStepCount> HeldStepNames{"capture check", "labels", "note writers", "device call", "after device"};
+enum HeldOutside : std::size_t { OutsidePrepare, OutsideMutexWait, OutsideCount };
 
 struct HeldLifetime {
     std::atomic<std::uint64_t> holds{0};
@@ -252,6 +291,8 @@ struct HeldSplit {
     std::array<double, HeldStepCount> stepMs{};
     std::array<double, VulkanDevice::HeldPhaseCount> deviceMs{};
     double deviceOtherMs = 0;
+    std::array<double, OutsideCount> outsideMs{};
+    std::array<double, 7> prepareMs{};
     std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
 };
 
@@ -262,7 +303,7 @@ HeldSplit& threadHeldSplit() {
 
 class HeldTiming {
 public:
-    HeldTiming(bool on, bool indirect, std::uint32_t queue) : on(on), indirect(indirect), queue(queue) {
+    HeldTiming(bool on, bool indirect, std::uint32_t queue, bool committed = false) : on(on), indirect(indirect), committed(committed), queue(queue) {
         if (!on) return;
         static_cast<void>(VulkanDevice::TakeThreadHeldPhases());
         start = std::chrono::steady_clock::now();
@@ -277,12 +318,24 @@ public:
         stepMs[step] += std::chrono::duration<double, std::milli>(now - lap).count();
         lap = now;
     }
+    void Outside(HeldOutside step) {
+        if (!on) return;
+        const auto now = std::chrono::steady_clock::now();
+        outsideMs[step] += std::chrono::duration<double, std::milli>(now - lap).count();
+        lap = now;
+        if (step == OutsideMutexWait) static_cast<void>(VulkanDevice::TakeThreadHeldPhases());
+    }
+    void Prepared(const std::shared_ptr<PreparedDispatch>& prepared) {
+        if (!on || prepared == nullptr) return;
+        const auto phases = VulkanDevice::PreparePhaseMs(*prepared);
+        for (std::size_t phase = 0; phase < phases.size(); ++phase) prepareMs[phase] += phases[phase];
+    }
     void End() {
         if (!on || ended) return;
         ended = true;
         const auto now = std::chrono::steady_clock::now();
         stepMs[HeldAfterDevice] += std::chrono::duration<double, std::milli>(now - lap).count();
-        const auto heldMs = std::chrono::duration<double, std::milli>(now - start).count();
+        const auto heldMs = std::max(0.0, std::chrono::duration<double, std::milli>(now - start).count() - outsideMs[OutsidePrepare] - outsideMs[OutsideMutexWait]);
         const auto device = VulkanDevice::TakeThreadHeldPhases();
         double deviceParts = 0;
         for (std::size_t phase = 0; phase < device.size(); ++phase) {
@@ -300,6 +353,8 @@ public:
             parts += stepMs[step];
         }
         for (std::size_t phase = 0; phase < device.size(); ++phase) split.deviceMs[phase] += device[phase];
+        for (std::size_t step = 0; step < OutsideCount; ++step) split.outsideMs[step] += outsideMs[step];
+        for (std::size_t phase = 0; phase < prepareMs.size(); ++phase) split.prepareMs[phase] += prepareMs[phase];
         const auto deviceOther = std::max(0.0, stepMs[HeldDeviceCall] - deviceParts);
         split.deviceOtherMs += deviceOther;
         parts += deviceParts + deviceOther;
@@ -324,7 +379,15 @@ public:
             std::snprintf(text, sizeof(text), " %s %.1f", HeldStepNames[step], split.stepMs[step]);
             report += text;
         }
-        AgcDriver::ProfilePrint_nid_no_patch("[lock-held] queue 0x%x (10 s, APS5_SHORT_GPU_LOCK): dispatch %llu holds %.1f ms (max %.1f), indirect %llu holds %.1f ms (max %.1f); held ms by sub-phase:%s; hook waits inside the device call %.1f\n", queue, static_cast<unsigned long long>(split.holds[0]), split.heldMs[0], split.maxMs[0], static_cast<unsigned long long>(split.holds[1]), split.heldMs[1], split.maxMs[1], report.c_str(), split.deviceMs[VulkanDevice::HeldHookWaits]);
+        if (committed) {
+            std::snprintf(text, sizeof(text), "; outside the mutex (ms): prepare %.1f (key %.1f, find %.1f,", split.outsideMs[OutsidePrepare], split.prepareMs[0], split.prepareMs[1]);
+            report += text;
+            std::snprintf(text, sizeof(text), " precollect %.1f, presync %.1f, stage A %.1f,", split.prepareMs[2], split.prepareMs[3], split.prepareMs[4]);
+            report += text;
+            std::snprintf(text, sizeof(text), " pipeline %.1f, layouts %.1f), mutex wait %.1f", split.prepareMs[5], split.prepareMs[6], split.outsideMs[OutsideMutexWait]);
+            report += text;
+        }
+        AgcDriver::ProfilePrint_nid_no_patch("[lock-held] %s 0x%x (10 s, %s): dispatch %llu holds %.1f ms (max %.1f), indirect %llu holds %.1f ms (max %.1f); held ms by sub-phase:%s; hook waits inside the device call %.1f\n", committed ? "committed queue" : "queue", queue, committed ? "APS5_PROFILE_DRAW" : "APS5_SHORT_GPU_LOCK", static_cast<unsigned long long>(split.holds[0]), split.heldMs[0], split.maxMs[0], static_cast<unsigned long long>(split.holds[1]), split.heldMs[1], split.maxMs[1], report.c_str(), split.deviceMs[VulkanDevice::HeldHookWaits]);
         const auto reported = split.lastReport;
         split = {};
         split.lastReport = reported;
@@ -333,11 +396,14 @@ public:
 private:
     bool on;
     bool indirect;
+    bool committed;
     std::uint32_t queue;
     bool ended = false;
     std::chrono::steady_clock::time_point start;
     std::chrono::steady_clock::time_point lap;
     std::array<double, HeldStepCount> stepMs{};
+    std::array<double, OutsideCount> outsideMs{};
+    std::array<double, 7> prepareMs{};
 };
 
 bool SameOverwrite(const std::optional<ShaderRecompiler::ImageOverwriteDispatch>& left, const std::optional<ShaderRecompiler::ImageOverwriteDispatch>& right) {
@@ -420,6 +486,7 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
                 partMemories[part] = std::make_shared<ShaderMemory>(memory, &queryPendingWrite, &observePendingWrite, hookWaitCounter(), &QueryPendingSpan);
                 memoryViews.push_back(partMemories[part].get());
             }
+            const ShaderMemory::CaptureKindScope captureKind(ShaderMemory::CaptureKind::DispatchSplit);
             auto compiled = CompileSplitTableCallParts(memoryViews, split, which, request);
             static std::mutex reportedMutex;
             static std::set<std::uint64_t> reported;
@@ -623,6 +690,24 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     const std::int64_t packetOffset = inCommands ? packet.data() - commandBegin : -1;
     const auto address = (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20c)) << 8u) | (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20d) & 0xffu) << 40u);
     if (SkippedShader(address) || RefusedDispatch(address)) return;
+    static thread_local bool comparing = false;
+    if (VulkanDevice::GenericComparison() && !comparing && !resolvingAhead() && !speculatingAhead()) {
+        comparing = true;
+        try {
+            VulkanDevice::BeginGenericComparisonPass(false);
+            dispatch(queue, packet, submission, indirectArguments);
+            VulkanDevice::RestoreGenericComparisonInputs();
+            VulkanDevice::BeginGenericComparisonPass(true);
+            dispatch(queue, packet, submission, indirectArguments);
+            VulkanDevice::FinishGenericComparison(address);
+        } catch (...) {
+            comparing = false;
+            VulkanDevice::FinishGenericComparison(0);
+            throw;
+        }
+        comparing = false;
+        return;
+    }
     auto registeredShader = RegisteredProgram(*submission.shaders, address, {0});
     if (!registeredShader) registeredShader = ReadRawShader(address);
     const auto& snapshot = *registeredShader;
@@ -702,6 +787,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     };
     std::optional<std::pair<std::uint64_t, std::size_t>> htileClearCompletion;
     Graphics::HtileMaskClear htileMask;
+    Graphics::HtileMaskClear htileReplace;
     if (resolving) {
         if (indirectArguments == 0 && Graphics::MatchMultisampledSingleClear(std::span(snapshot.code).subspan(codeOffset), userData, compute.numThreads)) return;
         if (!partialLastGroup && matchesFillKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute)) return;
@@ -729,6 +815,9 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                     if (resolvedAhead().empty()) gateOpened() = true;
                     return;
                 }
+            }
+            if (Graphics::HtileClearedReplaceEnabled()) {
+                if (const auto replace = Graphics::MatchHtileClearedReplace(std::span(snapshot.code).subspan(codeOffset), userData, compute, packet, indirectArguments)) htileReplace = *replace;
             }
         }
         notePrologue(PhasePrologueMatch);
@@ -797,7 +886,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     ShaderRecompiler::RecompileRequest request{
         {ShaderRecompiler::ShaderStage::Compute, address, std::span(snapshot.code).subspan(codeOffset), snapshot.headerAddress, snapshot.header},
         {(packet[4] & 0x8000u) != 0 ? 32u : 64u, 0, userData, compute, std::nullopt, std::nullopt, memory, DispatchFloatMode(snapshot, queue.shader)},
-        localDevice->ComputeTarget((packet[4] & 0x8000u) != 0 ? 32u : 64u, address),
+        localDevice->ComputeTarget((packet[4] & 0x8000u) != 0 ? 32u : 64u, address, std::span(snapshot.code).subspan(codeOffset)),
         {0, 0, 0, threadGroup != std::array<std::uint32_t, 3>{} ? 0u : 128u}
     };
     if (const auto rsrc1 = queue.shader.find(0x212); !fromAhead && rsrc1 != queue.shader.end()) {
@@ -1090,7 +1179,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         static const bool dumpShaders = std::getenv("APS5_DUMP_SHADERS") != nullptr;
         try {
             std::optional<BackgroundWaitScope> backgroundWait;
-            if (!speculatingAhead()) backgroundWait.emplace();
+            if (!speculatingAhead()) backgroundWait.emplace(request.target.genericCompute ? BackgroundWaitKind::Program : BackgroundWaitKind::Dispatch);
             const auto invocationStarted = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             auto invocation = InvocationFor(snapshot, codeOffset, request, AsyncDrawCompile(), &linking);
             if (profile) captureBreakdown.ms[CaptureStepInvocation] += MillisecondsSince(invocationStarted);
@@ -1102,6 +1191,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             const auto profiledWaitedBefore = profile ? Graphics::Recorder::ThreadWaitedMs() : 0.0;
             const auto profiledHooksBefore = profile ? Graphics::Recorder::ThreadHookWaits() : 0u;
             capture = [&] {
+                const ShaderMemory::CaptureKindScope captureKind(speculatingAhead() ? ShaderMemory::CaptureKind::Lookahead : resolving ? ShaderMemory::CaptureKind::DispatchAhead : ShaderMemory::CaptureKind::Dispatch);
                 const SampledReadScope sampling(evidenceReads);
                 return CaptureInvocation(*shaderMemory, snapshot, codeOffset, request, invocation, &linking);
             }();
@@ -1134,7 +1224,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             timing.Mark("materialize");
             if (AsyncDrawCompile()) NoteDispatchRecorded(address);
             ComputeLookahead::NoteProgram(address, compiledResult->spirv.size());
-            if (!speculatingAhead() && ComputeAhead::ShouldRecord(key, *compiledResult)) ComputeAhead::Record(OwnRecompileRequest(invocation.Request(), request.context.memory), address, *compiledResult);
+            if (!speculatingAhead() && ComputeAhead::ShouldRecord(key, *compiledResult, request.target.genericCompute)) ComputeAhead::Record(OwnRecompileRequest(invocation.Request(), request.context.memory), address, *compiledResult, request.target.genericCompute);
             if (profile && compiledResult->cacheHit) cacheHits.fetch_add(1, std::memory_order_relaxed);
             const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
             static std::atomic<double> totalMs{0};
@@ -1144,8 +1234,13 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             }
             if (const auto limit = MaxComputeSpirvWords(); limit != 0 && compiledResult->spirv.size() > limit)
                 throw std::runtime_error(std::to_string(compiledResult->spirv.size()) + " SPIR-V words, above APS5_MAX_COMPUTE_SPIRV_WORDS (" + std::to_string(limit) + ")");
-        } catch (const DrawCompilePending&) {
+        } catch (const DrawCompilePending& pending) {
             if (speculatingAhead()) ++ComputeLookahead::Counters().pending;
+            else if (request.target.genericCompute) {
+                char where[64];
+                std::snprintf(where, sizeof(where), "compute shader 0x%llx: ", static_cast<unsigned long long>(address));
+                throw std::runtime_error(std::string(where) + "APS5_GENERIC_COMPUTE never drops a dispatch, but its shader preparation did not wait: " + pending.what());
+            }
             else NoteDispatchDropped(address);
             return;
         } catch (const std::exception& error) {
@@ -1227,11 +1322,9 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             try {
                 const bool speculative = speculatingAhead();
                 SubmitComputePrebuild([localDevice, compiledResult, address, speculative] {
-                    if (speculative) {
-                        for (unsigned polls = 0; polls < 2400 && ComputeLookahead::DemandWaiters().load(std::memory_order_relaxed) != 0; ++polls) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                    }
+                    if (speculative) ComputeLookahead::HoldSpeculativeBuild();
                     try { localDevice->PrebuildComputePipeline(*compiledResult, address); } catch (const std::exception&) {}
-                });
+                }, ComputeLookahead::BuildKey(compiledResult->spirv.ContentHash()));
             } catch (...) {
                 localDevice->AbandonComputePipelineAhead(*compiledResult);
                 throw;
@@ -1275,7 +1368,14 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     }
     const bool countDirect = submission.queue == 0 && indirectArguments == 0;
     if (profile && countDirect) LabProfile::AddElapsed(LabProfile::DispatchBeforeCheckNs, phaseLap, std::chrono::steady_clock::now());
-    if (AsyncDrawCompile() && compiledResult != nullptr && localDevice != nullptr && compiledResult->spirv.size() >= AsyncComputePipelineWords()) {
+    if (request.target.genericCompute && compiledResult != nullptr && localDevice != nullptr) {
+        std::optional<LabProfile::ScopedElapsed> gateTimer;
+        if (countDirect) {
+            gateTimer.emplace(LabProfile::DispatchPipelineGateNs);
+            LabProfile::Add(LabProfile::DispatchPipelineGateRuns, 1);
+        }
+        AwaitGenericPipeline(localDevice, *compiledResult, address, [&] { CheckFailure(); });
+    } else if (AsyncDrawCompile() && compiledResult != nullptr && localDevice != nullptr && compiledResult->spirv.size() >= AsyncComputePipelineWords()) {
         std::optional<LabProfile::ScopedElapsed> gateTimer;
         if (countDirect) {
             gateTimer.emplace(LabProfile::DispatchPipelineGateNs);
@@ -1287,7 +1387,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             try {
                 SubmitComputePrebuild([localDevice, compiledResult, address] {
                     try { localDevice->PrebuildComputePipeline(*compiledResult, address); } catch (...) {}
-                });
+                }, ComputeLookahead::BuildKey(compiledResult->spirv.ContentHash()));
             } catch (...) {
                 localDevice->AbandonComputePipelineAhead(*compiledResult);
                 throw;
@@ -1323,10 +1423,17 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             } waiting;
             bool boosted = false;
             const bool startedQueued = state == VulkanDevice::PipelineAhead::Building && !localDevice->HasComputePipeline(*compiledResult);
+            bool handedToPool = false;
+            std::optional<std::chrono::steady_clock::time_point> poolGrace;
+            if (startedQueued && ComputeLookahead::PrebuildDuringDemand() && PrioritizeComputePrebuild(ComputeLookahead::BuildKey(compiledResult->spirv.ContentHash()))) poolGrace = std::chrono::steady_clock::now() + ComputeLookahead::PoolStartGrace();
             while (state == VulkanDevice::PipelineAhead::Start || state == VulkanDevice::PipelineAhead::Building) {
                 waited = true;
-                if (!boosted && state == VulkanDevice::PipelineAhead::Building && localDevice->HasComputePipeline(*compiledResult)) boosted = localDevice->BoostComputePipelineBuilder(*compiledResult);
-                if (state == VulkanDevice::PipelineAhead::Building && !localDevice->HasComputePipeline(*compiledResult)) {
+                if (!boosted && state == VulkanDevice::PipelineAhead::Building && localDevice->HasComputePipeline(*compiledResult)) {
+                    boosted = localDevice->BoostComputePipelineBuilder(*compiledResult);
+                    if (poolGrace) handedToPool = true;
+                }
+                if (poolGrace && std::chrono::steady_clock::now() >= *poolGrace) poolGrace.reset();
+                if (state == VulkanDevice::PipelineAhead::Building && !poolGrace && !localDevice->HasComputePipeline(*compiledResult)) {
                     static CompileBudget demandBudget(std::numeric_limits<std::uint64_t>::max());
                     builtHere = true;
                     try { localDevice->PrebuildComputePipeline(*compiledResult, address, &demandBudget); } catch (const std::exception&) {}
@@ -1341,7 +1448,13 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             }
             if (waited) {
                 const auto waitedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waitStart).count();
-                if (waitedMs >= 1000.0) std::fprintf(stderr, "[lookahead] queue 0x%x waited %.1f s for the pipeline of program 0x%llx (%zu SPIR-V words), which was %s when the dispatch reached it%s\n", submission.queue, waitedMs / 1000.0, static_cast<unsigned long long>(address), compiledResult->spirv.size(), startedQueued ? "still queued" : "already building", builtHere ? "; the queue built it itself" : "");
+                if (waitedMs >= 1000.0) {
+                    auto& waits = ComputeLookahead::Waits();
+                    const auto total = waits.waits.fetch_add(1, std::memory_order_relaxed) + 1;
+                    const auto notRunning = waits.notRunning.fetch_add(startedQueued ? 1 : 0, std::memory_order_relaxed) + (startedQueued ? 1 : 0);
+                    const auto pooled = waits.handedToPool.fetch_add(handedToPool ? 1 : 0, std::memory_order_relaxed) + (handedToPool ? 1 : 0);
+                    std::fprintf(stderr, "[lookahead] queue 0x%x waited %.1f s for the pipeline of program 0x%llx (%zu SPIR-V words), which was %s when the dispatch reached it%s%s (waits of a second or more so far: %llu, %llu on builds not yet running, %llu of those started by the pool; APS5_PREBUILD_DURING_DEMAND=%d)\n", submission.queue, waitedMs / 1000.0, static_cast<unsigned long long>(address), compiledResult->spirv.size(), startedQueued ? "still queued or paused" : "already building", builtHere ? "; the queue built it itself" : "", handedToPool ? "; the prebuild pool started it first" : "", static_cast<unsigned long long>(total), static_cast<unsigned long long>(notRunning), static_cast<unsigned long long>(pooled), ComputeLookahead::PrebuildDuringDemand() ? 1 : 0);
+                }
             }
         }
         if (state == VulkanDevice::PipelineAhead::Start || state == VulkanDevice::PipelineAhead::Building) {
@@ -1463,7 +1576,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         auto itemReads = DispatchStoreOrderRanges(compiled, indirectArguments);
         auto declared = verifyQueued ? itemWrites : std::vector<DrawPipeline::Range>{};
         auto itemOverwrite = recipe == nullptr ? overwriteDispatch : std::nullopt;
-        DrawPipeline::Queue0().EnqueueDispatch(indirectArguments != 0, [this, localDevice = std::move(localDevice), result = compiledResult, capture, registeredViews, borderColorTable, snapshots = std::move(snapshots), liveWords = std::move(liveWords), groups, address, queueId, recipe, keepVariant, attach, prepareThreads, dataHit, epoch, htileClearCompletion, htileMask, shaderMemory, registeredShader, linking, indirectArguments, threadGroup, dispatchOpcode, source = indirectSource(), overwrite = std::move(itemOverwrite), verifyQueued, item, declared = std::move(declared)] {
+        DrawPipeline::Queue0().EnqueueDispatch(indirectArguments != 0, [this, localDevice = std::move(localDevice), result = compiledResult, capture, registeredViews, borderColorTable, snapshots = std::move(snapshots), liveWords = std::move(liveWords), groups, address, queueId, recipe, keepVariant, attach, prepareThreads, dataHit, epoch, htileClearCompletion, htileMask, htileReplace, shaderMemory, registeredShader, linking, indirectArguments, threadGroup, dispatchOpcode, source = indirectSource(), overwrite = std::move(itemOverwrite), verifyQueued, item, declared = std::move(declared)] {
             DrawPipeline::FollowEpoch(epoch);
             GuestMemory::SetCurrentPacket(dispatchOpcode, queueId);
             const Graphics::OverwriteDispatchScope itemOverwriteScope(overwrite ? &*overwrite : nullptr);
@@ -1473,23 +1586,32 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             const auto& compiledCommit = *result;
             const bool noteWrites = writeEvidenceEnabled() || traceCapSync();
             try {
+                static const bool profileCommits = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+                HeldTiming held(profileCommits, indirectArguments != 0, queueId, true);
                 std::shared_ptr<RecipeHit> recipeHit = htileClearCompletion.has_value() ? nullptr : localDevice->PrepareRecipe(recipe, indirectArguments != 0);
                 std::shared_ptr<const Recipe> builtRecipe;
                 bool writersNoted = false;
                 for (;;) {
                     std::shared_ptr<PreparedDispatch> prepared;
                     if (recipeHit == nullptr || VulkanDevice::VerifyRecipes() || htileClearCompletion.has_value()) prepared = localDevice->PrepareDispatch(compiledCommit, snapshots, prepareThreads, address, htileClearCompletion, registeredViews, borderColorTable);
+                    held.Prepared(prepared);
+                    held.Outside(OutsidePrepare);
                     GuestMemory::TagGpuLockSite(indirectArguments != 0 ? GuestMemory::GpuLockSite::Indirect : GuestMemory::GpuLockSite::Dispatch);
                     std::lock_guard gpuLock(GuestMemory::GpuMutex());
+                    held.Outside(OutsideMutexWait);
                     const IdleSubmitAtRelease idleSubmit{localDevice.get()};
                     recordLabelsForPacket(localDevice.get(), queueId);
+                    held.Step(HeldLabels);
                     if (noteWrites && writerKeyedEvidence() && !writersNoted) {
                         noteWrittenBuffers(address, queueId, compiledCommit);
                         writersNoted = true;
                     }
+                    held.Step(HeldNoteWriters);
+                    const auto replaceMark = htileReplace.bytes != 0u ? localDevice->HtileWriteMarkNow() : Graphics::HtileWriteMark{};
                     if (recipeHit != nullptr) {
                         VulkanDevice::IndirectOutcome outcome{0, 0};
                         const auto recipeResult = localDevice->DispatchRecipe(compiledCommit, groups[0], groups[1], groups[2], indirectArguments, address, recipeHit, outcome, VulkanDevice::VerifyRecipes() ? prepared : nullptr, dataHit, threadGroup);
+                        held.Step(HeldDeviceCall);
                         if (recipeResult == RecipeOutcome::Rebuild) {
                             recipeHit = nullptr;
                             VulkanDevice::NoteRecipe(VulkanDevice::RecipeEvent::Restart, indirectArguments != 0);
@@ -1503,9 +1625,12 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                     } else {
                         localDevice->Dispatch(compiledCommit, groups[0], groups[1], groups[2], snapshots, address, std::move(prepared), htileClearCompletion.has_value() || attach == nullptr ? nullptr : &builtRecipe, htileClearCompletion, registeredViews, borderColorTable);
                     }
+                    held.Step(HeldDeviceCall);
                     if (htileMask.bytes != 0u) localDevice->NoteHtileMask(htileMask);
+                    if (htileReplace.bytes != 0u) localDevice->NoteHtileMask(htileReplace, &replaceMark);
                     break;
                 }
+                held.End();
                 if (noteWrites && !writerKeyedEvidence()) noteWrittenBuffers(address, queueId, compiledCommit);
                 if (builtRecipe != nullptr) {
                     if (dataHit) {
@@ -1675,6 +1800,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         held.Step(HeldNoteWriters);
         auto* const keysRecorder = filledKeys ? Graphics::Recorder::Active() : nullptr;
         const auto keysNoteBefore = keysRecorder != nullptr ? keysRecorder->LastWriteNote(keysFill->base, keysFill->bytes) : 0;
+        const auto replaceMark = htileReplace.bytes != 0u ? localDevice->HtileWriteMarkNow() : Graphics::HtileWriteMark{};
         try {
             if (recipeHit != nullptr) {
                 VulkanDevice::IndirectOutcome outcome{0, 0};
@@ -1703,6 +1829,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             if (note != 0 && note != keysNoteBefore) Graphics::NoteKeysFillOnGpu(keysFill->base, keysFill->bytes, *filledKeys);
         }
         if (htileMask.bytes != 0u) localDevice->NoteHtileMask(htileMask);
+        if (htileReplace.bytes != 0u) localDevice->NoteHtileMask(htileReplace, &replaceMark);
         if (builtRecipe != nullptr) {
             if (dataHit) {
 

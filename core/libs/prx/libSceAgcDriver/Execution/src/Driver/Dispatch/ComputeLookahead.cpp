@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 
 namespace AgcDriver::DriverDetail::ComputeLookahead {
@@ -55,6 +56,32 @@ std::atomic<unsigned>& DemandWaiters() {
 Totals& Counters() {
     static Totals totals;
     return totals;
+}
+
+WaitTotals& Waits() {
+    static WaitTotals totals;
+    return totals;
+}
+
+bool PrebuildDuringDemand() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_PREBUILD_DURING_DEMAND");
+        return text != nullptr && text[0] != '\0' && std::strcmp(text, "0") != 0;
+    }();
+    return enabled;
+}
+
+std::chrono::milliseconds PoolStartGrace() {
+    return std::chrono::milliseconds(50);
+}
+
+std::uint64_t BuildKey(const ShaderRecompiler::SpirvContentHash& hash) {
+    return Fold(hash) | 1u;
+}
+
+void HoldSpeculativeBuild() {
+    if (PrebuildDuringDemand()) return;
+    for (unsigned polls = 0; polls < 2400 && DemandWaiters().load(std::memory_order_relaxed) != 0; ++polls) std::this_thread::sleep_for(std::chrono::milliseconds(50));
 }
 
 bool Enabled() {

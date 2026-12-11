@@ -175,6 +175,10 @@ bool DrawInsertGuardEnabled();
 DrawInsertGuard& GlobalDrawInsertGuard();
 
 bool DrawShapeKeys();
+bool DrawMissesProfiled();
+void NoteDrawKeyLookup(std::uint64_t key, std::uint64_t shape, bool found);
+void NoteDrawKeyEvicted(std::uint64_t key);
+void NoteDrawVariantInsert(std::uint64_t wordBytes, std::uint64_t metadataBytes, std::uint64_t totalBytes);
 std::uint64_t VerifyDrawHitsEvery();
 bool DrawHitVerifyDue(std::atomic<std::uint64_t>& counter);
 std::uint64_t PinnedUserWords(std::uint64_t used, std::uint64_t walked, const ShaderRecompiler::RecompileResult& compiled, const ShaderRecompiler::ShaderVertexStageInfo* vertexInfo, const DrawProgram& program);

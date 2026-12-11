@@ -1128,6 +1128,21 @@ struct Replay {
             if (restoreBuffer.size() < size) restoreBuffer.resize(size);
             const std::span bytes(restoreBuffer.data(), size);
             reader.Read(*chunk, bytes);
+            static const std::pair<std::uint64_t, std::uint64_t> traced = [] {
+                const char* text = std::getenv("APS5_TRACE_STAMP_RANGE");
+                if (text == nullptr) return std::pair<std::uint64_t, std::uint64_t>{0, 0};
+                char* end = nullptr;
+                const auto first = std::strtoull(text, &end, 16);
+                return std::pair<std::uint64_t, std::uint64_t>{first, end != nullptr && *end == '-' ? std::strtoull(end + 1, nullptr, 16) : 0};
+            }();
+            if (traced.second != 0 && chunk->address < traced.second && traced.first < chunk->address + size) {
+                const auto from = std::max(traced.first, chunk->address);
+                const auto to = std::min(traced.second, chunk->address + size);
+                const auto nonzero = std::count_if(bytes.begin() + static_cast<std::ptrdiff_t>(from - chunk->address), bytes.begin() + static_cast<std::ptrdiff_t>(to - chunk->address), [](std::byte value) { return value != std::byte{0}; });
+                const auto* now = reinterpret_cast<const std::byte*>(static_cast<std::uintptr_t>(from));
+                const auto changed = std::mismatch(now, now + (to - from), bytes.begin() + static_cast<std::ptrdiff_t>(from - chunk->address)).first != now + (to - from);
+                std::fprintf(stderr, "[replay-delta] group %llu chunk 0x%llx+0x%zx writes 0x%llx-0x%llx (%lld nonzero bytes, %s guest memory)\n", static_cast<unsigned long long>(group), static_cast<unsigned long long>(chunk->address), size, static_cast<unsigned long long>(from), static_cast<unsigned long long>(to), static_cast<long long>(nonzero), changed ? "changes" : "matches");
+            }
             auto* const target = reinterpret_cast<std::byte*>(static_cast<std::uintptr_t>(chunk->address));
             AgcDriverPrepareCommandWrite_nid_no_patch(chunk->address, size);
             const auto first = static_cast<std::size_t>((4 - chunk->address % 4) % 4);

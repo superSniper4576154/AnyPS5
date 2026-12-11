@@ -596,6 +596,134 @@ void WriteAfterSettleIsObserved(AgcDriver::VulkanDevice& device) {
     Require(AllWords(WordsAt(htile, 0), 0x5u), "the bind stored back the settled HTILE over a write recorded after the settle");
 }
 
+void HeldSettleMatchesUnlockedSettle(AgcDriver::VulkanDevice& device) {
+    using namespace AgcDriver::Graphics;
+    const auto context = device.graphicsContext();
+    for (const std::uint32_t word : {0xf0u, 0x5u}) {
+        auto& unlockedHtile = NewBlock();
+        auto& heldHtile = NewBlock();
+        const auto unlockedTarget = SettleTarget(unlockedHtile);
+        const auto heldTarget = SettleTarget(heldHtile);
+        std::fill_n(WordsAt(unlockedHtile, 0), HtileFillBytes / 4u, 0x5u);
+        std::fill_n(WordsAt(heldHtile, 0), HtileFillBytes / 4u, 0x5u);
+        AgcDriver::GuestMemory::MarkWritten(unlockedHtile.Address(), HtileBytes);
+        AgcDriver::GuestMemory::MarkWritten(heldHtile.Address(), HtileBytes);
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            Require(DepthSurfaceView(context, unlockedTarget) != VK_NULL_HANDLE && DepthSurfaceView(context, heldTarget) != VK_NULL_HANDLE, "the depth surfaces did not bind before the recorded HTILE writes");
+        }
+        const auto unlocked = BindAfterRecordedWord(device, unlockedHtile, unlockedTarget, word, true, true);
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            RecordHtileWords(context, *Recorder::Active(), heldHtile, word, true);
+        }
+        const auto before = HtileSettleCounts();
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        const bool settled = SettleClearedHtileHeld(context, heldTarget);
+        Require(AgcDriver::GuestMemory::GpuMutex().DepthOnThisThread() == 1u, "the held HTILE settle returned without the caller's hold");
+        const bool pending = Recorder::Active()->PendingWriteOverlaps(heldHtile.Address(), HtileBytes);
+        const auto waits = Recorder::ThreadHookWaits();
+        Require(DepthSurfaceView(context, heldTarget) != VK_NULL_HANDLE, "the depth surface did not bind after the held settle");
+        const bool waited = Recorder::ThreadHookWaits() != waits;
+        Recorder::Active()->Sync();
+        const auto after = HtileSettleCounts();
+        std::printf("HTILE held settle word=0x%x: unlocked first=0x%08x; held settled=%d pending=%d waited=%d first=0x%08x\n", word, unlocked.first, settled, pending, waited, WordsAt(heldHtile, 0)[0]);
+        Require(settled, "the HTILE read behind an ordinary recorded write was not settled inside the caller's hold");
+        Require(!pending, "the held settle returned with the recorded HTILE write still pending");
+        Require(!waited, "the bind after the held settle still waited for the GPU under the GPU mutex");
+        Require(after.settled == before.settled + 1u && after.taken == before.taken + 1u, "the store-back did not take the held settle made for its HTILE");
+        Require(unlocked.uniform && AllWords(WordsAt(heldHtile, 0), unlocked.first), "the bind after the held settle stored back other HTILE words than the bind after the unlocked settle");
+    }
+}
+
+void HeldSettleRefusedWhenNested(AgcDriver::VulkanDevice& device) {
+    using namespace AgcDriver::Graphics;
+    auto& htile = NewBlock();
+    const auto target = SettleTarget(htile);
+    std::lock_guard outer(AgcDriver::GuestMemory::GpuMutex());
+    RecordHtileWords(device.graphicsContext(), *Recorder::Active(), htile, 0xf0u);
+    {
+        std::lock_guard inner(AgcDriver::GuestMemory::GpuMutex());
+        Require(!SettleClearedHtileHeld(device.graphicsContext(), target), "a held settle inside a nested hold released the outer hold");
+        Require(AgcDriver::GuestMemory::GpuMutex().DepthOnThisThread() == 2u, "a refused held settle changed the hold depth");
+    }
+    Require(Recorder::Active()->PendingWriteOverlaps(htile.Address(), HtileBytes), "a refused held settle landed the recorded HTILE write");
+    Recorder::Active()->Sync();
+}
+
+void HeldSettleRefusedWithoutHold(AgcDriver::VulkanDevice& device) {
+    using namespace AgcDriver::Graphics;
+    auto& htile = NewBlock();
+    const auto target = SettleTarget(htile);
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        RecordHtileWords(device.graphicsContext(), *Recorder::Active(), htile, 0xf0u);
+    }
+    Require(!SettleClearedHtileHeld(device.graphicsContext(), target), "a held settle ran without the caller holding the GPU mutex");
+    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    Require(Recorder::Active()->PendingWriteOverlaps(htile.Address(), HtileBytes), "a held settle without a hold landed the recorded HTILE write");
+    Recorder::Active()->Sync();
+}
+
+constexpr std::uint32_t AddressStored = 0x22222222u;
+alignas(256) constexpr std::array<std::uint32_t, 7> AddressStoreCode{0x7e000208u, 0x7e020209u, 0x7e0402ffu, AddressStored, 0xdc708100u, 0x007d0200u, 0xbf810000u};
+
+ShaderRecompiler::RecompileResult CompileAddressStore(AgcDriver::VulkanDevice& device, std::uint64_t base) {
+    std::vector<std::uint32_t> userData(10, 0u);
+    userData[8] = Low(base);
+    userData[9] = High(base);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(AddressStoreCode.data()), std::as_bytes(std::span(AddressStoreCode))}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{64u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderRecompiler::ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(AddressStoreCode.data()), AddressStoreCode, 0, {}},
+        {64u, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        device.Target(),
+        {0, 0, 0, 128}
+    };
+    request.useCache = false;
+    return ShaderRecompiler::Recompile(request);
+}
+
+void AddressStoreBehindHtile(AgcDriver::VulkanDevice& device) {
+    using namespace AgcDriver::Graphics;
+    const bool fenced = HtileStoreFenceEnabled();
+    const auto context = device.graphicsContext();
+    auto& htile = NewBlock();
+    auto& stored = NewBlock();
+    const auto target = SettleTarget(htile);
+    std::fill_n(WordsAt(htile, 0), HtileFillBytes / 4u, 0x5u);
+    AgcDriver::GuestMemory::MarkWritten(htile.Address(), HtileBytes);
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "the depth surface did not bind before the address-based store");
+        Recorder::Active()->Sync();
+    }
+    const auto storer = CompileAddressStore(device, stored.Address());
+    device.Dispatch(storer, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(AddressStoreCode.data()));
+    bool ownReach = false;
+    bool htilePending = false;
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        ownReach = Recorder::Active()->PendingReachOverlaps(stored.Address(), 4096u);
+        htilePending = Recorder::Active()->PendingWriteOverlaps(htile.Address(), HtileBytes);
+    }
+    Require(ownReach, "the address-based store noted no reach over the block it stores to");
+    const auto before = HtileSettleCounts();
+    const bool settled = SettleClearedHtileUnlocked(context, target);
+    std::printf("HTILE behind an address-based store (fence %s): pending=%d settled=%d\n", fenced ? "on" : "off", htilePending, settled);
+    if (fenced) {
+        Require(!htilePending, "the reach note of an address-based store covers the fenced HTILE of a live depth surface");
+        Require(!settled && HtileSettleCounts().settled == before.settled, "a draw reading a fenced HTILE waited behind an address-based store's reach note");
+    } else {
+        Require(htilePending && settled, "the HTILE read behind an address-based store's reach note was not settled");
+    }
+    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "the depth surface did not bind after the address-based store");
+    Recorder::Active()->Sync();
+    Require(WordsAt(stored, 0x100u)[0] == AddressStored, "the address-based store next to the HTILE did not reach guest memory");
+    Require(AllWords(WordsAt(htile, 0), 0x5u), "the HTILE changed behind an address-based store that never touched it");
+}
+
 struct UnorderedOutcome {
     bool settled = false;
     bool waitedUnderMutex = false;
@@ -780,13 +908,189 @@ void DepthOnlyFillKeepsStencil(AgcDriver::VulkanDevice& device, const Shaders& s
     Require(Draw(device, shaders, surface, {.depthTest = false, .stencilTest = true, .stencil = equalZero}) == Covered, "a depth and stencil fast clear (SMem 0) did not clear the stencil to 0");
 }
 
+alignas(256) constexpr std::array<std::uint32_t, 40> ClearedReplaceCode{
+    0xbfa00002u, 0xd7460008u, 0x04010a05u, 0xe0382000u, 0x80000008u, 0xbf8c3f70u, 0x3608048fu, 0x360a068fu,
+    0x360c028fu, 0x360e008fu, 0x7d8408f9u, 0x06868680u, 0x7d840af9u, 0x06868880u, 0x7d840cf9u, 0x06868a80u,
+    0x7d840e80u, 0xd5010006u, 0x00180902u, 0xd5010007u, 0x00200903u, 0xd5010005u, 0x00280901u, 0x020808f9u,
+    0x86060600u, 0x7d8a04f9u, 0x06068406u, 0x7d8a0707u, 0x7d8a02f9u, 0x06068605u, 0x7d8a00f9u, 0x06068804u,
+    0x88ea6a04u, 0x88ea6a06u, 0x88ea6a08u, 0xbefe046au, 0xbf880002u, 0xe0782000u, 0x80000408u, 0xbf810000u};
+
+constexpr std::uint32_t ReplaceRecords = HtileFillBytes / 16u;
+constexpr std::uint32_t ReplaceGroups = ReplaceRecords / 32u;
+const ShaderRecompiler::ShaderComputeStageInfo ReplaceCompute{{32u, 1u, 1u}, 0u, {true, false, false}, false, 1u};
+
+std::uint32_t Replaced(std::uint32_t word, std::uint32_t value) { return (word & 15u) == 0u ? value : word; }
+
+std::vector<std::uint32_t> ReplaceUserData(std::uint64_t address, std::uint32_t records, std::uint32_t value) {
+    return {Low(address), (High(address) & 0xffffu) | (16u << 16u), records, 0x01016facu, value};
+}
+
+void ClearedReplaceMatches() {
+    using AgcDriver::Graphics::MatchHtileClearedReplace;
+    constexpr std::uint64_t address = 0x123450000ull;
+    const auto userData = ReplaceUserData(address, ReplaceRecords, 0xfffc000fu);
+    const std::array<std::uint32_t, 5> packet{0u, ReplaceGroups, 1u, 1u, 1u};
+    const auto match = MatchHtileClearedReplace(ClearedReplaceCode, userData, ReplaceCompute, packet, 0u);
+    Require(match && match->address == address && match->bytes == HtileFillBytes && match->value == 0xfffc000fu && match->kind == AgcDriver::Graphics::HtileMaskKind::ClearedReplace, "the cleared-tile replace kernel was not recognized");
+    const std::array<std::uint32_t, 5> half{0u, ReplaceGroups / 2u, 1u, 1u, 1u};
+    const auto halfMatch = MatchHtileClearedReplace(ClearedReplaceCode, userData, ReplaceCompute, half, 0u);
+    Require(halfMatch && halfMatch->bytes == HtileFillBytes / 2u, "the cleared-tile replace kernel over half the groups did not cover only the records its threads reach");
+    for (std::size_t word = 0; word < ClearedReplaceCode.size(); ++word) {
+        auto altered = ClearedReplaceCode;
+        altered[word] ^= 1u << (word % 32u);
+        Require(!MatchHtileClearedReplace(altered, userData, ReplaceCompute, packet, 0u), "a cleared-tile replace kernel with one bit changed matched");
+    }
+    auto strided = userData;
+    strided[1] = (strided[1] & 0xffffu) | (8u << 16u);
+    Require(!MatchHtileClearedReplace(ClearedReplaceCode, strided, ReplaceCompute, packet, 0u), "an 8-byte record stride was recognized as the cleared-tile replace");
+    auto tid = userData;
+    tid[3] |= 1u << 23u;
+    Require(!MatchHtileClearedReplace(ClearedReplaceCode, tid, ReplaceCompute, packet, 0u), "an add-thread-id buffer was recognized as the cleared-tile replace");
+    Require(!MatchHtileClearedReplace(ClearedReplaceCode, userData, ReplaceCompute, packet, 0x1000u), "an indirect dispatch was recognized as the cleared-tile replace");
+}
+
+void SubmitClearedReplace(const GuestBlock& code, const GuestBlock& htile, std::uint32_t groups, std::uint32_t value) {
+    const auto kernel = code.Address();
+    const auto base = htile.Address();
+    Submit({
+        Pm4Packet(0x76, {0x20c, Low(kernel >> 8u)}),
+        Pm4Packet(0x76, {0x20d, High(kernel >> 8u) & 0xffu}),
+        Pm4Packet(0x76, {0x207, 32}),
+        Pm4Packet(0x76, {0x208, 1}),
+        Pm4Packet(0x76, {0x209, 1}),
+        Pm4Packet(0x76, {0x213, (5u << 1u) | 0x80u}),
+        Pm4Packet(0x76, {0x240, Low(base)}),
+        Pm4Packet(0x76, {0x241, (High(base) & 0xffffu) | (16u << 16u)}),
+        Pm4Packet(0x76, {0x242, ReplaceRecords}),
+        Pm4Packet(0x76, {0x243, 0x01016facu}),
+        Pm4Packet(0x76, {0x244, value}),
+        Pm4Packet(0x15, {groups, 1, 1, 0x41}),
+    });
+}
+
+void ClearedReplaceKernelRuns(AgcDriver::VulkanDevice& device, const Shaders& shaders) {
+    auto& code = NewBlock();
+    std::memcpy(code.Data(), ClearedReplaceCode.data(), sizeof(ClearedReplaceCode));
+    {
+        auto& buffer = NewBlock();
+        constexpr std::uint32_t value = 0x12345678u;
+        std::vector<std::uint32_t> original(HtileFillBytes / 4u);
+        for (std::uint32_t index = 0; index < original.size(); ++index) {
+            const auto kind = index % 5u;
+            original[index] = kind == 0u ? 0xfffffff0u : kind == 1u ? 0x0000000fu | (index << 12u) : kind == 2u ? index << 4u : kind == 3u ? 0u : 0xabc00005u;
+        }
+        std::memcpy(buffer.Data(), original.data(), HtileFillBytes);
+        AgcDriver::GuestMemory::MarkWritten(buffer.Address(), HtileFillBytes);
+        SubmitClearedReplace(code, buffer, ReplaceGroups / 2u, value);
+        const auto* words = WordsAt(buffer, 0);
+        for (std::uint32_t index = 0; index < original.size(); ++index) {
+            const auto expected = index < original.size() / 2u ? Replaced(original[index], value) : original[index];
+            Require(words[index] == expected, "the cleared-tile replace kernel did not replace exactly the words with ZMask 0 in the records its threads reach, at word " + std::to_string(index));
+        }
+    }
+    for (const bool clears : {false, true}) {
+        auto& htile = NewBlock();
+        const Surface surface{NewBlock().Address(), 0, htile.Address(), false, VK_FORMAT_D32_SFLOAT};
+        Require(Draw(device, shaders, surface, {.depthWrite = true}) == Covered, "a new depth surface was not cleared to DB_DEPTH_CLEAR (1.0)");
+        Require(Draw(device, shaders, surface, {}) == 0u, "a draw at depth 0.5 passed LESS against the 0.5 written before it");
+        std::fill_n(WordsAt(htile, 0), HtileFillBytes / 4u, 0u);
+        AgcDriver::GuestMemory::MarkWritten(htile.Address(), HtileFillBytes);
+        SubmitClearedReplace(code, htile, ReplaceGroups, clears ? 0xfffc0000u : 0xfffc000fu);
+        if (clears) Require(Draw(device, shaders, surface, {.depthWrite = true}) == Covered, "cleared tiles replaced by a word with ZMask 0 did not clear the depth");
+        else Require(Draw(device, shaders, surface, {}) == 0u, "cleared tiles replaced by an expanded word cleared the depth");
+    }
+}
+
+struct ReplaceCase {
+    const char* label;
+    bool stencil;
+    std::uint32_t before;
+    std::uint32_t value;
+    bool olderFill;
+    bool marked;
+    bool proved;
+};
+
+void ClearedReplaceSettles(AgcDriver::VulkanDevice& device, const Shaders& shaders) {
+    using namespace AgcDriver::Graphics;
+    const auto context = device.graphicsContext();
+    const std::array<ReplaceCase, 6> cases{{
+        {"depth, expanded value", false, 0u, 0xfffc000fu, false, true, true},
+        {"depth, expanded value behind an older fill", false, 0u, 0xfffc000fu, true, true, true},
+        {"depth, clearing value", false, 0u, 0xfffc0000u, false, true, false},
+        {"depth and stencil, expanded value", true, 0xf0u, 0xfffff3ffu, false, true, true},
+        {"depth and stencil behind an older fill", true, 0xf0u, 0xfffff3ffu, true, true, false},
+        {"depth, kernel write not noted after the mark", false, 0u, 0xfffc000fu, false, false, false},
+    }};
+    for (const auto& entry : cases) {
+        auto& htile = NewBlock();
+        const Surface surface{NewBlock().Address(), entry.stencil ? NewBlock().Address() : 0, htile.Address(), entry.stencil, entry.stencil ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D32_SFLOAT};
+        const DepthTarget target{surface.depth, surface.stencil, {DepthFastClearHarness::Width, DepthFastClearHarness::Height}, surface.format, 1.0f, 0, surface.htile, surface.htileStencil};
+        Require(Draw(device, shaders, surface, {.depthWrite = true}) == Covered, std::string(entry.label) + ": a new depth surface was not cleared to DB_DEPTH_CLEAR (1.0)");
+        Require(Draw(device, shaders, surface, {}) == 0u, std::string(entry.label) + ": a draw at depth 0.5 passed LESS against the 0.5 written before it");
+        device.WaitIdle();
+        std::fill_n(WordsAt(htile, 0), HtileFillBytes / 4u, entry.before);
+        AgcDriver::GuestMemory::MarkWritten(htile.Address(), HtileFillBytes);
+        const auto userData = ReplaceUserData(htile.Address(), ReplaceRecords, entry.value);
+        const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(ClearedReplaceCode.data()), std::as_bytes(std::span(ClearedReplaceCode))}}};
+        ShaderRecompiler::RecompileRequest request{{ShaderRecompiler::ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(ClearedReplaceCode.data()), ClearedReplaceCode, 0u, {}}, {32u, 0u, userData, ReplaceCompute, std::nullopt, std::nullopt, memory}, device.Target(), {0u, 0u, 0u, 128u}};
+        request.useCache = false;
+        const auto compiled = ShaderRecompiler::Recompile(request);
+        const std::array<std::uint32_t, 5> packet{0u, ReplaceGroups, 1u, 1u, 1u};
+        const auto match = MatchHtileClearedReplace(ClearedReplaceCode, userData, ReplaceCompute, packet, 0u);
+        Require(match.has_value(), std::string(entry.label) + ": the cleared-tile replace kernel was not recognized");
+        const auto before = HtileSettleCounts();
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            if (entry.olderFill) {
+                const std::array<std::uint32_t, 4> words{entry.before, entry.before, entry.before, entry.before};
+                Require(device.FillBuffer(htile.Address(), HtileFillBytes, words), std::string(entry.label) + ": the older fill was not recorded on the GPU");
+            }
+            auto mark = device.HtileWriteMarkNow();
+            device.Dispatch(compiled, ReplaceGroups, 1u, 1u);
+            if (!entry.marked) mark = device.HtileWriteMarkNow();
+            device.NoteHtileMask(*match, &mark);
+            Require(Recorder::Active()->PendingWriteOverlaps(htile.Address(), HtileFillBytes), std::string(entry.label) + ": the replace kernel's write is not pending");
+        }
+        const bool settled = SettleClearedHtileUnlocked(context, target);
+        const auto waits = Recorder::ThreadHookWaits();
+        const auto drawn = Draw(device, shaders, surface, {});
+        const bool waited = Recorder::ThreadHookWaits() != waits;
+        device.WaitIdle();
+        const auto after = HtileSettleCounts();
+        const bool noted = after.replaceNoted == before.replaceNoted + 1u;
+        const bool proved = after.replaceNoClear == before.replaceNoClear + 1u && after.replaceTaken == before.replaceTaken + 1u;
+        std::printf("HTILE cleared-tile replace (%s): noted=%d settled=%d proved=%d waited=%d drawn=%u first=0x%08x\n", entry.label, noted, settled, proved, waited, drawn, WordsAt(htile, 0)[0]);
+        Require(noted == entry.marked, std::string(entry.label) + ": the replace kernel was noted against the wrong write");
+        Require(proved == entry.proved, std::string(entry.label) + (entry.proved ? ": the settle did not prove that the replaced HTILE clears nothing" : ": the settle took a proof it cannot make"));
+        if (entry.proved) Require(!settled && !waited, std::string(entry.label) + ": a proved HTILE read still waited for the GPU");
+        const bool clears = (entry.value & 15u) == 0u;
+        Require(drawn == (clears ? Covered : 0u), std::string(entry.label) + (clears ? ": cleared tiles replaced by a word with ZMask 0 did not clear the depth" : ": cleared tiles replaced by an expanded word cleared the depth"));
+        if (!clears) Require(AllWords(WordsAt(htile, 0), entry.value), std::string(entry.label) + ": the HTILE does not hold the replaced words after the kernel ran");
+    }
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
         BufferPatternFillMatches();
+        ClearedReplaceMatches();
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (argc == 2 && std::string(argv[1]) == "--cleared-replace") {
+            Require(AgcDriver::Graphics::HtileClearedReplaceEnabled(), "the cleared-tile replace cases require APS5_HTILE_CLEARED_REPLACE");
+            if (!StoresFills(*device, NewBlock())) {
+                std::puts("skipped HTILE cleared-tile replace: the Vulkan device cannot fill imported guest memory");
+                return VulkanTestSkipped;
+            }
+            const auto shaders = Compile(*device);
+            ClearedReplaceSettles(*device, shaders);
+            ClearedReplaceKernelRuns(*device, shaders);
+            LibcRunShutdown_nid_postfix();
+            std::puts("HTILE cleared-tile replace tests passed");
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "--mask-lifetime") {
             const auto otherDevice = OpenVulkanTestDevice();
             if (!otherDevice) return VulkanTestSkipped;
@@ -802,7 +1106,7 @@ int main(int argc, char** argv) {
             std::puts("HTILE mask recorder lifetime tests passed");
             return 0;
         }
-        if (argc == 2 && (std::string(argv[1]) == "--settle" || std::string(argv[1]) == "--settle-off" || std::string(argv[1]) == "--settle-skip")) {
+        if (argc == 2 && (std::string(argv[1]) == "--settle" || std::string(argv[1]) == "--settle-off" || std::string(argv[1]) == "--settle-skip" || std::string(argv[1]) == "--settle-fence" || std::string(argv[1]) == "--settle-held")) {
             if (!StoresFills(*device, NewBlock())) {
                 std::puts("skipped HTILE settle: the Vulkan device cannot fill imported guest memory");
                 return VulkanTestSkipped;
@@ -812,7 +1116,18 @@ int main(int argc, char** argv) {
                 Require(AgcDriver::Graphics::Recorder::Active() != nullptr, "the HTILE settle tests require the device's recorder");
             }
             if (std::string(argv[1]) == "--settle-off") SettleSwitchOff(*device);
-            else if (std::string(argv[1]) == "--settle-skip") {
+            else if (std::string(argv[1]) == "--settle-held") {
+                Require(AgcDriver::Graphics::SettleInCommitHold(), "the held HTILE settle cases require APS5_SETTLE_IN_COMMIT_HOLD");
+                HeldSettleMatchesUnlockedSettle(*device);
+                HeldSettleRefusedWhenNested(*device);
+                HeldSettleRefusedWithoutHold(*device);
+                SettleLeavesFillsToTheGpu(*device);
+            }
+            else if (std::string(argv[1]) == "--settle-fence") {
+                Require(AgcDriver::Graphics::HtileStoreFenceEnabled(), "the fenced HTILE settle cases require APS5_HTILE_STORE_FENCE");
+                WriteAfterSettleIsObserved(*device);
+                AddressStoreBehindHtile(*device);
+            } else if (std::string(argv[1]) == "--settle-skip") {
                 SettledBindMatchesLockedBind(*device);
                 SettleLeavesFillsToTheGpu(*device);
                 SettleRefusedUnderMutex(*device);
@@ -823,6 +1138,7 @@ int main(int argc, char** argv) {
                 SettleLeavesFillsToTheGpu(*device);
                 SettleRefusedUnderMutex(*device);
                 WriteAfterSettleIsObserved(*device);
+                AddressStoreBehindHtile(*device);
                 HtileSkipSwitchModes(*device);
                 UnorderedWritesSkipTheSettle(*device);
             }

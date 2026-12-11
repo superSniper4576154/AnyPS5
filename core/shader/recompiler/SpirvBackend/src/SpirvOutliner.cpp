@@ -182,7 +182,7 @@ bool ValueType(spv::Op op) {
 
 class Outliner {
 public:
-    Outliner(std::span<const std::uint32_t> words, bool arms) : words(words), arms(arms) {}
+    Outliner(std::span<const std::uint32_t> words, bool arms, bool keepsImageReads) : words(words), arms(arms), keepsImageReads(keepsImageReads) {}
 
     std::vector<std::uint32_t> Run(SpirvOutlineStats* stats) {
         if (!Scan()) return {words.begin(), words.end()};
@@ -467,7 +467,7 @@ private:
         }
         std::size_t size = CountAt(head.last - 1u) + CountAt(head.last) + (phi != Absent ? CountAt(phi) : 0u);
         for (std::size_t index = regionBegin; index < regionEnd; ++index) {
-            if (!Outlinable(OpAt(index))) return;
+            if (!Outlinable(OpAt(index)) || (keepsImageReads && (OpAt(index) == spv::OpImageFetch || OpAt(index) == spv::OpImageRead))) return;
             if (OpAt(index) == spv::OpFunctionCall && (CountAt(index) < 4u || At(index)[3] >= bound || inlineFunction[At(index)[3]])) return;
             size += CountAt(index);
         }
@@ -624,7 +624,7 @@ private:
         const auto regionEnd = blocks[last].last + 1u;
         std::size_t size = 0;
         for (std::size_t index = regionBegin; index < regionEnd; ++index) {
-            if (!Outlinable(OpAt(index))) return;
+            if (!Outlinable(OpAt(index)) || (keepsImageReads && (OpAt(index) == spv::OpImageFetch || OpAt(index) == spv::OpImageRead))) return;
             if (OpAt(index) == spv::OpFunctionCall && (CountAt(index) < 4u || At(index)[3] >= bound || inlineFunction[At(index)[3]])) return;
             size += CountAt(index);
         }
@@ -1022,6 +1022,7 @@ private:
 
     std::span<const std::uint32_t> words;
     bool arms = false;
+    bool keepsImageReads = false;
     std::uint32_t bound = 0;
     std::size_t firstFunction = 0;
     std::uint32_t voidType = 0;
@@ -1062,8 +1063,8 @@ bool SpirvSharedCalleesEnabled() {
     return enabled;
 }
 
-std::vector<std::uint32_t> OutlineRepeatedSpirvRegions(std::span<const std::uint32_t> words, SpirvOutlineStats* stats, bool arms) {
-    return Outliner(words, arms).Run(stats);
+std::vector<std::uint32_t> OutlineRepeatedSpirvRegions(std::span<const std::uint32_t> words, SpirvOutlineStats* stats, bool arms, bool keepsImageReads) {
+    return Outliner(words, arms, keepsImageReads).Run(stats);
 }
 
 }

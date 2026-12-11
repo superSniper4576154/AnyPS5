@@ -533,6 +533,7 @@ struct DirectMapping {
     std::uint64_t phys;
     int nativeProtection;
     std::shared_ptr<PhysicalBacking> backing;
+    std::uint64_t aliasStamp = 0;
 };
 
 struct PhysicalSpan {
@@ -554,6 +555,7 @@ struct DirectMemoryState {
     std::map<std::uint64_t, PhysicalBlock> physBlocks;
     std::map<std::uint64_t, PhysicalPage> physPages;
     std::map<std::uintptr_t, DirectMapping> directMappings;
+    std::uint64_t aliasEpoch = 0;
     std::map<std::uint64_t, std::uint64_t> releaseClaims;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> mapHolds;
     std::mutex protectionLock;
@@ -575,6 +577,7 @@ auto& g_directLock = MemoryState().directLock;
 auto& g_physBlocks = MemoryState().physBlocks;
 auto& g_physPages = MemoryState().physPages;
 auto& g_directMappings = MemoryState().directMappings;
+auto& g_aliasEpoch = MemoryState().aliasEpoch;
 auto& g_releaseClaims = MemoryState().releaseClaims;
 auto& g_mapHolds = MemoryState().mapHolds;
 auto& g_physicalSpans = MemoryState().physicalSpans;
@@ -605,6 +608,16 @@ std::map<std::uintptr_t, DirectMapping>::iterator InsertMapping(std::uintptr_t b
         auto& bases = span->second.bases;
         bases.insert(std::upper_bound(bases.begin(), bases.end(), base), base);
         cursor = span->second.end;
+    }
+    std::vector<std::uintptr_t> sharing;
+    for (auto shared = g_physicalSpans.lower_bound(first); shared != g_physicalSpans.end() && shared->first < last; ++shared) {
+        if (shared->second.bases.size() > 1) sharing.insert(sharing.end(), shared->second.bases.begin(), shared->second.bases.end());
+    }
+    if (!sharing.empty()) {
+        const auto stamp = ++g_aliasEpoch;
+        for (const auto shared : sharing) {
+            if (const auto found = g_directMappings.find(shared); found != g_directMappings.end()) found->second.aliasStamp = stamp;
+        }
     }
     return inserted;
 }
@@ -648,8 +661,8 @@ void EraseMappings(std::uintptr_t start, std::uintptr_t end) {
         const auto base = it->first;
         const auto mapping = it->second;
         it = RemoveMapping(it);
-        if (base < start) InsertMapping(base, DirectMapping{start, mapping.phys, mapping.nativeProtection, mapping.backing});
-        if (mapping.end > end) it = InsertMapping(end, DirectMapping{mapping.end, mapping.phys + end - base, mapping.nativeProtection, mapping.backing});
+        if (base < start) InsertMapping(base, DirectMapping{start, mapping.phys, mapping.nativeProtection, mapping.backing, mapping.aliasStamp});
+        if (mapping.end > end) it = InsertMapping(end, DirectMapping{mapping.end, mapping.phys + end - base, mapping.nativeProtection, mapping.backing, mapping.aliasStamp});
     }
 }
 
@@ -672,11 +685,11 @@ void ErasePhysMappings(std::uint64_t first, std::uint64_t last) {
         RemoveMapping(it);
         if (mapping.phys < first) {
             const auto keep = first - mapping.phys;
-            InsertMapping(base, DirectMapping{base + keep, mapping.phys, mapping.nativeProtection, mapping.backing});
+            InsertMapping(base, DirectMapping{base + keep, mapping.phys, mapping.nativeProtection, mapping.backing, mapping.aliasStamp});
         }
         if (mappingLast > last) {
             const auto skip = last - mapping.phys;
-            InsertMapping(base + skip, DirectMapping{mapping.end, last, mapping.nativeProtection, mapping.backing});
+            InsertMapping(base + skip, DirectMapping{mapping.end, last, mapping.nativeProtection, mapping.backing, mapping.aliasStamp});
         }
     }
 }
@@ -2117,6 +2130,19 @@ bool DirectMemoryAliased(std::uintptr_t address, std::size_t bytes) {
         if (MappingsSharingPhys(phys, phys + (last - first)).size() > 1) return true;
     }
     return false;
+}
+
+std::uint64_t DirectMemoryAliasStamp(std::uintptr_t address, std::size_t bytes) {
+    const auto end = address + bytes;
+    std::uint64_t stamp = 0;
+    std::lock_guard lock(g_directLock);
+    auto it = g_directMappings.upper_bound(address);
+    if (it != g_directMappings.begin()) --it;
+    for (; it != g_directMappings.end() && it->first < end; ++it) {
+        if (it->second.end <= address) continue;
+        stamp = std::max(stamp, it->second.aliasStamp);
+    }
+    return stamp;
 }
 
 std::optional<DirectMemoryView> FirstPhysicalView(std::uint64_t first, std::uint64_t last) {

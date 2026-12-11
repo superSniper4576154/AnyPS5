@@ -35,5 +35,6 @@ void RunVanishedPageReadTests();
 void RunPageBlockTests();
 void RunColorTargetLayoutTests();
 void RunLiveStackAccessTests();
+void RunJoinStraddleHeadTests(const AgcDriver::Graphics::Context& context);
 
 #endif

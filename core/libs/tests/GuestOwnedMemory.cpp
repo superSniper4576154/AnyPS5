@@ -168,6 +168,45 @@ static void CheckEviction() {
     Require(!memory.Arm(&word));
 }
 
+static void CheckAliasOverRuns() {
+    constexpr std::size_t shared = 0x4000;
+    Memory memory(4 * shared);
+    const auto page = memory.Address() + shared;
+    bool refused = false;
+    bool threw = false;
+    try {
+        memory.mappings.MapAlias(page, shared, &refused);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    Require(threw && refused);
+    refused = true;
+    auto* alias = static_cast<unsigned char*>(memory.mappings.MapAliasOverRuns(page, shared, &refused));
+    Require(alias != nullptr && !refused);
+    alias[5] = 17;
+    Require(memory.base[shared + 5] == 17);
+    memory.base[shared + 9] = 23;
+    Require(alias[9] == 23);
+    memory.base[3 * shared + 7] = 31;
+    Require(alias[2 * shared + 7] == 31);
+    alias[-static_cast<std::ptrdiff_t>(shared) + 3] = 37;
+    Require(memory.base[3] == 37);
+    memory.mappings.UnmapAlias(alias);
+    memory.base[shared + 11] = 29;
+    Require(memory.base[shared + 11] == 29);
+    memory.mappings.Reset(memory.base, memory.bytes);
+    memory.mappings.Map(memory.base, memory.bytes, memory.section, 0, PAGE_READWRITE, true, true);
+    Require(memory.base[shared + 5] == 17 && memory.base[shared + 11] == 29 && memory.base[3 * shared + 7] == 31 && memory.base[3] == 37);
+    refused = true;
+    auto* again = static_cast<unsigned char*>(memory.mappings.MapAliasOverRuns(page, shared, &refused));
+    Require(again != nullptr && !refused && again[5] == 17);
+    again[13] = 41;
+    Require(memory.base[shared + 13] == 41);
+    memory.base[shared + 15] = 43;
+    Require(again[15] == 43);
+    memory.mappings.UnmapAlias(again);
+}
+
 static void CheckAccess(bool resident) {
     Memory memory(blockBytes, resident);
     const auto flags = resident ? 0 : Mappings::OwnedPrivate;
@@ -297,6 +336,7 @@ int main() {
         }
         CheckFresh();
         CheckEviction();
+        CheckAliasOverRuns();
         CheckRefusals();
         CheckWriterAndCollector();
 #endif

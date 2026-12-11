@@ -222,7 +222,10 @@ std::uint32_t* Emit(CommandBuffer* buffer, std::uint32_t opcode, std::initialize
 
 void ValidatePacket(const std::uint32_t* packet, std::uint32_t opcode, std::uint32_t count, const char* function) {
     CheckAddress(reinterpret_cast<std::uintptr_t>(packet), 4, function);
-    Require(packet[0] == Header(opcode, count), function, "unexpected packet type, size or flags");
+    if (packet[0] == Header(opcode, count)) return;
+    char reason[192];
+    std::snprintf(reason, sizeof(reason), "unexpected packet type, size or flags at 0x%llx: header 0x%08x, expected 0x%08x", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(packet)), packet[0], Header(opcode, count));
+    Require(false, function, reason);
 }
 
 std::uint32_t* WriteNop(CommandBuffer* buffer, std::uint32_t count, const char* function) {

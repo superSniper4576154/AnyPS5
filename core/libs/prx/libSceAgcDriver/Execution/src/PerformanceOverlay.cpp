@@ -48,7 +48,7 @@
 namespace AgcDriver {
 namespace {
 
-static_assert(sizeof(OverlayRect) == 20, "overlay rectangles are read as one ivec4 and one uint per instance");
+static_assert(sizeof(OverlayRect) == 44, "overlay rectangles are read as an ivec4, two uints, an ivec4 and an int per instance");
 
 struct OverlayParameters {
     std::array<std::array<float, 4>, OverlayColorCount> palette;
@@ -859,67 +859,428 @@ OverlayLayout LayOutOverlay(const OverlayContent& content, VkExtent2D extent, Ov
     return layout;
 }
 
+std::uint32_t OverlayTint(OverlayColor color, double opacity) {
+    const auto clamped = std::isfinite(opacity) ? std::clamp(opacity, 0.0, 1.0) : 0.0;
+    const auto transparency = static_cast<std::uint32_t>(std::lround((1.0 - clamped) * 255.0));
+    return static_cast<std::uint32_t>(color) | (transparency << 8u);
+}
+
+namespace {
+
+std::int32_t subpixel(double value) {
+    return static_cast<std::int32_t>(std::lround(value * OverlaySubpixels));
+}
+
+OverlayRect shapeBounds(double left, double top, double right, double bottom, std::uint32_t color, OverlayShape shape) {
+    const auto x = static_cast<std::int32_t>(std::floor(left)) - 1;
+    const auto y = static_cast<std::int32_t>(std::floor(top)) - 1;
+    OverlayRect rect;
+    rect.x = x;
+    rect.y = y;
+    rect.width = static_cast<std::int32_t>(std::ceil(right)) + 1 - x;
+    rect.height = static_cast<std::int32_t>(std::ceil(bottom)) + 1 - y;
+    rect.color = color;
+    rect.shape = shape;
+    return rect;
+}
+
+}
+
+OverlayRect OverlayLine(double ax, double ay, double bx, double by, double radius, std::uint32_t color) {
+    auto rect = shapeBounds(std::min(ax, bx) - radius, std::min(ay, by) - radius, std::max(ax, bx) + radius, std::max(ay, by) + radius, color, OverlayShape::Line);
+    rect.ax = subpixel(ax);
+    rect.ay = subpixel(ay);
+    rect.bx = subpixel(bx);
+    rect.by = subpixel(by);
+    rect.radius = subpixel(radius);
+    return rect;
+}
+
+OverlayRect OverlayRoundedBox(double left, double top, double width, double height, double radius, std::uint32_t color) {
+    auto rect = shapeBounds(left, top, left + width, top + height, color, OverlayShape::RoundedBox);
+    rect.ax = subpixel(left);
+    rect.ay = subpixel(top);
+    rect.bx = subpixel(left + width);
+    rect.by = subpixel(top + height);
+    rect.radius = subpixel(radius);
+    return rect;
+}
+
+OverlayRect OverlayFadeDown(std::int32_t left, std::int32_t top, std::int32_t width, std::int32_t height, std::uint32_t color) {
+    OverlayRect rect{left, top, width, height, color, OverlayShape::FadeDown};
+    rect.ax = left * OverlaySubpixels;
+    rect.ay = top * OverlaySubpixels;
+    rect.bx = (left + width) * OverlaySubpixels;
+    rect.by = (top + height) * OverlaySubpixels;
+    return rect;
+}
+
+namespace {
+
+struct StrokePoint {
+    double x = 0;
+    double y = 0;
+};
+
+struct StrokeGlyph {
+    double advance = 0;
+    std::vector<std::vector<StrokePoint>> strokes;
+    std::vector<StrokePoint> dots;
+};
+
+class StrokeBuilder {
+public:
+    StrokeBuilder(StrokeGlyph& target, double advance) : glyph(target) { glyph.advance = advance; }
+
+    StrokeBuilder& line(std::initializer_list<StrokePoint> points) {
+        glyph.strokes.emplace_back(points);
+        return *this;
+    }
+
+    StrokeBuilder& to(double x, double y) {
+        glyph.strokes.back().push_back({x, y});
+        return *this;
+    }
+
+    StrokeBuilder& arc(double cx, double cy, double rx, double ry, double from, double until) {
+        constexpr double degrees = 3.14159265358979323846 / 180.0;
+        const auto steps = std::max(2, static_cast<int>(std::ceil(std::fabs(until - from) / 10.0)));
+        auto& stroke = glyph.strokes.emplace_back();
+        for (int step = 0; step <= steps; ++step) {
+            const auto angle = (from + (until - from) * step / steps) * degrees;
+            stroke.push_back({cx + rx * std::cos(angle), cy + ry * std::sin(angle)});
+        }
+        return *this;
+    }
+
+    StrokeBuilder& dot(double x, double y) {
+        glyph.dots.push_back({x, y});
+        return *this;
+    }
+
+private:
+    StrokeGlyph& glyph;
+};
+
+std::map<char32_t, StrokeGlyph> buildStrokeFont() {
+    std::map<char32_t, StrokeGlyph> font;
+    const auto glyph = [&](char32_t code, double advance) { return StrokeBuilder(font[code], advance); };
+    glyph(U' ', 3.4);
+    glyph(U'a', 8).arc(4, 3.5, 3, 3.5, 0, 360).line({{7, 7}, {7, 0}});
+    glyph(U'b', 8).line({{1, 10.5}, {1, 0}}).arc(4, 3.5, 3, 3.5, 0, 360);
+    glyph(U'c', 7.4).arc(4, 3.5, 3, 3.5, 40, 320);
+    glyph(U'd', 8).arc(4, 3.5, 3, 3.5, 0, 360).line({{7, 10.5}, {7, 0}});
+    glyph(U'e', 8).line({{1.1, 3.5}, {7, 3.5}}).arc(4, 3.5, 3, 3.5, 0, 320);
+    glyph(U'f', 5.8).line({{2.5, 0}, {2.5, 8.3}}).arc(4.6, 8.3, 2.1, 2.2, 180, 45).line({{1, 7}, {5, 7}});
+    glyph(U'g', 8).arc(4, 3.5, 3, 3.5, 0, 360).line({{7, 7}, {7, -0.8}}).arc(4, -0.8, 3, 2.2, 0, -160);
+    glyph(U'h', 8).line({{1, 10.5}, {1, 0}}).arc(4, 4, 3, 3, 180, 0).line({{7, 4}, {7, 0}});
+    glyph(U'i', 2.4).line({{1.2, 7}, {1.2, 0}}).dot(1.2, 9.6);
+    glyph(U'j', 3.4).line({{2.2, 7}, {2.2, -1.5}}).arc(0.8, -1.5, 1.4, 1.5, 0, -120).dot(2.2, 9.6);
+    glyph(U'k', 7.2).line({{1, 10.5}, {1, 0}}).line({{6.3, 7}, {1, 2.6}}).line({{2.9, 4.2}, {6.6, 0}});
+    glyph(U'l', 2.4).line({{1.2, 10.5}, {1.2, 0}});
+    glyph(U'm', 11.2).line({{1, 7}, {1, 0}}).arc(3.3, 4.6, 2.3, 2.4, 180, 0).line({{5.6, 4.6}, {5.6, 0}}).arc(7.9, 4.6, 2.3, 2.4, 180, 0).line({{10.2, 4.6}, {10.2, 0}});
+    glyph(U'n', 8).line({{1, 7}, {1, 0}}).arc(4, 4, 3, 3, 180, 0).line({{7, 4}, {7, 0}});
+    glyph(U'o', 8).arc(4, 3.5, 3, 3.5, 0, 360);
+    glyph(U'p', 8).line({{1, 7}, {1, -3}}).arc(4, 3.5, 3, 3.5, 0, 360);
+    glyph(U'q', 8).arc(4, 3.5, 3, 3.5, 0, 360).line({{7, 7}, {7, -3}});
+    glyph(U'r', 5.6).line({{1, 7}, {1, 0}}).arc(4, 4, 3, 3, 180, 75);
+    glyph(U's', 7).arc(3.5, 5.25, 2.3, 1.75, 25, 270).arc(3.5, 1.75, 2.5, 1.75, 90, -155);
+    glyph(U't', 5.8).line({{2.5, 9.4}, {2.5, 1.6}}).arc(4.1, 1.6, 1.6, 1.6, 180, 300).line({{1, 7}, {5, 7}});
+    glyph(U'u', 8).line({{1, 7}, {1, 3}}).arc(4, 3, 3, 3, 180, 360).line({{7, 7}, {7, 0}});
+    glyph(U'v', 8).line({{1, 7}, {4, 0}, {7, 7}});
+    glyph(U'w', 11.6).line({{1, 7}, {3.4, 0}, {5.8, 6.4}, {8.2, 0}, {10.6, 7}});
+    glyph(U'x', 8).line({{1, 7}, {7, 0}}).line({{7, 7}, {1, 0}});
+    glyph(U'y', 8).line({{1, 7}, {4.1, 0.1}}).line({{7, 7}, {2.6, -3}});
+    glyph(U'z', 8).line({{1.3, 7}, {6.8, 7}, {1, 0}, {7, 0}});
+    glyph(U'A', 9).line({{1, 0}, {4.5, 10}, {8, 0}}).line({{2.3, 3.5}, {6.7, 3.5}});
+    glyph(U'B', 8.6).line({{4.5, 5}, {1, 5}, {1, 10}, {4.5, 10}}).arc(4.5, 7.5, 2.5, 2.5, 90, -90).line({{1, 5}, {1, 0}, {5, 0}}).arc(5, 2.5, 2.6, 2.5, -90, 90).line({{5, 5}, {4.5, 5}});
+    glyph(U'C', 10.4).arc(5.5, 5, 4.5, 5, 45, 315);
+    glyph(U'D', 9.8).line({{3.5, 0}, {1, 0}, {1, 10}, {3.5, 10}}).arc(3.5, 5, 4.8, 5, 90, -90);
+    glyph(U'E', 8).line({{7, 10}, {1, 10}, {1, 0}, {7, 0}}).line({{1, 5}, {6, 5}});
+    glyph(U'F', 7.6).line({{7, 10}, {1, 10}, {1, 0}}).line({{1, 5}, {6, 5}});
+    glyph(U'G', 11).arc(5.5, 5, 4.5, 5, 45, 360).line({{10, 5}, {6.4, 5}});
+    glyph(U'H', 9).line({{1, 0}, {1, 10}}).line({{8, 0}, {8, 10}}).line({{1, 5}, {8, 5}});
+    glyph(U'I', 2.4).line({{1.2, 0}, {1.2, 10}});
+    glyph(U'J', 7.4).line({{6, 10}, {6, 3}}).arc(3.5, 3, 2.5, 3, 0, -180);
+    glyph(U'K', 8.4).line({{1, 0}, {1, 10}}).line({{7.5, 10}, {1, 3.5}}).line({{3.3, 5.8}, {7.6, 0}});
+    glyph(U'L', 7.2).line({{1, 10}, {1, 0}, {6.6, 0}});
+    glyph(U'M', 11).line({{1, 0}, {1, 10}, {5.5, 2}, {10, 10}, {10, 0}});
+    glyph(U'N', 9).line({{1, 0}, {1, 10}, {8, 0}, {8, 10}});
+    glyph(U'O', 11).arc(5.5, 5, 4.5, 5, 0, 360);
+    glyph(U'P', 8.6).line({{1, 0}, {1, 10}, {4.5, 10}}).arc(4.5, 7.25, 2.75, 2.75, 90, -90).line({{4.5, 4.5}, {1, 4.5}});
+    glyph(U'Q', 11).arc(5.5, 5, 4.5, 5, 0, 360).line({{6.8, 2.3}, {9.8, -0.6}});
+    glyph(U'R', 8.8).line({{1, 0}, {1, 10}, {4.5, 10}}).arc(4.5, 7.25, 2.75, 2.75, 90, -90).line({{4.5, 4.5}, {1, 4.5}}).line({{4.6, 4.5}, {7.6, 0}});
+    glyph(U'S', 8.6).arc(4.3, 7.5, 3, 2.5, 25, 270).arc(4.3, 2.5, 3.3, 2.5, 90, -155);
+    glyph(U'T', 9).line({{1, 10}, {8, 10}}).line({{4.5, 10}, {4.5, 0}});
+    glyph(U'U', 9).line({{1, 10}, {1, 3.5}}).arc(4.5, 3.5, 3.5, 3.5, 180, 360).line({{8, 3.5}, {8, 10}});
+    glyph(U'V', 9.4).line({{1, 10}, {4.7, 0}, {8.4, 10}});
+    glyph(U'W', 13).line({{1, 10}, {3.75, 0}, {6.5, 8}, {9.25, 0}, {12, 10}});
+    glyph(U'X', 9).line({{1, 10}, {8, 0}}).line({{8, 10}, {1, 0}});
+    glyph(U'Y', 9).line({{1, 10}, {4.5, 5}, {8, 10}}).line({{4.5, 5}, {4.5, 0}});
+    glyph(U'Z', 9).line({{1, 10}, {8, 10}, {1, 0}, {8, 0}});
+    glyph(U'0', 8).arc(4, 5, 3, 5, 0, 360);
+    glyph(U'1', 8).line({{1.8, 8}, {4.4, 10}, {4.4, 0}});
+    glyph(U'2', 8).arc(4, 7, 3, 3, 160, -35).to(1, 0).to(7, 0);
+    glyph(U'3', 8).arc(4, 7.6, 2.7, 2.4, 150, -90).arc(4, 2.6, 3, 2.6, 90, -150);
+    glyph(U'4', 8).line({{5.6, 0}, {5.6, 10}, {1, 3}, {7.4, 3}});
+    glyph(U'5', 8).line({{6.8, 10}, {1.8, 10}, {1.7, 5.3}}).arc(4, 3.2, 3, 3.2, 140, -150);
+    glyph(U'6', 8).arc(4, 3.2, 3, 3.2, 0, 360).arc(5.6, 3.2, 4.6, 6.8, 180, 72);
+    glyph(U'7', 8).line({{1, 10}, {7, 10}, {3, 0}});
+    glyph(U'8', 8).arc(4, 7.6, 2.6, 2.4, 0, 360).arc(4, 2.6, 3, 2.6, 0, 360);
+    glyph(U'9', 8).arc(4, 6.8, 3, 3.2, 0, 360).arc(2.4, 6.8, 4.6, 6.8, 0, -108);
+    glyph(U'.', 2.4).dot(1.2, 0.6);
+    glyph(U',', 2.6).dot(1.2, 0.6).line({{1.4, 0.6}, {0.6, -1.8}});
+    glyph(U':', 2.4).dot(1.2, 0.6).dot(1.2, 6.2);
+    glyph(U';', 2.6).dot(1.2, 6.2).dot(1.2, 0.6).line({{1.4, 0.6}, {0.6, -1.8}});
+    glyph(U'!', 2.4).line({{1.2, 10}, {1.2, 3}}).dot(1.2, 0.6);
+    glyph(U'?', 7.6).arc(4, 7.3, 2.8, 2.7, 165, -60).to(4, 3.4).to(4, 2.6).dot(4, 0.6);
+    glyph(U'\'', 2.4).line({{1.2, 10}, {1.2, 7.6}});
+    glyph(U'"', 3.8).line({{1.2, 10}, {1.2, 7.6}}).line({{2.6, 10}, {2.6, 7.6}});
+    glyph(U'-', 6).line({{1, 4}, {5, 4}});
+    glyph(U'+', 8).line({{1, 4}, {7, 4}}).line({{4, 1}, {4, 7}});
+    glyph(U'=', 8).line({{1, 5.3}, {7, 5.3}}).line({{1, 2.7}, {7, 2.7}});
+    glyph(U'<', 8).line({{7, 7.5}, {1, 4}, {7, 0.5}});
+    glyph(U'>', 8).line({{1, 7.5}, {7, 4}, {1, 0.5}});
+    glyph(U'/', 6.4).line({{1, -1}, {5.4, 10.5}});
+    glyph(U'\\', 6.4).line({{1, 10.5}, {5.4, -1}});
+    glyph(U'|', 2.8).line({{1.4, 10.5}, {1.4, -2.5}});
+    glyph(U'_', 8).line({{0.5, -1.5}, {7.5, -1.5}});
+    glyph(U'(', 4.6).arc(5, 4, 3.4, 7.2, 118, 242);
+    glyph(U')', 4.6).arc(-0.4, 4, 3.4, 7.2, 62, -62);
+    glyph(U'[', 4.6).line({{3.6, 10.5}, {1.4, 10.5}, {1.4, -2.5}, {3.6, -2.5}});
+    glyph(U']', 4.6).line({{1, 10.5}, {3.2, 10.5}, {3.2, -2.5}, {1, -2.5}});
+    glyph(U'%', 10).arc(2.6, 7.8, 1.6, 2.2, 0, 360).arc(7.4, 2.2, 1.6, 2.2, 0, 360).line({{8, 10}, {2, 0}});
+    glyph(U'*', 7).line({{3.5, 10}, {3.5, 5}}).line({{1.3, 8.7}, {5.7, 6.3}}).line({{1.3, 6.3}, {5.7, 8.7}});
+    glyph(U'#', 9).line({{3.4, 10}, {2.4, 0}}).line({{6.6, 10}, {5.6, 0}}).line({{1, 6.6}, {8, 6.6}}).line({{1, 3.4}, {8, 3.4}});
+    glyph(U'\u00B7', 3.2).dot(1.6, 4);
+    glyph(U'\u2014', 12).line({{0.8, 4}, {11.2, 4}});
+    glyph(U'\u2026', 7.6).dot(1.2, 0.6).dot(3.8, 0.6).dot(6.4, 0.6);
+    glyph(U'\uFFFD', 8).line({{1, 0}, {1, 10}, {7, 10}, {7, 0}, {1, 0}});
+    return font;
+}
+
+const std::map<char32_t, StrokeGlyph>& strokeFont() {
+    static const auto font = buildStrokeFont();
+    return font;
+}
+
+std::vector<char32_t> decodeUtf8(std::string_view text) {
+    std::vector<char32_t> codes;
+    std::size_t at = 0;
+    while (at < text.size()) {
+        const auto lead = static_cast<unsigned char>(text[at]);
+        const std::size_t length = lead < 0x80 ? 1 : (lead & 0xE0) == 0xC0 ? 2 : (lead & 0xF0) == 0xE0 ? 3 : (lead & 0xF8) == 0xF0 ? 4 : 0;
+        if (length == 0 || at + length > text.size()) {
+            codes.push_back(U'\uFFFD');
+            ++at;
+            continue;
+        }
+        char32_t code = length == 1 ? lead : length == 2 ? (lead & 0x1Fu) : length == 3 ? (lead & 0x0Fu) : (lead & 0x07u);
+        bool valid = true;
+        for (std::size_t next = 1; next < length; ++next) {
+            const auto byte = static_cast<unsigned char>(text[at + next]);
+            if ((byte & 0xC0) != 0x80) valid = false;
+            code = (code << 6u) | (byte & 0x3Fu);
+        }
+        codes.push_back(valid ? code : U'\uFFFD');
+        at += valid ? length : 1;
+    }
+    return codes;
+}
+
+const StrokeGlyph& strokeGlyph(char32_t code) {
+    const auto& font = strokeFont();
+    const auto found = font.find(code);
+    return found != font.end() ? found->second : font.at(U'\uFFFD');
+}
+
+}
+
+bool ProgressFontHas(char32_t code) {
+    return code != U'\uFFFD' && strokeFont().contains(code);
+}
+
+double ProgressTextWidth(std::string_view text, double capHeight) {
+    double units = 0;
+    for (const auto code : decodeUtf8(text)) units += strokeGlyph(code).advance;
+    return units * capHeight / 10.0;
+}
+
+void DrawProgressText(std::vector<OverlayRect>& rects, std::string_view text, double left, double baseline, double capHeight, double weight, std::uint32_t color) {
+    const auto unit = capHeight / 10.0;
+    const auto radius = std::max(0.7, weight * unit / 2.0);
+    auto pen = left;
+    for (const auto code : decodeUtf8(text)) {
+        const auto& glyph = strokeGlyph(code);
+        const auto x = [&](const StrokePoint& point) { return pen + point.x * unit; };
+        const auto y = [&](const StrokePoint& point) { return baseline - point.y * unit; };
+        for (const auto& stroke : glyph.strokes) {
+            for (std::size_t at = 1; at < stroke.size(); ++at) rects.push_back(OverlayLine(x(stroke[at - 1]), y(stroke[at - 1]), x(stroke[at]), y(stroke[at]), radius, color));
+        }
+        for (const auto& point : glyph.dots) rects.push_back(OverlayLine(x(point), y(point), x(point), y(point), radius * 1.3, color));
+        pen += glyph.advance * unit;
+    }
+}
+
+std::string ProgressPercentText(double fraction) {
+    const auto clamped = std::isfinite(fraction) ? std::clamp(fraction, 0.0, 1.0) : 0.0;
+    const auto percent = clamped >= 1.0 ? 100 : std::min(99, static_cast<int>(std::floor(clamped * 100.0)));
+    return std::to_string(percent) + "%";
+}
+
+OverlayColors ProgressScreenColors() {
+    return {{{0.024f, 0.027f, 0.039f, 1.0f}, {0.93f, 0.94f, 0.97f, 1.0f}, {0.055f, 0.071f, 0.11f, 1.0f}, {0.14f, 0.16f, 0.21f, 1.0f}, {0.55f, 0.59f, 0.67f, 1.0f}, {0.32f, 0.6f, 1.0f, 1.0f}, {0.78f, 0.88f, 1.0f, 1.0f}}};
+}
+
 OverlayLayout LayOutProgressScreen(const ProgressScreen& screen, VkExtent2D extent) {
     Graphics::Require(extent.width != 0 && extent.height != 0, "the progress screen needs a destination");
-    constexpr std::int32_t padding = 2 * OverlayMetrics::Padding;
-    constexpr std::int32_t gap = 4;
-    constexpr std::int32_t barHeight = OverlayMetrics::GlyphHeight + 2;
-    constexpr std::int32_t inner = ProgressScreenColumns * OverlayMetrics::Advance - 1;
-    constexpr std::int32_t width = inner + 2 * padding;
-    const auto bars = static_cast<std::int32_t>(screen.bars.size());
-    const auto notes = static_cast<std::int32_t>(screen.notes.size());
-    const auto height = 2 * padding + OverlayMetrics::LinePitch + gap + bars * (OverlayMetrics::LinePitch + barHeight + gap) + notes * OverlayMetrics::LinePitch;
-    const auto fit = std::min(static_cast<std::int32_t>(extent.width) * 3 / 4 / width, static_cast<std::int32_t>(extent.height) * 3 / 4 / height);
-    const auto scale = std::clamp(fit, 1, 8);
+    const auto width = static_cast<std::int32_t>(extent.width);
+    const auto height = static_cast<std::int32_t>(extent.height);
     OverlayLayout layout;
-    layout.scale = scale;
-    const auto left = std::max(0, (static_cast<std::int32_t>(extent.width) - width * scale) / 2);
-    const auto top = std::max(0, (static_cast<std::int32_t>(extent.height) - height * scale) / 2);
-    layout.bounds = {left, top, width * scale, height * scale, static_cast<std::uint32_t>(OverlayColor::Panel)};
-    layout.rects.push_back(layout.bounds);
-    const auto rect = [&](std::int32_t x, std::int32_t y, std::int32_t w, std::int32_t h, OverlayColor color) {
-        if (w > 0 && h > 0) layout.rects.push_back({left + x * scale, top + y * scale, w * scale, h * scale, static_cast<std::uint32_t>(color)});
+    layout.palette = ProgressScreenColors();
+    layout.bounds = {0, 0, width, height, static_cast<std::uint32_t>(OverlayColor::Background)};
+    auto& rects = layout.rects;
+    rects.push_back(layout.bounds);
+    rects.push_back(OverlayFadeDown(0, 0, width, height, OverlayTint(OverlayColor::Graph, 1.0)));
+    const double unit = std::max(0.3, std::min(width / 1920.0, height / 1080.0));
+    layout.scale = std::max(1, static_cast<std::int32_t>(std::lround(unit)));
+    const double centerX = width / 2.0;
+    const double middle = height * 0.5;
+    const double column = std::min(860.0 * unit, width * 0.86);
+    const double left = centerX - column / 2.0;
+    const auto size = [&](double cap, double smallest) { return std::max(cap * unit, smallest); };
+    const auto fitted = [&](std::string_view text, double cap, double room) {
+        const auto measured = ProgressTextWidth(text, cap);
+        return measured > room && measured > 0 ? cap * room / measured : cap;
     };
-    const auto text = [&](std::string_view line, std::int32_t row) {
-        const auto shown = OverlayText(line.substr(0, static_cast<std::size_t>(ProgressScreenColumns)));
-        for (std::size_t column = 0; column < shown.size(); ++column) {
-            const auto& glyph = OverlayGlyph(shown[column]);
-            const auto glyphLeft = padding + static_cast<std::int32_t>(column) * OverlayMetrics::Advance;
-            for (std::int32_t y = 0; y < OverlayMetrics::GlyphHeight; ++y) {
-                const auto bits = glyph[static_cast<std::size_t>(y)];
-                std::int32_t x = 0;
-                while (x < OverlayMetrics::GlyphWidth) {
-                    if ((bits & (0x10u >> x)) == 0) {
-                        ++x;
-                        continue;
-                    }
-                    auto end = x;
-                    while (end < OverlayMetrics::GlyphWidth && (bits & (0x10u >> end)) != 0) ++end;
-                    rect(glyphLeft + x, row + y, end - x, 1, OverlayColor::Text);
-                    x = end;
-                }
+    const auto centered = [&](std::string_view text, double baseline, double cap, double weight, std::uint32_t color) {
+        if (text.empty()) return;
+        const auto shown = fitted(text, cap, width * 0.94);
+        DrawProgressText(rects, text, centerX - ProgressTextWidth(text, shown) / 2.0, baseline, shown, weight, color);
+    };
+    centered(screen.title, middle - 118.0 * unit, size(46, 12), 1.0, OverlayTint(OverlayColor::Text, 1.0));
+    centered(screen.subtitle, middle - 66.0 * unit, size(19, 8), 1.0, OverlayTint(OverlayColor::Key, 1.0));
+    const auto fraction = std::isfinite(screen.fraction) ? std::clamp(screen.fraction, 0.0, 1.0) : 0.0;
+    const auto percent = ProgressPercentText(fraction);
+    const auto percentCap = size(19, 8);
+    const auto percentRoom = ProgressTextWidth("100%", percentCap);
+    const auto gap = 22.0 * unit;
+    const auto barWidth = std::max(1.0, column - gap - percentRoom);
+    const auto barHeight = std::max(4.0, 10.0 * unit);
+    const auto barTop = middle - barHeight / 2.0;
+    const auto rounding = barHeight / 2.0;
+    rects.push_back(OverlayRoundedBox(left, barTop, barWidth, barHeight, rounding, OverlayTint(OverlayColor::Panel, 1.0)));
+    const auto filled = fraction * barWidth;
+    if (filled > 0.0) {
+        const auto shownFill = std::max(filled, barHeight);
+        rects.push_back(OverlayRoundedBox(left, barTop, shownFill, barHeight, rounding, OverlayTint(OverlayColor::Accent, 1.0)));
+        if (fraction < 1.0 && shownFill > 3.0 * barHeight) {
+            const auto sweep = std::min(220.0 * unit, shownFill * 0.6);
+            const auto phase = std::fmod(std::max(0.0, screen.seconds), 2.4) / 2.4;
+            const auto glowCenter = left - sweep / 2.0 + phase * (shownFill + sweep);
+            for (const auto share : {1.0, 0.83, 0.67, 0.5, 0.33, 0.17}) {
+                const auto from = std::max(left, glowCenter - sweep * share / 2.0);
+                const auto until = std::min(left + shownFill, glowCenter + sweep * share / 2.0);
+                if (until - from > 1.0) rects.push_back(OverlayRoundedBox(from, barTop, until - from, barHeight, rounding, OverlayTint(OverlayColor::Field, 0.07)));
             }
         }
-    };
-    const auto columnsLeft = [](std::size_t used) { return used < static_cast<std::size_t>(ProgressScreenColumns) ? static_cast<std::size_t>(ProgressScreenColumns) - used : std::size_t{0}; };
-    auto row = padding;
-    text(screen.title, row);
-    row += OverlayMetrics::LinePitch + gap;
-    for (const auto& bar : screen.bars) {
-        const auto count = bar.status.empty() ? std::to_string(bar.done) + " / " + std::to_string(bar.total) : bar.status;
-        const auto label = bar.label.substr(0, columnsLeft(count.size() + 1));
-        text(label + std::string(columnsLeft(label.size() + count.size()), ' ') + count, row);
-        row += OverlayMetrics::LinePitch;
-        rect(padding, row, inner, barHeight, OverlayColor::Field);
-        const auto fraction = bar.total == 0 ? 0.0 : std::min(1.0, static_cast<double>(bar.done) / static_cast<double>(bar.total));
-        rect(padding + 1, row + 1, static_cast<std::int32_t>(fraction * static_cast<double>(inner - 2)), barHeight - 2, OverlayColor::Accent);
-        row += barHeight + gap;
     }
-    for (const auto& note : screen.notes) {
-        text(note, row);
-        row += OverlayMetrics::LinePitch;
+    DrawProgressText(rects, percent, left + barWidth + gap + percentRoom - ProgressTextWidth(percent, percentCap), middle + percentCap / 2.0, percentCap, 1.0, OverlayTint(OverlayColor::Text, 0.92));
+    centered(screen.status, middle + 58.0 * unit, size(18, 8), 1.0, OverlayTint(OverlayColor::Text, 0.86));
+    if (!screen.activity.empty()) {
+        const auto cap = size(16, 8);
+        const auto spinnerRadius = std::max(4.0, 9.0 * unit);
+        const auto spacing = std::max(6.0, 14.0 * unit);
+        const auto textWidth = ProgressTextWidth(screen.activity, cap);
+        const auto group = 2.0 * spinnerRadius + spacing + textWidth;
+        const auto baseline = middle + 100.0 * unit;
+        const auto spinnerX = centerX - group / 2.0 + spinnerRadius;
+        const auto spinnerY = baseline - cap / 2.0;
+        constexpr int dots = 8;
+        const auto head = std::fmod(std::max(0.0, screen.seconds) * 1.2, 1.0) * dots;
+        const auto dotRadius = std::max(1.0, 2.1 * unit);
+        if (screen.ready) {
+            const auto mark = OverlayTint(OverlayColor::Accent, 1.0);
+            const auto stroke = std::max(1.0, 1.6 * unit);
+            rects.push_back(OverlayLine(spinnerX - 0.7 * spinnerRadius, spinnerY + 0.05 * spinnerRadius, spinnerX - 0.15 * spinnerRadius, spinnerY + 0.6 * spinnerRadius, stroke, mark));
+            rects.push_back(OverlayLine(spinnerX - 0.15 * spinnerRadius, spinnerY + 0.6 * spinnerRadius, spinnerX + 0.8 * spinnerRadius, spinnerY - 0.55 * spinnerRadius, stroke, mark));
+        }
+        for (int dot = 0; !screen.ready && dot < dots; ++dot) {
+            const auto angle = 2.0 * 3.14159265358979323846 * dot / dots - 3.14159265358979323846 / 2.0;
+            const auto age = std::fmod(head - dot + 2.0 * dots, static_cast<double>(dots));
+            const auto opacity = 0.16 + 0.84 * std::max(0.0, 1.0 - age / 5.0);
+            const auto x = spinnerX + spinnerRadius * std::cos(angle);
+            const auto y = spinnerY + spinnerRadius * std::sin(angle);
+            rects.push_back(OverlayLine(x, y, x, y, dotRadius, OverlayTint(OverlayColor::Accent, opacity)));
+        }
+        DrawProgressText(rects, screen.activity, spinnerX + spinnerRadius + spacing, baseline, cap, 1.0, OverlayTint(OverlayColor::Key, 1.0));
+    }
+    if (!screen.toast.empty() && screen.toastOpacity > 0.0) {
+        const auto cap = size(15, 8);
+        const auto textWidth = ProgressTextWidth(screen.toast, cap);
+        const auto boxHeight = std::max(18.0, 44.0 * unit);
+        const auto boxWidth = textWidth + 2.0 * std::max(10.0, 24.0 * unit);
+        const auto boxTop = height - 210.0 * unit - boxHeight;
+        rects.push_back(OverlayRoundedBox(centerX - boxWidth / 2.0, boxTop, boxWidth, boxHeight, boxHeight / 2.0, OverlayTint(OverlayColor::Panel, 0.95 * screen.toastOpacity)));
+        DrawProgressText(rects, screen.toast, centerX - textWidth / 2.0, boxTop + boxHeight / 2.0 + cap / 2.0, cap, 1.0, OverlayTint(OverlayColor::Text, screen.toastOpacity));
+    }
+    centered(screen.notice, height - 116.0 * unit, size(14, 8), 1.05, OverlayTint(OverlayColor::Key, 0.85));
+    if (!screen.ready) centered(screen.hint, height - 66.0 * unit, size(15, 8), 1.05, OverlayTint(OverlayColor::Key, 0.95));
+    if (std::isfinite(screen.fade) && screen.fade > 0.0) {
+        OverlayRect veil{0, 0, width, height, OverlayTint(OverlayColor::Background, std::min(1.0, screen.fade))};
+        rects.push_back(veil);
     }
     return layout;
+}
+
+std::vector<std::uint8_t> RasterizeOverlayLayout(const OverlayLayout& layout, VkExtent2D extent) {
+    Graphics::Require(extent.width != 0 && extent.height != 0, "an overlay raster needs a size");
+    const auto palette = layout.palette ? *layout.palette : OverlayPalette(VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
+    const auto width = static_cast<std::int32_t>(extent.width);
+    const auto height = static_cast<std::int32_t>(extent.height);
+    std::vector<float> image(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3, 0.0f);
+    for (const auto& rect : layout.rects) {
+        const auto index = static_cast<std::size_t>(rect.color & 0xFFu);
+        const auto& base = palette[index < OverlayColorCount ? index : 0];
+        const auto opacity = 1.0f - static_cast<float>((rect.color >> 8u) & 0xFFu) / 255.0f;
+        const auto unit = static_cast<float>(OverlaySubpixels);
+        const float ax = static_cast<float>(rect.ax) / unit;
+        const float ay = static_cast<float>(rect.ay) / unit;
+        const float bx = static_cast<float>(rect.bx) / unit;
+        const float by = static_cast<float>(rect.by) / unit;
+        const float radius = static_cast<float>(rect.radius) / unit;
+        for (auto y = std::max(0, rect.y); y < std::min(height, rect.y + rect.height); ++y) {
+            for (auto x = std::max(0, rect.x); x < std::min(width, rect.x + rect.width); ++x) {
+                const float px = static_cast<float>(x) + 0.5f;
+                const float py = static_cast<float>(y) + 0.5f;
+                float coverage = 1.0f;
+                if (rect.shape == OverlayShape::Line) {
+                    const float abx = bx - ax;
+                    const float aby = by - ay;
+                    const float length2 = abx * abx + aby * aby;
+                    const float t = length2 > 0.0f ? std::clamp(((px - ax) * abx + (py - ay) * aby) / length2, 0.0f, 1.0f) : 0.0f;
+                    coverage = std::clamp(radius + 0.5f - std::hypot(px - ax - t * abx, py - ay - t * aby), 0.0f, 1.0f);
+                } else if (rect.shape == OverlayShape::RoundedBox) {
+                    const float halfX = (bx - ax) * 0.5f;
+                    const float halfY = (by - ay) * 0.5f;
+                    const float round = std::min(radius, std::min(halfX, halfY));
+                    const float qx = std::fabs(px - (ax + bx) * 0.5f) - halfX + round;
+                    const float qy = std::fabs(py - (ay + by) * 0.5f) - halfY + round;
+                    const float edge = std::hypot(std::max(qx, 0.0f), std::max(qy, 0.0f)) + std::min(std::max(qx, qy), 0.0f) - round;
+                    coverage = std::clamp(0.5f - edge, 0.0f, 1.0f);
+                } else if (rect.shape == OverlayShape::FadeDown) {
+                    coverage = std::clamp((py - ay) / std::max(by - ay, 1.0f), 0.0f, 1.0f);
+                }
+                const float alpha = base[3] * coverage * opacity;
+                if (alpha <= 0.0f) continue;
+                auto* pixel = image.data() + (static_cast<std::size_t>(y) * static_cast<std::size_t>(width) + static_cast<std::size_t>(x)) * 3;
+                for (std::size_t channel = 0; channel < 3; ++channel) pixel[channel] = base[channel] * alpha + pixel[channel] * (1.0f - alpha);
+            }
+        }
+    }
+    std::vector<std::uint8_t> rgb(image.size());
+    for (std::size_t at = 0; at < image.size(); ++at) rgb[at] = static_cast<std::uint8_t>(std::lround(std::clamp(image[at], 0.0f, 1.0f) * 255.0f));
+    return rgb;
 }
 
 std::array<std::array<float, 4>, OverlayColorCount> ColorblindOverlayPalette(std::array<std::array<float, 4>, OverlayColorCount> palette) {
@@ -932,6 +1293,10 @@ std::array<std::array<float, 4>, OverlayColorCount> OverlayPalette(VkFormat form
     static const bool colorblind = std::getenv("ANYPS5_OVERLAY_PALETTE") != nullptr && std::string_view(std::getenv("ANYPS5_OVERLAY_PALETTE")) == "colorblind";
     std::array<std::array<float, 4>, OverlayColorCount> palette{{{0.0f, 0.0f, 0.0f, 0.6f}, {1.0f, 1.0f, 1.0f, 1.0f}, {0.35f, 0.8f, 0.35f, 1.0f}, {0.06f, 0.07f, 0.09f, 0.94f}, {0.22f, 0.24f, 0.29f, 1.0f}, {1.0f, 0.78f, 0.2f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}}};
     if (colorblind) palette = ColorblindOverlayPalette(palette);
+    return EncodeOverlayPalette(palette, format, colorSpace);
+}
+
+OverlayColors EncodeOverlayPalette(OverlayColors palette, VkFormat format, VkColorSpaceKHR colorSpace) {
     if (colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT) {
         for (auto& color : palette) {
             const float red = srgbDecode(color[0]);
@@ -1190,11 +1555,11 @@ VkPipeline PerformanceOverlay::pipeline(VkRenderPass compatible) {
     stages[1].module = fragment;
     stages[1].pName = "main";
     const VkVertexInputBindingDescription binding{0, sizeof(OverlayRect), VK_VERTEX_INPUT_RATE_INSTANCE};
-    const VkVertexInputAttributeDescription attributes[2] = {{0, 0, VK_FORMAT_R32G32B32A32_SINT, 0}, {1, 0, VK_FORMAT_R32_UINT, 16}};
+    const VkVertexInputAttributeDescription attributes[5] = {{0, 0, VK_FORMAT_R32G32B32A32_SINT, 0}, {1, 0, VK_FORMAT_R32_UINT, 16}, {2, 0, VK_FORMAT_R32_UINT, 20}, {3, 0, VK_FORMAT_R32G32B32A32_SINT, 24}, {4, 0, VK_FORMAT_R32_SINT, 40}};
     VkPipelineVertexInputStateCreateInfo vertexInput{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     vertexInput.vertexBindingDescriptionCount = 1;
     vertexInput.pVertexBindingDescriptions = &binding;
-    vertexInput.vertexAttributeDescriptionCount = 2;
+    vertexInput.vertexAttributeDescriptionCount = 5;
     vertexInput.pVertexAttributeDescriptions = attributes;
     VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
@@ -1305,7 +1670,7 @@ OverlayRect PerformanceOverlay::RecordRects(VkCommandBuffer commands, std::size_
     state.BindPipeline(context, drawing, 0);
     state.SetViewport(context, {0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 1.0f});
     state.SetScissor(context, area);
-    const OverlayParameters parameters{OverlayPalette(format, colorSpace), {static_cast<float>(extent.width), static_cast<float>(extent.height)}};
+    const OverlayParameters parameters{layout.palette ? EncodeOverlayPalette(*layout.palette, format, colorSpace) : OverlayPalette(format, colorSpace), {static_cast<float>(extent.width), static_cast<float>(extent.height)}};
     context.Function<PFN_vkCmdPushConstants>("vkCmdPushConstants")(commands, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(parameters), &parameters);
     const VkBuffer buffer = slot.rects->Handle();
     const VkDeviceSize offset = 0;

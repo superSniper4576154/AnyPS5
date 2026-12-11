@@ -2232,6 +2232,146 @@ LoweredSpecializationTable LowerSpecializationToSelection(std::span<const std::u
     return result;
 }
 
+LoweredSpecializationTable LowerSpecializationToRow(std::span<const std::uint32_t> words, std::span<const std::uint32_t> specIds, std::uint32_t descriptorSet, std::uint32_t binding) {
+    auto analysis = AnalyzeTable(words, specIds);
+    LoweredSpecializationTable result;
+    result.lowered = analysis.lowered;
+    result.refused = analysis.refused;
+    std::vector<std::uint32_t> requested(specIds.begin(), specIds.end());
+    std::ranges::sort(requested);
+    requested.erase(std::unique(requested.begin(), requested.end()), requested.end());
+    if (requested.size() != specIds.size() || !std::ranges::equal(requested, specIds)) throw std::runtime_error("LowerSpecializationToRow: the constants are not sorted and unique");
+    if (!result.refused.empty() || result.lowered != requested) throw std::runtime_error("LowerSpecializationToRow: a requested constant cannot be read at run time");
+    if (requested.empty()) throw std::runtime_error("LowerSpecializationToRow: no constant to read at run time");
+    const auto& instructions = analysis.instructions;
+    std::uint32_t next = analysis.bound;
+    const auto newId = [&] { return next++; };
+    const bool declareUint = analysis.uintType == 0u;
+    const auto uintType = declareUint ? newId() : analysis.uintType;
+    std::uint32_t uintPointer = 0;
+    for (const auto instruction : instructions) {
+        if (!declareUint && Opcode(instruction) == spv::OpTypePointer && instruction.size() == 4u && instruction[2] == spv::StorageClassStorageBuffer && instruction[3] == uintType) {
+            uintPointer = instruction[1];
+            break;
+        }
+    }
+    const bool declarePointer = uintPointer == 0u;
+    if (declarePointer) uintPointer = newId();
+    const auto runtimeArray = newId();
+    const auto block = newId();
+    const auto blockPointer = newId();
+    const auto variable = newId();
+    std::vector<std::uint32_t> columnConstants;
+    columnConstants.reserve(requested.size());
+    for (std::size_t column = 0; column < requested.size(); ++column) columnConstants.push_back(newId());
+    const auto column = [&](std::uint32_t specId) { return static_cast<std::size_t>(std::ranges::lower_bound(requested, specId) - requested.begin()); };
+    const bool interfaceAll = words[1] >= 0x00010400u;
+    std::vector<std::uint32_t> out;
+    out.reserve(words.size() + words.size() / 16u + 64u);
+    out.assign(words.begin(), words.begin() + 5);
+    const auto emit = [&](spv::Op op, std::initializer_list<std::uint32_t> operands) {
+        out.push_back((static_cast<std::uint32_t>(operands.size() + 1u) << 16u) | static_cast<std::uint32_t>(op));
+        out.insert(out.end(), operands);
+    };
+    const auto emitWords = [&](std::span<const std::uint32_t> instruction) { out.insert(out.end(), instruction.begin(), instruction.end()); };
+    bool extensionDone = words[1] >= 0x00010300u || analysis.hasExtension;
+    bool decorationsDone = false;
+    bool globalsDone = false;
+    const auto emitGlobals = [&] {
+        if (declareUint) emit(spv::OpTypeInt, {uintType, 32u, 0u});
+        emit(spv::OpTypeRuntimeArray, {runtimeArray, uintType});
+        emit(spv::OpTypeStruct, {block, runtimeArray});
+        emit(spv::OpTypePointer, {blockPointer, spv::StorageClassStorageBuffer, block});
+        if (declarePointer) emit(spv::OpTypePointer, {uintPointer, spv::StorageClassStorageBuffer, uintType});
+        emit(spv::OpVariable, {blockPointer, variable, spv::StorageClassStorageBuffer});
+        for (std::size_t index = 0; index < columnConstants.size(); ++index) emit(spv::OpConstant, {uintType, columnConstants[index], static_cast<std::uint32_t>(index)});
+        globalsDone = true;
+    };
+    const auto lowered = [&](std::uint32_t id) { return analysis.candidates.contains(id); };
+    enum class EntryState { None, AwaitLabel, Variables, Done };
+    auto entryState = EntryState::None;
+    std::size_t function = 0;
+    std::unordered_map<std::uint32_t, std::uint32_t> mapping;
+    std::vector<std::uint32_t> scratch;
+    for (const auto instruction : instructions) {
+        const auto op = Opcode(instruction);
+        if (!extensionDone && op != spv::OpCapability) {
+            std::vector<std::uint32_t> literal((StorageBufferExtension.size() + sizeof(std::uint32_t)) / sizeof(std::uint32_t), 0u);
+            std::memcpy(literal.data(), StorageBufferExtension.data(), StorageBufferExtension.size());
+            out.push_back((static_cast<std::uint32_t>(literal.size() + 1u) << 16u) | static_cast<std::uint32_t>(spv::OpExtension));
+            out.insert(out.end(), literal.begin(), literal.end());
+            extensionDone = true;
+        }
+        if (!decorationsDone && !TablePreambleOpcode(op)) {
+            emit(spv::OpDecorate, {runtimeArray, spv::DecorationArrayStride, 4u});
+            emit(spv::OpDecorate, {block, spv::DecorationBlock});
+            emit(spv::OpMemberDecorate, {block, 0u, spv::DecorationOffset, 0u});
+            emit(spv::OpMemberDecorate, {block, 0u, spv::DecorationNonWritable});
+            emit(spv::OpDecorate, {variable, spv::DecorationDescriptorSet, descriptorSet});
+            emit(spv::OpDecorate, {variable, spv::DecorationBinding, binding});
+            decorationsDone = true;
+        }
+        if (!globalsDone && op == spv::OpFunction) emitGlobals();
+        if ((op == spv::OpSpecConstant || op == spv::OpSpecConstantTrue || op == spv::OpSpecConstantFalse) && instruction.size() >= 3u && lowered(instruction[2])) continue;
+        if ((op == spv::OpName || (op == spv::OpDecorate && instruction.size() == 4u && instruction[2] == spv::DecorationSpecId)) && instruction.size() >= 2u && lowered(instruction[1])) continue;
+        if (op == spv::OpEntryPoint && interfaceAll) {
+            const auto start = out.size();
+            emitWords(instruction);
+            out.push_back(variable);
+            out[start] = (static_cast<std::uint32_t>(out.size() - start) << 16u) | static_cast<std::uint32_t>(spv::OpEntryPoint);
+            continue;
+        }
+        if (op == spv::OpFunction) {
+            entryState = EntryState::AwaitLabel;
+            mapping.clear();
+            emitWords(instruction);
+            continue;
+        }
+        if (entryState == EntryState::AwaitLabel && op == spv::OpLabel) {
+            entryState = EntryState::Variables;
+            emitWords(instruction);
+            continue;
+        }
+        if (entryState == EntryState::Variables && op != spv::OpVariable && op != spv::OpLine && op != spv::OpNoLine) {
+            entryState = EntryState::Done;
+            for (const auto id : analysis.functionUses.at(function)) {
+                const auto& candidate = analysis.candidates.at(id);
+                const auto pointer = newId();
+                const auto raw = newId();
+                emit(spv::OpAccessChain, {uintPointer, pointer, variable, columnConstants[0], columnConstants[column(candidate.specId)]});
+                emit(spv::OpLoad, {uintType, raw, pointer});
+                auto value = raw;
+                if (candidate.kind == TableValueKind::Bool) {
+                    value = newId();
+                    emit(spv::OpINotEqual, {candidate.type, value, raw, columnConstants[0]});
+                } else if (candidate.type != uintType) {
+                    value = newId();
+                    emit(spv::OpBitcast, {candidate.type, value, raw});
+                }
+                mapping.emplace(id, value);
+            }
+        }
+        if (entryState != EntryState::Done || mapping.empty()) {
+            emitWords(instruction);
+        } else {
+            scratch.assign(instruction.begin(), instruction.end());
+            VisitIdOperands(std::span<const std::uint32_t>(scratch), SwitchLiteralWords(analysis, instruction), [&](std::size_t index) {
+                if (const auto found = mapping.find(scratch[index]); found != mapping.end()) scratch[index] = found->second;
+            });
+            emitWords(scratch);
+        }
+        if (op == spv::OpFunctionEnd) {
+            entryState = EntryState::None;
+            mapping.clear();
+            ++function;
+        }
+    }
+    if (!globalsDone) throw std::runtime_error("LowerSpecializationToRow: the module has no function");
+    out[3] = next;
+    result.words = std::move(out);
+    return result;
+}
+
 std::vector<std::uint32_t> SpecializeSpirv(std::span<const std::uint32_t> words) {
     return Specialization(words).Run();
 }

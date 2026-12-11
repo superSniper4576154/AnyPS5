@@ -452,6 +452,36 @@ public:
         if (page < run->second.end) run->second.imported = true;
     }
 
+    void* MapAliasOverRuns(std::uintptr_t address, std::size_t bytes, bool* boundsRefused = nullptr) {
+        auto start = address;
+        auto end = address + bytes;
+        {
+            std::lock_guard lock(mutex);
+            for (std::size_t done = 0; done < bytes; done += pageBytes) {
+                const auto found = views.find(address + done);
+                if (found == views.end() || !found->second.resident) continue;
+                const auto next = residentRuns.upper_bound(address + done);
+                if (next == residentRuns.begin()) continue;
+                const auto run = std::prev(next);
+                start = std::min(start, run->first);
+                end = std::max(end, run->second.end);
+            }
+        }
+        if (start == address && end == address + bytes) return MapAlias(address, bytes, boundsRefused);
+        char* inner = nullptr;
+        try {
+            inner = static_cast<char*>(MapAlias(start, static_cast<std::size_t>(end - start), boundsRefused));
+        } catch (const std::runtime_error&) {
+            if (boundsRefused != nullptr) *boundsRefused = true;
+            throw;
+        }
+        if (inner == nullptr) return nullptr;
+        auto* alias = inner + (address - start);
+        std::lock_guard lock(mutex);
+        offsetAliases.insert_or_assign(reinterpret_cast<std::uintptr_t>(alias), inner);
+        return alias;
+    }
+
     void* MapAlias(std::uintptr_t address, std::size_t bytes, bool* boundsRefused = nullptr) {
         std::lock_guard lock(mutex);
         if (boundsRefused != nullptr) *boundsRefused = false;
@@ -503,6 +533,18 @@ public:
 
     void UnmapAlias(void* alias) {
         if (alias == nullptr) return;
+        void* inner = nullptr;
+        {
+            std::lock_guard lock(mutex);
+            if (const auto found = offsetAliases.find(reinterpret_cast<std::uintptr_t>(alias)); found != offsetAliases.end()) {
+                inner = found->second;
+                offsetAliases.erase(found);
+            }
+        }
+        if (inner != nullptr) {
+            UnmapAlias(inner);
+            return;
+        }
         {
             std::lock_guard lock(mutex);
             if (const auto found = splitAliases.find(reinterpret_cast<std::uintptr_t>(alias)); found != splitAliases.end()) {
@@ -1892,6 +1934,7 @@ private:
     std::vector<std::shared_ptr<Saved>> savedPool;
     std::size_t savedPoolBytes = 0;
     std::map<std::uintptr_t, std::size_t> splitAliases;
+    std::map<std::uintptr_t, void*> offsetAliases;
     std::size_t granularity = 0x10000;
     bool watchResident = false;
 #ifdef APS5_COUNT_MAPPING_QUERIES

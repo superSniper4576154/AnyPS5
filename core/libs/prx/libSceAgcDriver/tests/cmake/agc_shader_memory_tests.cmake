@@ -2,6 +2,7 @@ add_test_executable(agc_shader_memory_tests EXCLUDE_FROM_ALL
         tests/ShaderMemory.cpp
         Execution/src/ShaderMemory.cpp
         Execution/src/GuestMemory.cpp
+        Execution/src/CommitterActivity.cpp
         Execution/src/PerformanceTraceThread.cpp
         Graphics/src/GuestTextureResource.cpp
         Graphics/src/TextureTiling.cpp
@@ -127,6 +128,11 @@ if(BUILD_TESTING)
         set_tests_properties(agc_shader_bindless agc_shader_runtime_image_descriptors agc_shader_unsigned_packed32_modes agc_shader_unsigned_packed32_modes_eager agc_shader_selected_records_image_limit agc_shader_selected_records_pair_limit agc_shader_selected_records_direct_image_limit agc_shader_selected_records_direct_pair_limit agc_shader_srt_read_patching agc_shader_type_zero_image_materialization agc_shader_frontend_pair agc_shader_frontend_pair_off agc_shader_layout_pair agc_shader_layout_pair_off agc_shader_result_memo_budget agc_shader_result_memo_budget_threads agc_shader_result_memo_budget_masked agc_shader_result_memo_ways agc_shader_result_memo_ways_masked agc_shader_entry_lane_proof_budget agc_shader_sampler_limits agc_shader_image_limits_table agc_shader_image_limits_mixed agc_shader_image_limits_refusals PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     agc_add_default_test(agc_shader_memory_tests)
+    add_test(NAME agc_shader_memory_fast_capture_reads COMMAND agc_shader_memory_tests --table-snapshot-reuse)
+    set_tests_properties(agc_shader_memory_fast_capture_reads PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_PROFILE_DRAW=1;APS5_FAST_CAPTURE_READS=1" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_tests_properties(agc_shader_memory_fast_capture_reads PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test(NAME agc_shader_memory_coherent_atomic_loads COMMAND agc_shader_memory_tests)
     set_tests_properties(agc_shader_memory_coherent_atomic_loads PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_COHERENT_ATOMIC_LOADS=1" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     if(WIN32)

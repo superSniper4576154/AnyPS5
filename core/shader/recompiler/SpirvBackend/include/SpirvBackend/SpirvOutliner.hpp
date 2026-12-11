@@ -18,7 +18,7 @@ struct SpirvOutlineStats {
 
 [[nodiscard]] bool SpirvSharedCalleesEnabled();
 
-[[nodiscard]] std::vector<std::uint32_t> OutlineRepeatedSpirvRegions(std::span<const std::uint32_t> words, SpirvOutlineStats* stats = nullptr, bool arms = false);
+[[nodiscard]] std::vector<std::uint32_t> OutlineRepeatedSpirvRegions(std::span<const std::uint32_t> words, SpirvOutlineStats* stats = nullptr, bool arms = false, bool keepsImageReads = false);
 
 }
 

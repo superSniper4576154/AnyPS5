@@ -48,6 +48,8 @@ struct HostImportCopy;
 
 bool LabelTrapBypassed();
 bool LabelTrapResolveWaits(std::uint64_t address, std::size_t bytes);
+bool ReadTrapsReady();
+bool ResolvingReadTrap();
 
 // The Vulkan format storage images of a guest format use (sRGB formats store as their UNORM form).
 // Throws when the format has no storage form; the query is cached per format (a lookup cost a
@@ -140,6 +142,8 @@ public:
     ViewRange SampledViewRange(bool firstLayer) const { return firstLayer ? firstLayerRange : viewRange; }
     // The layout the image is kept in while sampled.
     VkImageLayout Layout() const { return layout; }
+    VkImage SampledImage() const { return image; }
+    const GuestTextureResource& SourceDescriptor() const { return sourceDescriptor; }
     VkDeviceSize AllocationBytes() const { return allocationBytes; }
     VkFormat ViewFormat() const { return viewFormat; }
     const VkComponentMapping& ViewComponents() const { return viewComponents; }
@@ -381,6 +385,8 @@ public:
     static void NoteFlip();
     static std::uint64_t FlipSerial();
     static std::size_t StoreDrawnLinearTouching(const char* reason, const std::function<bool(std::uint64_t, std::uint64_t)>& touches, bool all);
+    static bool StoresLinearForAddressReads();
+    static bool StoresOverRefusedStamps();
     static bool AnyPending();
     static void FlushDumpSelected(const char* reason);
     static bool StoreAtFlipRequested(const char* value);

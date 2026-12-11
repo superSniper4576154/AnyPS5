@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/shaders/SplitSelect_spv.h"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CriticalPath.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameDumpIo.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineSpecialization.hpp"
@@ -10,10 +11,14 @@
 #include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "BdaAbi.hpp"
 #include "SplitStateAbi.hpp"
+#include "ShaderCacheDirectory.hpp"
+#include "ShaderDiskCache.hpp"
 #if ANYPS5_ENABLE_SPIRV_TOOLS
 #include "SpirvBackend/SpirvOptimizer.hpp"
 #endif
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelinePreload.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Presentation.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DeferredDestruction.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
@@ -54,6 +59,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PresentationScaler.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PresentationUpscaler.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Screenshot.hpp"
+#include "Decoder/Png.hpp"
 #include "prx/libSceAgcDriver/Execution/include/SubmissionSnapshots.hpp"
 #include "prx/libSceAgcDriver/TraceRevision.hpp"
 #include "prx/libSceAgcDriver/Execution/include/LabProfile.hpp"
@@ -104,8 +110,10 @@ extern char** environ;
 #include <charconv>
 #include <condition_variable>
 #include <future>
+#include <filesystem>
 #include <fstream>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -357,7 +365,7 @@ bool CoreVulkanCapability(std::uint32_t capability) {
     }
 }
 
-void CreateComputePipeline(VkDevice device, PFN_vkCreateComputePipelines create, VkPipelineCache cache, VkShaderModule module, VkPipelineLayout layout, VkPipelineCreateFlags flags, VkPipelineShaderStageCreateFlags stageFlags, const VkSpecializationInfo* specialization, std::uint32_t subgroupSize, VkPipeline* pipeline, const Graphics::Context* context = nullptr, bool* stored = nullptr) {
+void CreateComputePipeline(VkDevice device, PFN_vkCreateComputePipelines create, VkPipelineCache cache, VkShaderModule module, VkPipelineLayout layout, VkPipelineCreateFlags flags, VkPipelineShaderStageCreateFlags stageFlags, const VkSpecializationInfo* specialization, std::uint32_t subgroupSize, VkPipeline* pipeline, const Graphics::Context* context = nullptr, bool* stored = nullptr, std::uint64_t moduleSalt = 0) {
     VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     info.flags = flags;
     info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -371,10 +379,10 @@ void CreateComputePipeline(VkDevice device, PFN_vkCreateComputePipelines create,
     if (subgroupSize != 0) info.stage.pNext = &subgroup;
     info.layout = layout;
     if (stored != nullptr) {
-        *stored = context->pipelineBinaries->CreateFromStore(info, pipeline);
+        *stored = context->pipelineBinaries->CreateFromStore(info, pipeline, moduleSalt);
         return;
     }
-    check(context != nullptr ? Graphics::CreatePipeline(*context, cache, info, pipeline) : create(device, cache, 1, &info, nullptr, pipeline), "vkCreateComputePipelines");
+    check(context != nullptr ? Graphics::CreatePipeline(*context, cache, info, pipeline, moduleSalt) : create(device, cache, 1, &info, nullptr, pipeline), "vkCreateComputePipelines");
     PerformanceCounters::CountPipeline();
 }
 
@@ -494,8 +502,11 @@ struct ComputePipelineObjects {
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkDescriptorSetLayout resourcesLayout = VK_NULL_HANDLE;
     bool storePages = false;
+    std::uint32_t workgroupMerge = 0;
+    std::uint64_t moduleSalt = 0;
+    std::atomic<bool> firstUseNoted{false};
     std::mutex splitMutex;
-    std::map<std::array<std::uint32_t, 4>, VkPipeline> splitPipelines;
+    std::map<std::array<std::uint32_t, 5>, VkPipeline> splitPipelines;
     ~ComputePipelineObjects() {
         for (const auto& [base, split] : splitPipelines) destroyPipeline(device, split, nullptr);
         if (pipeline != VK_NULL_HANDLE) destroyPipeline(device, pipeline, nullptr);
@@ -3194,10 +3205,37 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, R
     if (window != nullptr) startJournalReplay();
 }
 
+namespace {
+void FilterJournalForPrograms() {
+    if (!ComputeAhead::GenericPrograms() || !ComputeAhead::CurrentSettings().enabled) return;
+    Graphics::SetPipelineJournalComputeFilter(ComputeAhead::ProgramJournalFilter(ComputeAhead::Directory(), ShaderRecompiler::ShaderDiskCache::SourceVersion()), "with APS5_GENERIC_COMPUTE only the generic pipeline of a program recorded by this recompiler is replayed");
+}
+}
+
 void VulkanDevice::startJournalReplay() {
     if (!state->journalReplayPending.exchange(false, std::memory_order_acq_rel)) return;
-    state->journalReplay = Graphics::StartPipelineJournalReplay(graphicsContext(), Graphics::PipelineJournalDeviceFingerprint(state->properties), {[this](const ShaderRecompiler::RecompileResult& shader, bool pushConstants) { return ReplayComputePipeline(shader, pushConstants); }});
-    state->computeAhead = ComputeAhead::StartReplay(*this, ComputeAhead::CurrentSettings(), ComputeAhead::Directory(), state->journalReplay != nullptr);
+    const auto fingerprint = Graphics::PipelineJournalDeviceFingerprint(state->properties);
+    auto aheadSettings = ComputeAhead::CurrentSettings();
+    if (Graphics::PreloadRequested()) {
+        Graphics::PreloadSetup setup;
+        setup.binaries = state->pipelineBinaries != nullptr;
+        setup.device = setup.binaries ? state->pipelineBinaries->Folder().filename().string() : "journal-" + Graphics::PreloadHex(fingerprint);
+        setup.storedPipelines = setup.binaries ? state->pipelineBinaries->PipelinesAtOpen() : 0;
+        setup.driver.vendor = state->properties.vendorID;
+        setup.driver.device = state->properties.deviceID;
+        setup.driver.driverVersion = state->properties.driverVersion;
+        for (const auto byte : state->properties.pipelineCacheUUID) {
+            char hex[3];
+            std::snprintf(hex, sizeof(hex), "%02x", static_cast<unsigned>(byte));
+            setup.driver.cacheUuid += hex;
+        }
+        setup.driver.name = state->properties.deviceName;
+        Graphics::PreparePreload(setup);
+        if (aheadSettings.threads != 0) aheadSettings.threads = std::max(aheadSettings.threads, Graphics::PreloadThreads());
+    }
+    FilterJournalForPrograms();
+    state->journalReplay = Graphics::StartPipelineJournalReplay(graphicsContext(), fingerprint, {[this](const ShaderRecompiler::RecompileResult& shader, bool pushConstants) { return ReplayComputePipeline(shader, pushConstants); }});
+    state->computeAhead = ComputeAhead::StartReplay(*this, aheadSettings, ComputeAhead::Directory(), state->journalReplay != nullptr);
 }
 
 VulkanDevice::~VulkanDevice() = default;
@@ -3255,7 +3293,7 @@ void VulkanDevice::ShowProgressScreen(const ProgressScreen* screen) {
     else state->progressScreen.reset();
 }
 
-void VulkanDevice::PreloadRecordedPipelines(const std::function<void(const ProgressScreen&)>& show) {
+void VulkanDevice::PreloadRecordedPipelines(const std::function<std::uint32_t()>& keys, const std::function<void(const ProgressScreen&)>& show) {
     const char* text = std::getenv("APS5_PRELOAD_PIPELINES");
     if (text == nullptr || *text == '\0') return;
     const std::string_view mode(text);
@@ -3264,56 +3302,253 @@ void VulkanDevice::PreloadRecordedPipelines(const std::function<void(const Progr
     startJournalReplay();
     const auto journal = state->journalReplay;
     const auto ahead = mode == "all" ? state->computeAhead : nullptr;
+    const auto recorder = state->computeAhead;
     const auto start = std::chrono::steady_clock::now();
+    const auto& begun = Graphics::PreloadStartState();
+    auto& progress = Graphics::PreloadProgressState();
+    auto* gate = Graphics::PreloadConcurrency();
+    const auto binariesAtStart = state->pipelineBinaries != nullptr ? std::optional<Graphics::PipelineBinaryCounters>(state->pipelineBinaries->Counters()) : std::nullopt;
+    const auto version = Graphics::PreloadHex(ShaderRecompiler::ShaderDiskCache::SourceVersion());
+    const auto secondsSince = [&](std::chrono::steady_clock::time_point now) { return std::chrono::duration<double>(now - start).count(); };
+    const auto loaded = [&] { return journal == nullptr || Graphics::PipelineJournalTotals().replayLoads != 0; };
+    const auto storedAndCompiled = [&]() -> std::optional<std::pair<std::uint64_t, std::uint64_t>> {
+        if (!binariesAtStart || state->pipelineBinaries == nullptr) return std::nullopt;
+        const auto now = state->pipelineBinaries->Counters();
+        const auto stored = (now.hits + now.fromDriverCache + now.fromOldFile) - (binariesAtStart->hits + binariesAtStart->fromDriverCache + binariesAtStart->fromOldFile);
+        return std::pair{stored, now.compiled - binariesAtStart->compiled};
+    };
+    const auto runCounts = [&] {
+        Graphics::PreloadRunCounts counts;
+        counts.version = version;
+        counts.journal = Graphics::PipelineJournalTotals().loadedRecipes;
+        counts.recipes = recorder != nullptr ? recorder->Counters().recipes : 0;
+        return counts;
+    };
+    const auto programsDone = [](const ComputeAhead::ReplayCounters& counters) {
+        return std::min(counters.programs, counters.built + counters.present + counters.sameVersion + counters.failed + counters.undecodable);
+    };
+    const auto megabytes = [](std::uint64_t bytes) {
+        char shown[32];
+        if (bytes >= (std::uint64_t{1} << 30u)) std::snprintf(shown, sizeof(shown), "%.1f GB", static_cast<double>(bytes) / static_cast<double>(std::uint64_t{1} << 30u));
+        else std::snprintf(shown, sizeof(shown), "%.0f MB", static_cast<double>(bytes) / static_cast<double>(std::uint64_t{1} << 20u));
+        return std::string(shown);
+    };
+    const auto timeLeft = [&](std::chrono::steady_clock::time_point now) -> std::optional<double> {
+        return Graphics::PreloadSecondsLeft(progress.WordsPerSecond(now), progress.Tally().WordsLeft());
+    };
     const auto print = [&](const char* phase) {
+        const auto now = std::chrono::steady_clock::now();
         const auto totals = Graphics::PipelineJournalTotals();
         const auto counters = ahead != nullptr ? ahead->Counters() : ComputeAhead::ReplayCounters{};
-        const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        std::fprintf(stderr, "[preload] %s after %.1f s: journal %llu of %llu scheduled, %llu recorded (%llu graphics, %llu compute built, %llu present, %llu skipped, %llu rejected, %llu failed)%s; compute-ahead %s (%llu built, %llu present, %llu failed of %llu recipes)\n", phase, seconds,
+        const auto tally = progress.Tally();
+        const auto rate = progress.WordsPerSecond(now);
+        const auto left = Graphics::PreloadSecondsLeft(rate, tally.WordsLeft());
+        const auto split = storedAndCompiled();
+        std::fprintf(stderr, "[preload] %s after %.1f s: %llu of %llu built (%llu of %llu giants), %llu stored, %llu compiled, %llu failed, %llu refused, %llu skipped as failing before; %.0f SPIR-V words/s over the last 10 min (since the start when none finished in them), %s left; %u compiles at once; journal %llu of %llu scheduled, %llu recorded (%llu graphics, %llu compute built, %llu present, %llu skipped, %llu rejected, %llu failed)%s; compute-ahead %s (%llu built, %llu present, %llu failed of %llu recipes)\n", phase, secondsSince(now),
+                     static_cast<unsigned long long>(tally.done), static_cast<unsigned long long>(tally.planned), static_cast<unsigned long long>(tally.giantsDone), static_cast<unsigned long long>(tally.giants), static_cast<unsigned long long>(split ? split->first : tally.stored), static_cast<unsigned long long>(split ? split->second : tally.compiled),
+                     static_cast<unsigned long long>(tally.failed), static_cast<unsigned long long>(tally.refused), static_cast<unsigned long long>(tally.remembered), rate.value_or(0.0), left ? Graphics::PreloadDurationText(*left).c_str() : "unknown time", gate != nullptr ? gate->Effective() : 0u,
                      static_cast<unsigned long long>(totals.replayedGraphics + totals.replayedCompute + totals.replayPresent + totals.replaySkipped + totals.replayRejected + totals.replayFailed), static_cast<unsigned long long>(totals.replayScheduled), static_cast<unsigned long long>(totals.loadedRecipes),
                      static_cast<unsigned long long>(totals.replayedGraphics), static_cast<unsigned long long>(totals.replayedCompute), static_cast<unsigned long long>(totals.replayPresent), static_cast<unsigned long long>(totals.replaySkipped),
                      static_cast<unsigned long long>(totals.replayRejected), static_cast<unsigned long long>(totals.replayFailed), journal == nullptr ? ", no replay" : "", ahead == nullptr ? "not awaited" : "awaited",
                      static_cast<unsigned long long>(counters.built), static_cast<unsigned long long>(counters.present), static_cast<unsigned long long>(counters.failed + counters.undecodable), static_cast<unsigned long long>(counters.recipes));
+        if (ComputeAhead::GenericPrograms() && ahead != nullptr) {
+            std::fprintf(stderr, "[preload] programs (APS5_GENERIC_COMPUTE): %llu of %llu built or present (%llu built, %llu already present, %llu left to the journal, %llu failed; %llu from program recipes, %llu derived from snapshot recipes, %llu sources with the pipeline of another)\n", static_cast<unsigned long long>(programsDone(counters)), static_cast<unsigned long long>(counters.programs),
+                         static_cast<unsigned long long>(counters.built), static_cast<unsigned long long>(counters.present - std::min(counters.present, counters.duplicates)), static_cast<unsigned long long>(counters.sameVersion), static_cast<unsigned long long>(counters.failed + counters.undecodable),
+                         static_cast<unsigned long long>(counters.programRecipes), static_cast<unsigned long long>(counters.derived), static_cast<unsigned long long>(counters.duplicates));
+        }
+        std::fflush(stderr);
+    };
+    const bool compilerChanged = begun.previousRun.has_value() && begun.previousRun->version != version;
+    bool estimateShown = false;
+    Graphics::PreloadCountdown countdown(std::chrono::seconds(20));
+    bool totalsKnown = false;
+    const bool fresh = begun.driverChange.has_value() || compilerChanged || (begun.binaries ? begun.storedPipelines == 0 : !begun.previousRun.has_value());
+    bool summaryNoted = false;
+    const auto noteSummary = [&] {
+        if (summaryNoted || !loaded()) return;
+        summaryNoted = true;
+        std::string lastRun = "no earlier run";
+        if (begun.previousRun) {
+            const auto current = runCounts();
+            const auto& previous = *begun.previousRun;
+            const auto newRecipes = current.recipes > previous.recipes ? current.recipes - previous.recipes : 0;
+            const auto newPipelines = current.journal > previous.journal ? current.journal - previous.journal : 0;
+            lastRun = previous.version == current.version ? "the last run added " + std::to_string(newPipelines) + " pipelines and " + std::to_string(newRecipes) + " recipes during play" : "the shader version changed since the last run, " + std::to_string(newRecipes) + " new recipes";
+        }
+        std::fprintf(stderr, "[preload] %s launch: %llu pipelines planned, %llu giants of at least %llu SPIR-V words; cache on disk %s; %s; %llu skipped as failing in an earlier run, %zu were building when earlier runs ended; skip list %s; log %s\n", fresh ? "first" : "warm",
+                     static_cast<unsigned long long>(progress.Tally().planned), static_cast<unsigned long long>(progress.Tally().giants), static_cast<unsigned long long>(Graphics::PreloadGiantWords), megabytes(begun.cacheBytes).c_str(), lastRun.c_str(), static_cast<unsigned long long>(progress.Tally().remembered), begun.crashed.size(),
+                     begun.skipList.empty() ? "none" : begun.skipList.generic_string().c_str(), Graphics::PreloadLogPath().empty() ? "standard error" : Graphics::PreloadLogPath().generic_string().c_str());
         std::fflush(stderr);
     };
     const auto screen = [&] {
+        const auto now = std::chrono::steady_clock::now();
+        const auto tally = progress.Tally();
+        const bool listed = loaded() && tally.planned != 0;
+        totalsKnown = listed;
+        const auto left = listed ? countdown.Update(now, timeLeft(now)) : std::nullopt;
+        estimateShown = listed && tally.Left() != 0 && left.has_value();
         ProgressScreen shown;
-        shown.title = "BUILDING SHADERS";
-        if (journal != nullptr) {
-            const auto totals = Graphics::PipelineJournalTotals();
-            const auto status = totals.replayLoads == 0 ? std::string("LOADING") : totals.replayScheduled == 0 ? std::string("NONE FOR THIS SHADER VERSION") : std::string();
-            shown.bars.push_back({"RECORDED PIPELINES", totals.replayedGraphics + totals.replayedCompute + totals.replayPresent + totals.replaySkipped + totals.replayRejected + totals.replayFailed, totals.replayScheduled, status});
-        }
-        if (ahead != nullptr) {
-            const auto counters = ahead->Counters();
-            shown.bars.push_back({"COMPUTE RECIPES", counters.built + counters.present + counters.sameVersion + counters.failed + counters.undecodable, counters.recipes});
-        }
-        const auto seconds = static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start).count());
-        shown.notes.push_back(limit.count() != 0 ? std::to_string(seconds) + " S OF AT MOST " + std::to_string(limit.count()) + " S" : std::to_string(seconds) + " S");
-        shown.notes.push_back("THE GAME STARTS WHEN THESE ARE BUILT");
+        shown.title = Graphics::PreloadTitleText(fresh);
+        shown.subtitle = Graphics::PreloadReasonText(begun.driverChange.has_value(), compilerChanged);
+        shown.fraction = listed ? std::min(1.0, static_cast<double>(tally.done) / static_cast<double>(tally.planned)) : 0.0;
+        shown.status = Graphics::PreloadStatusText(tally.done, tally.planned, left, listed);
+        shown.activity = Graphics::PreloadActivityText(gate != nullptr ? gate->Running() : 0u, listed, listed && tally.Left() == 0);
+        shown.notice = listed ? Graphics::PreloadFailureText(tally.failed + tally.refused + tally.remembered) : std::string();
+        shown.hint = "Press Enter or A to play now";
         return shown;
     };
     const auto pending = [&] { return (journal != nullptr && !journal->Done()) || (ahead != nullptr && !ahead->Done()); };
+    bool countsNoted = false;
+    const auto noteCounts = [&] {
+        if (countsNoted || !loaded() || (recorder != nullptr && !recorder->Done() && recorder->Counters().recipes == 0)) return;
+        Graphics::NotePreloadRunCounts(runCounts());
+        countsNoted = true;
+    };
+    const auto noteCountsAtEnd = [&] {
+        if (!countsNoted) Graphics::NotePreloadRunCounts(runCounts());
+        countsNoted = true;
+    };
+    const char* shotsText = std::getenv("APS5_PRELOAD_SCREENSHOTS");
+    const std::filesystem::path shotsFolder = shotsText != nullptr ? std::filesystem::path(shotsText) : std::filesystem::path();
+    const auto shotStamp = shotsFolder.empty() ? std::string() : Screenshot::LocalTimestamp();
+    Graphics::PreloadShotPlan shotPlan;
+    unsigned shotSequence = 0;
+    std::optional<std::pair<ProgressScreen, VkExtent2D>> presented;
+    const auto capture = [&](const ProgressScreen& frame, VkExtent2D extent, bool last) {
+        if (shotsFolder.empty() || extent.width == 0 || extent.height == 0 || shotSequence >= 99) return;
+        const auto due = shotPlan.Due({frame.fraction, estimateShown, !frame.subtitle.empty() || !frame.notice.empty(), last, totalsKnown});
+        if (due.empty()) return;
+        const auto path = shotsFolder / Graphics::PreloadShotFileName(shotStamp, ++shotSequence, due);
+        Libc::StartHostThread([path, frame, extent] {
+            try {
+                const auto rgb = RasterizeOverlayLayout(LayOutProgressScreen(frame, extent), extent);
+                const auto png = Decoder::Png::Encode(rgb, extent.width, extent.height, 3);
+                std::error_code error;
+                std::filesystem::create_directories(path.parent_path(), error);
+                std::ofstream file(path, std::ios::binary | std::ios::trunc);
+                file.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+                file.close();
+                if (!file) throw std::runtime_error("the file cannot be written");
+                std::fprintf(stderr, "[preload] screenshot %s\n", path.generic_string().c_str());
+            } catch (const std::exception& failure) {
+                std::fprintf(stderr, "[preload] screenshot %s not written: %s\n", path.generic_string().c_str(), failure.what());
+            }
+            std::fflush(stderr);
+        }).detach();
+    };
+    const auto captureLast = [&] {
+        if (presented) capture(presented->first, presented->second, true);
+    };
     print("waiting");
     auto reported = start;
     auto drawn = start - std::chrono::seconds(1);
+    auto composed = start - std::chrono::seconds(1);
+    ProgressScreen latest;
+    double shownFraction = 0.0;
+    std::optional<std::chrono::steady_clock::time_point> toastUntil;
+    std::string toast;
+    const auto present = [&](const ProgressScreen& frame, bool last) {
+        show(frame);
+        presented.emplace(frame, state->extent);
+        capture(frame, state->extent, last);
+    };
+    const auto finish = [&](Graphics::PreloadEndReason reason) {
+        if (!show || !presented) return;
+        if (reason == Graphics::PreloadEndReason::Done) latest = screen();
+        const auto from = reason == Graphics::PreloadEndReason::Done ? shownFraction : presented->first.fraction;
+        const auto base = reason == Graphics::PreloadEndReason::Done ? latest : presented->first;
+        const Graphics::PreloadEnding ending(std::chrono::steady_clock::now(), reason, from);
+        bool readyTaken = false;
+        for (;;) {
+            const auto now = std::chrono::steady_clock::now();
+            const auto pressed = keys ? keys() : 0u;
+            if ((pressed & PresentationKeyQuit) != 0) {
+                if (!readyTaken) captureLast();
+                return;
+            }
+            const auto step = ending.At(now);
+            if (step.release) return;
+            auto frame = base;
+            frame.fraction = step.fraction;
+            frame.fade = step.fade;
+            frame.seconds = secondsSince(now);
+            frame.toast.clear();
+            frame.toastOpacity = 0.0;
+            if (step.ready) {
+                frame.ready = true;
+                frame.status = "Ready";
+                frame.activity = "Starting game";
+            }
+            present(frame, step.ready && !readyTaken);
+            readyTaken = readyTaken || step.ready;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    };
     while (pending()) {
         const auto now = std::chrono::steady_clock::now();
+        noteCounts();
+        noteSummary();
         if (limit.count() != 0 && now - start >= limit) {
             print("stopped waiting at APS5_PRELOAD_PIPELINES_MAX_S, the rest builds while the title runs,");
+            captureLast();
+            noteCountsAtEnd();
+            finish(Graphics::PreloadEndReason::PlayNow);
             return;
+        }
+        const auto pressed = keys ? keys() : 0u;
+        if ((pressed & PresentationKeyQuit) != 0) {
+            std::fprintf(stderr, "[preload] the window was closed after %.0f s with %llu left; the title handles it while the rest builds\n", secondsSince(now), static_cast<unsigned long long>(progress.Tally().Left()));
+            std::fflush(stderr);
+            captureLast();
+            noteCountsAtEnd();
+            return;
+        }
+        if ((pressed & PresentationKeyAccept) != 0) {
+            std::fprintf(stderr, "[preload] released by the player after %.0f s with %llu left\n", secondsSince(now), static_cast<unsigned long long>(progress.Tally().Left()));
+            std::fflush(stderr);
+            captureLast();
+            noteCountsAtEnd();
+            finish(Graphics::PreloadEndReason::PlayNow);
+            return;
+        }
+        if (gate != nullptr && (pressed & (PresentationKeyLess | PresentationKeyMore)) != 0) {
+            const auto before = gate->Effective();
+            if ((pressed & PresentationKeyLess) != 0) gate->Lower();
+            if ((pressed & PresentationKeyMore) != 0) gate->Raise();
+            std::fprintf(stderr, "[preload] compiles at once: %u -> %u of %u threads\n", before, gate->Effective(), gate->Workers());
+            std::fflush(stderr);
+            toast = Graphics::PreloadConcurrencyText(gate->Effective(), gate->Workers());
+            toastUntil = now + std::chrono::milliseconds(2500);
+            drawn = now - std::chrono::seconds(1);
         }
         if (now - reported >= std::chrono::seconds(5)) {
             print("waiting");
             reported = now;
         }
-        if (show && now - drawn >= std::chrono::milliseconds(250)) {
-            show(screen());
+        if (show && now - drawn >= std::chrono::milliseconds(33)) {
+            if (now - composed >= std::chrono::milliseconds(250)) {
+                latest = screen();
+                composed = now;
+            }
+            const auto elapsed = std::chrono::duration<double>(now - drawn).count();
+            const auto target = latest.fraction;
+            shownFraction = target <= shownFraction ? target : shownFraction + (target - shownFraction) * (1.0 - std::exp(-std::min(elapsed, 1.0) * 5.0));
+            if (target - shownFraction < 0.0005) shownFraction = target;
+            auto frame = latest;
+            frame.fraction = shownFraction;
+            frame.seconds = secondsSince(now);
+            if (toastUntil && now < *toastUntil) {
+                frame.toast = toast;
+                frame.toastOpacity = std::min(1.0, std::chrono::duration<double>(*toastUntil - now).count() / 0.5);
+            }
+            present(frame, false);
             drawn = now;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
+    noteCountsAtEnd();
     print("done");
+    finish(Graphics::PreloadEndReason::Done);
 }
 
 ComputeAhead::ReplayCounters VulkanDevice::ComputeAheadCounters() const {
@@ -3325,6 +3560,7 @@ const Graphics::PipelineBinaries* VulkanDevice::PipelineBinaryStore() const {
 }
 
 std::shared_ptr<Graphics::PipelineJournalReplay> VulkanDevice::StartJournalWork(Graphics::PipelineJournalHooks hooks, Graphics::PipelineJournalWork work) {
+    FilterJournalForPrograms();
     return Graphics::StartPipelineJournalReplay(graphicsContext(), Graphics::PipelineJournalDeviceFingerprint(state->properties), std::move(hooks), std::move(work));
 }
 
@@ -3821,6 +4057,11 @@ int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::by
         return value ? std::strtoull(value, nullptr, 16) : 0ull;
     }();
     if (traced != 0 && address <= traced && traced < address + bytes.size()) std::fprintf(stderr, "[label-write] queue 0x%x 0x%llx stamp %llu reason %d value 0x%x\n", queue, static_cast<unsigned long long>(address), static_cast<unsigned long long>(stamp), outcome, bytes.size() >= 4 ? *reinterpret_cast<const std::uint32_t*>(bytes.data() + (traced - address)) : 0u);
+    if (CriticalPath::Recording() && CriticalPath::Watched(address, bytes.size())) {
+        std::uint64_t value = 0;
+        std::memcpy(&value, bytes.data(), std::min<std::size_t>(bytes.size(), sizeof(value)));
+        CriticalPath::Record(CriticalPath::Kind::LabelWrite, address, value, queue | (static_cast<std::uint64_t>(static_cast<std::uint32_t>(outcome)) << 32u), state->recorder ? state->recorder->OpenSerial() : 0);
+    }
     return outcome;
 }
 
@@ -3830,8 +4071,12 @@ bool VulkanDevice::AfterRecordedWork(std::function<void()> action, bool reapFirs
     return state->recorder->AfterRecordedWork(std::move(action));
 }
 
-void VulkanDevice::NoteHtileMask(const Graphics::HtileMaskClear& clear) const {
-    Graphics::NoteHtileMaskOnGpu(graphicsContext(), clear);
+void VulkanDevice::NoteHtileMask(const Graphics::HtileMaskClear& clear, const Graphics::HtileWriteMark* after) const {
+    Graphics::NoteHtileMaskOnGpu(graphicsContext(), clear, after != nullptr ? std::optional<Graphics::HtileWriteMark>(*after) : std::nullopt);
+}
+
+Graphics::HtileWriteMark VulkanDevice::HtileWriteMarkNow() const {
+    return Graphics::HtileWriteMarkFor(graphicsContext());
 }
 
 bool VulkanDevice::DumpSamplesOnGpu(std::uint64_t address, std::uint32_t blocks) {
@@ -4224,6 +4469,8 @@ VulkanDevice::CopyOutcome VulkanDevice::CopyBuffer(std::uint64_t destination, st
         // A plain CPU store, stamped for the write watch, with no pending write to note (nothing is
         // outstanding on the range) and nothing recorded.
         std::vector<std::byte> expected;
+        Graphics::GuestBufferMemory::FlushLazyCopyBacks(source, bytes, true, "cpu buffer copy source");
+        Graphics::GuestBufferMemory::FlushLazyCopyBacks(destination, bytes, true, "cpu buffer copy destination");
         if (verify) expected.assign(reinterpret_cast<const std::byte*>(source), reinterpret_cast<const std::byte*>(source) + bytes);
         GuestMemory::StoreOwnBytes(destination, bytes, [&] { std::memcpy(reinterpret_cast<void*>(destination), reinterpret_cast<const void*>(source), bytes); });
         outcome.path = 0;
@@ -5299,11 +5546,70 @@ bool VulkanDevice::PresentsOnOwnQueue() const {
     return state->presentQueue != VK_NULL_HANDLE;
 }
 
+namespace {
+int GenericComparisonPassIndex();
+bool GenericComparisonSecondPassGeneric() {
+    static const bool generic = [] { const char* value = std::getenv("APS5_COMPARE_GENERIC_COMPUTE"); return value == nullptr || std::string_view(value) != "same"; }();
+    return generic;
+}
+}
+
+VulkanDevice::GenericSplit VulkanDevice::GenericComputeSplit() {
+    static const GenericSplit split = [] {
+        GenericSplit parsed;
+        const char* text = std::getenv("APS5_GENERIC_COMPUTE_SPLIT");
+        if (text == nullptr || *text == '\0') return parsed;
+        char* end = nullptr;
+        const auto bits = std::strtoul(text, &end, 10);
+        if (end == text || *end != ':' || bits > 63u) throw std::runtime_error("APS5_GENERIC_COMPUTE_SPLIT takes <bits>:<residue>[:invert] with bits from 0 to 63");
+        const char* residueText = end + 1;
+        const auto residue = std::strtoull(residueText, &end, 10);
+        if (end == residueText || (*end != '\0' && std::string_view(end) != ":invert") || residue >= (std::uint64_t{1} << bits)) throw std::runtime_error("APS5_GENERIC_COMPUTE_SPLIT takes <bits>:<residue>[:invert] with a residue below 2^bits");
+        parsed.active = true;
+        parsed.bits = static_cast<std::uint32_t>(bits);
+        parsed.residue = residue;
+        parsed.invert = *end != '\0';
+        return parsed;
+    }();
+    return split;
+}
+
+std::uint64_t VulkanDevice::GenericProgramHash(std::span<const std::uint32_t> code) {
+    return ShaderRecompiler::HashBytes(std::as_bytes(code));
+}
+
+bool VulkanDevice::GenericComputeSelects(std::uint64_t hash) {
+    const auto split = GenericComputeSplit();
+    if (!split.active) return true;
+    const auto mask = split.bits == 0u ? std::uint64_t{0} : (std::uint64_t{1} << split.bits) - 1u;
+    return ((hash & mask) == split.residue) != split.invert;
+}
+
+bool VulkanDevice::GenericComputeFor(std::span<const std::uint32_t> code, std::uint64_t programAddress) {
+    if (!ShaderRecompiler::GenericComputeRequested()) return false;
+    if (!GenericComputeSplit().active) return true;
+    if (code.empty()) return false;
+    const auto hash = GenericProgramHash(code);
+    const bool generic = GenericComputeSelects(hash);
+    static AgcDriver::Mutex mutex;
+    static std::set<std::uint64_t> reported;
+    std::lock_guard lock(mutex);
+    if (reported.insert(hash).second) std::fprintf(stderr, "[generic-split] program 0x%llx hash %016llx %s\n", static_cast<unsigned long long>(programAddress), static_cast<unsigned long long>(hash), generic ? "generic" : "specialized");
+    return generic;
+}
+
 ShaderRecompiler::SpirvTarget VulkanDevice::ComputeTarget(std::uint32_t waveSize, std::uint64_t programAddress) const {
+    return ComputeTarget(waveSize, programAddress, {});
+}
+
+ShaderRecompiler::SpirvTarget VulkanDevice::ComputeTarget(std::uint32_t waveSize, std::uint64_t programAddress, std::span<const std::uint32_t> code) const {
     auto target = Target();
     target.float32FlushToZero = state->float32FlushToZero;
     if (waveSize == 32u && state->computeWave32) target.subgroupSize = 32u;
-    if (programAddress != 0) target.leanOverhead = Graphics::LeanShaderVariant::Overhead(programAddress);
+    const auto comparisonPass = GenericComparisonPassIndex();
+    target.genericCompute = comparisonPass >= 0 ? comparisonPass == 1 && GenericComparisonSecondPassGeneric() : GenericComputeFor(code, programAddress);
+    if (programAddress != 0 && !target.genericCompute) target.leanOverhead = Graphics::LeanShaderVariant::Overhead(programAddress) | Graphics::LeanShaderVariant::CodegenParts(programAddress);
+    if (programAddress != 0 && waveSize == 32u) target.leanOverhead |= Graphics::LeanShaderVariant::WorkgroupMergeParts(programAddress);
     return target;
 }
 
@@ -5797,6 +6103,11 @@ bool VulkanDevice::SettleDrawTargetsUnlocked(const Graphics::State& graphics) {
     return Graphics::SettleClearedHtileUnlocked(state->context, *graphics.depth);
 }
 
+bool VulkanDevice::SettleDrawTargetsHeld(const Graphics::State& graphics) {
+    if (!state->contextReady || !graphics.depth) return false;
+    return Graphics::SettleClearedHtileHeld(state->context, *graphics.depth);
+}
+
 std::vector<std::uint32_t> VulkanDevice::DrawContentKey(const Graphics::State& graphics, const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> shaders) const {
     if (!state->contextReady) return {};
     return Graphics::DrawResourceContentKey(state->context, graphics, draw, shaders);
@@ -5940,6 +6251,60 @@ PresyncCounters& Presyncs() {
     return counters;
 }
 
+struct PresyncWait {
+    std::uint64_t count = 0;
+    std::uint64_t us = 0;
+};
+
+struct PresyncWaits {
+    std::mutex mutex;
+    std::map<std::string, PresyncWait> waits;
+};
+
+PresyncWaits& presyncWaits() {
+    static auto* waits = new PresyncWaits();
+    return *waits;
+}
+
+std::string presyncWaitKey(const Graphics::Recorder& recorder, const Graphics::PresyncSurface& surface) {
+    const auto writes = recorder.PendingWritesOver(surface.address, static_cast<std::size_t>(surface.bytes));
+    const Graphics::Recorder::PendingWrite* newest = nullptr;
+    for (const auto& write : writes) {
+        if (!write.done && (newest == nullptr || write.note > newest->note)) newest = &write;
+    }
+    const char* size = surface.bytes <= 65536u ? "<=64K" : surface.bytes <= 1048576u ? "<=1M" : surface.bytes <= 16777216u ? "<=16M" : ">16M";
+    char text[192];
+    if (newest == nullptr) std::snprintf(text, sizeof(text), "%s fmt %u %s, writer done", Graphics::PresyncReasonName(surface.reason), surface.format, size);
+    else std::snprintf(text, sizeof(text), "%s fmt %u %s, %s q0x%x program 0x%llx", Graphics::PresyncReasonName(surface.reason), surface.format, size, newest->value == Graphics::Recorder::ReachValue ? "reach" : newest->source.shader ? "shader" : "other", newest->queue, static_cast<unsigned long long>(newest->source.program));
+    return text;
+}
+
+void notePresyncWait(const std::string& key, std::uint64_t us) {
+    auto& shared = presyncWaits();
+    std::lock_guard lock(shared.mutex);
+    auto& wait = shared.waits[key];
+    ++wait.count;
+    wait.us += us;
+}
+
+std::string takePresyncWaits() {
+    std::vector<std::pair<std::string, PresyncWait>> waits;
+    {
+        auto& shared = presyncWaits();
+        std::lock_guard lock(shared.mutex);
+        waits.assign(shared.waits.begin(), shared.waits.end());
+        shared.waits.clear();
+    }
+    std::sort(waits.begin(), waits.end(), [](const auto& a, const auto& b) { return a.second.us > b.second.us; });
+    std::string text;
+    for (std::size_t index = 0; index < waits.size() && index < 10u; ++index) {
+        char part[48];
+        std::snprintf(part, sizeof(part), ": %llu/%.0fms]", static_cast<unsigned long long>(waits[index].second.count), static_cast<double>(waits[index].second.us) / 1000.0);
+        text += " [" + waits[index].first + part;
+    }
+    return text;
+}
+
 // A cached object's Revalidate collects the write watch over its surfaces under the mutex; the
 // walk is made before the lock instead, so those collects are memo hits (as stage A's precollect
 // does for a build). APS5_NO_CACHED_PRECOLLECT=1 leaves the walks under the lock.
@@ -5958,6 +6323,206 @@ bool NoPresync() {
 bool SyncEachDispatch() {
     static const bool syncEachDispatch = std::getenv("APS5_SYNC_DISPATCH") != nullptr;
     return syncEachDispatch;
+}
+
+std::unordered_set<std::uint64_t> ProgramList(const char* name) {
+    std::unordered_set<std::uint64_t> parsed;
+    const char* text = std::getenv(name);
+    if (text == nullptr) return parsed;
+    const std::string_view list(text);
+    std::size_t position = 0;
+    while (position < list.size()) {
+        const auto end = std::min(list.find(',', position), list.size());
+        const auto item = list.substr(position, end - position);
+        std::uint64_t address = 0;
+        const auto [last, error] = std::from_chars(item.data(), item.data() + item.size(), address, 16);
+        if (item.empty() || error != std::errc{} || last != item.data() + item.size()) throw std::runtime_error(std::string(name) + " must be comma-separated hex program addresses");
+        parsed.insert(address);
+        position = end + 1;
+    }
+    return parsed;
+}
+
+bool SyncLeaseProgram(std::uint64_t program, const Graphics::ShaderResources& resources) {
+    static const std::unordered_set<std::uint64_t> detailed = ProgramList("APS5_TRACE_LEASE_DETAIL");
+    if (detailed.contains(program)) {
+        std::fprintf(stderr, "[lease-detail] program 0x%llx: completion %d copied writes %d gpu copies %d host gpu copies %d staged copies %d reusable %d space held %d bda read-only %d\n", static_cast<unsigned long long>(program), resources.NeedsCompletion(), resources.HasCopiedWrites(), resources.HasGpuCopies(), resources.HasHostGpuCopies(), resources.HasStagedCopies(), resources.Reusable(), resources.SpaceHeld(), resources.BdaReadOnly());
+    }
+    static const std::unordered_set<std::uint64_t> programs = ProgramList("APS5_SYNC_LEASE_PROGRAMS");
+    static const bool trace = std::getenv("APS5_TRACE_LEASE_DISPATCHES") != nullptr;
+    if (trace) {
+        static std::mutex mutex;
+        static std::unordered_set<std::uint64_t> seen;
+        std::lock_guard lock(mutex);
+        if (seen.insert(program).second) std::fprintf(stderr, "[lease-dispatch] program 0x%llx\n", static_cast<unsigned long long>(program));
+    }
+    return programs.contains(program);
+}
+
+void TraceInputRace(const Graphics::Context& context, Graphics::Recorder& recorder, VkCommandBuffer commands, const Graphics::ShaderResources& resources, std::uint64_t program, const Graphics::HostImport* argumentImport, std::uint64_t arguments) {
+    static const std::unordered_set<std::uint64_t> traced = ProgramList("APS5_TRACE_INPUT_RACE");
+    if (!traced.contains(program)) return;
+    static std::mutex mutex;
+    static std::unordered_map<std::uint64_t, std::uint32_t> counts;
+    std::uint32_t ordinal = 0;
+    static std::uint32_t sequence = 0;
+    {
+        std::lock_guard lock(mutex);
+        ordinal = counts[program]++;
+        if (ordinal < 16u) std::fprintf(stderr, "[input-race] sequence %u: program 0x%llx #%u\n", sequence++, static_cast<unsigned long long>(program), ordinal);
+    }
+    if (ordinal >= 16u) return;
+    auto snapshots = std::make_shared<std::vector<Graphics::GuestBufferMemory::InputSnapshot>>();
+    resources.RecordInputSnapshots(context, commands, *snapshots, std::uint64_t{4} << 20u);
+    if (argumentImport != nullptr && arguments != 0) {
+        Graphics::GuestBufferMemory::InputSnapshot snapshot;
+        snapshot.begin = arguments;
+        snapshot.bytes = 12;
+        snapshot.recorded.resize(12);
+        if (GuestMemory::Accessible(reinterpret_cast<const void*>(arguments), 12)) std::memcpy(snapshot.recorded.data(), reinterpret_cast<const void*>(arguments), 12);
+        snapshot.gpu = std::make_shared<Graphics::Buffer>(context, 12, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        Graphics::CopyBuffer(context, commands, argumentImport->buffer, Graphics::HostImportOffset(*argumentImport, arguments), snapshot.gpu->Handle(), 0, 12);
+        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+        snapshots->push_back(std::move(snapshot));
+    }
+    struct TextureSnapshot {
+        std::uint64_t address = 0;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        std::uint32_t format = 0;
+        bool storageView = false;
+        int copyKind = 0;
+        int layout = 0;
+        std::shared_ptr<Graphics::Buffer> gpu;
+    };
+    auto textures = std::make_shared<std::vector<TextureSnapshot>>();
+    static const bool windowed = std::getenv("APS5_TRACE_INPUT_RACE_RANGE") != nullptr;
+    for (const auto& texture : resources.SampledTextures()) {
+        if (texture == nullptr || windowed) continue;
+        const bool storageView = texture->ViewsStorageImage();
+        const auto& described = storageView ? texture->StorageSource()->Descriptor() : texture->SourceDescriptor();
+        const VkImage image = storageView ? texture->StorageSource()->Image() : texture->SampledImage();
+        const VkImageLayout layout = storageView ? VK_IMAGE_LAYOUT_GENERAL : texture->Layout();
+        if (image == VK_NULL_HANDLE || described.width == 0 || described.height == 0 || described.width > 4096 || described.height > 4096) continue;
+        const auto format = texture->ViewFormat();
+        const bool depth = format == VK_FORMAT_D16_UNORM || format == VK_FORMAT_D32_SFLOAT || format == VK_FORMAT_D24_UNORM_S8_UINT || format == VK_FORMAT_D32_SFLOAT_S8_UINT || format == VK_FORMAT_D16_UNORM_S8_UINT || format == VK_FORMAT_X8_D24_UNORM_PACK32;
+        TextureSnapshot snapshot;
+        snapshot.address = described.baseAddress;
+        snapshot.width = described.width;
+        snapshot.height = described.height;
+        snapshot.format = described.format;
+        snapshot.storageView = storageView;
+        snapshot.copyKind = static_cast<int>(texture->CopyKind());
+        snapshot.layout = static_cast<int>(layout);
+        const VkDeviceSize bytes = static_cast<VkDeviceSize>(described.width) * described.height * 16u;
+        snapshot.gpu = std::make_shared<Graphics::Buffer>(context, static_cast<std::size_t>(bytes), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        std::memset(snapshot.gpu->Bytes().data(), 0, static_cast<std::size_t>(bytes));
+        VkImageMemoryBarrier toGeneral{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        toGeneral.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        toGeneral.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        toGeneral.oldLayout = layout;
+        toGeneral.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        toGeneral.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toGeneral.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toGeneral.image = image;
+        toGeneral.subresourceRange = {static_cast<VkImageAspectFlags>(depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), 0, 1, 0, 1};
+        const auto barrier = context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+        barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toGeneral);
+        VkBufferImageCopy region{};
+        region.imageSubresource = {toGeneral.subresourceRange.aspectMask, 0, 0, 1};
+        region.imageExtent = VkExtent3D{static_cast<std::uint32_t>(described.width), static_cast<std::uint32_t>(described.height), 1u};
+        context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, image, VK_IMAGE_LAYOUT_GENERAL, snapshot.gpu->Handle(), 1, &region);
+        VkImageMemoryBarrier back = toGeneral;
+        back.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        back.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        back.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        back.newLayout = layout;
+        barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &back);
+        textures->push_back(std::move(snapshot));
+    }
+    std::string images;
+    for (const auto& texture : resources.SampledTextures()) {
+        if (texture == nullptr) continue;
+        char text[96];
+        std::snprintf(text, sizeof(text), " sampled %p%s", static_cast<void*>(texture->ViewsStorageImage() ? texture->StorageSource()->Image() : texture->SampledImage()), texture->ViewsStorageImage() ? "(storage)" : "");
+        images += text;
+    }
+    for (const auto& [image, written] : resources.StorageImages()) {
+        char text[64];
+        std::snprintf(text, sizeof(text), " storage %p%s", static_cast<void*>(image), written ? "(written)" : "");
+        images += text;
+    }
+    std::fprintf(stderr, "[input-race] program 0x%llx #%u: %zu inputs and %zu textures snapshotted at record time and on the GPU before the dispatch; images:%s\n", static_cast<unsigned long long>(program), ordinal, snapshots->size(), textures->size(), images.c_str());
+    recorder.OnComplete([textures, program, ordinal] {
+        for (const auto& snapshot : *textures) {
+            const auto bytes = snapshot.gpu->Bytes();
+            std::uint64_t ordered = 0xcbf29ce484222325ull;
+            std::size_t nonzero = 0;
+            for (std::size_t index = 0; index + 4u <= bytes.size(); index += 4u) {
+                std::uint32_t word = 0;
+                std::memcpy(&word, bytes.data() + index, 4);
+                ordered = (ordered ^ word) * 0x100000001b3ull;
+                nonzero += word != 0u;
+            }
+            std::fprintf(stderr, "[input-race] program 0x%llx #%u texture 0x%llx %ux%u format %u (%s, copy kind %d, layout %d): GPU-time hash %016llx, %zu nonzero words\n", static_cast<unsigned long long>(program), ordinal, static_cast<unsigned long long>(snapshot.address), snapshot.width, snapshot.height, snapshot.format, snapshot.storageView ? "storage view" : "own image", snapshot.copyKind, snapshot.layout, static_cast<unsigned long long>(ordered), nonzero);
+        }
+    });
+    recorder.OnComplete([snapshots, program, ordinal] {
+        for (const auto& snapshot : *snapshots) {
+            const auto gpu = snapshot.gpu->Bytes();
+            const auto words = static_cast<std::size_t>(snapshot.bytes / 4u);
+            std::size_t recordedDiffer = 0;
+            std::size_t laterDiffer = 0;
+            std::size_t first = words;
+            std::uint32_t recordedWord = 0;
+            std::uint32_t gpuWord = 0;
+            const bool readable = GuestMemory::Accessible(reinterpret_cast<const void*>(snapshot.begin), static_cast<std::size_t>(snapshot.bytes));
+            std::uint64_t ordered = 0xcbf29ce484222325ull;
+            std::uint64_t bag = 0;
+            for (std::size_t index = 0; index < words; ++index) {
+                std::uint32_t seen = 0;
+                std::memcpy(&seen, gpu.data() + index * 4u, 4);
+                ordered = (ordered ^ seen) * 0x100000001b3ull;
+                const std::uint64_t mixed = (seen + 0x9e3779b97f4a7c15ull) * 0xbf58476d1ce4e5b9ull;
+                bag += mixed ^ (mixed >> 31u);
+                if (!snapshot.recorded.empty()) {
+                    std::uint32_t before = 0;
+                    std::memcpy(&before, snapshot.recorded.data() + index * 4u, 4);
+                    if (before != seen) {
+                        if (recordedDiffer++ == 0) {
+                            first = index;
+                            recordedWord = before;
+                            gpuWord = seen;
+                        }
+                    }
+                }
+                if (readable) {
+                    std::uint32_t now = 0;
+                    std::memcpy(&now, reinterpret_cast<const std::byte*>(snapshot.begin) + index * 4u, 4);
+                    if (now != seen) ++laterDiffer;
+                }
+            }
+            std::fprintf(stderr, "[input-race] program 0x%llx #%u range 0x%llx+0x%llx (%s): GPU-time hash %016llx/%016llx, differs from record-time in %zu of %zu words%s, completion-time differs from GPU-time in %zu\n", static_cast<unsigned long long>(program), ordinal, static_cast<unsigned long long>(snapshot.begin), static_cast<unsigned long long>(snapshot.bytes), snapshot.copied ? "gpu copy" : "in place", static_cast<unsigned long long>(ordered), static_cast<unsigned long long>(bag), recordedDiffer, words, snapshot.recorded.empty() ? " (not readable at record time)" : "", laterDiffer);
+            static const std::uint64_t dumpedRange = [] {
+                const char* text = std::getenv("APS5_TRACE_INPUT_RACE_DUMP");
+                return text != nullptr ? std::strtoull(text, nullptr, 16) : 0ull;
+            }();
+            if (dumpedRange != 0 && snapshot.begin == dumpedRange) {
+                char path[128];
+                std::snprintf(path, sizeof(path), "dump-%llx-%u-%llx-gpu.bin", static_cast<unsigned long long>(program), ordinal, static_cast<unsigned long long>(snapshot.begin));
+                std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(gpu.data()), static_cast<std::streamsize>(snapshot.bytes));
+            }
+            if (recordedDiffer != 0) {
+                std::fprintf(stderr, "[input-race]   first difference at +0x%zx: record-time 0x%08x, GPU-time 0x%08x\n", first * 4u, recordedWord, gpuWord);
+                char path[128];
+                std::snprintf(path, sizeof(path), "input-%llx-%u-%llx-gpu.bin", static_cast<unsigned long long>(program), ordinal, static_cast<unsigned long long>(snapshot.begin));
+                std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(gpu.data()), static_cast<std::streamsize>(snapshot.bytes));
+                std::snprintf(path, sizeof(path), "input-%llx-%u-%llx-record.bin", static_cast<unsigned long long>(program), ordinal, static_cast<unsigned long long>(snapshot.begin));
+                std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(snapshot.recorded.data()), static_cast<std::streamsize>(snapshot.bytes));
+            }
+        }
+    });
 }
 
 bool UndeclaredWriteTrace() {
@@ -6075,6 +6640,155 @@ void WatchMemory(std::uint64_t programAddress) {
         std::ofstream(name, std::ios::binary).write(reinterpret_cast<const char*>(history[i].second.data()), static_cast<std::streamsize>(history[i].second.size()));
     }
     std::fprintf(stderr, "[watch] loop guard tripped: %zu contents written (watch_*.bin, oldest first)\n", history.size());
+}
+
+struct GenericComparisonRange {
+    std::uint64_t begin = 0;
+    std::vector<std::uint8_t> bytes;
+};
+
+struct GenericComparisonPass {
+    std::vector<std::uint64_t> variants;
+    std::size_t words = 0;
+    std::vector<GenericComparisonRange> before;
+    std::vector<GenericComparisonRange> after;
+    std::vector<GenericComparisonRange> imagesBefore;
+    std::vector<GenericComparisonRange> imagesAfter;
+};
+
+struct GenericComparisonState {
+    int pass = -1;
+    std::array<GenericComparisonPass, 2> passes;
+};
+
+GenericComparisonState& GenericComparisonThread() {
+    thread_local GenericComparisonState* state = nullptr;
+    if (state == nullptr) state = new GenericComparisonState();
+    return *state;
+}
+
+int GenericComparisonPassIndex() {
+    return VulkanDevice::GenericComparison() ? GenericComparisonThread().pass : -1;
+}
+
+void CopyWrittenRanges(const Graphics::ShaderResources& resources, std::vector<GenericComparisonRange>& out) {
+    constexpr std::uint64_t largest = std::uint64_t{1} << 28u;
+    for (const auto& [begin, end] : resources.GpuWrites()) {
+        if (end <= begin || end - begin > largest || !GuestMemory::Accessible(reinterpret_cast<const void*>(begin), static_cast<std::size_t>(end - begin))) continue;
+        const auto* data = reinterpret_cast<const std::uint8_t*>(begin);
+        out.push_back({begin, std::vector<std::uint8_t>(data, data + (end - begin))});
+    }
+}
+
+void TraceProgramBindings(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress) {
+    static const std::string traced = [] { const char* value = std::getenv("APS5_TRACE_PROGRAM_BINDINGS"); return value != nullptr ? std::string(value) : std::string(); }();
+    if (traced.empty()) return;
+    char program[32];
+    std::snprintf(program, sizeof(program), "%llx", static_cast<unsigned long long>(programAddress));
+    if (traced.find(program) == std::string::npos) return;
+    std::string text = std::string("[program-bindings] program ") + program + " words " + std::to_string(shader.spirv.size());
+    for (const auto& constant : shader.specialization) text += " spec " + std::to_string(constant.id) + "=" + std::to_string(constant.value);
+    for (const auto& binding : shader.bindings) {
+        text += " | binding " + std::to_string(binding.binding) + " role " + std::to_string(static_cast<int>(binding.role)) + " count " + std::to_string(binding.count) + ":";
+        char word[12];
+        for (std::size_t index = 0; index < binding.guestDescriptor.size() && index < 512u; ++index) {
+            std::snprintf(word, sizeof(word), " %08x", binding.guestDescriptor[index]);
+            text += word;
+        }
+    }
+    std::fprintf(stderr, "%s\n", text.c_str());
+}
+
+void NoteGenericComparisonBefore(const Graphics::ShaderResources& resources) {    if (!VulkanDevice::GenericComparison()) return;
+    auto& state = GenericComparisonThread();
+    if (state.pass < 0) return;
+    CopyWrittenRanges(resources, state.passes[static_cast<std::size_t>(state.pass)].before);
+}
+
+void NoteGenericComparisonAfter(const ShaderRecompiler::RecompileResult& shader, const Graphics::ShaderResources& resources, std::uint64_t programAddress) {
+    if (!VulkanDevice::GenericComparison()) return;
+    auto& state = GenericComparisonThread();
+    if (state.pass < 0) return;
+    auto& pass = state.passes[static_cast<std::size_t>(state.pass)];
+    pass.variants.push_back(shader.PipelineVariantId());
+    static const std::string described = [] { const char* value = std::getenv("APS5_DUMP_DISPATCH_WRITES"); return value != nullptr ? std::string(value) : std::string(); }();
+    char program[32];
+    std::snprintf(program, sizeof(program), "%llx", static_cast<unsigned long long>(programAddress));
+    if (!described.empty() && described.find(program) != std::string::npos) {
+        std::string text = "[generic-compare-bindings] pass " + std::to_string(state.pass) + " program " + program;
+        for (const auto& constant : shader.specialization) text += " spec " + std::to_string(constant.id) + "=" + std::to_string(constant.value);
+        for (const auto& binding : shader.bindings) {
+            text += " | binding " + std::to_string(binding.binding) + " role " + std::to_string(static_cast<int>(binding.role)) + " count " + std::to_string(binding.count) + ":";
+            char word[12];
+            for (std::size_t index = 0; index < binding.guestDescriptor.size() && index < 512u; ++index) {
+                std::snprintf(word, sizeof(word), " %08x", binding.guestDescriptor[index]);
+                text += word;
+            }
+        }
+        std::fprintf(stderr, "%s\n", text.c_str());
+    }
+    pass.words += shader.spirv.size();
+    CopyWrittenRanges(resources, pass.after);
+}
+
+void CopyWrittenImages(GenericComparisonPass& pass) {
+    for (const auto& image : pass.imagesBefore) Graphics::StorageTexture::FlushPending(image.begin, image.bytes.size(), nullptr, "generic comparison");
+    for (const auto& image : pass.imagesBefore) {
+        if (!GuestMemory::Accessible(reinterpret_cast<const void*>(image.begin), image.bytes.size())) continue;
+        const auto* data = reinterpret_cast<const std::uint8_t*>(image.begin);
+        pass.imagesAfter.push_back({image.begin, std::vector<std::uint8_t>(data, data + image.bytes.size())});
+    }
+}
+
+void NoteGenericComparisonPending(std::uint64_t address, std::size_t bytes) {
+    auto& state = GenericComparisonThread();
+    if (state.pass < 0 || bytes == 0u || bytes > (std::size_t{1} << 28u) || !GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes)) return;
+    auto& images = state.passes[static_cast<std::size_t>(state.pass)].imagesBefore;
+    if (std::ranges::any_of(images, [&](const GenericComparisonRange& other) { return other.begin == address && other.bytes.size() == bytes; })) return;
+    const auto* data = reinterpret_cast<const std::uint8_t*>(address);
+    images.push_back({address, std::vector<std::uint8_t>(data, data + bytes)});
+}
+
+void TraceDispatchWrites(std::uint64_t programAddress, std::uint64_t variant, const Graphics::ShaderResources& resources) {
+    static const bool enabled = [] {
+        if (std::getenv("APS5_TRACE_DISPATCH_WRITES") == nullptr) return false;
+        if (!SyncEachDispatch()) throw std::runtime_error("APS5_TRACE_DISPATCH_WRITES needs APS5_SYNC_DISPATCH=1");
+        return true;
+    }();
+    if (!enabled) return;
+    constexpr std::uint64_t largest = std::uint64_t{1} << 28u;
+    static std::atomic<std::uint64_t> ordinal{0};
+    const auto index = ordinal.fetch_add(1, std::memory_order_relaxed);
+    std::string line = "[dispatch-writes] " + std::to_string(index);
+    char text[96];
+    std::snprintf(text, sizeof(text), " program 0x%llx variant 0x%llx:", static_cast<unsigned long long>(programAddress), static_cast<unsigned long long>(variant));
+    line += text;
+    static const std::string dumped = [] { const char* value = std::getenv("APS5_DUMP_DISPATCH_WRITES"); return value != nullptr ? std::string(value) : std::string(); }();
+    char program[32];
+    std::snprintf(program, sizeof(program), "%llx", static_cast<unsigned long long>(programAddress));
+    const bool dump = !dumped.empty() && dumped.find(program) != std::string::npos;
+    for (const auto& [begin, end] : resources.GpuWrites()) {
+        if (dump && end - begin <= largest && GuestMemory::Accessible(reinterpret_cast<const void*>(begin), static_cast<std::size_t>(end - begin))) {
+            char path[96];
+            std::snprintf(path, sizeof(path), "writes-%llu-%llx.bin", static_cast<unsigned long long>(index), static_cast<unsigned long long>(begin));
+            std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(begin), static_cast<std::streamsize>(end - begin));
+        }
+        const auto bytes = end - begin;
+        if (bytes > largest || !GuestMemory::Accessible(reinterpret_cast<const void*>(begin), static_cast<std::size_t>(bytes))) {
+            std::snprintf(text, sizeof(text), " 0x%llx+0x%llx=unhashed", static_cast<unsigned long long>(begin), static_cast<unsigned long long>(bytes));
+        } else {
+            std::uint64_t bag = 0;
+            for (std::uint64_t offset = 0; offset + 4u <= bytes; offset += 4u) {
+                std::uint32_t word = 0;
+                std::memcpy(&word, reinterpret_cast<const void*>(begin + offset), sizeof(word));
+                std::uint64_t mixed = (word + 0x9e3779b97f4a7c15ull) * 0xbf58476d1ce4e5b9ull;
+                bag += mixed ^ (mixed >> 31u);
+            }
+            std::snprintf(text, sizeof(text), " 0x%llx+0x%llx=%016llx/%016llx", static_cast<unsigned long long>(begin), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(HashGuestBytes(begin, static_cast<std::size_t>(bytes))), static_cast<unsigned long long>(bag));
+        }
+        line += text;
+    }
+    std::fprintf(stderr, "%s\n", line.c_str());
 }
 
 // The [dispatch] phases for indirect dispatches alone, every 10 s on an [indirect] line: what the
@@ -6416,6 +7130,120 @@ bool VulkanDevice::VerifyRecipes() {
     return verifyRecipe;
 }
 
+bool VulkanDevice::GenericComparison() {
+    static const bool enabled = [] {
+        if (std::getenv("APS5_COMPARE_GENERIC_COMPUTE") == nullptr) return false;
+        if (!SyncEachDispatch()) throw std::runtime_error("APS5_COMPARE_GENERIC_COMPUTE needs APS5_SYNC_DISPATCH=1");
+        return true;
+    }();
+    return enabled;
+}
+
+void VulkanDevice::BeginGenericComparisonPass(bool generic) {
+    auto& state = GenericComparisonThread();
+    state.pass = generic ? 1 : 0;
+    state.passes[static_cast<std::size_t>(state.pass)] = {};
+    GuestMemory::SetThreadPendingObserver(&NoteGenericComparisonPending);
+}
+
+void VulkanDevice::RestoreGenericComparisonInputs() {
+    auto& state = GenericComparisonThread();
+    CopyWrittenImages(state.passes[0]);
+    auto before = state.passes[0].before;
+    before.insert(before.end(), state.passes[0].imagesBefore.begin(), state.passes[0].imagesBefore.end());
+    for (auto range = before.rbegin(); range != before.rend(); ++range) {
+        if (!GuestMemory::Accessible(reinterpret_cast<const void*>(range->begin), range->bytes.size())) continue;
+        std::memcpy(reinterpret_cast<void*>(range->begin), range->bytes.data(), range->bytes.size());
+        GuestMemory::MarkPossiblyWritten(range->begin, range->bytes.size());
+    }
+}
+
+void VulkanDevice::FinishGenericComparison(std::uint64_t programAddress) {
+    auto& state = GenericComparisonThread();
+    state.pass = -1;
+    GuestMemory::SetThreadPendingObserver(nullptr);
+    if (programAddress == 0) return;
+    CopyWrittenImages(state.passes[1]);
+    for (auto& pass : state.passes) {
+        pass.before.insert(pass.before.end(), pass.imagesBefore.begin(), pass.imagesBefore.end());
+        pass.after.insert(pass.after.end(), pass.imagesAfter.begin(), pass.imagesAfter.end());
+    }
+    static std::atomic<std::uint64_t> ordinal{0};
+    static const std::string dumped = [] { const char* value = std::getenv("APS5_DUMP_DISPATCH_WRITES"); return value != nullptr ? std::string(value) : std::string(); }();
+    const auto index = ordinal.fetch_add(1, std::memory_order_relaxed);
+    const auto& specialized = state.passes[0];
+    const auto& generic = state.passes[1];
+    char text[160];
+    std::snprintf(text, sizeof(text), "[generic-compare] %llu program 0x%llx specialized %zu words generic %zu words:", static_cast<unsigned long long>(index), static_cast<unsigned long long>(programAddress), specialized.words, generic.words);
+    std::string line = text;
+    if (specialized.after.empty() && generic.after.empty()) {
+        std::fprintf(stderr, "%s %s\n", line.c_str(), specialized.variants.empty() || generic.variants.empty() ? "not dispatched" : "no written range");
+        return;
+    }
+    char program[32];
+    std::snprintf(program, sizeof(program), "%llx", static_cast<unsigned long long>(programAddress));
+    const bool dump = !dumped.empty() && dumped.find(program) != std::string::npos;
+    const auto writeFile = [&](const char* kind, const GenericComparisonRange& range) {
+        char path[96];
+        std::snprintf(path, sizeof(path), "compare-%llu-%llx-%s.bin", static_cast<unsigned long long>(index), static_cast<unsigned long long>(range.begin), kind);
+        std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(range.bytes.data()), static_cast<std::streamsize>(range.bytes.size()));
+    };
+    std::size_t same = 0;
+    std::size_t permuted = 0;
+    std::size_t differing = 0;
+    std::string details;
+    for (const auto& range : specialized.after) {
+        const auto found = std::ranges::find_if(generic.after, [&](const GenericComparisonRange& other) { return other.begin == range.begin && other.bytes.size() == range.bytes.size(); });
+        if (found == generic.after.end()) {
+            std::snprintf(text, sizeof(text), " 0x%llx+0x%zx=only-specialized", static_cast<unsigned long long>(range.begin), range.bytes.size());
+            details += text;
+            ++differing;
+            continue;
+        }
+        const auto inputs = std::ranges::find_if(specialized.before, [&](const GenericComparisonRange& other) { return other.begin == range.begin && other.bytes.size() == range.bytes.size(); });
+        const auto genericInputs = std::ranges::find_if(generic.before, [&](const GenericComparisonRange& other) { return other.begin == range.begin && other.bytes.size() == range.bytes.size(); });
+        const bool restored = inputs != specialized.before.end() && genericInputs != generic.before.end() && inputs->bytes == genericInputs->bytes;
+        if (range.bytes == found->bytes) {
+            ++same;
+            continue;
+        }
+        std::vector<std::uint32_t> left(range.bytes.size() / 4u);
+        std::vector<std::uint32_t> right(left.size());
+        std::memcpy(left.data(), range.bytes.data(), left.size() * 4u);
+        std::memcpy(right.data(), found->bytes.data(), right.size() * 4u);
+        std::size_t first = left.size();
+        std::size_t count = 0;
+        for (std::size_t word = 0; word < left.size(); ++word) {
+            if (left[word] == right[word]) continue;
+            if (first == left.size()) first = word;
+            ++count;
+        }
+        std::ranges::sort(left);
+        std::ranges::sort(right);
+        const bool permutation = left == right;
+        ++(permutation ? permuted : differing);
+        std::snprintf(text, sizeof(text), " 0x%llx+0x%zx=%s(%zu dwords from +0x%zx%s)", static_cast<unsigned long long>(range.begin), range.bytes.size(), permutation ? "permuted" : "differs", count, first * 4u, restored ? "" : ", inputs not restored");
+        details += text;
+        if (dump) {
+            if (inputs != specialized.before.end()) writeFile("before", *inputs);
+            writeFile("specialized", range);
+            writeFile("generic", *found);
+        }
+    }
+    for (const auto& range : generic.after) {
+        if (std::ranges::find_if(specialized.after, [&](const GenericComparisonRange& other) { return other.begin == range.begin && other.bytes.size() == range.bytes.size(); }) != specialized.after.end()) continue;
+        std::snprintf(text, sizeof(text), " 0x%llx+0x%zx=only-generic", static_cast<unsigned long long>(range.begin), range.bytes.size());
+        details += text;
+        ++differing;
+    }
+    std::fprintf(stderr, "%s %zu same, %zu permuted, %zu differ%s\n", line.c_str(), same, permuted, differing, details.c_str());
+    for (const auto& range : specialized.after) {
+        if (!GuestMemory::Accessible(reinterpret_cast<const void*>(range.begin), range.bytes.size())) continue;
+        std::memcpy(reinterpret_cast<void*>(range.begin), range.bytes.data(), range.bytes.size());
+        GuestMemory::MarkPossiblyWritten(range.begin, range.bytes.size());
+    }
+}
+
 namespace {
 
 std::atomic<std::uint64_t> indirectArgumentsFromWriters{0};
@@ -6500,6 +7328,8 @@ std::uint64_t VulkanDevice::presync(std::span<const Graphics::PresyncSurface> su
     }
     std::uint64_t serial = 0;
     bool texelsPending = false;
+    std::uint64_t verifyTicket = 0;
+    std::string waitedKey;
     if (overlaps) {
         // No reap here (SubmitAndEpoch's would run completions, which a compute worker must not do
         // on queue 0's behalf, see SubmitRecorded): the dispatch reaps after the wait.
@@ -6507,29 +7337,38 @@ std::uint64_t VulkanDevice::presync(std::span<const Graphics::PresyncSurface> su
         std::lock_guard lock(GuestMemory::GpuMutex());
         if (state->recorder) {
             bool open = false;
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> waitedRanges;
             for (const auto& surface : surfaces) {
                 const auto bytes = static_cast<std::size_t>(surface.bytes);
                 if (surface.dccKeys && !Graphics::DccKeyWriterNeedsSync(surface.address, bytes)) continue;
+                if (Graphics::Recorder::UnsafeReachSkip() && !state->recorder->PendingStoreOverlaps(surface.address, bytes)) continue;
                 const auto info = state->recorder->DescribePendingWrite(surface.address, bytes);
                 if (!info.has_value()) continue;
+                if (profile && waitedKey.empty()) waitedKey = presyncWaitKey(*state->recorder, surface);
                 open = open || info->open;
                 serial = std::max(serial, info->serial);
                 texelsPending = texelsPending || !surface.dccKeys;
+                if (Graphics::Recorder::VerifiesWaitedWrites()) waitedRanges.emplace_back(surface.address, surface.address + bytes);
             }
             if (open) serial = state->recorder->SubmitAndEpoch();
+            if (serial != 0 && !waitedRanges.empty()) verifyTicket = state->recorder->NoteWaitedWrites(texelsPending ? Graphics::Recorder::WaitedWriteSite::PresyncTexels : Graphics::Recorder::WaitedWriteSite::PresyncKeys, waitedRanges, serial);
         }
     }
     if (serial != 0) {
         const auto waitStart = std::chrono::steady_clock::now();
         WaitRecorded(serial);
+        if (verifyTicket != 0) Graphics::Recorder::TimeWaitedWrites(verifyTicket, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waitStart).count());
         counters.presyncs.fetch_add(1, std::memory_order_relaxed);
         if (!texelsPending) counters.keyWaits.fetch_add(1, std::memory_order_relaxed);
-        counters.waitedUs.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - waitStart).count()), std::memory_order_relaxed);
+        const auto waitedUs = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - waitStart).count());
+        counters.waitedUs.fetch_add(waitedUs, std::memory_order_relaxed);
+        if (profile && !waitedKey.empty()) notePresyncWait(waitedKey, waitedUs);
     }
     if (profile) {
         const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
         auto last = counters.lastReport.load();
         if (nowMs - last >= 10000 && counters.lastReport.compare_exchange_strong(last, nowMs)) {
+            if (const auto waits = takePresyncWaits(); !waits.empty()) AgcDriver::ProfilePrint_nid_no_patch("[presync] waits by the first waited surface (10 s; why its lookup reads on the CPU, format, size, newest unfinished writer; count/ms):%s\n", waits.c_str());
             const auto keyWaitCounts = Graphics::KeyWaitCounts();
             AgcDriver::ProfilePrint_nid_no_patch("[presync] %llu dispatches checked, %llu pre-syncs waited %.0f ms (cumulative); key ranges %llu checked, %llu pre-syncs that only the keys required; WaitForKeyWriters %llu calls: %llu without a pending writer, %llu known keys, %llu fills leaving uncompressed, %llu synced\n", static_cast<unsigned long long>(counters.checked.load()), static_cast<unsigned long long>(counters.presyncs.load()), counters.waitedUs.load() / 1000.0, static_cast<unsigned long long>(counters.keyChecks.load()), static_cast<unsigned long long>(counters.keyWaits.load()), static_cast<unsigned long long>(keyWaitCounts.calls), static_cast<unsigned long long>(keyWaitCounts.noPending), static_cast<unsigned long long>(keyWaitCounts.known), static_cast<unsigned long long>(keyWaitCounts.fillsUncompressed), static_cast<unsigned long long>(keyWaitCounts.synced));
             AgcDriver::ProfilePrint_nid_no_patch("[key-waits] WaitForKeyWriters syncs by the newest key writer whose bytes no record names (cumulative): %s\n", Graphics::KeyWaitWritersText(6).c_str());
@@ -6996,7 +7835,8 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         pool = state->ScratchPoolFor(context, record.shader->program->Identity(), slotDwords, groups);
     }
     bool unordered = false;
-    const auto overlapQueue = Graphics::Recorder::TakeDispatchOrder(unordered);
+    bool ringUnordered = false;
+    const auto overlapQueue = Graphics::Recorder::TakeDispatchOrder(unordered, ringUnordered);
     const auto* groupLimit = state->properties.limits.maxComputeWorkGroupCount;
     using OverlapRefusal = Graphics::Recorder::OverlapRefusal;
     const auto overlapRefusal = split ? OverlapRefusal::SplitLanes
@@ -7022,7 +7862,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     VkAccessFlags covered = 0;
     bool overlapped = false;
     const std::array<const void*, 2> runOwners{record.resources.get(), resources.MemoryOwner()};
-    const auto commands = overlapCapable && unordered ? recorder.OverlapCommands(overlapQueue, runOwners, runAccesses, &covered, overlapped) : recorder.Commands(&covered);
+    const auto commands = overlapCapable && unordered ? recorder.OverlapCommands(overlapQueue, runOwners, runAccesses, &covered, overlapped, ringUnordered) : recorder.Commands(&covered);
     constexpr VkAccessFlags runLeadingCovered = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     if (overlapCapable && !overlapped && (covered & runLeadingCovered) != runLeadingCovered) covered = 0;
     if (record.shader->program->bindlessHeap) covered = 0;
@@ -7130,6 +7970,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         recorder.EndGpuTiming(timing);
         ++d.preBarriersRecorded;
     }
+    TraceInputRace(context, recorder, commands, resources, record.programAddress, argumentImport, record.arguments);
     VkBuffer indirectBuffer = argumentImport != nullptr ? argumentImport->buffer : copiedArguments != nullptr ? copiedArguments->Handle() : VK_NULL_HANDLE;
     VkDeviceSize indirectOffset = argumentImport != nullptr ? Graphics::HostImportOffset(*argumentImport, arguments) : 0;
     if (threadArguments != nullptr) {
@@ -7170,7 +8011,11 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         recorder.Keep(std::move(memory));
     }
     const bool storePages = record.objects->storePages && resources.StorePages();
-    context.BindComputePipeline(commands, storePages ? specializedComputePipeline(context, *record.shader->program, *record.objects, {0u, 0u, 0u}, true) : record.objects->pipeline);
+    const auto merge = record.objects->workgroupMerge;
+    const bool mergeSingle = merge != 0u && (argumentsOnGpu || record.x < merge);
+    const VkPipeline boundPipeline = storePages || mergeSingle ? specializedComputePipeline(context, *record.shader->program, *record.objects, {0u, 0u, 0u}, storePages, mergeSingle) : record.objects->pipeline;
+    context.BindComputePipeline(commands, boundPipeline);
+    if (context.pipelineExecutableInfo || Graphics::ProgramSpirvDumpDirectory_nid_no_patch() != nullptr) Graphics::NoteProgramPipelineStatistics_nid_no_patch(context, boundPipeline, record.programAddress != 0 ? record.programAddress : record.shader->program->variantId, *record.shader->program);
     if (record.bindings != nullptr) Graphics::Require(record.bindings->allocation.set != VK_NULL_HANDLE, "dispatch overlay has no descriptor set");
     if (record.bindings != nullptr) context.Resolved(&Graphics::DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, record.objects->layout, 0, 1, &record.bindings->allocation.set, 0, nullptr);
     else resources.Bind(commands, VK_PIPELINE_BIND_POINT_COMPUTE, record.objects->layout);
@@ -7190,7 +8035,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     static const bool reportingDispatch = LibcRunReportEnabled_nid_no_patch();
     if (reportingDispatch) recorder.NoteGuestWork(commands);
     else recorder.CountCommand(commands);
-    const auto gpuTiming = recorder.BeginGpuTiming((record.programAddress != 0 ? record.programAddress : record.shader->program->variantId) | (record.shader->program->leanOverhead != 0u ? Graphics::Recorder::LeanTimingFlag : 0u));
+    const auto gpuTiming = recorder.BeginGpuTiming((record.programAddress != 0 ? record.programAddress : record.shader->program->variantId) | ((record.shader->program->leanOverhead & ~ShaderRecompiler::BdaAbi::CodegenMergeMask) != 0u ? Graphics::Recorder::LeanTimingFlag : 0u));
     AgcDriver::FaultToken faultToken = 0;
     if (state->checkpointMarker != nullptr || state->bufferMarker != nullptr) {
         faultToken = AgcDriver::FaultTokenRing::Instance().Claim();
@@ -7264,6 +8109,19 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         }
     } else if (argumentsOnGpu) {
         context.Resolved(&Graphics::DeviceFunctions::cmdDispatchIndirect, "vkCmdDispatchIndirect")(commands, indirectBuffer, indirectOffset);
+    } else if (merge != 0u) {
+        if (record.x > limit[0] || record.y > limit[1] || record.z > limit[2]) {
+            char text[256];
+            std::snprintf(text, sizeof(text), "Vulkan dispatch: workgroup count %ux%ux%u of a merged-workgroup program exceeds device limits %ux%ux%u", record.x, record.y, record.z, limit[0], limit[1], limit[2]);
+            throw std::runtime_error(text);
+        }
+        const auto merged = record.x / merge;
+        const auto rest = record.x % merge;
+        if (merged != 0u && record.y != 0u && record.z != 0u) context.Resolved(&Graphics::DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, merged, record.y, record.z);
+        if (rest != 0u && record.y != 0u && record.z != 0u) {
+            if (!mergeSingle) context.BindComputePipeline(commands, specializedComputePipeline(context, *record.shader->program, *record.objects, {0u, 0u, 0u}, storePages, true));
+            context.Function<PFN_vkCmdDispatchBase>("vkCmdDispatchBase")(commands, merged * merge, 0, 0, rest, record.y, record.z);
+        }
     } else {
         if (record.x <= limit[0] && record.y <= limit[1] && record.z <= limit[2]) {
             context.Resolved(&Graphics::DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, record.x, record.y, record.z);
@@ -7295,7 +8153,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     if (overlapCapable) recorder.EndGpuTiming(gpuTiming);
     if (faultToken != 0 && state->bufferMarker != nullptr) state->bufferMarker(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, state->markerBuffer, sizeof(std::uint32_t), faultToken);
     if (overlapCapable) {
-        recorder.DeferDispatchBarrier(overlapQueue, runOwners, runAccesses);
+        recorder.DeferDispatchBarrier(overlapQueue, runOwners, runAccesses, ringUnordered);
         resources.CopyBacksAfterRun(record.resources);
     } else {
         const auto trailingTiming = recorder.BeginGpuTiming(CommandClass::DispatchTrailing);
@@ -7344,20 +8202,113 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         // Listed after the registration: a throw there leaves nothing that would pin the CPU path forever.
         if (resources.HasCopiedWrites()) writers->push_back(kept);
     }
+    if (completionNeeded) resources.StampReachAfter(recorder);
     recordStep(PhaseRecordCompletion);
 }
 
+namespace {
+
+std::optional<std::vector<std::uint32_t>> ReplacedComputeSpirv(const ShaderRecompiler::RecompileResult& shader) {
+    static const std::vector<std::pair<std::string, std::vector<std::uint32_t>>> replacements = [] {
+        std::vector<std::pair<std::string, std::vector<std::uint32_t>>> parsed;
+        const char* text = std::getenv("APS5_REPLACE_COMPUTE_SPIRV");
+        if (text == nullptr || *text == '\0') return parsed;
+        std::string list(text);
+        std::size_t begin = 0;
+        while (begin < list.size()) {
+            auto end = list.find(';', begin);
+            if (end == std::string::npos) end = list.size();
+            const auto item = list.substr(begin, end - begin);
+            const auto equals = item.find('=');
+            if (equals == std::string::npos) throw std::runtime_error("APS5_REPLACE_COMPUTE_SPIRV takes <content hash>=<file>[;...]");
+            std::ifstream file(item.substr(equals + 1), std::ios::binary);
+            std::vector<char> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+            if (bytes.empty() || bytes.size() % 4u != 0u) throw std::runtime_error("APS5_REPLACE_COMPUTE_SPIRV cannot read " + item.substr(equals + 1));
+            std::vector<std::uint32_t> words(bytes.size() / 4u);
+            std::memcpy(words.data(), bytes.data(), bytes.size());
+            parsed.emplace_back(item.substr(0, equals), std::move(words));
+            begin = end + 1;
+        }
+        return parsed;
+    }();
+    if (replacements.empty()) return std::nullopt;
+    const auto hash = shader.spirv.ContentHash();
+    char name[40];
+    std::snprintf(name, sizeof(name), "%016llx%016llx", static_cast<unsigned long long>(hash.high), static_cast<unsigned long long>(hash.low));
+    for (const auto& [key, words] : replacements) {
+        if (key != name && key != "words:" + std::to_string(shader.spirv.size())) continue;
+        std::fprintf(stderr, "[replace-spirv] module %s (%zu words) replaced by %zu words\n", name, shader.spirv.size(), words.size());
+        return words;
+    }
+    return std::nullopt;
+}
+
+void PatchBlockProfile(const Graphics::Context& context, std::vector<std::uint32_t>& words) {
+    static const char* path = [] {
+        const char* text = std::getenv("APS5_BLOCK_PROFILE");
+        return text != nullptr && *text != '\0' ? text : nullptr;
+    }();
+    if (path == nullptr) return;
+    constexpr std::uint32_t Marker = 0xb10cb10cu;
+    constexpr std::size_t Bytes = std::size_t{16} << 20u;
+    static std::once_flag once;
+    static std::shared_ptr<Graphics::Buffer> counters;
+    std::call_once(once, [&] {
+        counters = std::make_shared<Graphics::Buffer>(context, Bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        auto bytes = counters->Bytes();
+        std::memset(bytes.data(), 0, bytes.size());
+        std::thread([buffer = counters] {
+            std::vector<std::byte> copy(Bytes);
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::seconds(5));
+                std::memcpy(copy.data(), buffer->Bytes().data(), copy.size());
+                if (std::FILE* file = std::fopen(path, "wb")) {
+                    std::fwrite(copy.data(), 1, copy.size(), file);
+                    std::fclose(file);
+                }
+            }
+        }).detach();
+        std::fprintf(stderr, "[block-profile] %zu MiB of block counters at 0x%llx go to %s every 5 s\n", Bytes >> 20u, static_cast<unsigned long long>(counters->DeviceAddress()), path);
+    });
+    const auto address = counters->DeviceAddress();
+    std::size_t patched = 0;
+    for (std::size_t cursor = 5; cursor < words.size() && (words[cursor] >> 16u) != 0u;) {
+        const auto count = words[cursor] >> 16u;
+        if ((words[cursor] & 0xffffu) == spv::OpConstant && count == 5u && words[cursor + 3u] == Marker && words[cursor + 4u] == Marker) {
+            words[cursor + 3u] = static_cast<std::uint32_t>(address);
+            words[cursor + 4u] = static_cast<std::uint32_t>(address >> 32u);
+            ++patched;
+        }
+        cursor += count;
+    }
+    if (patched != 0u) std::fprintf(stderr, "[block-profile] patched %zu counter base constants\n", patched);
+}
+
+std::uint64_t ReplacedModuleSalt(std::span<const std::uint32_t> words) {
+    return ShaderRecompiler::HashBytes(std::as_bytes(words)) | 1u;
+}
+
+}
+
 std::shared_ptr<ComputePipelineObjects> VulkanDevice::layOutComputePipeline(const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, VkShaderStageFlags pushStages) const {
+    auto replaced = ReplacedComputeSpirv(shader);
+    if (replaced) PatchBlockProfile(graphicsContext(), *replaced);
     auto objects = std::make_shared<ComputePipelineObjects>();
     objects->device = state->device;
     objects->destroyModule = state->DeviceFunction<PFN_vkDestroyShaderModule>("vkDestroyShaderModule");
     objects->destroyLayout = state->DeviceFunction<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout");
     objects->destroyPipeline = state->DeviceFunction<PFN_vkDestroyPipeline>("vkDestroyPipeline");
-    objects->module = Graphics::CreateShaderModule(state->DeviceFunction<PFN_vkCreateShaderModule>("vkCreateShaderModule"), state->device, state->graphicsPipelineLibrary, shader.spirv.data(), shader.spirv.size() * sizeof(std::uint32_t), "vkCreateShaderModule");
+    objects->module = Graphics::CreateShaderModule(state->DeviceFunction<PFN_vkCreateShaderModule>("vkCreateShaderModule"), state->device, state->graphicsPipelineLibrary, replaced ? replaced->data() : shader.spirv.data(), (replaced ? replaced->size() : shader.spirv.size()) * sizeof(std::uint32_t), "vkCreateShaderModule");
+    if (replaced) objects->moduleSalt = ReplacedModuleSalt(*replaced);
     objects->resourcesLayout = setLayout;
     const auto words = shader.spirv.Words();
     for (std::size_t cursor = 5; cursor < words.size() && (words[cursor] >> 16u) != 0u && (words[cursor] & 0xffffu) != spv::OpFunction; cursor += words[cursor] >> 16u) {
         if ((words[cursor] & 0xffffu) == spv::OpDecorate && (words[cursor] >> 16u) == 4u && cursor + 3u < words.size() && words[cursor + 2u] == spv::DecorationSpecId && words[cursor + 3u] == ShaderRecompiler::PipelineSpecialization::StorePages) objects->storePages = true;
+        if ((words[cursor] & 0xffffu) == spv::OpDecorate && (words[cursor] >> 16u) == 4u && cursor + 3u < words.size() && words[cursor + 2u] == spv::DecorationSpecId && words[cursor + 3u] == ShaderRecompiler::PipelineSpecialization::WorkgroupMergeSingle) objects->workgroupMerge = ShaderRecompiler::BdaAbi::WorkgroupMergeFactor(shader.leanOverhead);
+    }
+    if (objects->workgroupMerge != 0u) {
+        require(objects->workgroupMerge > 1u && computeSubgroupSize(shader) == 32u, "a merged-workgroup program needs a required host subgroup of 32 lanes, so each guest wave is one subgroup");
+        require(32u * objects->workgroupMerge <= state->properties.limits.maxComputeWorkGroupInvocations, "a merged workgroup exceeds maxComputeWorkGroupInvocations");
     }
     const bool scratchPool = shader.scratchPoolSlotDwords != 0;
     const bool split = shader.splitStateLanes != 0;
@@ -7401,13 +8352,14 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
         if (!path.empty()) std::fprintf(stderr, "[compute-capture] %s\n", path.string().c_str());
     }
     if (profile && shader.spirv.size() > 100000) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] creating a pipeline for %zu SPIR-V words (program 0x%llx)\n", shader.spirv.size(), static_cast<unsigned long long>(programAddress));
-    if (profile && shader.spirv.size() > 100000) {
+    static const bool traceKeys = std::getenv("APS5_TRACE_COMPUTE_PIPELINE_KEYS") != nullptr;
+    if ((profile && shader.spirv.size() > 100000) || traceKeys) {
         const auto content = shader.spirv.ContentHash();
         std::uint64_t constants = 0xcbf29ce484222325ull;
         for (const auto& constant : shader.specialization) constants = (constants ^ (constant.id | (static_cast<std::uint64_t>(constant.value) << 32u))) * 0x100000001b3ull;
         std::fprintf(stderr, "[dispatch] pipeline key of program 0x%llx: SPIR-V %016llx%016llx, %zu specialization constants %016llx, %zu bindings, subgroup %u, workgroup memory %u dwords\n", static_cast<unsigned long long>(programAddress), static_cast<unsigned long long>(content.high), static_cast<unsigned long long>(content.low), shader.specialization.size(), static_cast<unsigned long long>(constants), shader.bindings.size(), shader.hostSubgroupSize, shader.workgroupMemoryDwords);
     }
-    CreateComputePipeline(state->device, state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines"), context.pipelineCache, objects->module, objects->layout, pipelineFlags, stageFlags, specialization.Info(), subgroupSize, &objects->pipeline, &context);
+    CreateComputePipeline(state->device, state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines"), context.pipelineCache, objects->module, objects->layout, pipelineFlags, stageFlags, specialization.Info(), subgroupSize, &objects->pipeline, &context, nullptr, objects->moduleSalt);
     objects->destroyModule(objects->device, objects->module, nullptr);
     objects->module = VK_NULL_HANDLE;
     if (!state->probingFloatControls) {
@@ -7462,10 +8414,11 @@ ComputePipelineCapture VulkanDevice::DescribeComputePipeline(const ShaderRecompi
 }
 
 namespace {
-std::vector<ShaderRecompiler::PipelineSpecializationConstant> DispatchSpecialization(const std::array<std::uint32_t, 3>& base, bool storePages) {
+std::vector<ShaderRecompiler::PipelineSpecializationConstant> DispatchSpecialization(const std::array<std::uint32_t, 3>& base, bool storePages, bool singleGroups = false) {
     std::vector<ShaderRecompiler::PipelineSpecializationConstant> replaced;
     for (std::uint32_t component = 0; component < ShaderRecompiler::PipelineSpecialization::WorkgroupOffsetWords; ++component) replaced.push_back({ShaderRecompiler::PipelineSpecialization::WorkgroupOffsetBase + component, base[component]});
     if (storePages) replaced.push_back({ShaderRecompiler::PipelineSpecialization::StorePages, 1u});
+    if (singleGroups) replaced.push_back({ShaderRecompiler::PipelineSpecialization::WorkgroupMergeSingle, 1u});
     return replaced;
 }
 }
@@ -7485,7 +8438,7 @@ ComputeAhead::StoredPipelines VulkanDevice::StoreComputePipelines(const ShaderRe
     const auto store = [&](const Graphics::PipelineSpecialization& specialization) {
         const auto create = [&](bool* stored) {
             VkPipeline pipeline = VK_NULL_HANDLE;
-            CreateComputePipeline(state->device, state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines"), context.pipelineCache, objects->module, objects->layout, computePipelineFlags(shader.spirv.size()), computeStageFlags(shader), specialization.Info(), computeSubgroupSize(shader), &pipeline, &context, stored);
+            CreateComputePipeline(state->device, state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines"), context.pipelineCache, objects->module, objects->layout, computePipelineFlags(shader.spirv.size()), computeStageFlags(shader), specialization.Info(), computeSubgroupSize(shader), &pipeline, &context, stored, objects->moduleSalt);
             if (pipeline != VK_NULL_HANDLE) objects->destroyPipeline(objects->device, pipeline, nullptr);
         };
         ++result.wanted;
@@ -7505,15 +8458,17 @@ ComputeAhead::StoredPipelines VulkanDevice::StoreComputePipelines(const ShaderRe
     return result;
 }
 
-VkPipeline VulkanDevice::specializedComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, ComputePipelineObjects& objects, const std::array<std::uint32_t, 3>& base, bool storePages) {
+VkPipeline VulkanDevice::specializedComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, ComputePipelineObjects& objects, const std::array<std::uint32_t, 3>& base, bool storePages, bool singleGroups) {
     std::lock_guard lock(objects.splitMutex);
-    const std::array<std::uint32_t, 4> key{base[0], base[1], base[2], storePages ? 1u : 0u};
+    const std::array<std::uint32_t, 5> key{base[0], base[1], base[2], storePages ? 1u : 0u, singleGroups ? 1u : 0u};
     if (const auto found = objects.splitPipelines.find(key); found != objects.splitPipelines.end()) return found->second;
-    const Graphics::PipelineSpecialization specialization(shader, context.atomicLockTable, DispatchSpecialization(base, storePages));
-    VkShaderModule module = Graphics::CreateShaderModule(state->DeviceFunction<PFN_vkCreateShaderModule>("vkCreateShaderModule"), state->device, state->graphicsPipelineLibrary, shader.spirv.data(), shader.spirv.size() * sizeof(std::uint32_t), "vkCreateShaderModule");
+    const Graphics::PipelineSpecialization specialization(shader, context.atomicLockTable, DispatchSpecialization(base, storePages, singleGroups));
+    auto replaced = ReplacedComputeSpirv(shader);
+    if (replaced) PatchBlockProfile(context, *replaced);
+    VkShaderModule module = Graphics::CreateShaderModule(state->DeviceFunction<PFN_vkCreateShaderModule>("vkCreateShaderModule"), state->device, state->graphicsPipelineLibrary, replaced ? replaced->data() : shader.spirv.data(), (replaced ? replaced->size() : shader.spirv.size()) * sizeof(std::uint32_t), "vkCreateShaderModule");
     VkPipeline pipeline = VK_NULL_HANDLE;
     try {
-        CreateComputePipeline(state->device, state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines"), context.pipelineCache, module, objects.layout, computePipelineFlags(shader.spirv.size()), computeStageFlags(shader), specialization.Info(), computeSubgroupSize(shader), &pipeline, &context);
+        CreateComputePipeline(state->device, state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines"), context.pipelineCache, module, objects.layout, computePipelineFlags(shader.spirv.size()), computeStageFlags(shader), specialization.Info(), computeSubgroupSize(shader), &pipeline, &context, nullptr, objects.moduleSalt);
     } catch (...) {
         objects.destroyModule(objects.device, module, nullptr);
         throw;
@@ -7566,6 +8521,49 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
         throw;
     }
     return finish(std::move(objects), nullptr);
+}
+
+namespace {
+
+enum class DispatchSpace { Ready, Busy, Stale };
+
+std::atomic<std::uint64_t> dispatchSpaceOutcomes[4]{};
+std::atomic<std::uint64_t> dispatchSpaceNs[3]{};
+std::atomic<std::uint64_t> dispatchSpaceDrops[3]{};
+
+DispatchSpace retakeDispatchSpace(Graphics::ShaderResources& entry, Graphics::Recorder& recorder, std::span<const Graphics::GuestMemorySnapshot> snapshots) {
+    if (!entry.SpaceReuse()) return DispatchSpace::Ready;
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    const auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto outcome = [&] {
+        if (entry.SpaceHeld()) return DispatchSpace::Busy;
+        for (const auto& snapshot : snapshots) {
+            if (!snapshot.bytes.empty() && recorder.PendingWriteOverlaps(snapshot.address, snapshot.bytes.size())) return DispatchSpace::Busy;
+        }
+        if (!entry.RetakeSpace()) {
+            dispatchSpaceDrops[0].fetch_add(1, std::memory_order_relaxed);
+            return DispatchSpace::Stale;
+        }
+        const bool guard = entry.AddressTableGuardCurrent();
+        if (guard && entry.SnapshotsServedInPlace(snapshots) == Graphics::SnapshotService::Served) return DispatchSpace::Ready;
+        dispatchSpaceDrops[guard ? 2 : 1].fetch_add(1, std::memory_order_relaxed);
+        static_cast<void>(entry.ReleaseSpace());
+        return DispatchSpace::Stale;
+    }();
+    dispatchSpaceOutcomes[static_cast<std::size_t>(outcome)].fetch_add(1, std::memory_order_relaxed);
+    if (profile) dispatchSpaceNs[static_cast<std::size_t>(outcome)].fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed);
+    return outcome;
+}
+
+void keepDispatchSpace(Graphics::ShaderResources& entry, Graphics::Recorder& recorder) {
+    if (!entry.SpaceReuse() || !entry.SpaceHeld()) return;
+    recorder.Keep(std::make_shared<std::shared_ptr<const void>>(entry.ReleaseSpace()));
+}
+
+}
+
+VulkanDevice::DispatchSpaceCounts VulkanDevice::DispatchSpaceOutcomes() {
+    return {dispatchSpaceOutcomes[0].load(std::memory_order_relaxed), dispatchSpaceOutcomes[1].load(std::memory_order_relaxed), dispatchSpaceOutcomes[2].load(std::memory_order_relaxed)};
 }
 
 VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::RecompileResult& shader, std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint64_t arguments, std::span<const Graphics::GuestMemorySnapshot> snapshots, std::uint64_t programAddress, std::shared_ptr<PreparedDispatch> prepared, std::shared_ptr<const Recipe>* recipeOut, const std::array<std::uint32_t, 3>& threadGroup, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear, const std::vector<ShaderRecompiler::RegisteredImageView>* registeredImageViews, std::optional<std::uint64_t> borderColorTable) {
@@ -7717,8 +8715,10 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
         const bool exactEntry = prepared != nullptr && prepared->exact;
         contentKey = prepared != nullptr && !prepared->key.empty() ? std::move(prepared->key) : DispatchContentKey(shaders[0], context.device);
         auto cached = preparedFind && prepared != nullptr && prepared->cached != nullptr ? std::move(prepared->cached) : state->resourceCache.Find(contentKey);
+        const auto space = cached != nullptr ? retakeDispatchSpace(*cached, *state->recorder, snapshots) : DispatchSpace::Ready;
+        if (space == DispatchSpace::Busy) cached.reset();
         if (cached != nullptr) {
-            if (cached->Revalidate(shaders[0])) {
+            if (space == DispatchSpace::Ready && cached->Revalidate(shaders[0])) {
                 bool usable = true;
                 if (DispatchMove() && !exactEntry) {
                     auto& moves = DispatchMoves();
@@ -7729,8 +8729,11 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
                         const auto data = cached->shaderDataAllocation(shaders[0]);
                         if (data.has_value() && std::ranges::any_of(*moved, [&](const Graphics::ShaderResources::MovedBuffer& entry) { return entry.allocation == *data; })) moved.reset();
                     }
-                    if (moved.has_value() && !moved->empty()) {
-                        overlay = cached->PrepareDrawBindings(*state->recorder, *moved, true);
+                    if (moved.has_value() && !moved->empty() && cached->SpaceReuse()) {
+                        proof.refusal = Graphics::ShaderResources::MoveRefusal::Bindings;
+                        moved.reset();
+                    }
+                    if (moved.has_value() && !moved->empty()) {                        overlay = cached->PrepareDrawBindings(*state->recorder, *moved, true);
                         if (overlay != nullptr && overlay->allocation.set == VK_NULL_HANDLE) overlay.reset();
                         if (overlay == nullptr) {
                             proof.refusal = Graphics::ShaderResources::MoveRefusal::Bindings;
@@ -7751,10 +8754,11 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
                     }
                 }
                 if (!usable) {
+                    keepDispatchSpace(*cached, *state->recorder);
                     contentKey = DispatchContentKey(shaders[0], context.device, false);
                     refusedMove = true;
                     cached = state->resourceCache.Find(contentKey);
-                    if (cached != nullptr && cached->Revalidate(shaders[0])) usable = true;
+                    if (cached != nullptr && retakeDispatchSpace(*cached, *state->recorder, snapshots) == DispatchSpace::Ready && cached->Revalidate(shaders[0])) usable = true;
                     else if (cached != nullptr) {
                         state->resourceCache.Remove(contentKey, cached.get());
                         ++d.cacheInvalidated;
@@ -7790,6 +8794,17 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
             if (resources->Reusable()) insert();
         }
     }
+    struct SpaceAfterDispatch {
+        std::shared_ptr<Graphics::ShaderResources> resources;
+        std::shared_ptr<std::shared_ptr<const void>> slot;
+        ~SpaceAfterDispatch() {
+            if (slot != nullptr && resources->SpaceHeld()) *slot = resources->ReleaseSpace();
+        }
+    } spaceAfterDispatch{resources, nullptr};
+    if (resources->SpaceReuse() && resources->SpaceHeld()) {
+        spaceAfterDispatch.slot = std::make_shared<std::shared_ptr<const void>>();
+        state->recorder->Keep(spaceAfterDispatch.slot);
+    }
     resources->PatchPushConstants(pushBytes);
     if (profile) timer.add(PhaseResourcesHookWaits, Graphics::Recorder::ThreadWaitedMs() - waitedBefore);
     // The lookup outcomes of this call: rows with counts on the [indirect] line, and a summary for
@@ -7807,6 +8822,15 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
     if (profile && std::chrono::steady_clock::now() - d.cacheReport > std::chrono::seconds(10)) {
         d.cacheReport = std::chrono::steady_clock::now();
         AgcDriver::ProfilePrint_nid_no_patch("[rescache] (cumulative): %llu hits, %llu misses, %llu invalidated, %zu entries (dispatch + draw); template hits: %llu refreshed the data buffers (revalidate %.1f ms), %llu had the same words, %llu paired their data bindings by number (no image table binding of their own); Find calls %llu, Touch calls %llu\n", static_cast<unsigned long long>(d.cacheHits), static_cast<unsigned long long>(d.cacheMisses), static_cast<unsigned long long>(d.cacheInvalidated), state->resourceCache.Size(), static_cast<unsigned long long>(d.templateRefreshed), d.templateRevalidateMs, static_cast<unsigned long long>(d.templateSameWords), static_cast<unsigned long long>(d.templateByNumber), static_cast<unsigned long long>(ResourceCache::Finds()), static_cast<unsigned long long>(ResourceCache::Touches()));
+        if (Graphics::ShaderResources::DispatchSpaceReuse()) {
+            const auto spaces = DispatchSpaceOutcomes();
+            const auto meanUs = [](std::uint64_t ns, std::uint64_t count) { return count != 0 ? static_cast<double>(ns) / 1000.0 / static_cast<double>(count) : 0.0; };
+            AgcDriver::ProfilePrint_nid_no_patch("[rescache] address-based dispatch hits (cumulative, APS5_DISPATCH_SPACE_REUSE): %llu retook their space (%.1f us each), %llu left for a build (space in use or a snapshot behind a GPU write; %.1f us), %llu dropped (space changed, table guard or snapshots not served in place; %.1f us)\n", static_cast<unsigned long long>(spaces.ready), meanUs(dispatchSpaceNs[0].load(std::memory_order_relaxed), spaces.ready), static_cast<unsigned long long>(spaces.busy), meanUs(dispatchSpaceNs[1].load(std::memory_order_relaxed), spaces.busy), static_cast<unsigned long long>(spaces.stale), meanUs(dispatchSpaceNs[2].load(std::memory_order_relaxed), spaces.stale));
+            const auto retakes = Graphics::GuestBufferMemory::RetakeRefusals();
+            AgcDriver::ProfilePrint_nid_no_patch("[rescache] address-based dispatch drops (cumulative): %llu space not retaken, %llu address-table guard stale, %llu snapshots not served in place; space retakes refused by draws and dispatches: %llu released space gone, %llu another space built since, %llu device/allocation generation/imports epoch changed, %llu heap mirror retry due, %llu imports epoch changed during the refresh\n", static_cast<unsigned long long>(dispatchSpaceDrops[0].load(std::memory_order_relaxed)), static_cast<unsigned long long>(dispatchSpaceDrops[1].load(std::memory_order_relaxed)), static_cast<unsigned long long>(dispatchSpaceDrops[2].load(std::memory_order_relaxed)), static_cast<unsigned long long>(retakes[0]), static_cast<unsigned long long>(retakes[1]), static_cast<unsigned long long>(retakes[2]), static_cast<unsigned long long>(retakes[3]), static_cast<unsigned long long>(retakes[4]));
+            const auto byMiss = Graphics::GuestBufferMemory::RetakeRefusalsByMiss();
+            AgcDriver::ProfilePrint_nid_no_patch("[rescache] space retakes refused as gone or replaced, by why the current space was built (cumulative): none %llu, first %llu, device %llu, generation %llu, imports epoch %llu, growth %llu, pin-waiter drop %llu, heap import %llu, sparse %llu\n", static_cast<unsigned long long>(byMiss[0]), static_cast<unsigned long long>(byMiss[1]), static_cast<unsigned long long>(byMiss[2]), static_cast<unsigned long long>(byMiss[3]), static_cast<unsigned long long>(byMiss[4]), static_cast<unsigned long long>(byMiss[5]), static_cast<unsigned long long>(byMiss[6]), static_cast<unsigned long long>(byMiss[7]), static_cast<unsigned long long>(byMiss[8]));
+        }
         AgcDriver::ProfilePrint_nid_no_patch("[vk] deviceProc lookups inside the device call (cumulative): %llu (%.2f per dispatch); pre-dispatch barriers recorded %llu, skipped %llu; compute pipelines created %llu (%llu under the GPU mutex)\n", static_cast<unsigned long long>(d.procLookups), d.profiledDispatches != 0 ? static_cast<double>(d.procLookups) / static_cast<double>(d.profiledDispatches) : 0.0, static_cast<unsigned long long>(d.preBarriersRecorded), static_cast<unsigned long long>(d.preBarriersSkipped), static_cast<unsigned long long>(computePipelinesCreated.load(std::memory_order_relaxed)), static_cast<unsigned long long>(computePipelinesCreatedLocked.load(std::memory_order_relaxed)));
         reportRecipes();
         reportDispatchMove();
@@ -7825,6 +8849,7 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
         timing.Mark("pipeline_create");
         timer.phase(PhasePipeline);
     }
+    if (objects != nullptr && Graphics::PreloadRequested() && !pipelineKey.identity.Empty() && !objects->firstUseNoted.load(std::memory_order_relaxed) && !objects->firstUseNoted.exchange(true, std::memory_order_relaxed)) Graphics::NoteComputeFirstUse(pipelineKey.identity.low, pipelineKey.identity.high);
     DispatchCompletion completion{context, shaders, pushStages, pushBytes, objects, resources, contentKey, cacheable, fromCache, revalidateMs, overlay, lookupsBefore, timer, timing, groupsText};
     return recordCompletedDispatch(shader, x, y, z, arguments, programAddress, recipeOut, threadGroup, htileClear, completion);
 }
@@ -7854,10 +8879,16 @@ VulkanDevice::IndirectOutcome VulkanDevice::recordCompletedDispatch(const Shader
     record.resourceKeyMatched = fromCache;
     record.bindings = overlay;
     record.threadGroup = threadGroup;
+    static const std::unordered_set<std::uint64_t> syncBefore = ProgramList("APS5_SYNC_BEFORE_PROGRAMS");
+    static const std::unordered_set<std::uint64_t> submitAfter = ProgramList("APS5_SUBMIT_AFTER_PROGRAMS");
+    if (syncBefore.contains(programAddress)) recorder.Sync();
     if (arguments != 0) decideIndirect(record, outcome, groupsText);
     // The indirect hold total below still covers the whole call of a CPU-resolved one.
     const bool indirect = record.arguments != 0 || outcome.cpuReason != 0;
+    TraceProgramBindings(shader, programAddress);
+    NoteGenericComparisonBefore(*resources);
     recordDispatch(record);
+    if (submitAfter.contains(programAddress)) recorder.Submit();
     timing.Mark("command_record");
     timer.phase(PhaseRecord);
     APS5_LOG_OUT_DEBUG("Dispatch recorded groups=%s", groupsText);
@@ -7865,7 +8896,27 @@ VulkanDevice::IndirectOutcome VulkanDevice::recordCompletedDispatch(const Shader
     // when the batch finished (deferred lease release, see Graphics::SyncLeaseWork): a guest thread
     // that needs a leased allocation syncs the recorder itself through the registry's pin waiter.
     // APS5_SYNC_LEASE_DISPATCH=1 completes such dispatches at once, as before.
-    if (SyncEachDispatch() || (resources->HoldsLease() && Graphics::SyncLeaseWork())) {
+    static const std::unordered_set<std::uint64_t> syncAfter = ProgramList("APS5_SYNC_AFTER_PROGRAMS");
+    static const bool leaseGpuWait = [] {
+        const char* text = std::getenv("APS5_LEASE_GPU_WAIT");
+        return text != nullptr && text[0] != '\0' && text[0] != '0';
+    }();
+    static const bool tracePrograms = std::getenv("APS5_TRACE_DISPATCH_PROGRAMS") != nullptr;
+    if (tracePrograms) {
+        static std::mutex seenMutex;
+        static std::unordered_set<std::uint64_t> seen;
+        std::lock_guard lock(seenMutex);
+        if (seen.insert(programAddress).second) std::fprintf(stderr, "[dispatch-program] 0x%llx lease %d\n", static_cast<unsigned long long>(programAddress), resources->HoldsLease() ? 1 : 0);
+    }
+    static const std::unordered_set<std::uint64_t> deferredWaitPrograms = ProgramList("APS5_DEFER_GPU_WAIT_PROGRAMS");
+    if (deferredWaitPrograms.contains(programAddress)) Graphics::Recorder::NoteDeferredWait(recorder.OpenSerial());
+    if (const auto mode = Graphics::Recorder::StoringLeaseWaitMode(); mode != 0 && resources->HoldsLease() && (mode != 2 ? !resources->BdaReadOnly() || !resources->GpuWrites().empty() : !resources->GpuWrites().empty())) Graphics::Recorder::NoteStoringLease(recorder.OpenSerial(), programAddress, resources->GpuWrites(), !resources->BdaReadOnly());
+    static const std::unordered_set<std::uint64_t> gpuWaitPrograms = ProgramList("APS5_LEASE_GPU_WAIT_PROGRAMS");
+    if (((leaseGpuWait && resources->HoldsLease()) || gpuWaitPrograms.contains(programAddress)) && recorder.HasTimeline()) {
+        const auto serial = recorder.SubmitAndEpoch();
+        if (serial != 0) recorder.WaitSerial(serial);
+    }
+    if (SyncEachDispatch() || syncAfter.contains(programAddress) || (resources->HoldsLease() && (Graphics::SyncLeaseWork() || SyncLeaseProgram(programAddress, *resources)))) {
         Graphics::Recorder::CountSync(3);
         const auto syncStart = std::chrono::steady_clock::now();
         recorder.Sync();
@@ -7901,13 +8952,15 @@ VulkanDevice::IndirectOutcome VulkanDevice::recordCompletedDispatch(const Shader
         // finishes the recorder up to that batch's serial. Prints the [address-sync] leases line.
         Graphics::CountLeaseOutcome(false, recorder.Submissions() + 1, !resources->BdaReadOnly());
     }
-    if (TraceDispatchIo()) std::fprintf(stderr, "[dispatch-io] %s:%s\n", groupsText, resources->Describe().c_str());
+    if (TraceDispatchIo()) std::fprintf(stderr, "[dispatch-io] program 0x%llx %s:%s\n", static_cast<unsigned long long>(programAddress), groupsText, resources->Describe().c_str());
     WatchMemory(programAddress);
+    TraceDispatchWrites(programAddress, shader.PipelineVariantId(), *resources);
+    NoteGenericComparisonAfter(shader, *resources, programAddress);
     // The recipe for the caller's dispatch-cache variant (design_cpu_final M4, rule R3): only an
     // object the resource cache serves under this content key (reusable: no lease, no copied
     // writes, every direct region import- or mirror-served), so a hit's proof is the template's
     // Revalidate and nothing needs completion work.
-    if (recipeOut != nullptr && DispatchRecipes() && cacheable && overlay == nullptr && resources->Reusable() && !resources->NeedsCompletion() && objects != nullptr && !contentKey.empty()) {
+    if (recipeOut != nullptr && DispatchRecipes() && cacheable && overlay == nullptr && resources->Reusable() && !resources->SpaceReuse() && !resources->NeedsCompletion() && objects != nullptr && !contentKey.empty()) {
         auto recipe = std::make_shared<Recipe>();
         recipe->device = state->device;
         recipe->templateRef = resources;
@@ -8027,6 +9080,8 @@ RecipeOutcome VulkanDevice::DispatchRecipe(const ShaderRecompiler::RecompileResu
     record.threadGroup = threadGroup;
     if (arguments != 0) decideIndirect(record, outcome, groupsText);
     const bool indirect = record.arguments != 0 || outcome.cpuReason != 0;
+    TraceProgramBindings(shader, programAddress);
+    NoteGenericComparisonBefore(*hit->resources);
     const auto recordStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     recordDispatch(record);
     if (profile) counters.recordNs.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - recordStart).count()), std::memory_order_relaxed);
@@ -8040,8 +9095,10 @@ RecipeOutcome VulkanDevice::DispatchRecipe(const ShaderRecompiler::RecompileResu
         state->recorder->Sync();
         timer.phase(PhaseSync);
     }
-    if (TraceDispatchIo()) std::fprintf(stderr, "[dispatch-io] %s:%s\n", groupsText, hit->resources->Describe().c_str());
+    if (TraceDispatchIo()) std::fprintf(stderr, "[dispatch-io] program 0x%llx %s:%s\n", static_cast<unsigned long long>(programAddress), groupsText, hit->resources->Describe().c_str());
     WatchMemory(programAddress);
+    TraceDispatchWrites(programAddress, shader.PipelineVariantId(), *hit->resources);
+    NoteGenericComparisonAfter(shader, *hit->resources, programAddress);
     timer.finish(lookupsBefore, groupsText, indirect);
     if (profile) reportRecipes();
     return RecipeOutcome::Recorded;

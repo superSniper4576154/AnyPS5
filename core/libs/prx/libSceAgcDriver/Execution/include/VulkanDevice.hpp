@@ -33,6 +33,7 @@ namespace Graphics {
 class StorageTexture;
 class TextureService;
 struct HtileMaskClear;
+struct HtileWriteMark;
 }
 
 // Stage A of a dispatch's resource build (see VulkanDevice::PrepareDispatch); opaque to callers.
@@ -92,7 +93,7 @@ public:
     void WaitForPipelineJournalReplay();
     std::uint64_t ComputePipelinesInFlight() const;
     void WaitForComputeAheadReplay();
-    void PreloadRecordedPipelines(const std::function<void(const ProgressScreen&)>& show);
+    void PreloadRecordedPipelines(const std::function<std::uint32_t()>& keys, const std::function<void(const ProgressScreen&)>& show);
     void ShowProgressScreen(const ProgressScreen* screen);
     ComputeAhead::ReplayCounters ComputeAheadCounters() const;
     const Graphics::PipelineBinaries* PipelineBinaryStore() const;
@@ -126,6 +127,17 @@ public:
     std::uint64_t DeviceLocalBytes() const;
     std::uint32_t VendorId() const;
     ShaderRecompiler::SpirvTarget ComputeTarget(std::uint32_t waveSize, std::uint64_t programAddress = 0) const;
+    ShaderRecompiler::SpirvTarget ComputeTarget(std::uint32_t waveSize, std::uint64_t programAddress, std::span<const std::uint32_t> code) const;
+    struct GenericSplit {
+        bool active = false;
+        std::uint32_t bits = 0;
+        std::uint64_t residue = 0;
+        bool invert = false;
+    };
+    static GenericSplit GenericComputeSplit();
+    static std::uint64_t GenericProgramHash(std::span<const std::uint32_t> code);
+    static bool GenericComputeSelects(std::uint64_t hash);
+    static bool GenericComputeFor(std::span<const std::uint32_t> code, std::uint64_t programAddress = 0);
     bool ComputeFullSubgroups() const;
     // Distinguishes this device from every earlier one in the process (a memo keyed by the device
     // cannot rely on the pointer, which a replacement may reuse).
@@ -187,7 +199,8 @@ public:
     // every recorded store over the range.
     bool FillBuffer(std::uint64_t address, std::size_t bytes, std::span<const std::uint32_t, 4> pattern);
     bool DumpSamplesOnGpu(std::uint64_t address, std::uint32_t blocks);
-    void NoteHtileMask(const Graphics::HtileMaskClear& clear) const;
+    void NoteHtileMask(const Graphics::HtileMaskClear& clear, const Graphics::HtileWriteMark* after = nullptr) const;
+    Graphics::HtileWriteMark HtileWriteMarkNow() const;
     // Copies `bytes` of guest memory from `source` to `destination` (disjoint ranges) in place of the
     // engine's memcpy kernel (Driver.cpp copyBuffer). `path` 0: copied on the CPU at once, when
     // every test of the rule holds (each a pure query, nothing flushed or recorded before the
@@ -356,6 +369,12 @@ public:
     // variant (design_cpu_final M4): only when the resource cache served or took the object
     // (reusable, cacheable) and recipes are on (APS5_NO_DISPATCH_RECIPE=1 builds none); else null.
     void Dispatch(const ShaderRecompiler::RecompileResult& shader, std::uint32_t x, std::uint32_t y, std::uint32_t z, std::span<const Graphics::GuestMemorySnapshot> snapshots = {}, std::uint64_t programAddress = 0, std::shared_ptr<PreparedDispatch> prepared = nullptr, std::shared_ptr<const Recipe>* recipe = nullptr, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear = std::nullopt, const std::vector<ShaderRecompiler::RegisteredImageView>* registeredImageViews = nullptr, std::optional<std::uint64_t> borderColorTable = std::nullopt);
+    struct DispatchSpaceCounts {
+        std::uint64_t ready;
+        std::uint64_t busy;
+        std::uint64_t stale;
+    };
+    static DispatchSpaceCounts DispatchSpaceOutcomes();
     struct IndirectOutcome {
         int cpuReason;
         double argumentReadMs;
@@ -387,6 +406,10 @@ public:
     // hit is verified (APS5_VERIFY_RECIPE=1).
     static bool DispatchRecipes();
     static bool VerifyRecipes();
+    static bool GenericComparison();
+    static void BeginGenericComparisonPass(bool generic);
+    static void RestoreGenericComparisonInputs();
+    static void FinishGenericComparison(std::uint64_t programAddress);
     static bool NativeIndirect();
     static std::uint64_t IndirectArgumentsFromWriters();
     // Whether compute templates refresh their data buffers with a hit's words instead of keying
@@ -429,6 +452,7 @@ public:
     bool PrebuildGraphicsLibraries(const Graphics::ShaderStages& stages, std::span<const Graphics::CompiledShader> shaders);
     bool PrebuildGraphicsLibrariesOnFirstVisit(const Graphics::ShaderStages& stages, std::span<const Graphics::CompiledShader> shaders);
     bool SettleDrawTargetsUnlocked(const Graphics::State& graphics);
+    bool SettleDrawTargetsHeld(const Graphics::State& graphics);
     bool SettleKeptBytesUnlocked(GuestMemory::GpuLockSite site);
 
 public:
@@ -472,7 +496,7 @@ private:
     friend struct VulkanDeviceTestAccess;
     std::pair<VkBuffer, std::uint64_t> scratchPoolHeader(const ShaderRecompiler::RecompileResult& shader) const;
     std::shared_ptr<ComputePipelineObjects> layOutComputePipeline(const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, VkShaderStageFlags pushStages) const;
-    VkPipeline specializedComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, ComputePipelineObjects& objects, const std::array<std::uint32_t, 3>& base, bool storePages);
+    VkPipeline specializedComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, ComputePipelineObjects& objects, const std::array<std::uint32_t, 3>& base, bool storePages, bool singleGroups = false);
     ShaderRecompiler::SpirvTarget buildTarget() const;
     Graphics::Context buildContext() const;
     // Body of Dispatch and DispatchIndirect: `arguments` 0 dispatches x, y, z groups.

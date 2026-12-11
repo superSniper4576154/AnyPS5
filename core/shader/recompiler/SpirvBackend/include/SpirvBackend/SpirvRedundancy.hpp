@@ -7,6 +7,11 @@
 
 namespace ShaderRecompiler {
 
+struct SpirvHoistStats {
+    std::size_t hoisted = 0;
+    std::size_t merged = 0;
+};
+
 struct SpirvRedundancyStats {
     std::size_t merged = 0;
     std::size_t folded = 0;
@@ -18,6 +23,8 @@ struct SpirvRedundancyStats {
 [[nodiscard]] std::size_t SpirvShrinkMinimumWords();
 
 [[nodiscard]] std::vector<std::uint32_t> EliminateRedundantSpirv(std::span<const std::uint32_t> words, SpirvRedundancyStats* stats = nullptr);
+
+[[nodiscard]] std::vector<std::uint32_t> HoistSelectionDuplicates(std::span<const std::uint32_t> words, SpirvHoistStats* stats = nullptr);
 
 [[nodiscard]] bool SpirvDeadConstantsEnabled();
 

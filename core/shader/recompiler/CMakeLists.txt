@@ -260,8 +260,12 @@ function(add_shader_recompiler target runtimeTarget)
         string(APPEND shaderCacheExtra " system-deps=${ANYPS5_SYSTEM_DEPS_STAMP}")
     endif()
     set(shaderCacheReviewedNames
+            BdaAbi::BuildPageIndex
             BdaAbi::OtherFaults
+            BdaAbi::PageIndexEnabled
             BdaAbi::RangesOrdered
+            BdaAbi::WorkgroupMergeFactor
+            BdaAbi::WorkgroupMergeParts
             BuildBarycentricGeometryShader
             BuildBarycentricTessellationShaders
             BuildPreparedShaderKey
@@ -289,7 +293,14 @@ function(add_shader_recompiler target runtimeTarget)
             RuntimeImageDescriptors::Deny
             RuntimeSpecializationMinWords
             RuntimeSpecializationRequested
+            GenericComputeRequested
             RuntimeBufferDescriptors::LearnedRequested
+            RuntimeBufferDescriptors::SyncedRequested
+            RuntimeBufferDescriptors::SelectSynced
+            RuntimeBufferDescriptors::SyncedSelected
+            RuntimeBufferDescriptors::SyncedMaxDwords
+            RuntimeBufferDescriptors::SyncedTaken
+            RuntimeBufferDescriptors::SyncedDefer
             LearnRuntimeBuffers
             ImageTableAbi::PoisonCode
             ImageTableAbi::PoisonReasonName

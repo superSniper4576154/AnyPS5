@@ -225,6 +225,14 @@ void DefineInputs(SpirvEmitterState& state) {
         addBuiltin(StageInputKind::LocalInvocationIndex, 1u, "gl_LocalInvocationIndex");
         addBuiltin(StageInputKind::WorkgroupId, 3u, "gl_WorkGroupID");
     }
+    if (state.workgroupMerge != 0u) {
+        addBuiltin(StageInputKind::LocalInvocationIndex, 1u, "gl_LocalInvocationIndex");
+        if (std::any_of(state.inputs.begin(), state.inputs.end(), [](const SpirvInputBinding& input) {
+            return input.kind == StageInputKind::GlobalInvocationId;
+        })) {
+            addBuiltin(StageInputKind::WorkgroupId, 3u, "gl_WorkGroupID");
+        }
+    }
     if ((state.requirements.ldsLock || ScratchPoolActive(state)) && std::none_of(state.inputs.begin(), state.inputs.end(), [](const SpirvInputBinding& input) {
         return input.kind == StageInputKind::LocalInvocationIndex;
     })) {

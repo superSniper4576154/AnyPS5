@@ -1,0 +1,8 @@
+add_test(NAME agc_driver_generic_dispatch_gate_generic COMMAND agc_driver_generic_dispatch_gate_tests)
+set_tests_properties(agc_driver_generic_dispatch_gate_generic PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_GENERIC_COMPUTE=1;APS5_ASYNC_DRAW_COMPILE=1;APS5_ASYNC_COMPUTE_WORDS=0;APS5_ASYNC_DISPATCH_WAIT_MS=0" TIMEOUT 120 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+add_test(NAME agc_driver_generic_dispatch_gate_specialized_async COMMAND agc_driver_generic_dispatch_gate_tests)
+set_tests_properties(agc_driver_generic_dispatch_gate_specialized_async PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_ASYNC_DRAW_COMPILE=1;APS5_ASYNC_COMPUTE_WORDS=0;APS5_ASYNC_DISPATCH_WAIT_MS=0" TIMEOUT 120 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+if(WIN32)
+    set_tests_properties(agc_driver_generic_dispatch_gate_generic agc_driver_generic_dispatch_gate_specialized_async PROPERTIES ENVIRONMENT_MODIFICATION
+        "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+endif()

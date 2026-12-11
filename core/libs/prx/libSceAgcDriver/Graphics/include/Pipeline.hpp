@@ -13,6 +13,8 @@ class CommandState;
 
 std::vector<PipelineExecutableStatistics> PipelineStatistics_nid_no_patch(const Context& context, VkPipeline pipeline);
 void LogPipelineStatistics_nid_no_patch(const Context& context, VkPipeline pipeline, std::span<const CompiledShader> shaders = {});
+const char* ProgramSpirvDumpDirectory_nid_no_patch();
+void NoteProgramPipelineStatistics_nid_no_patch(const Context& context, VkPipeline pipeline, std::uint64_t program, const ShaderRecompiler::RecompileResult& shader);
 
 // The attachments of one render pass instance. Work recorded with it references the handle until
 // the batch completes, so a recorded draw keeps the object (Recorder::Keep) like its pipeline.

@@ -1,3 +1,4 @@
+#include "PipelineSpecialization.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvInputOutput.hpp"
 #include "SpirvBackend/SpirvEmitterHelpers.hpp"
@@ -207,19 +208,93 @@ namespace ShaderRecompiler
         return bits;
     }
 
-    std::uint32_t EmitInputComponentU32(SpirvEmitterState& state, StageInputKind kind, std::uint32_t component) {
-        const auto variable = InputVariableForKind(state, kind);
-        if (variable == 0) {
-            FailEmit("stage input " + std::to_string(static_cast<std::uint32_t>(kind)) + " was not declared");
+    namespace {
+
+        std::uint32_t RawInputComponentU32(SpirvEmitterState& state, StageInputKind kind, std::uint32_t component) {
+            const auto variable = InputVariableForKind(state, kind);
+            if (variable == 0) {
+                FailEmit("stage input " + std::to_string(static_cast<std::uint32_t>(kind)) + " was not declared");
+            }
+            const auto pointer = state.module.AllocateId();
+            const auto value = state.module.AllocateId();
+            state.module.AddFunction(spv::OpAccessChain, TypePointer(state, spv::StorageClassInput, TypeU32(state)), pointer, variable, ConstantU32(state, component));
+            state.module.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
+            return value;
         }
-        const auto pointer = state.module.AllocateId();
-        const auto value = state.module.AllocateId();
-        state.module.AddFunction(spv::OpAccessChain, TypePointer(state, spv::StorageClassInput, TypeU32(state)), pointer, variable, ConstantU32(state, component));
-        state.module.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
-        return value;
+
+        std::uint32_t RawLocalInvocationIndex(SpirvEmitterState& state) {
+            const auto variable = InputVariableForKind(state, StageInputKind::LocalInvocationIndex);
+            if (variable == 0) {
+                FailEmit("LocalInvocationIndex was not declared");
+            }
+            const auto value = state.module.AllocateId();
+            state.module.AddFunction(spv::OpLoad, TypeU32(state), value, variable);
+            return value;
+        }
+
+        std::array<std::uint32_t, 3> MergedGuestSize(const SpirvEmitterState& state) {
+            const auto* workgroup = ShaderWorkgroupInput(state);
+            if (workgroup == nullptr) FailEmit("a merged workgroup has no compute workgroup size");
+            return {std::max(workgroup->threadsNum[0], 1u), std::max(workgroup->threadsNum[1], 1u), std::max(workgroup->threadsNum[2], 1u)};
+        }
+
+        std::uint32_t MergedGuestThreads(const SpirvEmitterState& state) {
+            const auto size = MergedGuestSize(state);
+            return size[0] * size[1] * size[2];
+        }
+
+        std::uint32_t MergedGuestLocalIndex(SpirvEmitterState& state) {
+            return EmitBinaryU32(state, spv::OpUMod, RawLocalInvocationIndex(state), ConstantU32(state, MergedGuestThreads(state)));
+        }
+
+        std::uint32_t MergedGuestSlot(SpirvEmitterState& state) {
+            return EmitBinaryU32(state, spv::OpUDiv, RawLocalInvocationIndex(state), ConstantU32(state, MergedGuestThreads(state)));
+        }
+
+        std::uint32_t MergedGroupsPerHost(SpirvEmitterState& state) {
+            const auto single = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::WorkgroupMergeSingle, 0u);
+            const auto merged = state.module.AllocateId();
+            state.module.AddFunction(spv::OpIEqual, TypeBool(state), merged, single, ConstantU32(state, 0u));
+            return Select(state, TypeU32(state), merged, ConstantU32(state, state.workgroupMerge), ConstantU32(state, 1u));
+        }
+
+        std::uint32_t MergedInputComponentU32(SpirvEmitterState& state, StageInputKind kind, std::uint32_t component) {
+            const auto size = MergedGuestSize(state);
+            const auto local = [&] {
+                std::uint32_t divisor = 1u;
+                for (std::uint32_t axis = 0; axis < component; ++axis) divisor *= size[axis];
+                return EmitBinaryU32(state, spv::OpUMod, EmitBinaryU32(state, spv::OpUDiv, MergedGuestLocalIndex(state), ConstantU32(state, divisor)), ConstantU32(state, size[component]));
+            };
+            const auto group = [&] {
+                const auto raw = RawInputComponentU32(state, StageInputKind::WorkgroupId, component);
+                if (component != 0u) return raw;
+                return EmitAddU32(state, EmitBinaryU32(state, spv::OpIMul, raw, MergedGroupsPerHost(state)), MergedGuestSlot(state));
+            };
+            if (kind == StageInputKind::LocalInvocationId) return local();
+            if (kind == StageInputKind::WorkgroupId) return group();
+            return EmitAddU32(state, EmitBinaryU32(state, spv::OpIMul, group(), ConstantU32(state, size[component])), local());
+        }
+
+    }
+
+    std::uint32_t EmitWorkgroupMergeRunning(SpirvEmitterState& state) {
+        if (state.workgroupMerge == 0u) FailEmit("a workgroup merge guard was requested without a merge");
+        const auto running = state.module.AllocateId();
+        state.module.AddFunction(spv::OpULessThan, TypeBool(state), running, MergedGuestSlot(state), MergedGroupsPerHost(state));
+        return running;
+    }
+
+    std::uint32_t EmitInputComponentU32(SpirvEmitterState& state, StageInputKind kind, std::uint32_t component) {
+        if (state.workgroupMerge != 0u && (kind == StageInputKind::WorkgroupId || kind == StageInputKind::LocalInvocationId || kind == StageInputKind::GlobalInvocationId)) {
+            if (component >= 3u) FailEmit("a merged workgroup builtin has no component " + std::to_string(component));
+            return MergedInputComponentU32(state, kind, component);
+        }
+        if (state.workgroupMerge != 0u && kind == StageInputKind::LocalInvocationIndex) return MergedGuestLocalIndex(state);
+        return RawInputComponentU32(state, kind, component);
     }
 
     std::uint32_t EmitLocalInvocationIndex(SpirvEmitterState& state) {
+        if (state.workgroupMerge != 0u) return MergedGuestLocalIndex(state);
         if (state.spannedWave && !state.spannedAnySubgroup) {
             const auto subgroup = state.module.AllocateId();
             const auto invocation = state.module.AllocateId();

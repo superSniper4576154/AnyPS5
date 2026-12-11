@@ -1,3 +1,4 @@
+#include <array>
 #include <bit>
 #include <charconv>
 #include <chrono>
@@ -11,6 +12,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "SDL.h"
 #include "SDL_vulkan.h"
@@ -134,10 +136,55 @@ VkSurfaceKHR createWindowSurface(void* context, VkInstance instance) {
     });
 }
 
-void pumpWindowEvents(void*) {
-    OnMainThread([] {
+std::uint32_t heldScreenKey(const SDL_Event& event) {
+    if (event.type == SDL_KEYDOWN && event.key.repeat == 0) {
+        switch (event.key.keysym.sym) {
+            case SDLK_RETURN:
+            case SDLK_KP_ENTER:
+            case SDLK_SPACE: return AgcDriver::PresentationKeyAccept;
+            case SDLK_MINUS:
+            case SDLK_KP_MINUS: return AgcDriver::PresentationKeyLess;
+            case SDLK_EQUALS:
+            case SDLK_PLUS:
+            case SDLK_KP_PLUS: return AgcDriver::PresentationKeyMore;
+            default: return 0u;
+        }
+    }
+    if (event.type == SDL_CONTROLLERBUTTONDOWN) {
+        switch (event.cbutton.button) {
+            case SDL_CONTROLLER_BUTTON_A:
+            case SDL_CONTROLLER_BUTTON_START: return AgcDriver::PresentationKeyAccept;
+            case SDL_CONTROLLER_BUTTON_DPAD_LEFT:
+            case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: return AgcDriver::PresentationKeyLess;
+            case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
+            case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: return AgcDriver::PresentationKeyMore;
+            default: return 0u;
+        }
+    }
+    return 0u;
+}
+
+std::uint32_t pumpWindowEvents(void*) {
+    return OnMainThread([] {
         SDL_PumpEvents();
-        SDL_FlushEvent(SDL_MOUSEMOTION);
+        std::uint32_t keys = 0;
+        constexpr std::array<std::pair<SDL_EventType, SDL_EventType>, 6> held{{
+            {SDL_KEYDOWN, SDL_TEXTEDITING_EXT},
+            {SDL_MOUSEMOTION, SDL_MOUSEWHEEL},
+            {SDL_JOYAXISMOTION, SDL_JOYBUTTONUP},
+            {SDL_CONTROLLERAXISMOTION, SDL_CONTROLLERBUTTONUP},
+            {SDL_CONTROLLERTOUCHPADDOWN, SDL_CONTROLLERSENSORUPDATE},
+            {SDL_FINGERDOWN, SDL_FINGERMOTION},
+        }};
+        for (const auto& [first, last] : held) {
+            SDL_Event event;
+            while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, first, last) > 0) {
+                if (event.type == SDL_TEXTEDITING_EXT) SDL_free(event.editExt.text);
+                keys |= heldScreenKey(event);
+            }
+        }
+        if (SDL_PeepEvents(nullptr, 1, SDL_PEEKEVENT, SDL_QUIT, SDL_QUIT) > 0) keys |= AgcDriver::PresentationKeyQuit;
+        return keys;
     });
 }
 

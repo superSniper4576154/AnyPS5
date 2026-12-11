@@ -16,6 +16,11 @@ namespace AgcDriver {
 
 class FrameTiming;
 
+inline constexpr std::uint32_t PresentationKeyAccept = 1u;
+inline constexpr std::uint32_t PresentationKeyLess = 2u;
+inline constexpr std::uint32_t PresentationKeyMore = 4u;
+inline constexpr std::uint32_t PresentationKeyQuit = 8u;
+
 struct PresentationWindow {
     void* context;
     std::span<const char* const> extensions;
@@ -24,7 +29,7 @@ struct PresentationWindow {
     std::uint32_t width;
     std::uint32_t height;
     std::shared_ptr<FrameTiming> timing;
-    void (*pumpEvents)(void* context) = nullptr;
+    std::uint32_t (*pumpEvents)(void* context) = nullptr;
 };
 
 }

@@ -31,6 +31,12 @@ if(BUILD_TESTING)
         set_tests_properties(agc_driver_address_draw_space_reuse_in_place_regions PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test(NAME agc_driver_address_draw_space_reuse_written_regions COMMAND agc_driver_address_draw_space_reuse_tests)
+    set_tests_properties(agc_driver_address_draw_space_reuse_written_regions PROPERTIES ENVIRONMENT "APS5_SPACE_WRITTEN_REGIONS=1" SKIP_RETURN_CODE 77 TIMEOUT 60)
+    if(WIN32)
+        set_tests_properties(agc_driver_address_draw_space_reuse_written_regions PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test(NAME agc_driver_address_draw_space_reuse_held COMMAND agc_driver_address_draw_space_reuse_tests --held)
     set_tests_properties(agc_driver_address_draw_space_reuse_held PROPERTIES ENVIRONMENT "APS5_RELEASE_ON_UNLOCK=1" SKIP_RETURN_CODE 77 TIMEOUT 60)
     if(WIN32)

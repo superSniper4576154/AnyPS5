@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineBinaries.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelinePreload.hpp"
 #include "HiddenWindow.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
@@ -87,7 +88,6 @@ constexpr const char* JournalPrefix = "journal-";
 constexpr const char* JournalFileName = "pipelines.journal";
 constexpr const char* RecipeFolderName = "compute-ahead";
 constexpr const char* RecipeExtension = ".ahead";
-constexpr const char* SkippedFileName = "precompile-skipped.txt";
 constexpr const char* LogFileName = "precompile.log";
 constexpr int DeviceLostExitCode = 70;
 
@@ -518,7 +518,8 @@ private:
             const auto name = in.Next();
             if (!name) return std::nullopt;
             Ahead::RecipeFile file;
-            file.path = directory / (*name + RecipeExtension);
+            file.path = directory;
+            for (const auto& part : std::filesystem::path(*name + RecipeExtension)) file.path /= part;
             return file;
         };
         work.mayCompile = [this](const Ahead::RecipeFile& file, const ShaderRecompiler::PipelineIdentity& identity) { return mayCompile(Display(file.path.stem()), identity); };
@@ -874,52 +875,7 @@ void ReportEnded() {
 }
 #endif
 
-struct SkippedEntry {
-    std::string version;
-    std::string device;
-    std::string name;
-    std::string reason;
-};
-
-class SkippedList {
-public:
-    void Open(const std::filesystem::path& file) {
-        path = file;
-        entries.clear();
-        std::ifstream stream(path);
-        for (std::string line; std::getline(stream, line);) {
-            const auto fields = Fields(line);
-            if (fields.size() >= 4) entries.push_back({fields[0], fields[1], fields[2], fields[3]});
-        }
-    }
-
-    [[nodiscard]] const SkippedEntry* Find(const std::string& version, const std::string& device, const std::string& name) const {
-        const auto found = std::ranges::find_if(entries, [&](const SkippedEntry& entry) { return entry.version == version && entry.device == device && entry.name == name; });
-        return found == entries.end() ? nullptr : &*found;
-    }
-
-    void Add(SkippedEntry entry) {
-        Remove(entry.version, entry.device, entry.name);
-        entries.push_back(std::move(entry));
-        write();
-    }
-
-    void Remove(const std::string& version, const std::string& device, const std::string& name) {
-        if (std::erase_if(entries, [&](const SkippedEntry& entry) { return entry.version == version && entry.device == device && entry.name == name; }) != 0) write();
-    }
-
-    [[nodiscard]] const std::filesystem::path& Path() const { return path; }
-
-private:
-    void write() const {
-        std::string text;
-        for (const auto& entry : entries) text += Line(entry.version, entry.device, entry.name, OneLine(entry.reason)) + "\n";
-        if (!ShaderRecompiler::WriteFileAtomically(path, std::as_bytes(std::span(text)))) std::fprintf(stderr, "cannot write %s\n", Display(path).c_str());
-    }
-
-    std::filesystem::path path;
-    std::vector<SkippedEntry> entries;
-};
+using SkippedList = AgcDriver::Graphics::PipelineSkipList;
 
 enum class State { Waiting, Running, Blocked, Suspect, Present, Compiled, Missing, Failed, Refused, Crashed, Skipped };
 
@@ -1104,25 +1060,48 @@ private:
         if (options.log.empty()) options.log = root / LogFileName;
         options.log = std::filesystem::absolute(options.log);
         std::ofstream(options.log, std::ios::trunc).close();
-        skipped.Open(root / "pipeline-binaries" / SkippedFileName);
+        skipped.Open(root / "pipeline-binaries" / AgcDriver::Graphics::PipelineSkipFileName);
         for (const char* name : {"ANYPS5_LOG_FILE", "APS5_HANG_DUMP_SECS"}) ClearVariable(name);
         sourceVersion = HexText(ShaderRecompiler::ShaderDiskCache::SourceVersion());
 
-        const auto files = Ahead::ListRecipes(root / RecipeFolderName);
         options.journal = options.journal && std::filesystem::exists(root / sourceVersion / JournalFileName);
-        if (files.empty() && !options.journal) throw std::runtime_error("there are no recorded pipelines in " + Display(root) + ": the game records them while it runs");
-        for (const auto index : Ahead::ReplayOrder(files, 0)) {
-            if (files[index].header.words > options.maxWords || recipes.size() >= options.limit) continue;
-            Item item;
-            item.name = Display(files[index].path.stem());
-            item.words = files[index].header.words;
-            item.giant = item.words >= GiantWords;
-            recipes.push_back(std::move(item));
+        std::size_t recorded = 0;
+        const bool generic = Ahead::GenericPrograms();
+        if (generic) {
+            const auto plan = Ahead::PlanPrograms(root / RecipeFolderName, ShaderRecompiler::ShaderDiskCache::SourceVersion());
+            if (!options.dryRun) {
+                for (const auto& path : plan.superseded) {
+                    std::error_code error;
+                    std::filesystem::remove(path, error);
+                }
+            }
+            recorded = plan.sources.size();
+            for (const auto& source : plan.sources) {
+                if (source.file.header.words > options.maxWords || recipes.size() >= options.limit) continue;
+                Item item;
+                item.name = source.name;
+                item.words = source.file.header.words;
+                item.giant = item.words >= GiantWords;
+                recipes.push_back(std::move(item));
+            }
+            std::printf("APS5_GENERIC_COMPUTE: %zu programs, one generic pipeline each: %llu from program recipes, %llu derived from one of the %llu snapshot recipes of programs without a program recipe; %llu snapshot recipes of recorded programs and %zu program recipes of older recompilers left out%s\n", plan.sources.size(), static_cast<unsigned long long>(plan.programRecipes), static_cast<unsigned long long>(plan.derived), static_cast<unsigned long long>(plan.snapshotRecipes), static_cast<unsigned long long>(plan.coveredSnapshots), plan.superseded.size(), options.dryRun || plan.superseded.empty() ? "" : " (the older program recipes are removed)");
+        } else {
+            const auto files = Ahead::ListRecipes(root / RecipeFolderName);
+            recorded = files.size();
+            for (const auto index : Ahead::ReplayOrder(files, 0)) {
+                if (files[index].header.words > options.maxWords || recipes.size() >= options.limit) continue;
+                Item item;
+                item.name = Display(files[index].path.stem());
+                item.words = files[index].header.words;
+                item.giant = item.words >= GiantWords;
+                recipes.push_back(std::move(item));
+            }
         }
-        if (recipes.empty() && !options.journal) throw std::runtime_error("none of the " + std::to_string(files.size()) + " recorded shaders is within --limit and --max-words");
+        if (recorded == 0 && !options.journal) throw std::runtime_error("there are no recorded pipelines in " + Display(root) + ": the game records them while it runs");
+        if (recipes.empty() && !options.journal) throw std::runtime_error("none of the " + std::to_string(recorded) + " recorded shaders is within --limit and --max-words");
         std::printf("Shader cache %s, recompiler source version %s\n", Display(root).c_str(), sourceVersion.c_str());
         const auto tally = count(recipes);
-        std::printf("%s %llu of %zu recorded compute shaders (%llu giants of %llu or more SPIR-V words, %.0f million words in all), largest first\n", options.dryRun ? "Checking" : "Compiling", static_cast<unsigned long long>(tally.total), files.size(), static_cast<unsigned long long>(tally.giants), static_cast<unsigned long long>(GiantWords), Millions(tally.waitingWords));
+        std::printf("%s %llu of %zu recorded compute %s (%llu giants of %llu or more SPIR-V words, %.0f million words in all), %s\n", options.dryRun ? "Checking" : "Compiling", static_cast<unsigned long long>(tally.total), recorded, generic ? "programs" : "shaders", static_cast<unsigned long long>(tally.giants), static_cast<unsigned long long>(GiantWords), Millions(tally.waitingWords), generic ? "in the order earlier runs first used them, then largest first" : "largest first");
         std::printf("%u at once, waiting above %.0f GiB of memory or %llu MiB of SPIR-V; log %s\n", options.threads, static_cast<double>(options.memoryMib) / 1024.0, static_cast<unsigned long long>(options.spirvMib), Display(options.log).c_str());
         std::fflush(stdout);
     }

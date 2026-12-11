@@ -318,6 +318,28 @@ void IdleSubmitWaitsForMinimumAndDryGpu(Mode mode) {
     End(mode, std::move(recorder));
 }
 
+void OpenWorkDeadlineSubmitsToBusyGpu(Mode mode) {
+    auto recorder = Begin(mode, true, false);
+    const auto minimum = Recorder::IdleSubmitCommands();
+    Expect(mode, Recorder::OpenWorkDeadline() == std::chrono::microseconds(2000), "APS5_SUBMIT_OPEN_WORK_US did not take effect");
+    {
+        std::lock_guard gpu(Gpu());
+        Record(*recorder, minimum);
+        Expect(mode, recorder->SubmitWhenIdle() && Submitted() == 1, "a batch at the minimum was not submitted to an idle GPU");
+        Record(*recorder, minimum);
+        Expect(mode, !recorder->SubmitWhenIdle() && Submitted() == 1, "a batch younger than the deadline was submitted while the GPU still ran the previous one");
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        Expect(mode, recorder->SubmitWhenIdle() && Submitted() == 2 && recorder->OpenCommands() == 0, "a batch older than the deadline was not submitted to the busy GPU");
+        Record(*recorder, minimum - 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        Expect(mode, !recorder->SubmitWhenIdle() && Submitted() == 2, "a batch below the minimum was submitted at the deadline");
+        recorder->Submit();
+        CompleteAll();
+        recorder->Sync();
+    }
+    End(mode, std::move(recorder));
+}
+
 void IdleSubmitOffByDefault(Mode mode) {
     auto recorder = Begin(mode, false, false);
     {
@@ -620,8 +642,23 @@ void UnlockedSubmitFailureAtWait(Mode mode) {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     Recorder::SetDeviceLostHookForTest([] { ++deviceLostReports; });
+    if (argc == 2 && std::string_view(argv[1]) == "--open-work-deadline") {
+        SetEnvironment("APS5_SUBMIT_OPEN_WORK_US", "2000");
+        try {
+            for (const auto mode : Modes) OpenWorkDeadlineSubmitsToBusyGpu(mode);
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "%s\n", error.what());
+            return 1;
+        }
+        if (failures != 0) {
+            std::fprintf(stderr, "%d open work deadline checks failed\n", failures);
+            return 1;
+        }
+        std::printf("open work deadline tests passed\n");
+        return 0;
+    }
     try {
         for (const auto mode : Modes) {
             IdleSubmitWaitsForMinimumAndDryGpu(mode);

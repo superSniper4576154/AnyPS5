@@ -8,6 +8,8 @@
 #include "EntryStore.hpp"
 #include "ThreadOwned.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
+#include "BdaAbi.hpp"
+#include "SpirvBackend/SpirvRuntimeBuffer.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -38,7 +40,9 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <filesystem>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -1588,6 +1592,9 @@ bool decodePlan(Reader& reader, IrResourcePlan& plan) {
 
 constexpr std::string_view NeutralSwitches[] = {
     "APS5_PROFILE_DRAW",
+    "APS5_RUNTIME_BUFFER_SYNCED_MAX_DWORDS",
+    "APS5_RUNTIME_BUFFER_SYNCED_DEFER",
+    "APS5_RUNTIME_BUFFER_SYNCED_PROGRAMS",
     "APS5_COMPACT_PLANS",
     "APS5_COMPACT_PLAN_MB",
     "APS5_MEMO_TABLE_PATCH",
@@ -1619,6 +1626,7 @@ const std::vector<std::byte>& switchKey() {
             if (std::find(std::begin(NeutralSwitches), std::end(NeutralSwitches), name) != std::end(NeutralSwitches)) continue;
             const char* value = std::getenv(std::string(name).c_str());
             if (value == nullptr) continue;
+            if (name == "APS5_RUNTIME_BUFFER_DESCRIPTORS" && std::string_view(value) == "synced") continue;
             writer.Text(std::string(name));
             writer.Text(value);
         }
@@ -2195,7 +2203,27 @@ private:
         return true;
     }
 
+    bool lowOnSpace() {
+        static const std::uintmax_t minimum = [] {
+            const char* text = std::getenv("APS5_SHADER_CACHE_MIN_FREE_GB");
+            return static_cast<std::uintmax_t>(text != nullptr && *text != '\0' ? std::strtoull(text, nullptr, 10) : 100u) << 30u;
+        }();
+        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        auto checked = spaceCheckedAt.load(std::memory_order_relaxed);
+        if (now - checked > 1000 && spaceCheckedAt.compare_exchange_strong(checked, now, std::memory_order_relaxed)) {
+            std::error_code error;
+            const auto space = std::filesystem::space(directory, error);
+            spaceLow.store(!error && space.available < minimum, std::memory_order_relaxed);
+        }
+        return spaceLow.load(std::memory_order_relaxed);
+    }
+
     void write(const Job& job) {
+        if (lowOnSpace()) {
+            const auto refused = lowSpaceRefusals.fetch_add(1, std::memory_order_relaxed);
+            if (refused % 1000u == 0u) std::fprintf(stderr, "[shader-disk-cache] refused %llu entry writes: %s has less free space than APS5_SHADER_CACHE_MIN_FREE_GB (default 100 GB)\n", static_cast<unsigned long long>(refused + 1u), directory.string().c_str());
+            return;
+        }
         if (entries != nullptr ? writeStored(job) : writeFile(job)) return;
         const auto failures = writeFailures.fetch_add(1, std::memory_order_relaxed);
         if (failures < 4) std::fprintf(stderr, "[shader-disk-cache] cannot write %s\n", (directory / EntryName(job.key)).string().c_str());
@@ -2319,6 +2347,9 @@ private:
     std::atomic<std::uint64_t> specializedHits{0}, specializedMisses{0}, specializedWrites{0}, specializedLoadFailures{0};
     std::atomic<std::uint64_t> prebuiltHits{0}, prebuiltMisses{0}, prebuiltRejected{0}, lookupNanoseconds{0}, readNanoseconds{0}, decodeNanoseconds{0}, maxLoadNanoseconds{0}, prebuiltBytesRead{0}, prebuiltLoadNanoseconds{0};
     std::atomic<std::int64_t> lastReport{0};
+    std::atomic<std::uint64_t> lowSpaceRefusals{0};
+    std::atomic<std::int64_t> spaceCheckedAt{0};
+    std::atomic<bool> spaceLow{false};
     std::mutex reportMutex;
     Counters reported;
     std::uint64_t reportedLoadNs = 0;
@@ -2355,12 +2386,24 @@ std::uint64_t BdaCodegenSwitches() {
     const std::uint64_t arena = value("APS5_BDA_ARENA") != 0u ? 1u : 0u;
     const std::uint64_t counting = arena != 0u && value("APS5_BDA_ARENA_COUNT") != 0u ? 2u : 0u;
     const std::uint64_t direct = std::min<std::uint64_t>(value("APS5_DIRECT_BDA"), 4u) << 2u;
+    const std::uint64_t oneLaneDirect = direct != 0u ? std::uint64_t{1} << 25u : 0u;
     const std::uint64_t split = std::min<std::uint64_t>(value("APS5_BDA_SPLIT_BASE"), 0xffffu) << 8u;
     const std::uint64_t loops = split != 0u && value("APS5_BDA_SPLIT_BASE_LOOPS") != 0u ? std::uint64_t{1} << 24u : 0u;
-    return arena | counting | direct | split | loops;
+    const std::uint64_t pageIndex = BdaAbi::PageIndexEnabled() ? std::uint64_t{1} << 26u : 0u;
+    return arena | counting | direct | oneLaneDirect | split | loops | pageIndex;
 }
 
 std::uint64_t SourceVersion() {
+    static const std::optional<std::uint64_t> pinned = []() -> std::optional<std::uint64_t> {
+        const char* text = std::getenv("APS5_SHADER_CACHE_SOURCE_VERSION");
+        if (text == nullptr || *text == '\0') return std::nullopt;
+        char* end = nullptr;
+        const auto value = std::strtoull(text, &end, 16);
+        if (end == text || *end != '\0') throw std::runtime_error(std::string("APS5_SHADER_CACHE_SOURCE_VERSION: '") + text + "' is not a 16-digit hex source version");
+        std::fprintf(stderr, "[shader-disk-cache] source version pinned to %016llx by APS5_SHADER_CACHE_SOURCE_VERSION (lab only)\n", static_cast<unsigned long long>(value));
+        return value;
+    }();
+    if (pinned) return *pinned;
     auto version = SourceVersionFor(NanSpeculation(), ExactF32Arithmetic());
     if (const auto switches = BdaCodegenSwitches(); switches != 0u) {
         version = (version ^ switches ^ 0xbda0c0de00000000ull) * 0x9e3779b97f4a7c15ull;
@@ -2373,7 +2416,11 @@ std::uint64_t SourceVersion() {
     const char* calls = std::getenv("APS5_NAN_PAYLOAD_CALLS");
     const char* branch = std::getenv("APS5_NAN_PAYLOAD_BRANCH");
     const char* srtGuard = std::getenv("APS5_SRT_GUARD_DEFERRED");
-    const std::uint64_t nanSwitches = (calls != nullptr && std::strcmp(calls, "1") == 0 ? 1u : 0u) | (disabled("APS5_NAN_PROPAGATE_SUMS") ? 2u : 0u) | (branch != nullptr && std::strcmp(branch, "1") == 0 ? 4u : 0u) | (srtGuard != nullptr && std::strcmp(srtGuard, "1") == 0 ? 8u : 0u);
+    const auto enabled = [](const char* name) {
+        const char* text = std::getenv(name);
+        return text != nullptr && std::strcmp(text, "1") == 0;
+    };
+    const std::uint64_t nanSwitches = (calls != nullptr && std::strcmp(calls, "1") == 0 ? 1u : 0u) | (disabled("APS5_NAN_PROPAGATE_SUMS") ? 2u : 0u) | (branch != nullptr && std::strcmp(branch, "1") == 0 ? 4u : 0u) | (srtGuard != nullptr && std::strcmp(srtGuard, "1") == 0 ? 8u : 0u) | (std::getenv("APS5_LEAN_BUFFER_PROGRAMS") == nullptr ? LeanBufferSwitches() : 0u);
     if (nanSwitches != 0u) {
         version = (version ^ nanSwitches ^ 0x7fc0de0000000000ull) * 0x9e3779b97f4a7c15ull;
         version ^= version >> 29u;
@@ -2403,6 +2450,7 @@ void BuildKey(const RecompileRequest& request, std::uint32_t hostSubgroupSize, s
     writer.Value(FileMagic);
     writer.Value(FormatVersion);
     writer.Value(SourceVersion());
+    if (const auto lean = LeanBufferKeyBits(request.shader.codeAddress); lean != 0u) writer.Value(lean);
     writer.Value(static_cast<std::uint8_t>(GcnGuestShaders()));
     thread_local std::vector<std::uint64_t>* memoryKeySlot = nullptr;
     auto& memoryKey = ThreadOwned(memoryKeySlot);

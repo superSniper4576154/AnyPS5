@@ -1,10 +1,12 @@
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "Recompiler.hpp"
+#include "BdaAbi.hpp"
 #include "RdnaDecoder/DiagnosticSink.hpp"
 #include "StencilReplay.hpp"
 #include <deque>
 #include <limits>
 #include <algorithm>
+#include <charconv>
 #include <array>
 #include <cstring>
 #include <atomic>
@@ -17,9 +19,11 @@
 #include "FragmentOutputSpecialization.hpp"
 #include "SpirvBackend/SpirvOutliner.hpp"
 #include "SpirvBackend/SpirvRedundancy.hpp"
+#include "SpirvBackend/SpirvRuntimeBuffer.hpp"
 #include "SpirvBackend/SpirvSpecialization.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "ShaderDiskCache.hpp"
+#include <filesystem>
 #include <list>
 #include <functional>
 #include <map>
@@ -103,6 +107,125 @@ ShaderStageKind toShaderStageKind(ShaderStage stage) {
 ShaderRecompiler::RuntimeBufferDescriptors::Counters& ShaderRecompiler::RuntimeBufferDescriptors::Live() {
     static Counters counters;
     return counters;
+}
+
+std::filesystem::path ShaderCacheDirectory();
+
+namespace {
+
+struct SyncedProgramSet {
+    std::shared_mutex mutex;
+    std::unordered_set<std::uint64_t> addresses;
+    bool loaded = false;
+    std::atomic<bool> ready{false};
+    std::atomic<bool> any{false};
+    std::filesystem::path file;
+};
+
+SyncedProgramSet& syncedPrograms() {
+    static auto* programs = new SyncedProgramSet();
+    return *programs;
+}
+
+const char* fixedSyncedPrograms() {
+    static const char* text = [] {
+        const char* value = std::getenv("APS5_RUNTIME_BUFFER_SYNCED_PROGRAMS");
+        return value != nullptr && *value != '\0' ? value : nullptr;
+    }();
+    return text;
+}
+
+void loadSyncedPrograms(SyncedProgramSet& programs) {
+    if (programs.loaded) return;
+    programs.loaded = true;
+    struct Ready {
+        SyncedProgramSet& programs;
+        ~Ready() { programs.ready.store(true, std::memory_order_release); }
+    } ready{programs};
+    if (const char* fixed = fixedSyncedPrograms()) {
+        const std::string_view text(fixed);
+        std::size_t position = 0;
+        while (position < text.size()) {
+            const auto end = std::min(text.find(',', position), text.size());
+            const auto item = text.substr(position, end - position);
+            std::uint64_t address = 0;
+            const auto [last, error] = std::from_chars(item.data(), item.data() + item.size(), address, 16);
+            if (item.empty() || error != std::errc{} || last != item.data() + item.size()) throw std::runtime_error("ShaderRecompiler: APS5_RUNTIME_BUFFER_SYNCED_PROGRAMS must be comma-separated hex program addresses");
+            programs.addresses.insert(address);
+            position = end + 1;
+        }
+        programs.any.store(!programs.addresses.empty(), std::memory_order_release);
+        return;
+    }
+    const auto directory = ShaderRecompiler::ShaderCacheDirectory();
+    if (directory.empty()) return;
+    programs.file = directory / "runtime-buffers-synced.txt";
+    std::FILE* file = nullptr;
+#ifdef _WIN32
+    file = _wfopen(programs.file.c_str(), L"r");
+#else
+    file = std::fopen(programs.file.c_str(), "r");
+#endif
+    if (file == nullptr) return;
+    unsigned long long address = 0;
+    while (std::fscanf(file, "%llx", &address) == 1) programs.addresses.insert(static_cast<std::uint64_t>(address));
+    std::fclose(file);
+    programs.any.store(!programs.addresses.empty(), std::memory_order_release);
+}
+
+}
+
+bool ShaderRecompiler::RuntimeBufferDescriptors::SyncedSelected(std::uint64_t codeAddress) {
+    if (!SyncedRequested()) return false;
+    auto& programs = syncedPrograms();
+    if (!programs.ready.load(std::memory_order_acquire)) {
+        std::unique_lock lock(programs.mutex);
+        loadSyncedPrograms(programs);
+    }
+    if (!programs.any.load(std::memory_order_acquire)) return false;
+    std::shared_lock lock(programs.mutex);
+    return programs.addresses.contains(codeAddress);
+}
+
+bool ShaderRecompiler::RuntimeBufferDescriptors::SelectSynced(std::uint64_t codeAddress) {
+    if (!SyncedRequested()) return false;
+    auto& programs = syncedPrograms();
+    if (fixedSyncedPrograms() != nullptr) return false;
+    std::unique_lock lock(programs.mutex);
+    loadSyncedPrograms(programs);
+    if (!programs.addresses.insert(codeAddress).second) return false;
+    programs.any.store(true, std::memory_order_release);
+    if (!programs.file.empty()) {
+        std::error_code error;
+        std::filesystem::create_directories(programs.file.parent_path(), error);
+        std::FILE* file = nullptr;
+#ifdef _WIN32
+        file = _wfopen(programs.file.c_str(), L"a");
+#else
+        file = std::fopen(programs.file.c_str(), "a");
+#endif
+        if (file != nullptr) {
+            std::fprintf(file, "%llx\n", static_cast<unsigned long long>(codeAddress));
+            std::fclose(file);
+        }
+    }
+    return true;
+}
+
+std::uint64_t ShaderRecompiler::RuntimeBufferDescriptors::SyncedPrograms() {
+    auto& programs = syncedPrograms();
+    std::shared_lock lock(programs.mutex);
+    return programs.addresses.size();
+}
+
+void ShaderRecompiler::RuntimeBufferDescriptors::ForgetSyncedForTest() {
+    auto& programs = syncedPrograms();
+    std::unique_lock lock(programs.mutex);
+    programs.addresses.clear();
+    programs.any.store(false, std::memory_order_release);
+    programs.loaded = true;
+    programs.ready.store(true, std::memory_order_release);
+    programs.file.clear();
 }
 
 namespace {
@@ -197,6 +320,16 @@ bool BindlessLowering(const RecompileRequest& request) {
     return request.target.bindlessImages && (ResourceMaterializer::MeshBindless() || !(request.graphics && request.graphics->mesh));
 }
 
+bool GenericCompute(const RecompileRequest& request) {
+    return request.target.genericCompute && request.shader.stage == ShaderStage::Compute;
+}
+
+std::string GenericProgramName(std::uint64_t codeAddress) {
+    char text[40];
+    std::snprintf(text, sizeof(text), "compute program 0x%llx", static_cast<unsigned long long>(codeAddress));
+    return text;
+}
+
 bool RuntimeImageLowering(const RecompileRequest& request) {
     return request.target.runtimeImageDescriptors && BindlessLowering(request) && !RuntimeImageDescriptors::Denied(request.shader.codeAddress);
 }
@@ -207,8 +340,8 @@ bool HardwareFloat32Flush(const RecompileRequest& request) {
 
 std::atomic<std::uint64_t> frontEndBuilds{0};
 
-bool RuntimeBufferProgram(const IrProgram& program, bool addressable) {
-    if (!RuntimeBufferDescriptors::Requested()) return false;
+bool RuntimeBufferProgram(const IrProgram& program, bool addressable, std::uint64_t codeAddress, std::size_t codeDwords) {
+    if (!RuntimeBufferDescriptors::Requested() && !RuntimeBufferDescriptors::SyncedTaken(codeAddress, codeDwords)) return false;
     const auto& memory = program.Resources().memoryInfo;
     const bool buffers = std::ranges::any_of(program.Blocks(), [&](const auto& block) {
         return std::ranges::any_of(block->Instructions(), [&](const IrValue* inst) {
@@ -346,10 +479,11 @@ void reportTranslationStages(bool force) {
         stages += item;
     }
     ProfileLine("[recompile] translation stages (10 s, thread time): %llu shaders prepared in %.1f ms; stages, each as calls in ms: %s (totals: %llu prepared in %.1f ms)\n", static_cast<unsigned long long>(prepared), static_cast<double>(prepareNanoseconds) / 1e6, stages.c_str(), static_cast<unsigned long long>(counters.reportedCalls[static_cast<std::size_t>(TranslationStage::Prepare)]), static_cast<double>(counters.reportedNanoseconds[static_cast<std::size_t>(TranslationStage::Prepare)]) / 1e6);
-    if (RuntimeBufferDescriptors::Requested()) {
+    if (RuntimeBufferDescriptors::Requested() || RuntimeBufferDescriptors::SyncedRequested()) {
         static RuntimeBufferDescriptors::Counts reported;
         const auto now = RuntimeBufferDescriptors::Totals();
         ProfileLine("%s", RuntimeBufferDescriptors::Report(now, reported).c_str());
+        if (RuntimeBufferDescriptors::SyncedRequested()) ProfileLine("[runtime-buffers] synced: %llu programs selected for run-time V# reads after a capture waited on a GPU-written V# word\n", static_cast<unsigned long long>(RuntimeBufferDescriptors::SyncedPrograms()));
         reported = now;
     }
     if (RuntimeBufferDescriptors::LearnedRequested()) {
@@ -468,6 +602,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     translateOptions.inputInfo = inputInfo;
     translateOptions.float32DenormPreserve = request.target.float32DenormPreserve;
     translateOptions.float64 = supports(spv::CapabilityFloat64);
+    translateOptions.nanSpeculation = !GenericCompute(request);
 
     constexpr InstructionTranslator translator;
 
@@ -615,7 +750,8 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
         deadCodeEliminator.Eliminate(program);
     }
     clock.Next(TranslationStage::SrtPlan);
-    const RuntimeBufferDescriptors::Scope runtimeBuffers(RuntimeBufferProgram(program, supports(spv::CapabilityInt64) && supports(spv::CapabilityPhysicalStorageBufferAddresses)));
+    const RuntimeBufferDescriptors::Scope runtimeBuffers(RuntimeBufferProgram(program, supports(spv::CapabilityInt64) && supports(spv::CapabilityPhysicalStorageBufferAddresses), request.shader.codeAddress, request.shader.code.size()));
+    const RuntimeBufferDescriptors::DeferAllScope deferSyncedLoads(RuntimeBufferDescriptors::Active() && !RuntimeBufferDescriptors::Requested() && RuntimeBufferDescriptors::SyncedDefer() && RuntimeBufferDescriptors::SyncedTaken(request.shader.codeAddress, request.shader.code.size()));
     constexpr SrtWalker srtWalker;
     srtWalker.BuildPlan(program);
     deadCodeEliminator.Eliminate(program);
@@ -644,7 +780,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     if (request.context.convertedSamples) {
         for (auto& image : program.Resources().info.images) image.convertedSamples = true;
     }
-    if (UnsignedPacked32ModesWanted(request.context)) {
+    if (UnsignedPacked32ModesWanted(request.context) || GenericCompute(request)) {
         for (auto& image : program.Resources().info.images) image.unsignedPacked32Modes = true;
     }
     if (request.context.layerRowSamples) {
@@ -1297,6 +1433,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
     targetOptions.supportedExtensions = request.target.supportedExtensions;
     targetOptions.nonConstantImageOffsets = request.target.nonConstantImageOffsets;
     targetOptions.shaderImageMinLod = request.target.shaderImageMinLod;
+    targetOptions.genericCompute = GenericCompute(request);
     targetOptions.narrowSubgroupClock = request.target.narrowSubgroupClock;
     targetOptions.float64DenormPreserve = request.target.float64DenormPreserve;
     targetOptions.depthRangeRemap = request.target.depthRangeRemap;
@@ -1363,6 +1500,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
     if (registration) targetOptions.wordLimit = request.target.registrationWordLimit;
 
     constexpr SpirvEmitter spirvEmitter;
+    const LeanBufferProgramScope leanBufferProgram(request.shader.codeAddress);
     CompiledShaderArtifact result;
     result.variantId = nextVariantId();
     SpirvEmitInfo emitted;
@@ -1374,18 +1512,32 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
     };
     const EmittedLayout* discarded = record && registration && program.EmitValidated() ? discardedRegistration(*source, program, bindings, request.target.registrationWordLimit) : nullptr;
     bool twoLanes = discarded != nullptr && discarded->twoLanes;
+    const auto emitMerged = [&] {
+        const auto factor = BdaAbi::WorkgroupMergeFactor(targetOptions.leanOverhead);
+        try {
+            auto words = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
+            if (factor > 1u) std::fprintf(stderr, "[merge-workgroups] 0x%llx runs %u guest workgroups per host workgroup\n", static_cast<unsigned long long>(request.shader.codeAddress), factor);
+            return words;
+        } catch (const WorkgroupMergeUnsupported& error) {
+            std::fprintf(stderr, "[merge-workgroups] 0x%llx keeps one guest workgroup per host workgroup: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), error.what());
+            targetOptions.leanOverhead &= ~BdaAbi::CodegenMergeMask;
+            targetOptions.programValidated = true;
+            targetOptions.instructionsIndexed = false;
+            return spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
+        }
+    };
     if (discarded != nullptr) {
         if (twoLanes) targetOptions.spannedWaves = false;
     } else {
         clock.Next(TranslationStage::Emit);
         try {
-            result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
+            result.spirv = emitMerged();
         } catch (const SpannedWaveUnsupported& error) {
             std::fprintf(stderr, "[spanned-wave] 0x%llx falls back to two lanes per invocation: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), error.what());
             twoLanes = true;
             targetOptions.spannedWaves = false;
             targetOptions.programValidated = true;
-            result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
+            result.spirv = emitMerged();
         }
         program.SetEmitValidated(true);
     }
@@ -1408,7 +1560,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
         targetOptions.instructionsIndexed = discarded == nullptr;
         targetOptions.wordLimit = std::numeric_limits<std::size_t>::max();
         clock.Next(TranslationStage::Emit);
-        result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
+        result.spirv = emitMerged();
     }
     clock.Next(TranslationStage::Finish);
     if (!emitted.keptPastUnreachable.empty()) std::fprintf(stderr, "[spanned-wave] 0x%llx keeps spanned waves past an OpUnreachable (APS5_SPANNED_UNREACHABLE_STAYS%s); counting it as an exit would refuse: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), targetOptions.spannedUnreachableVerify ? ", verified as specialization-switch defaults" : "", emitted.keptPastUnreachable.c_str());
@@ -1653,7 +1805,50 @@ RuntimeSelection runtimeSelection(const CompiledShaderArtifact& artifact, const 
     return selection;
 }
 
-PreparedDescriptorBinding specializationTablePreparedBinding(std::uint32_t row) {
+struct GenericRowLayout {
+    std::vector<std::uint32_t> ids;
+    std::string refusals;
+};
+
+std::shared_ptr<const GenericRowLayout> genericRowLayout(const CompiledShaderArtifact& artifact) {
+    static std::mutex mutex;
+    static std::unordered_map<std::uint64_t, std::shared_ptr<const GenericRowLayout>> layouts;
+    {
+        std::lock_guard lock(mutex);
+        if (const auto found = layouts.find(artifact.variantId); found != layouts.end()) return found->second;
+    }
+    auto layout = std::make_shared<GenericRowLayout>();
+    std::set<std::uint32_t> ids;
+    const auto words = artifact.spirv.Words();
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = words[cursor] >> 16u;
+        const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
+        if (count == 0u || count > words.size() - cursor) throw std::runtime_error("ShaderRecompiler: truncated SPIR-V instruction in a generic compute module");
+        if (op == spv::OpFunction) break;
+        if (op == spv::OpDecorate && count == 4u && words[cursor + 2u] == spv::DecorationSpecId && PipelineSpecialization::IsDescriptorDerived(words[cursor + 3u])) ids.insert(words[cursor + 3u]);
+        cursor += count;
+    }
+    layout->ids.assign(ids.begin(), ids.end());
+    if (!layout->ids.empty()) {
+        const auto analysis = AnalyzeSpecializationTable(words, layout->ids);
+        for (const auto& [id, reason] : analysis.refused) layout->refusals += " constant " + std::to_string(id) + " is " + SpecializationTableRefusalName(reason) + ";";
+    }
+    std::lock_guard lock(mutex);
+    return layouts.emplace(artifact.variantId, std::move(layout)).first->second;
+}
+
+std::vector<std::uint32_t> genericRow(std::span<const std::uint32_t> ids, std::span<const PipelineSpecializationConstant> specialization, std::uint64_t codeAddress) {
+    std::vector<std::uint32_t> row;
+    row.reserve(ids.size());
+    for (const auto id : ids) {
+        const auto found = std::ranges::find(specialization, id, &PipelineSpecializationConstant::id);
+        if (found == specialization.end()) throw std::runtime_error("ShaderRecompiler: the binding plan of " + GenericProgramName(codeAddress) + " supplies no value for descriptor-derived specialization constant " + std::to_string(id) + ", which APS5_GENERIC_COMPUTE reads at run time");
+        row.push_back(found->value);
+    }
+    return row;
+}
+
+PreparedDescriptorBinding specializationTablePreparedBinding(std::span<const std::uint32_t> words) {
     PreparedDescriptorBinding entry{};
     auto& physical = entry.descriptor;
     physical.kind = DescriptorKind::StorageBuffer;
@@ -1661,7 +1856,7 @@ PreparedDescriptorBinding specializationTablePreparedBinding(std::uint32_t row) 
     physical.descriptorSet = RuntimeAbi::DescriptorSet;
     physical.binding = specializationTableBinding();
     physical.count = 1u;
-    physical.guestDescriptor.push_back(row);
+    physical.guestDescriptor.assign(words.begin(), words.end());
     return entry;
 }
 
@@ -1787,7 +1982,7 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
     }
     flushKept(words.size());
     if (!tableIds.empty()) {
-        auto lowered = LowerSpecializationToSelection(materialized, tableIds, tableConfigurations, RuntimeAbi::DescriptorSet, specializationTableBinding());
+        auto lowered = tableConfigurations.empty() ? LowerSpecializationToRow(materialized, tableIds, RuntimeAbi::DescriptorSet, specializationTableBinding()) : LowerSpecializationToSelection(materialized, tableIds, tableConfigurations, RuntimeAbi::DescriptorSet, specializationTableBinding());
         if (selected.size() != tableIds.size()) throw std::runtime_error("ShaderRecompiler: a runtime specialization table names constants the module does not declare");
         materialized = std::move(lowered.words);
     }
@@ -1856,17 +2051,18 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
     std::vector<std::uint32_t> withoutCallees;
     if (materialized.size() >= SpirvShrinkMinimumWords()) {
         if (SpirvRedundancyEnabled()) materialized = EliminateRedundantSpirv(materialized);
-        if (SpirvOutliningEnabled() && SpirvSharedCalleesEnabled()) {
+        const bool outline = SpirvOutliningEnabled() && (artifact.leanOverhead & BdaAbi::CodegenNoOutline) == 0u;
+        if (outline && SpirvSharedCalleesEnabled()) {
             SpirvOutlineStats stats;
-            auto outlined = OutlineRepeatedSpirvRegions(materialized, &stats, true);
+            auto outlined = OutlineRepeatedSpirvRegions(materialized, &stats, true, target.genericCompute);
             if (stats.armFunctions != 0u) {
                 withoutCallees = std::move(materialized);
                 shrink.calleeFunctions.fetch_add(stats.armFunctions, std::memory_order_relaxed);
                 shrink.calleeSites.fetch_add(stats.armCalls, std::memory_order_relaxed);
             }
             materialized = std::move(outlined);
-        } else if (SpirvOutliningEnabled()) {
-            materialized = OutlineRepeatedSpirvRegions(materialized);
+        } else if (outline) {
+            materialized = OutlineRepeatedSpirvRegions(materialized, nullptr, false, target.genericCompute);
         }
     }
     if (SpirvDeadConstantsEnabled()) materialized = EliminateDeadConstants(materialized);
@@ -1879,7 +2075,7 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
         } catch (const std::runtime_error& error) {
             shrink.calleeFallbacks.fetch_add(1, std::memory_order_relaxed);
             std::fprintf(stderr, "[recompile] a module with shared callees (APS5_SHARED_TABLE_CALLEES) failed SPIR-V validation or optimization, so it is built without them: %.600s\n", error.what());
-            materialized = OutlineRepeatedSpirvRegions(withoutCallees);
+            materialized = OutlineRepeatedSpirvRegions(withoutCallees, nullptr, false, target.genericCompute);
             if (SpirvDeadConstantsEnabled()) materialized = EliminateDeadConstants(materialized);
             materialized = ValidateAndOptimizeSpirv(materialized, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, false);
         }
@@ -1903,7 +2099,7 @@ std::vector<std::byte> specializedCacheKey(const CompiledShaderArtifact& artifac
     const auto content = artifact.spirv.ContentHash();
     put(content.low);
     put(content.high);
-    put((SpirvRedundancyEnabled() ? 1u : 0u) | (SpirvOutliningEnabled() ? 2u : 0u) | (SpirvDeadConstantsEnabled() ? 4u : 0u) | (SpirvSharedCalleesEnabled() ? 8u : 0u) | (specConstantFormats() ? 16u : 0u) | (tableIds.empty() ? 0u : 32u));
+    put((SpirvRedundancyEnabled() ? 1u : 0u) | (SpirvOutliningEnabled() && (artifact.leanOverhead & BdaAbi::CodegenNoOutline) == 0u ? 2u : 0u) | (SpirvDeadConstantsEnabled() ? 4u : 0u) | (SpirvSharedCalleesEnabled() ? 8u : 0u) | (specConstantFormats() ? 16u : 0u) | (tableIds.empty() ? 0u : 32u) | ((artifact.leanOverhead & BdaAbi::CodegenDirectBda) != 0u ? 64u : 0u));
     put(SpirvShrinkMinimumWords());
     put(artifact.vertexInputPatches.size());
     for (const auto& patch : artifact.vertexInputPatches) {
@@ -2407,20 +2603,27 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         const auto index = reg - request.context.userDataBaseRegister;
         result.userDataRegisterReads |= reg >= request.context.userDataBaseRegister && index < 64u ? std::uint64_t{1} << index : ~std::uint64_t{0};
     }
-    const bool runtimeTable = request.shader.stage == ShaderStage::Compute && request.target.runtimeSpecialization != RuntimeSpecializationMode::Off && !artifact.registrationModule && artifact.spirv.size() >= request.target.runtimeSpecializationMinWords;
+    const bool generic = GenericCompute(request) && !artifact.registrationModule;
+    std::shared_ptr<const GenericRowLayout> genericLayout;
+    if (generic) {
+        genericLayout = genericRowLayout(artifact);
+        if (!genericLayout->refusals.empty()) throw std::runtime_error("ShaderRecompiler: APS5_GENERIC_COMPUTE cannot read every descriptor-derived specialization constant of " + GenericProgramName(request.shader.codeAddress) + " at run time:" + genericLayout->refusals);
+    }
+    const bool runtimeTable = !generic && request.shader.stage == ShaderStage::Compute && request.target.runtimeSpecialization != RuntimeSpecializationMode::Off && !artifact.registrationModule && artifact.spirv.size() >= request.target.runtimeSpecializationMinWords;
     const auto exports = request.context.pixel ? std::span<const std::uint8_t>(request.context.pixel->targetExportMapping) : std::span<const std::uint8_t>{};
     ResourceSnapshot imageSubstituted;
     const auto& planSnapshot = imageSubstitutedSnapshot(variant, snapshot, imageSubstituted);
-    auto plan = preparedBindingPlan(variant, planSnapshot, exports, request.target.registrationModules, substitutes, request.target.shaderImageMinLod, request.target.storageReadFormats, false);
+    auto plan = preparedBindingPlan(variant, planSnapshot, exports, request.target.registrationModules, substitutes, request.target.shaderImageMinLod, request.target.storageReadFormats, generic);
     RuntimeSelection selection;
     if (runtimeTable && variant.varying != nullptr) {
         const auto observed = variant.varying->Observe(plan->bindings.specialization, heapLayoutSignature(plan->bindings));
         selection = runtimeSelection(artifact, *observed, plan->bindings.specialization);
         if (selection.uncompacted) plan = preparedBindingPlan(variant, planSnapshot, exports, request.target.registrationModules, substitutes, request.target.shaderImageMinLod, request.target.storageReadFormats, true);
     }
-    const auto tableIds = selection.layout != nullptr ? std::span<const std::uint32_t>(selection.layout->lowered) : std::span<const std::uint32_t>{};
+    const auto tableIds = generic ? std::span<const std::uint32_t>(genericLayout->ids) : selection.layout != nullptr ? std::span<const std::uint32_t>(selection.layout->lowered) : std::span<const std::uint32_t>{};
     const auto tableConfigurations = std::span<const std::uint32_t>(selection.configurations);
-    const auto tableMasked = tableIds.empty() ? std::span<const std::uint32_t>{} : std::span<const std::uint32_t>(selection.layout->masked);
+    const auto tableMasked = generic ? tableIds : tableIds.empty() ? std::span<const std::uint32_t>{} : std::span<const std::uint32_t>(selection.layout->masked);
+    const auto tableRow = generic ? genericRow(tableIds, plan->bindings.specialization, request.shader.codeAddress) : std::vector<std::uint32_t>{selection.row};
     const DescriptorBindingPlan* bindingPlan = &plan->bindings;
     std::shared_ptr<PreparedModuleEntry> entry;
     struct LocalModuleKeyStorage {};
@@ -2483,7 +2686,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         moduleKey.push_back(static_cast<std::uint32_t>(tableConfigurations.size()));
         moduleKey.insert(moduleKey.end(), tableConfigurations.begin(), tableConfigurations.end());
     }
-    if (!plan->bindings.specialization.empty() || variant.bindings.layout.UsesPushData() || !artifact.vertexInputPatches.empty() || request.context.pixel || depthRemap || request.shader.stage == ShaderStage::Mesh || artifact.bindlessHeap) {
+    if (!plan->bindings.specialization.empty() || !tableIds.empty() || variant.bindings.layout.UsesPushData() || !artifact.vertexInputPatches.empty() || request.context.pixel || depthRemap || request.shader.stage == ShaderStage::Mesh || artifact.bindlessHeap) {
         {
             std::shared_lock lock(plan->mutex);
             if (const auto found = plan->modules.find(moduleKey); found != plan->modules.end()) entry = found->second;
@@ -2533,7 +2736,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
             DescriptorBindingPlan withTable;
             if (!tableIds.empty()) {
                 withTable = plan->bindings;
-                withTable.bindings.push_back(specializationTablePreparedBinding(selection.row));
+                withTable.bindings.push_back(specializationTablePreparedBinding(tableRow));
             }
             auto selected = DescriptorBindingBuilder{}.Select(tableIds.empty() ? plan->bindings : withTable, module->bindings);
             entry->bindings = std::move(selected);
@@ -2590,6 +2793,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     if (request.shader.stage == ShaderStage::Compute) {
         for (std::uint32_t component = 0; component < PipelineSpecialization::WorkgroupOffsetWords; ++component) result.specialization.push_back({PipelineSpecialization::WorkgroupOffsetBase + component, 0u});
         result.specialization.push_back({PipelineSpecialization::StorePages, 0u});
+        if ((artifact.leanOverhead & BdaAbi::CodegenMergeMask) != 0u) result.specialization.push_back({PipelineSpecialization::WorkgroupMergeSingle, 0u});
     }
     if (artifact.atomicLockTable) {
         for (std::uint32_t word = 0; word < PipelineSpecialization::AtomicLockTableWords; ++word) result.specialization.push_back({PipelineSpecialization::AtomicLockTableBase + word, 0u});
@@ -2711,6 +2915,16 @@ RuntimeSpecializationMode RuntimeSpecializationRequested() {
     const std::string_view text(value);
     if (text == "learned" || text == "eager") return RuntimeSpecializationMode::Learned;
     throw std::runtime_error("ShaderRecompiler: APS5_RUNTIME_SPECIALIZATION must be learned (or its alias eager), not " + std::string(text));
+}
+
+bool GenericComputeRequested() {
+    static const bool requested = [] {
+        const char* value = std::getenv("APS5_GENERIC_COMPUTE");
+        if (value == nullptr || *value == '\0' || std::string_view(value) == "0") return false;
+        if (std::string_view(value) == "1") return true;
+        throw std::runtime_error("ShaderRecompiler: APS5_GENERIC_COMPUTE must be 1 or 0, not " + std::string(value));
+    }();
+    return requested;
 }
 
 std::uint32_t RuntimeSpecializationMinWords() {
@@ -2845,14 +3059,15 @@ struct HeldProgramArena {
 };
 
 bool learnsRuntimeBufferFields(const RecompileRequest& request) {
-    return request.target.runtimeBufferFields && request.useCache && !(request.target.registrationModules && request.shader.stage == ShaderStage::Fragment);
+    return (request.target.runtimeBufferFields || GenericCompute(request)) && request.useCache && !(request.target.registrationModules && request.shader.stage == ShaderStage::Fragment);
 }
 
-std::shared_ptr<RuntimeBufferFieldTable> learnedTable(SourceEntry& source, const RecompileRequest& request, std::size_t count) {
+std::shared_ptr<RuntimeBufferFieldTable> learnedTable(SourceEntry& source, const RecompileRequest& request, std::span<const BufferResource> buffers) {
     if (!learnsRuntimeBufferFields(request)) return nullptr;
+    const auto count = buffers.size();
     if (source.runtimeBufferFields != nullptr) return count == 0u || source.runtimeBufferFields->Count() == count ? source.runtimeBufferFields : nullptr;
     if (count == 0u) return nullptr;
-    auto table = std::make_shared<RuntimeBufferFieldTable>(count);
+    auto table = RuntimeBufferDescriptors::Eager(request.shader.code.size()) || GenericCompute(request) ? std::make_shared<RuntimeBufferFieldTable>(LearnableBufferFields(buffers)) : std::make_shared<RuntimeBufferFieldTable>(count);
     if (ShaderDiskCache::Enabled() && !DebugProbeActive()) {
         constexpr std::string_view tag = "runtime-buffer-fields";
         std::vector<std::byte> planKey;
@@ -2932,7 +3147,7 @@ bool eagerRuntimeImages(const RecompileRequest& request) {
 }
 
 std::shared_ptr<RuntimeImageFieldTable> learnedImageTable(SourceEntry& source, const RecompileRequest& request, std::size_t count) {
-    if (!learnsRuntimeBufferFields(request) || GcnGuestShaders()) return nullptr;
+    if (!learnsRuntimeBufferFields(request) || GcnGuestShaders() || GenericCompute(request)) return nullptr;
     if (source.runtimeImageFields != nullptr) return count == 0u || source.runtimeImageFields->Count() == count ? source.runtimeImageFields : nullptr;
     if (count == 0u) return nullptr;
     auto table = std::make_shared<RuntimeImageFieldTable>(count, eagerRuntimeImages(request));
@@ -3000,10 +3215,24 @@ void observeRuntimeImageFields(RuntimeImageFieldTable& table, const ShaderInfo& 
     if (const auto after = table.Generation(); after != before) reportRuntimeImageWidening(table, request, after);
 }
 
+void noteDiskVariantMiss(const RecompileRequest& request, std::span<const std::byte> diskKey, bool runtimeFields, bool runtimeImages) {
+    static std::atomic<std::uint32_t> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) >= 64u) return;
+    std::uint64_t keyHash = 0xcbf29ce484222325ull;
+    for (const auto byte : diskKey) keyHash = (keyHash ^ static_cast<std::uint8_t>(byte)) * 0x100000001b3ull;
+    std::vector<std::uint64_t> interfaceKey;
+    RecompileCacheKey::BuildInterface(request, interfaceKey);
+    std::uint64_t interfaceHash = 0xcbf29ce484222325ull;
+    for (const auto word : interfaceKey) interfaceHash = (interfaceHash ^ word) * 0x100000001b3ull;
+    const auto features = RecompileCacheKey::FeatureDigest(request.target);
+    std::fprintf(stderr, "[shader-disk-cache] miss: stage %d program 0x%llx (%zu code dwords, code hash %016llx), key %zu bytes hash %016llx, interface %zu words hash %016llx, target features %016llx%016llx, generic %d, runtime fields %d, runtime images %d, nan speculation suppressed %d, runtime images denied %d\n", static_cast<int>(request.shader.stage), static_cast<unsigned long long>(request.shader.codeAddress), request.shader.code.size(), static_cast<unsigned long long>(RecompileCacheKey::HashCode(request.shader.code)), diskKey.size(), static_cast<unsigned long long>(keyHash), interfaceKey.size(), static_cast<unsigned long long>(interfaceHash), static_cast<unsigned long long>(features[0]), static_cast<unsigned long long>(features[1]), GenericCompute(request) ? 1 : 0, runtimeFields ? 1 : 0, runtimeImages ? 1 : 0, NanSpeculationSuppressed(request.shader.codeAddress) ? 1 : 0, RuntimeImageDescriptors::Denied(request.shader.codeAddress) ? 1 : 0);
+}
+
 std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source, const RecompileRequest& request, bool& cacheHit, ShaderPreparationContext* preparation = nullptr) {
+    if (GenericCompute(request) && (request.target.leanOverhead & ~BdaAbi::CodegenMergeMask) != 0u) throw std::runtime_error("ShaderRecompiler: APS5_GENERIC_COMPUTE builds " + GenericProgramName(request.shader.codeAddress) + " with its full overhead, but a lean variant was requested");
     const HeldProgramArena held(source);
     if (source.nanSpeculated) MarkNanSpeculationApplied(request.shader.codeAddress);
-    auto fieldTable = learnedTable(source, request, source.plan != nullptr ? source.plan->info.buffers.size() : std::size_t{0});
+    auto fieldTable = learnedTable(source, request, source.plan != nullptr ? std::span<const BufferResource>(source.plan->info.buffers) : std::span<const BufferResource>{});
     const auto wantedFields = fieldTable != nullptr ? fieldTable->Mask() : std::vector<std::uint8_t>{};
     const bool runtimeFields = std::ranges::any_of(wantedFields, [](std::uint8_t fields) { return fields != 0u; });
     auto imageTable = learnedImageTable(source, request, source.plan != nullptr ? source.plan->info.images.size() : std::size_t{0});
@@ -3011,7 +3240,7 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
     const bool runtimeImages = std::ranges::any_of(wantedImages, [](std::uint8_t fields) { return fields != 0u; });
     const LearnedFieldsScope fieldsScope({runtimeFields ? &wantedFields : nullptr, runtimeImages ? &wantedImages : nullptr});
     const auto attachFields = [&](CompiledVariant& variant) {
-        if (fieldTable == nullptr) fieldTable = learnedTable(source, request, variant.info.info.buffers.size());
+        if (fieldTable == nullptr) fieldTable = learnedTable(source, request, variant.info.info.buffers);
         if (fieldTable != nullptr && fieldTable->Count() == variant.info.info.buffers.size()) {
             variant.runtimeBufferFields = fieldTable;
             variant.runtimeFieldUses = runtimeBufferFieldUses(variant);
@@ -3061,12 +3290,13 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
             ShaderDiskCache::ReleaseMapped(loaded.artifact.spirv);
             variant = std::make_shared<const CompiledVariant>(std::move(loaded));
             NoteShader(2);
-            if (NanSpeculation().enabled) {
+            if (NanSpeculation().enabled && !GenericCompute(request)) {
                 source.nanSpeculated = true;
                 MarkNanSpeculationApplied(request.shader.codeAddress);
             }
         }
     }
+    if (variant == nullptr && disk) noteDiskVariantMiss(request, diskKey, runtimeFields, runtimeImages);
     if (variant == nullptr) {
         static const bool layoutPair = std::getenv("APS5_NO_PERF_LAYOUT_PAIR") == nullptr;
         std::exception_ptr emissionFailure;
@@ -3093,6 +3323,7 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
     }
     source.program.reset();
     source.variants.push_back(variant);
+    if (GenericCompute(request) && variant->runtimeBufferFields != nullptr && !RuntimeBufferFieldsCurrent(*variant, variant->runtimeBufferFields->Mask())) return findOrCompileVariant(source, request, cacheHit, preparation);
     return variant;
 }
 
@@ -4194,7 +4425,7 @@ void LearnRuntimeBuffers(const RecompileRequest& request, const ResourceCapture&
     std::shared_ptr<RuntimeBufferFieldTable> table;
     {
         std::lock_guard lock(capture.source->mutex);
-        table = learnedTable(*capture.source, request, capture.plan->info.buffers.size());
+        table = learnedTable(*capture.source, request, capture.plan->info.buffers);
     }
     if (table != nullptr) observeRuntimeBufferFields(*table, capture.plan->info, capture.snapshot);
     std::shared_ptr<RuntimeImageFieldTable> images;

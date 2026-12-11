@@ -23,6 +23,8 @@ VkImageView DepthSurfaceView(const Context& context, const DepthTarget& target, 
 VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const DepthTarget& target, bool depthWritten, bool stencilTested, bool stencilWritten, std::optional<std::uint8_t> overwrittenStencil = std::nullopt);
 VkImageView RepeatDepthSurfaceView(const Context& context, const DepthTarget& target, bool depthWritten, bool stencilWritten);
 bool SettleClearedHtileUnlocked(const Context& context, const DepthTarget& target);
+bool SettleClearedHtileHeld(const Context& context, const DepthTarget& target);
+bool SettleInCommitHold();
 struct HtileSettleStatistics {
     std::uint64_t settled = 0;
     std::uint64_t taken = 0;
@@ -36,6 +38,12 @@ struct HtileSettleStatistics {
     std::uint64_t skipRefused = 0;
     std::uint64_t skipVerified = 0;
     double skipVerifiedMs = 0;
+    std::uint64_t replaceNoted = 0;
+    std::uint64_t replaceRefused = 0;
+    std::uint64_t replaceNoClear = 0;
+    std::uint64_t replaceClears = 0;
+    std::uint64_t replaceOtherWrites = 0;
+    std::uint64_t replaceTaken = 0;
 };
 enum class HtileUnorderedSkip : std::uint8_t { Off, On, Verify };
 HtileUnorderedSkip HtileUnorderedSkipMode();
@@ -62,6 +70,9 @@ bool SampleLocationsCompatibleDepth(const Context& context, VkFormat format, std
 std::uint64_t DepthSurfacesSerial();
 std::uint64_t DepthSurfaceStorageScans();
 std::uint64_t DepthSurfacesReleased();
+bool HtileStoreFenceEnabled();
+std::uint64_t LiveHtileGeneration();
+std::vector<std::pair<std::uint64_t, std::uint64_t>> LiveHtileRanges(VkDevice device);
 std::uint64_t DepthSliceBytes(VkExtent2D extent, std::uint32_t bytesPerTexel);
 bool DirectDepthCopy(const Context& context, VkFormat depthFormat, VkImageAspectFlagBits aspect, VkFormat colorFormat);
 void SetDirectDepthCopy(bool enabled);
@@ -120,12 +131,21 @@ void DiscardHtileDepthClear(const HtileClearDispatch& dispatch, std::uint64_t ht
 std::uint64_t ArmedHtileDepthClearCount();
 std::uint64_t DiscardedHtileDepthClearCount();
 std::uint32_t PendingHtileDepthClearDispatches(std::uint64_t htileAddress);
+enum class HtileMaskKind : std::uint8_t { Masked, ClearedReplace };
 struct HtileMaskClear {
     std::uint64_t address = 0;
     std::size_t bytes = 0;
     std::uint32_t mask = 0;
     std::uint32_t value = 0;
+    HtileMaskKind kind = HtileMaskKind::Masked;
 };
+struct HtileWriteMark {
+    std::uint64_t recorder = 0;
+    std::uint64_t notes = 0;
+};
+bool HtileClearedReplaceEnabled();
+std::optional<HtileMaskClear> MatchHtileClearedReplace(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const ShaderRecompiler::ShaderComputeStageInfo& compute, std::span<const std::uint32_t> packet, std::uint64_t indirectArguments);
+HtileWriteMark HtileWriteMarkFor(const Context& context);
 std::optional<HtileMaskClear> MatchHtileBufferMaskClear(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const ShaderRecompiler::ShaderComputeStageInfo& compute, std::span<const std::uint32_t> packet, std::uint64_t indirectArguments);
 struct HtileClearedHiZPatch {
     std::uint64_t address = 0;
@@ -134,7 +154,7 @@ struct HtileClearedHiZPatch {
 };
 std::optional<HtileClearedHiZPatch> MatchHtileClearedHiZPatch(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const ShaderRecompiler::ShaderComputeStageInfo& compute, std::span<const std::uint32_t> packet, std::uint64_t indirectArguments);
 bool SkipNoOpHtileHiZPatch(const HtileClearedHiZPatch& patch);
-void NoteHtileMaskOnGpu(const Context& context, const HtileMaskClear& clear);
+void NoteHtileMaskOnGpu(const Context& context, const HtileMaskClear& clear, std::optional<HtileWriteMark> after = std::nullopt);
 void ForgetHtileMasks_nid_no_patch(std::uint64_t recorderId);
 struct MemoryValueFill {
     std::uint64_t address;

@@ -6620,3 +6620,47 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     ClearSnapshotCopies(context.device);
     ClearUploadCopies(context.device);
 }
+
+void RunJoinStraddleHeadTests(const Context& context) {
+    constexpr std::size_t piece = 65536;
+    constexpr std::size_t window = 2 * piece;
+    constexpr std::size_t large = 8 * window;
+    void* block = ::operator new(piece + large, std::align_val_t{window});
+    auto* guest = static_cast<std::uint8_t*>(block);
+    std::memset(guest, 0x5a, piece + large);
+    const auto head = reinterpret_cast<std::uintptr_t>(block);
+    auto importing = context;
+    importing.hostImportAlignment = piece;
+    SetHostImportWindow(window);
+    const auto change = [&](std::uint8_t* range, std::size_t bytes, bool add) {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        if (add) GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, range, bytes, true, false, true);
+        else GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, range);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    };
+    const auto bind = [&](std::uintptr_t address, std::size_t bytes) {
+        GuestBufferMemory plain(importing);
+        plain.AddReadable(address, bytes);
+        plain.Upload(false);
+        std::uint32_t adjustment = 0;
+        const auto view = plain.Descriptor(address, bytes, adjustment);
+        const auto copied = plain.CopiedBytes();
+        plain.WriteBack();
+        return std::pair{view.buffer, copied};
+    };
+    change(guest, piece, true);
+    change(guest + piece, large, true);
+    const auto address = head + piece - 16;
+    const std::size_t bytes = 3 * window;
+    const auto [buffer, copied] = bind(address, bytes);
+    const auto* joined = HostImportFor(importing, address, bytes);
+    Require(joined != nullptr && joined->joined && joined->base == head && joined->bytes == piece + large, "APS5_JOIN_STRADDLE_HEAD: a buffer starting in a registered range no larger than the import window and running on into a larger one was not imported with both ranges joined");
+    Require(buffer == joined->buffer && copied == 0, "APS5_JOIN_STRADDLE_HEAD: a buffer covered by the joined import was not bound in place");
+    const auto [again, copiedAgain] = bind(address, bytes);
+    Require(again == joined->buffer && copiedAgain == 0, "APS5_JOIN_STRADDLE_HEAD: a later bind of the same buffer did not reuse the joined import");
+    change(guest + piece, large, false);
+    change(guest, piece, false);
+    Require(HostImportFor(importing, head, 16) == nullptr, "APS5_JOIN_STRADDLE_HEAD: the joined import outlived its ranges");
+    SetHostImportWindow(0);
+    ::operator delete(block, std::align_val_t{window});
+}

@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
@@ -13,11 +14,15 @@
 #include "Optimization/ResourceMaterializer.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "Optimization/SrtWalker.hpp"
+#include "RuntimeBufferDescriptors.hpp"
 #include "ThreadOwned.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <map>
+#include <string>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -156,6 +161,48 @@ bool CaptureProfiled() {
     return profile;
 }
 
+bool FastCaptureReads() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_FAST_CAPTURE_READS");
+        return text != nullptr && text[0] != '\0' && text[0] != '0';
+    }();
+    return enabled;
+}
+
+bool TraceCaptureStale() {
+    static const bool enabled = std::getenv("APS5_TRACE_CAPTURE_STALE") != nullptr;
+    return enabled;
+}
+
+void TraceStaleCapture(const std::vector<ShaderRecompiler::MemoryRegion>& regions, std::uint64_t program) {
+    {
+        std::lock_guard gpu(GuestMemory::GpuMutex());
+        if (auto* recorder = Graphics::Recorder::Active(); recorder != nullptr) recorder->Sync();
+    }
+    static std::atomic<std::uint64_t> printed{0};
+    for (const auto& region : regions) {
+        const auto words = region.bytes.size() / sizeof(std::uint32_t);
+        if (words == 0 || !GuestMemory::Accessible(reinterpret_cast<const void*>(region.guestAddress), words * sizeof(std::uint32_t))) continue;
+        std::size_t differing = 0;
+        std::size_t first = 0;
+        std::uint32_t captured = 0;
+        std::uint32_t now = 0;
+        for (std::size_t index = 0; index < words; ++index) {
+            std::uint32_t was = 0;
+            std::uint32_t is = 0;
+            std::memcpy(&was, region.bytes.data() + index * sizeof(std::uint32_t), sizeof(was));
+            std::memcpy(&is, reinterpret_cast<const void*>(region.guestAddress + index * sizeof(std::uint32_t)), sizeof(is));
+            if (was == is) continue;
+            if (differing++ == 0) {
+                first = index;
+                captured = was;
+                now = is;
+            }
+        }
+        if (differing != 0 && printed.fetch_add(1, std::memory_order_relaxed) < 400) std::fprintf(stderr, "[capture-stale] program 0x%llx: %zu of %zu words at 0x%llx differ after a full sync (first 0x%llx: captured 0x%x, now 0x%x)\n", static_cast<unsigned long long>(program), differing, words, static_cast<unsigned long long>(region.guestAddress), static_cast<unsigned long long>(region.guestAddress + first * sizeof(std::uint32_t)), captured, now);
+    }
+}
+
 template<typename TSnapshots>
 std::uint64_t InitialEnd(const TSnapshots& initial) {
     const auto& last = *std::prev(initial.end());
@@ -172,7 +219,7 @@ CaptureProfile& CaptureTotals() {
 }
 
 ShaderMemory::PendingWrite TracedQuery(ShaderMemory::PendingWriteQuery query, std::uint64_t address, std::size_t bytes, std::span<std::byte> known) {
-    if (!CaptureProfiled()) return query(address, bytes, known);
+    if (!CaptureProfiled() || FastCaptureReads()) return query(address, bytes, known);
     auto& trace = ShaderMemory::ThreadTrace();
     ++trace.queries;
     const auto started = std::chrono::steady_clock::now();
@@ -184,7 +231,7 @@ ShaderMemory::PendingWrite TracedQuery(ShaderMemory::PendingWriteQuery query, st
 class TraceReadScope {
 public:
     explicit TraceReadScope(bool wordsCall) {
-        if (!CaptureProfiled()) return;
+        if (!CaptureProfiled() || FastCaptureReads()) return;
         tracing = true;
         auto& trace = ShaderMemory::ThreadTrace();
         ++(wordsCall ? trace.readWordsCalls : trace.readCalls);
@@ -308,6 +355,182 @@ SharedPagePool<TPage>& sharedPagePool() {
 ShaderMemory::CaptureTrace& ShaderMemory::ThreadTrace() {
     static thread_local CaptureTrace trace;
     return trace;
+}
+
+bool ShaderMemory::ClassifiesSyncedWords() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_PROFILE_SPEC_CLASS");
+        return text != nullptr && text[0] != '\0' && text[0] != '0';
+    }();
+    return enabled;
+}
+
+namespace {
+
+constexpr std::size_t CaptureKinds = static_cast<std::size_t>(ShaderMemory::CaptureKind::Count);
+constexpr std::size_t CaptureThreads = static_cast<std::size_t>(ShaderMemory::CaptureThread::Count);
+constexpr std::array<const char*, CaptureKinds> CaptureKindNames{"other", "dispatch", "dispatch resolve-ahead", "dispatch lookahead", "dispatch split call", "data-hit verify", "draw"};
+constexpr std::array<const char*, CaptureThreads> CaptureThreadNames{"queue-0 worker", "other queue worker", "draw finisher", "other thread"};
+
+struct SpecClassCell {
+    std::atomic<std::uint64_t> captures{0}, synced{0}, speculable{0}, speculableNs{0};
+    std::array<std::atomic<std::uint64_t>, 2> words{}, waits{}, ns{}, raw{};
+    std::atomic<std::uint64_t> otherWaits{0}, otherNs{0};
+    std::array<std::atomic<std::uint64_t>, 4> roleWords{}, roleNs{};
+};
+
+std::array<std::array<SpecClassCell, CaptureThreads>, CaptureKinds>& specClassCells() {
+    static auto* cells = new std::array<std::array<SpecClassCell, CaptureThreads>, CaptureKinds>();
+    return *cells;
+}
+
+std::atomic<ShaderMemory::CaptureThreadProvider> captureThreadProvider{nullptr};
+
+std::size_t descriptorRole(const ShaderRecompiler::ResourceCapture* capture, std::uint32_t value) {
+    if (capture == nullptr || value == 0u || value == 0xffffffffu) return 3u;
+    const auto holds = [&](const std::vector<ShaderRecompiler::DescriptorValue>& descriptors) {
+        return std::any_of(descriptors.begin(), descriptors.end(), [&](const ShaderRecompiler::DescriptorValue& descriptor) {
+            const auto count = std::min<std::size_t>(descriptor.dwordCount, descriptor.dwords.size());
+            return std::find(descriptor.dwords.begin(), descriptor.dwords.begin() + static_cast<std::ptrdiff_t>(count), value) != descriptor.dwords.begin() + static_cast<std::ptrdiff_t>(count);
+        });
+    };
+    if (holds(capture->snapshot.images)) return 1u;
+    if (holds(capture->snapshot.buffers)) return 0u;
+    if (holds(capture->snapshot.samplers)) return 2u;
+    return 3u;
+}
+
+ShaderMemory::CaptureKind& threadCaptureKind() {
+    static thread_local ShaderMemory::CaptureKind kind = ShaderMemory::CaptureKind::Other;
+    return kind;
+}
+
+void reportSpecClass() {
+    static std::mutex mutex;
+    static auto lastReport = std::chrono::steady_clock::now();
+    std::unique_lock lock(mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - lastReport < std::chrono::seconds(10)) return;
+    lastReport = now;
+    const auto ms = [](const std::atomic<std::uint64_t>& ns) { return static_cast<double>(ns.load(std::memory_order_relaxed)) / 1e6; };
+    const auto count = [](const std::atomic<std::uint64_t>& value) { return static_cast<unsigned long long>(value.load(std::memory_order_relaxed)); };
+    for (std::size_t kind = 0; kind < CaptureKinds; ++kind) {
+        for (std::size_t thread = 0; thread < CaptureThreads; ++thread) {
+            const auto& cell = specClassCells()[kind][thread];
+            if (cell.captures.load(std::memory_order_relaxed) == 0) continue;
+            AgcDriver::ProfilePrint_nid_no_patch("[spec-class] cumulative %s on %s: %llu captures, %llu with synced words, %llu of those with every synced and raw word a pure data leaf (%.1f ms of sync reads in them); synced words: pure data leaf %llu (%llu waited, %.1f ms), descriptor/walk %llu (%llu waited, %.1f ms; by the captured descriptor whose dwords hold the word's value: buffer V# %llu/%.1f ms, image T# %llu/%.1f ms, sampler S# %llu/%.1f ms, none (SRT pointer or table walk) %llu/%.1f ms); other word reads that waited %llu (%.1f ms); raw words: pure data leaf %llu, descriptor/walk %llu\n", CaptureKindNames[kind], CaptureThreadNames[thread], count(cell.captures), count(cell.synced), count(cell.speculable), ms(cell.speculableNs), count(cell.words[0]), count(cell.waits[0]), ms(cell.ns[0]), count(cell.words[1]), count(cell.waits[1]), ms(cell.ns[1]), count(cell.roleWords[0]), ms(cell.roleNs[0]), count(cell.roleWords[1]), ms(cell.roleNs[1]), count(cell.roleWords[2]), ms(cell.roleNs[2]), count(cell.roleWords[3]), ms(cell.roleNs[3]), count(cell.otherWaits), ms(cell.otherNs), count(cell.raw[0]), count(cell.raw[1]));
+        }
+    }
+}
+
+}
+
+ShaderMemory::CaptureKindScope::CaptureKindScope(CaptureKind kind) : previous(std::exchange(threadCaptureKind(), kind)) {}
+
+ShaderMemory::CaptureKindScope::~CaptureKindScope() { threadCaptureKind() = previous; }
+
+void ShaderMemory::SetCaptureThreadProvider(CaptureThreadProvider provider) {
+    captureThreadProvider.store(provider, std::memory_order_release);
+}
+
+void ShaderMemory::classifySyncedWords(std::size_t syncedFrom, std::size_t rawFrom, const ShaderRecompiler::ResourceCapture* capture) const {
+    const auto provider = captureThreadProvider.load(std::memory_order_acquire);
+    const auto thread = provider != nullptr ? provider() : CaptureThread::Other;
+    auto& cell = specClassCells()[static_cast<std::size_t>(threadCaptureKind())][static_cast<std::size_t>(thread)];
+    cell.captures.fetch_add(1, std::memory_order_relaxed);
+    std::vector<std::uint64_t> leaves;
+    if (capture != nullptr) {
+        const auto& other = capture->readTrace.otherReads;
+        for (const auto& [slot, address] : capture->readTrace.leaves) {
+            if ((address & 3u) == 0 && !std::binary_search(other.begin(), other.end(), address)) leaves.push_back(address);
+        }
+        std::sort(leaves.begin(), leaves.end());
+    }
+    const auto leaf = [&](std::uint64_t address) { return std::binary_search(leaves.begin(), leaves.end(), address); };
+    bool anySync = false;
+    bool allLeaves = true;
+    std::uint64_t syncNs = 0;
+    for (std::size_t index = syncedFrom; index < syncedWords.size(); ++index) {
+        const auto& word = syncedWords[index];
+        if (!word.sync) {
+            cell.otherWaits.fetch_add(1, std::memory_order_relaxed);
+            cell.otherNs.fetch_add(word.nanoseconds, std::memory_order_relaxed);
+            continue;
+        }
+        anySync = true;
+        const std::size_t kind = leaf(word.address) ? 0u : 1u;
+        if (kind != 0u) {
+            allLeaves = false;
+            const auto role = descriptorRole(capture, word.value);
+            cell.roleWords[role].fetch_add(1, std::memory_order_relaxed);
+            cell.roleNs[role].fetch_add(word.nanoseconds, std::memory_order_relaxed);
+        }
+        cell.words[kind].fetch_add(1, std::memory_order_relaxed);
+        if (word.waited) cell.waits[kind].fetch_add(1, std::memory_order_relaxed);
+        cell.ns[kind].fetch_add(word.nanoseconds, std::memory_order_relaxed);
+        syncNs += word.nanoseconds;
+    }
+    for (std::size_t index = rawFrom; index < rawWords.size(); ++index) {
+        const std::size_t kind = leaf(rawWords[index]) ? 0u : 1u;
+        if (kind != 0u) allLeaves = false;
+        cell.raw[kind].fetch_add(1, std::memory_order_relaxed);
+    }
+    if (anySync) {
+        cell.synced.fetch_add(1, std::memory_order_relaxed);
+        if (allLeaves) {
+            cell.speculable.fetch_add(1, std::memory_order_relaxed);
+            cell.speculableNs.fetch_add(syncNs, std::memory_order_relaxed);
+        }
+    }
+    reportSpecClass();
+}
+
+void ShaderMemory::selectSyncedProgram(std::size_t syncedFrom, const ShaderRecompiler::ResourceCapture* capture, std::uint64_t codeAddress, std::size_t codeDwords) const {
+    if (capture == nullptr || codeAddress == 0u) return;
+    if (ClassifiesSyncedWords()) {
+        struct Program {
+            std::uint64_t waits = 0;
+            std::uint64_t ns = 0;
+            std::uint64_t address = 0;
+            std::uint32_t value = 0;
+            std::size_t role = 3;
+            std::size_t dwords = 0;
+        };
+        static std::mutex mutex;
+        static std::map<std::uint64_t, Program> programs;
+        static auto lastReport = std::chrono::steady_clock::now();
+        std::lock_guard lock(mutex);
+        for (std::size_t index = syncedFrom; index < syncedWords.size(); ++index) {
+            const auto& word = syncedWords[index];
+            if (!word.waited) continue;
+            auto& program = programs[codeAddress];
+            ++program.waits;
+            program.ns += word.nanoseconds;
+            program.address = word.address;
+            program.value = word.value;
+            program.role = descriptorRole(capture, word.value);
+            program.dwords = codeDwords;
+        }
+        if (std::chrono::steady_clock::now() - lastReport >= std::chrono::seconds(10) && !programs.empty()) {
+            lastReport = std::chrono::steady_clock::now();
+            std::vector<std::pair<std::uint64_t, Program>> sorted(programs.begin(), programs.end());
+            std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });
+            std::string text;
+            for (std::size_t index = 0; index < sorted.size() && index < 8u; ++index) {
+                char part[224];
+                std::snprintf(part, sizeof(part), " [0x%llx (%zu dwords)%s: %llu waits %.1f ms, last 0x%llx = 0x%x role %zu]", static_cast<unsigned long long>(sorted[index].first), sorted[index].second.dwords, ShaderRecompiler::RuntimeBufferDescriptors::SyncedTaken(sorted[index].first, sorted[index].second.dwords) ? " on the run-time path" : "", static_cast<unsigned long long>(sorted[index].second.waits), static_cast<double>(sorted[index].second.ns) / 1e6, static_cast<unsigned long long>(sorted[index].second.address), sorted[index].second.value, sorted[index].second.role);
+                text += part;
+            }
+            AgcDriver::ProfilePrint_nid_no_patch("[spec-class] synced capture words by program (cumulative, role 0 V# 1 T# 2 S# 3 other):%s\n", text.c_str());
+        }
+    }
+    for (std::size_t index = syncedFrom; index < syncedWords.size(); ++index) {
+        const auto& word = syncedWords[index];
+        if (!word.sync || !word.waited || descriptorRole(capture, word.value) != 0u) continue;
+        if (codeDwords <= ShaderRecompiler::RuntimeBufferDescriptors::SyncedMaxDwords()) static_cast<void>(ShaderRecompiler::RuntimeBufferDescriptors::SelectSynced(codeAddress));
+        return;
+    }
 }
 
 bool ShaderMemory::TraceEnabled() {
@@ -464,8 +687,12 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
         throw std::runtime_error("AGC driver: invalid shader memory read address");
     }
     if (CaptureProfiled()) {
-        ++CaptureTotals().reads;
-        ++ThreadTrace().words;
+        if (FastCaptureReads()) {
+            ++self.uncountedReads;
+        } else {
+            ++CaptureTotals().reads;
+            ++ThreadTrace().words;
+        }
     }
     if (!self.initial.empty() && address + sizeof(*value) > self.initial.begin()->first && address < InitialEnd(self.initial)) {
         const auto next = std::upper_bound(self.initial.begin(), self.initial.end(), address, [](std::uint64_t value, const auto& entry) { return value < entry.first; });
@@ -557,6 +784,7 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
             std::memcpy(&word, reinterpret_cast<const void*>(address), sizeof(word));
             ++CaptureTotals().wordsRaw;
             if (CaptureProfiled()) ++ThreadTrace().wordsRaw;
+            if (policy == PendingWrite::Raw && page.wordwise && ClassifiesSyncedWords()) self.rawWords.push_back(address);
             if (policy == PendingWrite::VerifyRaw) {
                 std::uint32_t verifiedWord = 0;
                 const auto waitsBefore = hookWaits();
@@ -594,6 +822,7 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
                     CaptureTotals().wordWaitNanoseconds += nanoseconds;
                 }
                 waited = policy != PendingWrite::None && (self.hookWaits != nullptr ? self.hookWaits() != waitsBefore : true);
+                if ((ClassifiesSyncedWords() || ShaderRecompiler::RuntimeBufferDescriptors::SyncedRequested()) && (policy == PendingWrite::Sync || nanoseconds >= WordWaitNanoseconds)) self.syncedWords.push_back({address, nanoseconds, waited || nanoseconds >= WordWaitNanoseconds, policy == PendingWrite::Sync, word});
             }
             if (observed) report(waitsBefore, before == word);
         }
@@ -764,8 +993,12 @@ bool ShaderMemory::readWords(void* context, std::uint64_t address, std::uint32_t
                 page->read.SetRun(index, words);
                 page->recent.SetRun(index, words);
                 if (CaptureProfiled()) {
-                    CaptureTotals().reads += words;
-                    ThreadTrace().words += words;
+                    if (FastCaptureReads()) {
+                        self.uncountedReads += words;
+                    } else {
+                        CaptureTotals().reads += words;
+                        ThreadTrace().words += words;
+                    }
                 }
             } else {
                 const auto offsetWords = static_cast<std::uint64_t>(values - startValues);
@@ -1038,6 +1271,33 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::Capture(c
 }
 
 std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::captureWaitingOnFailure(const ShaderRecompiler::RecompileRequest& request, const ShaderRecompiler::SourceHandle* handle, const ShaderRecompiler::PreparedShaderInvocation* invocation) {
+    const bool classified = ClassifiesSyncedWords();
+    const bool selecting = ShaderRecompiler::RuntimeBufferDescriptors::SyncedRequested();
+    if (!classified && !selecting) return captureWaitingOnFailureUnclassified(request, handle, invocation);
+    const auto syncedFrom = syncedWords.size();
+    const auto rawFrom = rawWords.size();
+    std::shared_ptr<const ShaderRecompiler::ResourceCapture> result;
+    try {
+        result = captureWaitingOnFailureUnclassified(request, handle, invocation);
+    } catch (...) {
+        if (classified) classifySyncedWords(syncedFrom, rawFrom, nullptr);
+        else syncedWords.resize(syncedFrom);
+        throw;
+    }
+    if (selecting) selectSyncedProgram(syncedFrom, result.get(), request.shader.codeAddress, request.shader.code.size());
+    if (classified) classifySyncedWords(syncedFrom, rawFrom, result.get());
+    else syncedWords.resize(syncedFrom);
+    return result;
+}
+
+void ShaderMemory::flushUncountedReads() {
+    if (uncountedReads == 0u) return;
+    CaptureTotals().reads += uncountedReads;
+    ThreadTrace().words += uncountedReads;
+    uncountedReads = 0;
+}
+
+std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::captureWaitingOnFailureUnclassified(const ShaderRecompiler::RecompileRequest& request, const ShaderRecompiler::SourceHandle* handle, const ShaderRecompiler::PreparedShaderInvocation* invocation) {
     branchReadsRefused = 0;
     try {
         return capture(request, handle, invocation);
@@ -1058,6 +1318,7 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::captureWa
 std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::capture(const ShaderRecompiler::RecompileRequest& request, const ShaderRecompiler::SourceHandle* handle, const ShaderRecompiler::PreparedShaderInvocation* invocation) {
     // The capture's word and page reads (through `read`) are attributed to it ([hooksync], [guestmem]).
     const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::Capture);
+    Graphics::Recorder::DeferredWaitAt("capture");
     const bool profile = CaptureProfiled();
     auto& totals = CaptureTotals();
     // The hook's GPU waits made anywhere inside the capture.
@@ -1080,7 +1341,13 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::capture(c
     runtime.imageViewGeneration = &imageViewGeneration;
     runtime.snapshotCurrent = &snapshotCurrent;
     const CaptureTraceScope traceScope;
+    struct FlushReads {
+        ShaderMemory& self;
+        ~FlushReads() { self.flushUncountedReads(); }
+    } flushReads{*this};
     auto capture = invocation != nullptr ? invocation->Capture(runtime) : handle != nullptr ? ShaderRecompiler::CaptureResources(request, runtime, *handle) : ShaderRecompiler::CaptureResources(request, runtime);
+    flushUncountedReads();
+    if (TraceCaptureStale()) TraceStaleCapture(Regions(), request.shader.codeAddress);
     if (std::exchange(queuedWritesRecorded, false)) {
         const auto submitStarted = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         GuestMemory::SubmitQueuedWrites();

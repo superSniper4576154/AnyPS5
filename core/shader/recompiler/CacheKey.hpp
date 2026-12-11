@@ -4,6 +4,7 @@
 #include "Recompiler.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "RuntimeImageDescriptors.hpp"
+#include "RuntimeBufferDescriptors.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include <algorithm>
 #include <bit>
@@ -95,8 +96,10 @@ public:
 
 private:
     static void appendInterface(std::vector<std::uint64_t>& key, const RecompileRequest& request) {
-        if (NanSpeculationSuppressed(request.shader.codeAddress)) append(key, 0x6e616e73757070ull);
+        const bool generic = request.target.genericCompute && request.shader.stage == ShaderStage::Compute;
+        if (!generic && NanSpeculationSuppressed(request.shader.codeAddress)) append(key, 0x6e616e73757070ull);
         if (request.target.runtimeImageDescriptors && RuntimeImageDescriptors::Denied(request.shader.codeAddress)) append(key, 0x72696d6764656e79ull);
+        if (RuntimeBufferDescriptors::SyncedTaken(request.shader.codeAddress, request.shader.code.size())) append(key, RuntimeBufferDescriptors::SyncedDefer() ? 0x7262756673796e65ull : 0x7262756673796e6eull);
         append(key, request.context.waveSize);
         append(key, request.context.userDataBaseRegister);
         append(key, request.context.userData.size());
@@ -416,6 +419,7 @@ private:
         if (value.runtimeImageDescriptors) append(key, value.runtimeImageDescriptors);
         if (value.runtimeBufferFields) append(key, value.runtimeBufferFields);
         if (value.leanOverhead != 0u) append(key, value.leanOverhead);
+        if (value.genericCompute) append(key, 0x67656e6572696300ull);
     }
 };
 

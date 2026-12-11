@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -23,17 +25,36 @@ inline constexpr std::array<std::string_view, static_cast<std::size_t>(Fallback:
     "host program over memory outside the guest address space",
 };
 
-enum class Mode : std::uint8_t { Off, Full, Learned };
+enum class Mode : std::uint8_t { Off, Full, Learned, Synced };
 
 inline Mode ParseMode(const char* value) {
     if (value == nullptr || *value == '\0' || std::string_view(value) == "0") return Mode::Off;
     if (std::string_view(value) == "learned") return Mode::Learned;
+    if (std::string_view(value) == "synced") return Mode::Synced;
     return Mode::Full;
 }
 
 inline Mode RequestedMode() {
     static const Mode mode = ParseMode(std::getenv("APS5_RUNTIME_BUFFER_DESCRIPTORS"));
     return mode;
+}
+
+inline std::uint64_t ParseEagerDwords(const char* value) {
+    if (value == nullptr || *value == '\0') return 0u;
+    char* end = nullptr;
+    const auto dwords = std::strtoull(value, &end, 10);
+    if (end == value || *end != '\0' || std::strchr(value, '-') != nullptr) throw std::runtime_error("ShaderRecompiler: APS5_RUNTIME_BUFFER_DESCRIPTORS_WORDS must be a whole number of guest code dwords");
+    return static_cast<std::uint64_t>(dwords);
+}
+
+inline std::uint64_t EagerDwords() {
+    static const std::uint64_t dwords = ParseEagerDwords(std::getenv("APS5_RUNTIME_BUFFER_DESCRIPTORS_WORDS"));
+    return dwords;
+}
+
+inline bool Eager(std::size_t codeDwords) {
+    const auto threshold = EagerDwords();
+    return threshold != 0u && codeDwords >= threshold;
 }
 
 inline bool Requested() {
@@ -43,6 +64,36 @@ inline bool Requested() {
 inline bool LearnedRequested() {
     return RequestedMode() == Mode::Learned;
 }
+
+inline bool SyncedRequested() {
+    return RequestedMode() == Mode::Synced;
+}
+
+bool SyncedSelected(std::uint64_t codeAddress);
+inline std::uint64_t SyncedMaxDwords() {
+    static const std::uint64_t dwords = [] {
+        const char* text = std::getenv("APS5_RUNTIME_BUFFER_SYNCED_MAX_DWORDS");
+        if (text == nullptr || *text == '\0') return std::uint64_t{4096};
+        char* end = nullptr;
+        const auto value = std::strtoull(text, &end, 10);
+        if (end == text || *end != '\0' || std::strchr(text, '-') != nullptr) throw std::runtime_error("ShaderRecompiler: APS5_RUNTIME_BUFFER_SYNCED_MAX_DWORDS must be a whole number of guest code dwords");
+        return static_cast<std::uint64_t>(value);
+    }();
+    return dwords;
+}
+inline bool SyncedDefer() {
+    static const bool defer = [] {
+        const char* text = std::getenv("APS5_RUNTIME_BUFFER_SYNCED_DEFER");
+        return text == nullptr || std::string_view(text) != "0";
+    }();
+    return defer;
+}
+inline bool SyncedTaken(std::uint64_t codeAddress, std::size_t codeDwords) {
+    return codeDwords <= SyncedMaxDwords() && SyncedSelected(codeAddress);
+}
+bool SelectSynced(std::uint64_t codeAddress);
+std::uint64_t SyncedPrograms();
+void ForgetSyncedForTest();
 
 struct Counts {
     std::uint64_t programs = 0;
@@ -113,6 +164,26 @@ public:
     ~Scope() { ActiveSlot() = previous; }
     Scope(const Scope&) = delete;
     Scope& operator=(const Scope&) = delete;
+
+private:
+    bool previous;
+};
+
+inline bool& DeferAllSlot() {
+    thread_local bool deferAll = false;
+    return deferAll;
+}
+
+inline bool DeferringAll() {
+    return DeferAllSlot();
+}
+
+class DeferAllScope {
+public:
+    explicit DeferAllScope(bool deferAll) : previous(DeferAllSlot()) { DeferAllSlot() = deferAll; }
+    ~DeferAllScope() { DeferAllSlot() = previous; }
+    DeferAllScope(const DeferAllScope&) = delete;
+    DeferAllScope& operator=(const DeferAllScope&) = delete;
 
 private:
     bool previous;

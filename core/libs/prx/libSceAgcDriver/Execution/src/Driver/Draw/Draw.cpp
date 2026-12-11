@@ -12,6 +12,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
@@ -67,7 +68,7 @@ DrawPipeline::Commit drawCommit(const std::shared_ptr<TCommit>& held, const std:
     return [held, job] { (*held)({job.get()}); };
 }
 
-enum CommitStep : std::size_t { CommitPrebuild, CommitSettle, CommitClaim, CommitMutexWait, CommitLabels, CommitNoteWriters, CommitDeviceCall, CommitAttachRecipe, CommitSubmit, CommitHeldOther, CommitStepCount };
+enum CommitStep : std::size_t { CommitPrebuild, CommitSettle, CommitClaim, CommitMutexWait, CommitKeptSettle, CommitLabels, CommitNoteWriters, CommitDeviceCall, CommitAttachRecipe, CommitSubmit, CommitHeldOther, CommitStepCount };
 
 struct CommitSplit {
     std::uint64_t commits = 0;
@@ -102,7 +103,7 @@ void reportCommitSplit(const CommitSplit& split) {
     const auto recordParts = sum({Step::RecordSetup, Step::RecordStoreFlushes, Step::RecordBindless, Step::RecordAccessLists, Step::RecordLinearStores, Step::RecordBindings, Step::RecordPassStart, Step::RecordPassOpen, Step::RecordCommands, Step::RecordPassLeave});
     std::string text;
     char item[768];
-    std::snprintf(item, sizeof(item), "[draw-commit] (10 s): %llu commits (%llu drawn from a recipe, %llu recipe restarts), held %.1f ms under the GPU mutex (max %.2f), %.1f ms outside; outside (ms): prebuild %.1f, settle targets %.1f, claim prepared %.1f, mutex wait %.1f", static_cast<unsigned long long>(split.commits), static_cast<unsigned long long>(split.recipeHits), static_cast<unsigned long long>(split.recipeRestarts), split.heldMs, split.maxHeldMs, split.outsideMs, split.stepMs[CommitPrebuild], split.stepMs[CommitSettle], split.stepMs[CommitClaim], split.stepMs[CommitMutexWait]);
+    std::snprintf(item, sizeof(item), "[draw-commit] (10 s): %llu commits (%llu drawn from a recipe, %llu recipe restarts), held %.1f ms under the GPU mutex (max %.2f), %.1f ms outside; outside (ms): prebuild %.1f, settle targets %.1f, claim prepared %.1f, mutex wait %.1f, kept-bytes settle %.1f", static_cast<unsigned long long>(split.commits), static_cast<unsigned long long>(split.recipeHits), static_cast<unsigned long long>(split.recipeRestarts), split.heldMs, split.maxHeldMs, split.outsideMs, split.stepMs[CommitPrebuild], split.stepMs[CommitSettle], split.stepMs[CommitClaim], split.stepMs[CommitMutexWait], split.stepMs[CommitKeptSettle]);
     text += item;
     std::snprintf(item, sizeof(item), "; held by sub-phase (ms): labels %.1f, note writers %.1f, validate %.1f, vertex upload %.1f, setup %.1f, resident targets %.1f, prepare %.1f (depth target %.1f, other %.1f), resource lookup %.1f", split.stepMs[CommitLabels], split.stepMs[CommitNoteWriters], ms(Step::Validate), ms(Step::Vertex), ms(Step::Setup), ms(Step::ReadTarget), ms(Step::Prepare), ms(Step::PrepareDepth), rest(ms(Step::Prepare), ms(Step::PrepareDepth)), ms(Step::Lookup));
     text += item;
@@ -352,6 +353,238 @@ void noteFinisherHandOff(bool handed) {
 
 namespace {
 
+bool DrawKeptBytesSettle() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_DRAW_KEPT_BYTES_SETTLE");
+        return text != nullptr && text[0] != '\0' && text[0] != '0';
+    }();
+    return enabled;
+}
+
+struct RelocationStageRecord {
+    const void* snapshot = nullptr;
+    std::vector<std::uint32_t> userData;
+    std::uint64_t relocatable = 0;
+    std::uint64_t values = 0;
+    std::array<std::uint64_t, 64> contents{};
+};
+
+struct RelocationCheckState {
+    std::mutex mutex;
+    std::unordered_map<std::uint64_t, std::vector<RelocationStageRecord>> shapes;
+    std::uint64_t compared = 0, wouldHit = 0, contentsDiffer = 0, unclassified = 0, unchanged = 0, layoutChanged = 0;
+    std::uint64_t relocatedWords = 0, patchedValues = 0, differingWords = 0, unclassifiedWords = 0;
+    std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
+};
+
+RelocationCheckState& relocationCheckState() {
+    static auto* state = new RelocationCheckState();
+    return *state;
+}
+
+RelocationStageRecord relocationRecord(const DrawProgram& program, const DispatchVariant& variant) {
+    RelocationStageRecord record;
+    record.snapshot = program.snapshot.get();
+    record.userData = program.userData;
+    record.relocatable = variant.relocatableWords;
+    record.values = variant.valueWords;
+    std::array<std::uint64_t, 64> hashes;
+    hashes.fill(0x9e3779b97f4a7c15ull);
+    const bool based = variant.runBases.size() == variant.runs.size();
+    std::size_t position = 0;
+    for (std::size_t run = 0; run < variant.runs.size(); ++run) {
+        const auto [begin, end] = variant.runs[run];
+        const auto count = static_cast<std::size_t>((end - begin) / sizeof(std::uint32_t));
+        const auto origin = based ? variant.runBases[run] : std::int8_t{-1};
+        if (origin >= 0 && origin < 64 && static_cast<std::size_t>(origin) < program.userData.size()) {
+            auto& hash = hashes[static_cast<std::size_t>(origin)];
+            const auto mix = [&hash](std::uint64_t value) { hash = (hash ^ value) * 0x100000001b3ull; };
+            mix(static_cast<std::uint32_t>(begin) - (program.userData[static_cast<std::size_t>(origin)] & ~std::uint32_t{3}));
+            mix(count);
+            for (std::size_t word = 0; word < count && position + word < variant.words.size(); ++word) mix(variant.words[position + word]);
+        }
+        position += count;
+    }
+    record.contents = hashes;
+    return record;
+}
+
+void noteRelocationCheck(std::uint64_t shape, std::vector<RelocationStageRecord> records) {
+    auto& state = relocationCheckState();
+    std::lock_guard lock(state.mutex);
+    if (state.shapes.size() >= 65536 && !state.shapes.contains(shape)) state.shapes.clear();
+    auto& previous = state.shapes[shape];
+    if (!previous.empty()) {
+        bool layout = previous.size() != records.size();
+        for (std::size_t i = 0; !layout && i < records.size(); ++i) layout = previous[i].snapshot != records[i].snapshot || previous[i].userData.size() != records[i].userData.size();
+        if (layout) {
+            ++state.layoutChanged;
+        } else {
+            bool changed = false, differ = false, missing = false;
+            for (std::size_t i = 0; i < records.size(); ++i) {
+                const auto& was = previous[i];
+                const auto& now = records[i];
+                for (std::size_t word = 0; word < now.userData.size(); ++word) {
+                    if (now.userData[word] == was.userData[word]) continue;
+                    changed = true;
+                    const auto bit = word < 64 ? std::uint64_t{1} << word : 0;
+                    if (bit != 0 && (now.relocatable & was.relocatable & bit) != 0) {
+                        if (now.contents[word] == was.contents[word]) ++state.relocatedWords;
+                        else {
+                            ++state.differingWords;
+                            differ = true;
+                        }
+                    } else if (bit != 0 && (now.values & was.values & bit) != 0) {
+                        ++state.patchedValues;
+                    } else {
+                        ++state.unclassifiedWords;
+                        missing = true;
+                    }
+                }
+            }
+            if (!changed) ++state.unchanged;
+            else {
+                ++state.compared;
+                if (missing) ++state.unclassified;
+                else if (differ) ++state.contentsDiffer;
+                else ++state.wouldHit;
+            }
+        }
+    }
+    previous = std::move(records);
+    const auto now = std::chrono::steady_clock::now();
+    if (now - state.lastReport < std::chrono::seconds(10)) return;
+    state.lastReport = now;
+    const auto count = [](std::uint64_t value) { return static_cast<unsigned long long>(value); };
+    AgcDriver::ProfilePrint_nid_no_patch("[draw-relocation] (cumulative) captured draws of a shape seen before, against its previous capture: %llu with changed user words: %llu would hit under relocation (every changed word a relocatable base whose walked contents are equal, or a patchable read-only buffer value), %llu differ in walked contents, %llu change a word with no relocatable classification; %llu with no user word changed, %llu with other programs or user word counts; changed words: %llu relocated with equal contents, %llu patchable values, %llu relocated with differing contents, %llu unclassified\n", count(state.compared), count(state.wouldHit), count(state.contentsDiffer), count(state.unclassified), count(state.unchanged), count(state.layoutChanged), count(state.relocatedWords), count(state.patchedValues), count(state.differingWords), count(state.unclassifiedWords));
+}
+
+enum class PinReason : std::uint8_t { Base, Value, Fetch, Tail, NotForwarded, Untracked, All, Unknown, Count };
+constexpr std::array<const char*, static_cast<std::size_t>(PinReason::Count)> PinReasonNames{"walked as base", "walked as value", "fetch register", "tail register", "not forwarded as push data", "hidden or untracked word", "whole program pinned", "unrecorded"};
+
+bool shapePinsProfiled() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_PROFILE_SHAPE_PINS");
+        return text != nullptr && text[0] != '\0' && text[0] != '0';
+    }();
+    return enabled;
+}
+
+struct ShapePinState {
+    std::mutex mutex;
+    std::unordered_map<std::uint64_t, std::uint8_t> reasons;
+    std::unordered_map<std::uint64_t, std::vector<std::pair<std::uint32_t, std::uint32_t>>> last;
+    std::array<std::uint64_t, static_cast<std::size_t>(PinReason::Count)> changed{};
+    std::array<std::uint64_t, static_cast<std::size_t>(PinReason::Count)> soleReason{};
+    std::uint64_t misses = 0, noPrevious = 0, noneChanged = 0, mixed = 0;
+    std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
+};
+
+ShapePinState& shapePinState() {
+    static auto* state = new ShapePinState();
+    return *state;
+}
+
+std::uint64_t shapePinKey(std::uint64_t shape, std::uint32_t offset) {
+    return shape * 0x9e3779b97f4a7c15ull ^ offset;
+}
+
+void noteShapePinReasons(std::uint64_t shape, const DrawProgram& program, std::uint64_t used, std::uint64_t asBase, std::uint64_t asValue, const ShaderRecompiler::RecompileResult& compiled, const ShaderRecompiler::ShaderVertexStageInfo* vertexInfo, std::uint64_t pinned) {
+    std::array<std::uint8_t, 64> reasons{};
+    reasons.fill(static_cast<std::uint8_t>(PinReason::Unknown));
+    const auto all = pinned == ~std::uint64_t{0};
+    const auto set = [&](std::uint32_t word, PinReason reason) {
+        if (word < 64u && reasons[word] == static_cast<std::uint8_t>(PinReason::Unknown)) reasons[word] = static_cast<std::uint8_t>(reason);
+    };
+    for (std::uint32_t word = 0; word < 64u; ++word) {
+        const auto bit = std::uint64_t{1} << word;
+        if (all) set(word, PinReason::All);
+        else if ((used & asBase & bit) != 0) set(word, PinReason::Base);
+        else if ((used & asValue & bit) != 0) set(word, PinReason::Value);
+    }
+    if (vertexInfo != nullptr) {
+        for (const auto reg : {static_cast<std::uint32_t>(vertexInfo->fetchAttribReg), static_cast<std::uint32_t>(vertexInfo->fetchBufferReg)}) {
+            set(reg, PinReason::Fetch);
+            set(reg + 1u, PinReason::Fetch);
+        }
+    }
+    if (program.snapshot != nullptr && program.snapshot->userDataTailRegister && *program.snapshot->userDataTailRegister >= program.firstUserSgpr) {
+        const auto reg = *program.snapshot->userDataTailRegister - program.firstUserSgpr;
+        set(reg, PinReason::Tail);
+        set(reg + 1u, PinReason::Tail);
+    }
+    const auto& forwarded = compiled.shaderDataUserWords;
+    for (std::uint32_t word = 0; word < 64u; ++word) {
+        if ((used >> word & 1u) == 0) continue;
+        if (word >= ShaderRecompiler::SrtUserDataUse::TrackedWords || word < program.hiddenUserWords) set(word, PinReason::Untracked);
+        else if (std::find(forwarded.begin(), forwarded.end(), word) == forwarded.end()) set(word, PinReason::NotForwarded);
+    }
+    std::vector<std::uint32_t> registers;
+    auto& state = shapePinState();
+    std::lock_guard lock(state.mutex);
+    for (std::uint32_t word = 0; word < 64u && word < program.userData.size(); ++word) {
+        if (!all && (pinned >> word & 1u) == 0) continue;
+        registers.clear();
+        AppendPinnedRegisters(program, all ? ~std::uint64_t{0} : std::uint64_t{1} << word, registers);
+        if (all) {
+            for (const auto reg : registers) state.reasons[shapePinKey(shape, reg)] = static_cast<std::uint8_t>(PinReason::All);
+            break;
+        }
+        for (const auto reg : registers) state.reasons[shapePinKey(shape, reg)] = reasons[word];
+    }
+}
+
+void noteShapePinMiss(std::uint64_t shape, const std::vector<std::pair<std::uint32_t, std::uint32_t>>& registers, bool otherKey) {
+    auto& state = shapePinState();
+    std::lock_guard lock(state.mutex);
+    auto& last = state.last[shape];
+    if (otherKey) {
+        ++state.misses;
+        if (last.empty()) {
+            ++state.noPrevious;
+        } else {
+            std::array<bool, static_cast<std::size_t>(PinReason::Count)> seen{};
+            std::size_t kinds = 0;
+            std::size_t before = 0;
+            for (const auto& [offset, value] : registers) {
+                while (before < last.size() && last[before].first < offset) ++before;
+                if (before < last.size() && last[before].first == offset && last[before].second == value) continue;
+                const auto found = state.reasons.find(shapePinKey(shape, offset));
+                if (found == state.reasons.end()) continue;
+                const auto reason = static_cast<std::size_t>(found->second);
+                ++state.changed[reason];
+                if (!seen[reason]) {
+                    seen[reason] = true;
+                    ++kinds;
+                }
+            }
+            if (kinds == 0) ++state.noneChanged;
+            else if (kinds > 1) ++state.mixed;
+            else {
+                for (std::size_t reason = 0; reason < seen.size(); ++reason) {
+                    if (seen[reason]) ++state.soleReason[reason];
+                }
+            }
+        }
+    }
+    last = registers;
+    std::sort(last.begin(), last.end());
+    const auto now = std::chrono::steady_clock::now();
+    if (now - state.lastReport < std::chrono::seconds(10)) return;
+    state.lastReport = now;
+    std::string text;
+    for (std::size_t reason = 0; reason < state.changed.size(); ++reason) {
+        char item[128];
+        std::snprintf(item, sizeof(item), "%s %s %llu (sole reason of %llu misses)", reason == 0 ? "" : ";", PinReasonNames[reason], static_cast<unsigned long long>(state.changed[reason]), static_cast<unsigned long long>(state.soleReason[reason]));
+        text += item;
+    }
+    AgcDriver::ProfilePrint_nid_no_patch("[shape-pins] draws (cumulative): %llu misses on a shape seen under another key, %llu with no earlier registers, %llu with no pinned register changed, %llu with several reasons; changed pinned registers by reason:%s\n", static_cast<unsigned long long>(state.misses), static_cast<unsigned long long>(state.noPrevious), static_cast<unsigned long long>(state.noneChanged), static_cast<unsigned long long>(state.mixed), text.c_str());
+}
+
+}
+
+namespace {
+
 enum class HeldReason : std::size_t { Known, NoDecode, Size, NullVertex, NullFragment, NullOther, Bda, Buffer, Storage, Count };
 std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(HeldReason::Count)> heldReasons{};
 
@@ -502,6 +735,7 @@ std::unordered_map<std::uint64_t, bool>& CpuIndirectPrograms() {
 
 DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::size_t packetOffset, std::string& rejected) {
     PerformanceTimer timing("Driver.Draw");
+    Graphics::Recorder::DeferredWaitAt("draw-start");
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     auto tailHolder = std::make_shared<DrawTail>();
     auto& tail = *tailHolder;
@@ -649,6 +883,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         ++drawEntryCounters.registerKeyLookups;
         if (profile) drawEntryCounters.keyUs += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - keyStart).count();
         const auto found = drawCache.find(drawKey);
+        NoteDrawKeyLookup(drawKey, shapeKey, found != drawCache.end());
         const bool shapeCounted = shapeKeys && ShapeKeys();
         if (shapeCounted) ShapeKeyCounters(ShapeKeyKind::Draw).lookups.fetch_add(1, std::memory_order_relaxed);
         const bool shapeOtherKey = shapeCounted && ShapeSeenWithOtherKey(shapeKey, drawKey);
@@ -658,6 +893,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
             if (shapeKeys) ++drawEntryCounters.shapeEntries;
         } else {
             if (shapeCounted) NoteShapeMiss(ShapeKeyKind::Draw, shapeOtherKey ? ShapeKeyMiss::SpecializationWord : ShapeKeyMiss::NewShape);
+            if (shapeKeys && shapePinsProfiled()) noteShapePinMiss(shapeKey, tail.shapeRegisters, shapeOtherKey);
             ++drawEntryCounters.absent;
             LabProfile::Add(LabProfile::DrawCacheAbsent, 1);
             if (relocation != nullptr && !aliasFirst) {
@@ -1313,6 +1549,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
             if (capture.compiled != nullptr) {
                 const auto walked = capture.userDataUse.asBase | capture.userDataUse.asValue;
                 if (capture.capture != nullptr) pinned = UnpinRecordWords(PinnedUserWords(capture.userDataMask, walked, *capture.compiled, vertexInfos[i] ? &*vertexInfos[i] : nullptr, programs[i]), exempt, walked);
+                if (capture.capture != nullptr && shapePinsProfiled()) noteShapePinReasons(shapeKey, programs[i], capture.userDataMask, capture.userDataUse.asBase, capture.userDataUse.asValue, *capture.compiled, vertexInfos[i] ? &*vertexInfos[i] : nullptr, pinned);
             } else if (matched[i] != nullptr && matched[i]->compiled != nullptr) {
                 const auto& variant = *matched[i];
                 pinned = UnpinRecordWords(PinnedUserWords(variant.userDataMask, variant.userWordsWalked, *variant.compiled, variant.vertexInfo.get(), programs[i]), exempt, variant.userWordsWalked);
@@ -1328,6 +1565,27 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
             std::lock_guard cacheLock(drawCacheMutex);
             ++drawEntryCounters.shapeKeysMoved;
         }
+    }
+    if (DrawMissesProfiled() && !drawHit && shapeKey != 0) {
+        std::vector<RelocationStageRecord> records;
+        bool complete = true;
+        for (std::size_t i = 0; i < programs.size() && complete; ++i) {
+            const auto& capture = stageCaptures[i];
+            if (reused[i] || capture.compiled == nullptr) {
+                complete = false;
+                break;
+            }
+            DispatchVariant probe;
+            probe.compiled = capture.compiled;
+            std::vector<ShaderRecompiler::MemoryRegion> regions(capture.regions.begin(), capture.regions.end());
+            for (const auto& read : decodeReads[i]) regions.push_back({read.address, read.Bytes()});
+            std::stable_sort(regions.begin(), regions.end(), [](const ShaderRecompiler::MemoryRegion& a, const ShaderRecompiler::MemoryRegion& b) { return a.guestAddress < b.guestAddress; });
+            const bool relocatable = decodeReads[i].empty() && (!vertexInfos[i] || vertexInfos[i]->resourcesNum == 0);
+            tagVariantRuns(probe, regions, capture.userDataUse, relocatable, programs[i].hiddenUserWords, capture.supplied);
+            if (relocatable) tagUserValueWords(probe, programs[i]);
+            records.push_back(relocationRecord(programs[i], probe));
+        }
+        if (complete) noteRelocationCheck(shapeKey, std::move(records));
     }
     cacheDrawStages(stageEntries, drawHit, drawParameters, indirectCpu, programs, stageCaptures, vertexInfos, decodeReads, verifyHit, matched, stageData, fresh, drawKey, registerKey, decode, phaseTiming, reused, entry, shapeKey, shapeNeedsEntry);
     if (profile && tail.shapeKeys && ShapeKeys() && !drawHit && stageEntries) NoteShapeMissCost(ShapeKeyKind::Draw, phaseMs[DrawRowCapture] + phaseMs[DrawRowRecompile]);
@@ -1883,12 +2141,33 @@ void Driver::commitDraw(std::shared_ptr<VulkanDevice> localDevice, std::uint32_t
     const auto* tracePtr = trace.token != 0 ? &trace : nullptr;
     if (localDevice != nullptr) localDevice->PrebuildGraphicsLibrariesOnFirstVisit(graphics.stages, stages);
     timing.Lap(CommitPrebuild);
-    if (localDevice != nullptr && recipe == nullptr) localDevice->SettleDrawTargetsUnlocked(graphics);
+    const bool settleHeld = Graphics::SettleInCommitHold();
+    if (localDevice != nullptr && recipe == nullptr && !settleHeld) localDevice->SettleDrawTargetsUnlocked(graphics);
     timing.Lap(CommitSettle);
     const auto ahead = preparing != nullptr ? DrawPreparer::Claim(*preparing) : nullptr;
     timing.Lap(CommitClaim);
+    if (Graphics::Recorder::DrawsWaitForStoringLeases()) Graphics::Recorder::WaitStoringLeasesBeforeDraw();
+    timing.Lap(CommitSettle);
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Draw);
-    std::lock_guard gpuLock(GuestMemory::GpuMutex());
+    std::unique_lock gpuLock(GuestMemory::GpuMutex());
+    while (Graphics::Recorder::StoringLeaseWaitPending() && GuestMemory::GpuMutex().DepthOnThisThread() == 1) {
+        timing.Lap(CommitMutexWait);
+        gpuLock.unlock();
+        Graphics::Recorder::WaitStoringLeasesBeforeDraw();
+        timing.Lap(CommitSettle);
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Draw);
+        gpuLock.lock();
+    }
+    if (localDevice != nullptr && recipe == nullptr && settleHeld) {
+        timing.Lap(CommitMutexWait);
+        localDevice->SettleDrawTargetsHeld(graphics);
+        timing.Lap(CommitSettle);
+    }
+    if (localDevice != nullptr && DrawKeptBytesSettle()) {
+        timing.Lap(CommitMutexWait);
+        localDevice->SettleKeptBytesUnlocked(GuestMemory::GpuLockSite::Draw);
+        timing.Lap(CommitKeptSettle);
+    }
     timing.Locked();
     if (auto current = device.Load(); current != nullptr && current != localDevice) {
         localDevice = std::move(current);

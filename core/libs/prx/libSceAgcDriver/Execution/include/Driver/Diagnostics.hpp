@@ -36,8 +36,9 @@ std::chrono::milliseconds AsyncDispatchShortWait();
 bool AsyncDrawWait();
 std::chrono::milliseconds AsyncDrawWaitLimit();
 bool DispatchPipelineWait();
+bool GenericDispatch();
 
-enum class BackgroundWaitKind : std::uint8_t { Dispatch, Draw };
+enum class BackgroundWaitKind : std::uint8_t { Dispatch, Draw, Program };
 
 enum class BackgroundJobCost : std::uint8_t { Unknown, Short, Slow };
 
@@ -71,6 +72,7 @@ public:
 
 private:
     friend bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, BackgroundWaitState& state, BackgroundJobCost cost);
+    friend bool BackgroundWaitDemanded();
     BackgroundWaitKind kind;
     BackgroundWaitScope* previous = nullptr;
     bool installed = false;
@@ -87,6 +89,21 @@ void NotePipelineWaited(std::chrono::microseconds waited);
 void NotePipelineSkipped(bool locked);
 void NoteDispatchDropped(std::uint64_t address);
 void NoteDispatchRecorded(std::uint64_t address);
+
+struct PipelineGateCounts {
+    std::uint64_t ready = 0;
+    std::uint64_t blocked = 0;
+    std::uint64_t blockedNew = 0;
+    std::uint64_t blockedBuilding = 0;
+    double blockedMs = 0;
+    std::uint64_t newPrograms = 0;
+    std::uint64_t preparationWaits = 0;
+    double preparationWaitMs = 0;
+};
+
+PipelineGateCounts PipelineGateTotals();
+void NotePipelineGateReady();
+void NotePipelineGateBlocked(std::uint64_t address, std::size_t words, bool newProgram, std::chrono::microseconds blocked);
 
 void ReportRefusedDraw(const RefusedDraw& refused);
 std::optional<std::size_t> RefusedShaderCount();

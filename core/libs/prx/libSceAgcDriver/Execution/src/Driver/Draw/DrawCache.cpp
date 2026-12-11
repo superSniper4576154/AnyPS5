@@ -177,9 +177,11 @@ bool Driver::verifyDrawPushWord() {
 
 void Driver::accountDrawVariant(const DispatchVariant& variant, bool added) {
     auto bytes = variantBytes(variant);
+    std::uint64_t metadata = 0;
     if (const auto* result = variant.compiled.get(); result != nullptr) {
         if (added) {
-            if (drawCacheResultReferences[result]++ == 0) bytes += ShaderRecompiler::MetadataBytes(*result);
+            if (drawCacheResultReferences[result]++ == 0) metadata = ShaderRecompiler::MetadataBytes(*result);
+            bytes += metadata;
         } else {
             const auto found = drawCacheResultReferences.find(result);
             assert(found != drawCacheResultReferences.end());
@@ -192,6 +194,7 @@ void Driver::accountDrawVariant(const DispatchVariant& variant, bool added) {
     if (added) {
         ++drawCacheVariants;
         drawCacheVariantBytes += bytes;
+        NoteDrawVariantInsert(static_cast<std::uint64_t>(variant.words.capacity() * sizeof(std::uint32_t)), metadata, bytes);
     } else {
         --drawCacheVariants;
         drawCacheVariantBytes -= bytes;
@@ -382,6 +385,7 @@ void Driver::insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<Disp
             for (const auto& variant : variants) accountDrawVariant(*variant, false);
         }
         if (traceDrawCache()) traceInsert(traceKeysEvicted, last->first);
+        NoteDrawKeyEvicted(last->first);
         if (const auto shapeOf = drawShapes.find(last->second->shape); shapeOf != drawShapes.end() && shapeOf->second == last->first) drawShapes.erase(shapeOf);
         drawOrder.erase(last->second->order);
         drawCache.erase(last);

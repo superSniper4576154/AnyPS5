@@ -129,6 +129,10 @@ std::filesystem::path writeUnusedPng(const std::filesystem::path& folder, const 
 
 }
 
+std::string AgcDriver::Screenshot::LocalTimestamp() {
+    return localTimestamp();
+}
+
 void AgcDriver::Screenshot::Request() {
     requested.store(true);
 }

@@ -26,6 +26,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -219,6 +220,136 @@ void NestedChainLoad(const GuestBlocks& guest, const ShaderRecompiler::SpirvTarg
     Require(folded.has_value() && *folded == *direct, "narrow address stores: a base loaded through nested access chains does not fold to the same base");
 }
 
+enum class AddressTerm { ConstantHalves, MaskedHigh, LoadedHigh, ZeroJoin, OffsetJoin };
+
+bool ValueOpcode(std::uint32_t opcode) {
+    switch (opcode) {
+    case spv::OpLoad: case spv::OpIAdd: case spv::OpISub: case spv::OpIMul: case spv::OpBitcast: case spv::OpUConvert: case spv::OpSConvert:
+    case spv::OpCompositeConstruct: case spv::OpCompositeExtract: case spv::OpSelect: case spv::OpPhi: case spv::OpBitwiseOr: case spv::OpBitwiseAnd:
+    case spv::OpBitwiseXor: case spv::OpShiftLeftLogical: case spv::OpShiftRightLogical: case spv::OpFunctionParameter: case spv::OpFunctionCall:
+    case spv::OpCopyObject: case spv::OpIAddCarry: case spv::OpConvertPtrToU: case spv::OpGroupNonUniformBroadcastFirst: case spv::OpConstant:
+        return true;
+    default:
+        return false;
+    }
+}
+
+std::vector<std::uint32_t> WithAddressTerm(std::span<const std::uint32_t> module, AddressTerm term) {
+    std::uint32_t bound = module[3];
+    std::unordered_map<std::uint32_t, std::uint32_t> resultTypes;
+    std::unordered_map<std::uint32_t, std::uint32_t> pairVectors;
+    std::unordered_set<std::uint32_t> pushVariables;
+    std::unordered_set<std::uint32_t> pushChains;
+    std::uint32_t u32 = 0, u64 = 0, boolean = 0, pushLoad = 0;
+    std::size_t functionsAt = 0;
+    for (std::size_t at = 5; at < module.size(); at += module[at] >> 16u) {
+        const auto opcode = module[at] & 0xffffu;
+        const auto count = module[at] >> 16u;
+        Require(count != 0u && at + count <= module.size(), "narrow address stores: malformed SPIR-V");
+        if (opcode == spv::OpTypeInt && count == 4u && module[at + 3] == 0u && module[at + 2] == 32u) u32 = module[at + 1];
+        if (opcode == spv::OpTypeInt && count == 4u && module[at + 3] == 0u && module[at + 2] == 64u) u64 = module[at + 1];
+        if (opcode == spv::OpTypeBool && count == 2u) boolean = module[at + 1];
+        if (opcode == spv::OpTypeVector && count == 4u && module[at + 3] == 2u) pairVectors[module[at + 2]] = module[at + 1];
+        if (opcode == spv::OpVariable && count >= 4u && module[at + 3] == spv::StorageClassPushConstant) pushVariables.insert(module[at + 2]);
+        if ((opcode == spv::OpAccessChain || opcode == spv::OpInBoundsAccessChain) && count >= 5u && (pushVariables.contains(module[at + 3]) || pushChains.contains(module[at + 3]))) pushChains.insert(module[at + 2]);
+        if (opcode == spv::OpLoad && count >= 4u && pushLoad == 0u && module[at + 1] == u32 && pushChains.contains(module[at + 3])) pushLoad = module[at + 2];
+        if (ValueOpcode(opcode) && count >= 3u) resultTypes[module[at + 2]] = module[at + 1];
+        if (opcode == spv::OpFunction && functionsAt == 0u) functionsAt = at;
+    }
+    Require(functionsAt != 0u && u32 != 0u && u64 != 0u && pushLoad != 0u, "narrow address stores: the storing program lacks the types or the push constant load the address term needs");
+    std::vector<std::uint32_t> added;
+    if (boolean == 0u) {
+        boolean = bound++;
+        added.insert(added.end(), {2u << 16u | spv::OpTypeBool, boolean});
+    }
+    std::uint32_t pair = pairVectors.contains(u32) ? pairVectors.at(u32) : 0u;
+    if (pair == 0u) {
+        pair = bound++;
+        added.insert(added.end(), {4u << 16u | spv::OpTypeVector, pair, u32, 2u});
+    }
+    const auto constant = [&](std::uint32_t value) {
+        const auto id = bound++;
+        added.insert(added.end(), {4u << 16u | spv::OpConstant, u32, id, value});
+        return id;
+    };
+    const auto truth = bound++;
+    added.insert(added.end(), {3u << 16u | spv::OpConstantTrue, boolean, truth});
+    const auto zero = bound++;
+    added.insert(added.end(), {5u << 16u | spv::OpConstant, u64, zero, 0u, 0u});
+    const auto low = constant(5u);
+    const auto firstHigh = constant(0xf0000000u);
+    const auto secondHigh = constant(0xffc00000u);
+    const auto scale = constant(4u);
+    const auto threeBits = constant(7u);
+    std::vector<std::uint32_t> body;
+    std::size_t patched = 0;
+    for (std::size_t at = functionsAt; at < module.size(); at += module[at] >> 16u) {
+        const auto opcode = module[at] & 0xffffu;
+        const auto count = module[at] >> 16u;
+        const auto found = count == 7u && opcode == spv::OpFunctionCall ? resultTypes.find(module[at + 4]) : resultTypes.end();
+        if (found == resultTypes.end() || found->second != u64) {
+            body.insert(body.end(), module.begin() + static_cast<std::ptrdiff_t>(at), module.begin() + static_cast<std::ptrdiff_t>(at + count));
+            continue;
+        }
+        const auto address = module[at + 4];
+        auto replaced = address;
+        if (term == AddressTerm::ConstantHalves || term == AddressTerm::MaskedHigh || term == AddressTerm::LoadedHigh) {
+            auto chosen = term == AddressTerm::ConstantHalves ? firstHigh : pushLoad;
+            if (term == AddressTerm::MaskedHigh) {
+                chosen = bound++;
+                body.insert(body.end(), {5u << 16u | spv::OpBitwiseAnd, u32, chosen, pushLoad, threeBits});
+            }
+            const auto high = bound++;
+            body.insert(body.end(), {6u << 16u | spv::OpSelect, u32, high, truth, chosen, secondHigh});
+            const auto halves = bound++;
+            body.insert(body.end(), {5u << 16u | spv::OpCompositeConstruct, pair, halves, low, high});
+            const auto offset = bound++;
+            body.insert(body.end(), {4u << 16u | spv::OpBitcast, u64, offset, halves});
+            replaced = bound++;
+            body.insert(body.end(), {5u << 16u | spv::OpIAdd, u64, replaced, address, offset});
+        } else {
+            auto other = zero;
+            if (term == AddressTerm::OffsetJoin) {
+                const auto product = bound++;
+                body.insert(body.end(), {5u << 16u | spv::OpIMul, u32, product, pushLoad, scale});
+                other = bound++;
+                body.insert(body.end(), {4u << 16u | spv::OpUConvert, u64, other, product});
+            }
+            replaced = bound++;
+            body.insert(body.end(), {6u << 16u | spv::OpSelect, u64, replaced, truth, address, other});
+        }
+        body.insert(body.end(), module.begin() + static_cast<std::ptrdiff_t>(at), module.begin() + static_cast<std::ptrdiff_t>(at + count));
+        body[body.size() - count + 4u] = replaced;
+        ++patched;
+    }
+    Require(patched != 0u, "narrow address stores: the storing program has no address lookup call to give an address term");
+    std::vector<std::uint32_t> words(module.begin(), module.begin() + static_cast<std::ptrdiff_t>(functionsAt));
+    words.insert(words.end(), added.begin(), added.end());
+    words.insert(words.end(), body.begin(), body.end());
+    words[3] = bound;
+    return words;
+}
+
+void AddressTerms(const GuestBlocks& guest, const ShaderRecompiler::SpirvTarget& target) {
+    using AgcDriver::Graphics::AnalyzeStoreBases;
+    using AgcDriver::Graphics::StoreBaseRefusalName;
+    const auto storer = Compile(StoreGlobalCode, BaseUserData(guest.First() + BaseOffset), target);
+    const auto direct = AgcDriver::Graphics::SpirvStoreBases(storer.spirv.Words());
+    Require(direct.has_value() && direct->size() == 1u, "narrow address stores: the store from a user data base does not resolve to one base");
+    const auto analyzed = [&](AddressTerm term) { return AnalyzeStoreBases(WithAddressTerm(storer.spirv.Words(), term)); };
+    const auto describe = [](const AgcDriver::Graphics::StoreBaseAnalysis& analysis) { return std::string(StoreBaseRefusalName(analysis.refusal)) + " " + analysis.text; };
+    const auto halves = analyzed(AddressTerm::ConstantHalves);
+    Require(halves.bases.has_value() && *halves.bases == *direct, "narrow address stores: an offset composed from a constant low half and constant high halves does not leave the base as it is (" + describe(halves) + ")");
+    const auto masked = analyzed(AddressTerm::MaskedHigh);
+    Require(masked.bases.has_value() && *masked.bases == *direct, "narrow address stores: an offset whose high half is a loaded word masked to 3 bits does not leave the base as it is (" + describe(masked) + ")");
+    const auto loaded = analyzed(AddressTerm::LoadedHigh);
+    Require(!loaded.bases.has_value(), "narrow address stores: a value composed with a loaded high half that pairs with no low half was taken as an offset");
+    const auto zero = analyzed(AddressTerm::ZeroJoin);
+    Require(zero.bases.has_value() && *zero.bases == *direct, "narrow address stores: a select between the base and the constant 0 does not leave the base as it is (" + describe(zero) + ")");
+    const auto offset = analyzed(AddressTerm::OffsetJoin);
+    Require(!offset.bases.has_value(), "narrow address stores: a select between the base and a computed offset resolves to a base");
+}
+
 void StoreThroughDescriptor(AgcDriver::VulkanDevice& device, const GuestBlocks& guest, bool narrowed) {
     const auto base = guest.First() + DescriptorOffset;
     std::array<std::uint32_t, 16> userData{};
@@ -262,8 +393,21 @@ void StoreThroughDescriptor(AgcDriver::VulkanDevice& device, const GuestBlocks& 
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        if (argc >= 3 && std::string(argv[1]) == "--analyze") {
+            for (int index = 2; index < argc; ++index) {
+                std::FILE* file = std::fopen(argv[index], "rb");
+                Require(file != nullptr, std::string("narrow address stores: cannot open ") + argv[index]);
+                std::vector<std::uint32_t> words;
+                std::uint32_t word = 0;
+                while (std::fread(&word, sizeof(word), 1, file) == 1) words.push_back(word);
+                std::fclose(file);
+                const auto analysis = AgcDriver::Graphics::AnalyzeStoreBases(words);
+                std::printf("%s: %s (detail 0x%x) %zu bases %s\n", argv[index], AgcDriver::Graphics::StoreBaseRefusalName(analysis.refusal), analysis.detail, analysis.bases ? analysis.bases->size() : 0u, analysis.text.c_str());
+            }
+            return 0;
+        }
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         const bool narrowed = AgcDriver::Graphics::NarrowAddressStoresEnabled();
@@ -273,6 +417,7 @@ int main() {
         StoreFromKnownBase(*device, guest, target, narrowed);
         StoreThroughLoadedPointer(*device, guest, target);
         NestedChainLoad(guest, target);
+        AddressTerms(guest, target);
         if (ShaderRecompiler::RuntimeBufferDescriptors::Requested()) StoreThroughDescriptor(*device, guest, narrowed);
         std::puts(narrowed ? "narrow address stores tests passed (narrowed)" : "narrow address stores tests passed (whole space)");
         return 0;

@@ -505,7 +505,8 @@ void DefineModule(SpirvEmitterState& state) {
     }
     if (const auto* workgroup = ShaderWorkgroupInput(state)) {
         const auto local = WorkgroupLocalSize(state, *workgroup);
-        state.module.AddExecutionMode(state.mainFunc, spv::ExecutionModeLocalSize, local[0], local[1], local[2]);
+        if (state.workgroupMerge != 0u) state.module.AddExecutionMode(state.mainFunc, spv::ExecutionModeLocalSize, local[0] * local[1] * local[2] * state.workgroupMerge, 1u, 1u);
+        else state.module.AddExecutionMode(state.mainFunc, spv::ExecutionModeLocalSize, local[0], local[1], local[2]);
     }
     if (StageOf(state) == IrShaderStage::Pixel) {
         const auto& pixel = PixelInfo(state);

@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include <algorithm>
@@ -77,6 +78,7 @@ private:
     }
 
     void work() {
+        AgcDriver::DriverDetail::NameDriverThread("tex-compare");
         std::uint64_t seen = 0;
         std::unique_lock lock(mutex);
         for (;;) {
@@ -194,6 +196,7 @@ private:
     }
 
     void work(unsigned index) {
+        AgcDriver::DriverDetail::NameDriverThread("compare-pool");
         std::unique_lock lock(mutex);
         while (!stopping) {
             wake.wait(lock, [&] { return stopping || index < helpers.load(std::memory_order_relaxed); });

@@ -210,6 +210,7 @@ struct SpirvEmitterState {
     std::uint32_t laneCount = 1;
     std::uint32_t hostSubgroupSize = 0;
     bool splitSubgroup = false;
+    std::uint32_t workgroupMerge = 0;
     bool spannedWave = false;
     bool spannedAnySubgroup = false;
     bool spannedShuffleThroughMemory = false;
@@ -257,12 +258,17 @@ struct SpirvEmitterState {
     std::span<const std::string_view> supportedExtensions;
     bool nonConstantImageOffsets = false;
     bool shaderImageMinLod = false;
+    bool genericCompute = false;
+    bool deferTexel = false;
+    std::uint32_t deferredTexel = 0;
+    std::uint32_t deferredTexelValid = 0;
     bool tableIndexNonUniform = true;
     std::uint32_t storageBufferVariable = 0;
     std::uint32_t storageBufferU64Variable = 0;
     std::uint32_t storageBufferCoherentVariable = 0;
     std::uint32_t storageBufferU8Variable = 0;
     std::vector<std::uint32_t> memoryByteOffsets;
+    std::map<std::uint32_t, std::uint32_t> helperMisalignments;
     std::map<std::array<std::uint32_t, 6>, std::uint32_t> formattedBufferFunctions;
     std::map<std::array<std::uint32_t, 6>, std::uint32_t> formattedGpuBufferFunctions;
     struct FaultCheckEntry {

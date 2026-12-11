@@ -41,8 +41,19 @@ struct Totals {
     std::atomic<std::uint64_t> misses{0};
 };
 
+struct WaitTotals {
+    std::atomic<std::uint64_t> waits{0};
+    std::atomic<std::uint64_t> notRunning{0};
+    std::atomic<std::uint64_t> handedToPool{0};
+};
+
 [[nodiscard]] Totals& Counters();
+[[nodiscard]] WaitTotals& Waits();
 [[nodiscard]] std::atomic<unsigned>& DemandWaiters();
+[[nodiscard]] bool PrebuildDuringDemand();
+[[nodiscard]] std::chrono::milliseconds PoolStartGrace();
+[[nodiscard]] std::uint64_t BuildKey(const ShaderRecompiler::SpirvContentHash& hash);
+void HoldSpeculativeBuild();
 [[nodiscard]] bool Enabled();
 [[nodiscard]] bool Blocking();
 [[nodiscard]] unsigned AsyncThreads();

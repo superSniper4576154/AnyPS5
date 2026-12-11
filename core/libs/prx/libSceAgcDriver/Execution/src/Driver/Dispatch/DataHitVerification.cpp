@@ -72,6 +72,7 @@ void Driver::verifyDataHit(const ShaderSnapshot& snapshot, std::size_t codeOffse
         auto verifyMemory = std::make_shared<ShaderMemory>(memory, &queryPendingWrite, &observePendingWrite, hookWaitCounter(), &QueryPendingSpan);
         std::shared_ptr<const PreparedShaderState::UserDataLink> linking;
         auto invocation = InvocationFor(snapshot, codeOffset, fresh, false, &linking);
+        const ShaderMemory::CaptureKindScope captureKind(ShaderMemory::CaptureKind::DataHitVerify);
         const auto capture = CaptureInvocation(*verifyMemory, snapshot, codeOffset, fresh, invocation, &linking);
         const auto regions = verifyMemory->Regions();
         fresh.context.memory = regions;

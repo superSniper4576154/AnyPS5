@@ -26,6 +26,10 @@ bool GuestWriteWatchCollectArmed_nid_postfix(std::uintptr_t address, std::size_t
 bool GuestWriteWatchCollectFresh_nid_postfix(std::uintptr_t address, std::size_t bytes, void (*written)(void* context, std::uintptr_t begin, std::uintptr_t end), void* context);
 bool GuestWriteWatchSetReadTrapResolver_nid_postfix(void (*resolve)(std::uintptr_t begin, std::uintptr_t end));
 void GuestWriteWatchSetReadTrapBypass_nid_postfix(bool (*bypass)());
+void GuestWriteWatchSetSharedTrapPages_nid_postfix(bool shared);
+std::uintptr_t GuestWriteWatchFaultStack_nid_postfix();
+int GuestWriteWatchTrapRefusal_nid_postfix(std::uintptr_t address, std::size_t bytes);
+void GuestWriteWatchSetReadTrapBypassObserver_nid_postfix(void (*observer)(std::uintptr_t page, std::uintptr_t code));
 bool GuestWriteWatchTrapReads_nid_postfix(std::uintptr_t address, std::size_t bytes);
 void GuestWriteWatchReadTraps_nid_postfix(std::uintptr_t address, std::size_t bytes, void (*trapped)(void* context, std::uintptr_t begin, std::uintptr_t end), void* context);
 void GuestWriteWatchReleaseReads_nid_postfix(std::uintptr_t address, std::size_t bytes);

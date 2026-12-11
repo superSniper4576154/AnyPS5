@@ -1,4 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CommitterActivity.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CriticalPath.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
@@ -557,12 +559,25 @@ void DrawPipeline::enqueue(Item item) {
     if (Depth() != 0 && items.size() >= Depth()) {
         if (GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw pipeline full while the enqueuing thread holds the GPU lock");
         const auto start = std::chrono::steady_clock::now();
+        const bool stalls = CommitterActivity::Profiled();
         while (items.size() >= Depth()) {
             ++producersWaiting;
             producerWaits.fetch_add(1, std::memory_order_release);
-            idle.wait(lock);
+            if (!stalls) {
+                idle.wait(lock);
+                continue;
+            }
+            do {
+                const auto activity = CommitterActivity::Current();
+                const auto kind = CommitterActivity::CurrentKind();
+                const auto slice = std::chrono::steady_clock::now();
+                idle.wait_for(lock, std::chrono::microseconds(100));
+                CommitterActivity::NoteRoomWait(activity, kind, elapsedNs(slice));
+            } while (producersWaiting != 0);
         }
+        if (stalls) CommitterActivity::NoteRoomWaitDone();
         fullWaitNs += elapsedNs(start);
+        if (CriticalPath::Recording()) CriticalPath::RecordSpan(CriticalPath::Kind::RoomWait, start);
         rethrowFailure();
     }
     depthSum += items.size();
@@ -583,13 +598,57 @@ void DrawPipeline::enqueue(Item item) {
         wake.notify_one();
     }
     static const bool stats = std::getenv("APS5_PIPELINE_STATS") != nullptr;
-    if (!profile && !stats) return;
+    if (!profile && !stats && !CommitterActivity::Profiled()) return;
     const auto now = std::chrono::steady_clock::now();
     if (now - lastReport >= std::chrono::seconds(10)) report(now);
 }
 
+namespace {
+
+std::string committerStallText(const CommitterActivity::Table& table, double& totalMs) {
+    std::string text;
+    totalMs = 0;
+    for (std::size_t activity = 0; activity < CommitterActivity::ActivityCount; ++activity) {
+        double activityMs = 0;
+        std::string kinds;
+        for (std::size_t kind = 0; kind < CommitterActivity::KindCount; ++kind) {
+            const auto ms = static_cast<double>(table[activity][kind]) / 1e6;
+            if (ms <= 0) continue;
+            activityMs += ms;
+            if (activity == static_cast<std::size_t>(CommitterActivity::Activity::Idle) || ms < 0.05) continue;
+            char item[64];
+            std::snprintf(item, sizeof(item), "%s%s %.1f", kinds.empty() ? "" : ", ", kind < KindNames.size() ? KindNames[kind] : "?", ms);
+            kinds += item;
+        }
+        totalMs += activityMs;
+        char head[96];
+        std::snprintf(head, sizeof(head), "%s%s %.1f", text.empty() ? "" : "; ", CommitterActivity::ActivityName(static_cast<CommitterActivity::Activity>(activity)), activityMs);
+        text += head;
+        if (!kinds.empty()) text += " (" + kinds + ")";
+    }
+    return text;
+}
+
+}
+
+void DrawPipeline::reportCommitterStalls() {
+    const auto totals = CommitterActivity::Take();
+    double committerMs = 0;
+    double roomMs = 0;
+    const auto committer = committerStallText(totals.committerNs, committerMs);
+    const auto room = committerStallText(totals.roomWaitNs, roomMs);
+    AgcDriver::ProfilePrint_nid_no_patch("[committer-stalls] (10 s, APS5_PROFILE_COMMITTER_STALLS): committer wall %.1f ms: %s; queue-0 room waits %llu, %.1f ms, while the committer was in: %s\n", committerMs, committer.c_str(), static_cast<unsigned long long>(totals.roomWaits), roomMs, room.c_str());
+}
+
 void DrawPipeline::report(std::chrono::steady_clock::time_point now) {
     lastReport = now;
+    if (CommitterActivity::Profiled()) reportCommitterStalls();
+    static const bool fullReport = std::getenv("APS5_PROFILE_DRAW") != nullptr || std::getenv("APS5_PIPELINE_STATS") != nullptr;
+    if (!fullReport) return;
+    if (const auto level = GuestMemory::GpuLockPriorityLevel(); level > 0) {
+        const auto counts = GuestMemory::TakeGpuLockPriorityCounts();
+        AgcDriver::ProfilePrint_nid_no_patch("[lock-priority] (10 s, APS5_COMMITTER_LOCK_PRIORITY=%d): %llu GPU mutex waits by priority threads (%.1f ms); other threads held back %llu times (%.1f ms), %llu acquisitions handed back, %llu tries refused\n", level, static_cast<unsigned long long>(counts.priorityWaits), static_cast<double>(counts.priorityWaitNs) / 1e6, static_cast<unsigned long long>(counts.heldBack), static_cast<double>(counts.heldBackNs) / 1e6, static_cast<unsigned long long>(counts.handedBack), static_cast<unsigned long long>(counts.triesRefused));
+    }
     std::string drainText;
     for (std::size_t i = 0; i < drains.size(); ++i) {
         char item[64];
@@ -630,6 +689,7 @@ void DrawPipeline::report(std::chrono::steady_clock::time_point now) {
     AgcDriver::ProfilePrint_nid_no_patch("[vkdraw] (10 s): %llu vkCmdDraw, %llu vkCmdDrawIndexed, %llu vkCmdDrawIndirect calls, %llu mesh; draw keys %llu, same as the previous draw %llu, seen within the last 4096 draws %llu; draw shapes (state without per-draw user words) same as the previous %llu, seen within the last 4096 %llu\n", static_cast<unsigned long long>(vk.direct), static_cast<unsigned long long>(vk.indexed), static_cast<unsigned long long>(vk.indirect), static_cast<unsigned long long>(vk.mesh), static_cast<unsigned long long>(drawKeys.Take()), static_cast<unsigned long long>(drawKeysSameAsPrevious.Take()), static_cast<unsigned long long>(drawKeysSeenRecently.Take()), static_cast<unsigned long long>(drawShapesSameAsPrevious.Take()), static_cast<unsigned long long>(drawShapesSeenRecently.Take()));
     const auto settle = Graphics::HtileSettleCounts();
     AgcDriver::ProfilePrint_nid_no_patch("[htile-settle] (cumulative): %llu HTILE reads waited for the GPU before the draw commit took the GPU mutex (%.1f ms), %llu of them used by the store-back of the draw; under only other queues' unordered writes (APS5_ORDERED_READS): %llu not waited for, %llu of them read without a wait by the store-back, %llu waited for there after all, %llu would not have waited (verify); under only other queues' unordered writes (APS5_HTILE_UNORDERED_SKIP): %llu not waited for, %llu of them read without a wait by the store-back, %llu waited for there after all, %llu would not have waited (verify, %.1f ms of the waits)\n", static_cast<unsigned long long>(settle.settled), settle.waitedMs, static_cast<unsigned long long>(settle.taken), static_cast<unsigned long long>(settle.unordered), static_cast<unsigned long long>(settle.unorderedTaken), static_cast<unsigned long long>(settle.unorderedRefused), static_cast<unsigned long long>(settle.unorderedVerified), static_cast<unsigned long long>(settle.skipped), static_cast<unsigned long long>(settle.skipTaken), static_cast<unsigned long long>(settle.skipRefused), static_cast<unsigned long long>(settle.skipVerified), settle.skipVerifiedMs);
+    if (Graphics::HtileClearedReplaceEnabled()) AgcDriver::ProfilePrint_nid_no_patch("[htile-settle] cleared-tile replace kernels (cumulative, APS5_HTILE_CLEARED_REPLACE): %llu noted after their dispatch, %llu not noted (no write of theirs is the newest over the range); settles: %llu proved no clear without a GPU wait, %llu waited (the words after the kernel clear), %llu waited (other unfinished writes over the HTILE); %llu store-backs read nothing because of a proof\n", static_cast<unsigned long long>(settle.replaceNoted), static_cast<unsigned long long>(settle.replaceRefused), static_cast<unsigned long long>(settle.replaceNoClear), static_cast<unsigned long long>(settle.replaceClears), static_cast<unsigned long long>(settle.replaceOtherWrites), static_cast<unsigned long long>(settle.replaceTaken));
     if (const auto writers = Graphics::TakeHtileSettleWriters(); !writers.empty()) AgcDriver::ProfilePrint_nid_no_patch("[htile-settle] writers waited for (10 s; the newest unfinished write over the HTILE: kind, queue, program, noted range; count/ms):%s\n", writers.c_str());
     commits = commitNs = commitErrors = enqueued = fullWaitNs = depthSum = wakes = lockWaitNs = 0;
     drains = {};
@@ -649,18 +709,29 @@ void DrawPipeline::run() {
     ReserveCommitterCore();
     StartCommitterSampler();
     static const bool timed = std::getenv("APS5_PROFILE_DRAW") != nullptr || std::getenv("APS5_PIPELINE_STATS") != nullptr;
+    CommitterActivity::MarkCommitterThread();
+    GuestMemory::MarkGpuLockPriorityThread(1);
+    struct CommitterMark {
+        ~CommitterMark() { CommitterActivity::UnmarkCommitterThread(); }
+    } const committerMark;
     for (;;) {
         Commit* commit = nullptr;
         bool isDraw = false;
+        CommitterActivity::Enter(CommitterActivity::Activity::Idle);
+        const bool critical = CriticalPath::Recording();
+        const auto idleStart = critical ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         SpinUntil(HandoffSpinWindow(), [&] { return outstanding.load(std::memory_order_acquire) != 0; });
         {
             std::unique_lock lock(mutex);
             committerWaiting = true;
             wake.wait(lock, [&] { return !items.empty() || closing; });
             committerWaiting = false;
+            if (critical && std::chrono::steady_clock::now() - idleStart >= std::chrono::microseconds(20)) CriticalPath::RecordSpan(CriticalPath::Kind::Idle, idleStart);
             if (items.empty()) break;
             commit = stopped ? nullptr : &items.front().commit;
             isDraw = items.front().draw;
+            CommitterActivity::SetKind(static_cast<std::uint8_t>(items.front().kind));
+            CommitterActivity::Enter(CommitterActivity::Activity::Cpu);
         }
         const auto start = commitClock(timed);
         std::exception_ptr fatal;

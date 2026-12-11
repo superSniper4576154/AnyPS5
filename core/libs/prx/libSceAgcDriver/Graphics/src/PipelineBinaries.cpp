@@ -33,6 +33,15 @@ std::uint64_t NanosecondsSince(Clock::time_point start) {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count());
 }
 
+void SaltKey(VkPipelineBinaryKeyKHR& key, std::uint64_t salt) {
+    if (salt == 0 || key.keySize == 0) return;
+    std::array<std::byte, VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR + sizeof(salt)> text{};
+    std::memcpy(text.data(), key.key, key.keySize);
+    std::memcpy(text.data() + key.keySize, &salt, sizeof(salt));
+    const auto mixed = ShaderRecompiler::HashBytes(std::span(text.data(), key.keySize + sizeof(salt)));
+    for (std::uint32_t at = 0; at < key.keySize; ++at) key.key[at] ^= static_cast<std::uint8_t>(mixed >> (8u * (at % 8u)));
+}
+
 double Mebibytes(std::uint64_t bytes) {
     return static_cast<double>(bytes) / 1048576.0;
 }
@@ -229,7 +238,9 @@ private:
 };
 
 bool PipelineBinaries::Requested() {
-    return std::getenv("APS5_PIPELINE_BINARIES") != nullptr && !ShaderRecompiler::ShaderCacheDirectory().empty();
+    const char* text = std::getenv("APS5_PIPELINE_BINARIES");
+    if (text == nullptr || *text == '\0' || std::string_view(text) == "0") return false;
+    return !ShaderRecompiler::ShaderCacheDirectory().empty();
 }
 
 PipelineBinaries::PipelineBinaries(const Context& context, bool driverCache, bool creationCacheControl) : context(context), driverCache(driverCache), creationCacheControl(creationCacheControl) {
@@ -273,6 +284,7 @@ std::unique_ptr<PipelineBinaries> PipelineBinaries::Open(const Context& context,
     binaries->folder = folder;
     static_cast<void>(ShaderRecompiler::WriteFileAtomically(WithSuffix(folder, UsedSuffix), {}));
     const auto stats = binaries->binaryStore->Stats();
+    binaries->pipelinesAtOpen = stats.pipelines;
     std::fprintf(stderr, "[pipeline-binaries] %s: %llu pipelines, %.1f MiB, %llu generations, limit %.0f MiB, %llu parts\n", folder.string().c_str(), static_cast<unsigned long long>(stats.pipelines), Mebibytes(stats.bytes), static_cast<unsigned long long>(stats.generations), Mebibytes(options.maximumBytes), static_cast<unsigned long long>(stats.parts));
     binaries->openOldFile(properties);
     binaries->worker = Libc::StartHostThread([self = binaries.get()] { self->run(); });
@@ -337,12 +349,12 @@ VkResult PipelineBinaries::createPipeline(VkPipelineCache cache, const VkGraphic
     return createGraphicsPipelines(context.device, cache, 1, &info, nullptr, pipeline);
 }
 
-VkResult PipelineBinaries::Create(VkPipelineCache cache, PipelineCacheSynchronization* synchronization, const VkComputePipelineCreateInfo& info, VkPipeline* pipeline) {
-    return create(cache, synchronization, info, pipeline);
+VkResult PipelineBinaries::Create(VkPipelineCache cache, PipelineCacheSynchronization* synchronization, const VkComputePipelineCreateInfo& info, VkPipeline* pipeline, std::uint64_t moduleSalt) {
+    return create(cache, synchronization, info, pipeline, moduleSalt);
 }
 
 VkResult PipelineBinaries::Create(VkPipelineCache cache, PipelineCacheSynchronization* synchronization, const VkGraphicsPipelineCreateInfo& info, VkPipeline* pipeline) {
-    return create(cache, synchronization, info, pipeline);
+    return create(cache, synchronization, info, pipeline, 0);
 }
 
 template<typename TInfo>
@@ -352,16 +364,17 @@ bool PipelineBinaries::readKey(const TInfo& info, VkPipelineBinaryKeyKHR& key) c
     return getKey(context.device, &keyInfo, &key) == VK_SUCCESS && key.keySize != 0 && key.keySize <= VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR;
 }
 
-bool PipelineBinaries::CreateFromStore(const VkComputePipelineCreateInfo& info, VkPipeline* pipeline) {
+bool PipelineBinaries::CreateFromStore(const VkComputePipelineCreateInfo& info, VkPipeline* pipeline, std::uint64_t moduleSalt) {
     auto described = info;
     described.flags &= ~ReturnEarlyFlags;
     VkPipelineBinaryKeyKHR driverKey{VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
     if (!readKey(described, driverKey)) return false;
+    SaltKey(driverKey, moduleSalt);
     return createFromStore(described, std::as_bytes(std::span(driverKey.key, driverKey.keySize)), pipeline);
 }
 
 template<typename TInfo>
-VkResult PipelineBinaries::create(VkPipelineCache cache, PipelineCacheSynchronization* synchronization, const TInfo& info, VkPipeline* pipeline) {
+VkResult PipelineBinaries::create(VkPipelineCache cache, PipelineCacheSynchronization* synchronization, const TInfo& info, VkPipeline* pipeline, std::uint64_t moduleSalt) {
     const auto createWithoutStore = [&] {
         const auto lock = synchronization != nullptr ? synchronization->LockForPipelineUse() : PipelineCacheSynchronization::PipelineUseLock{};
         return createPipeline(cache, info, pipeline);
@@ -376,6 +389,7 @@ VkResult PipelineBinaries::create(VkPipelineCache cache, PipelineCacheSynchroniz
     }
     const std::span keyBytes(driverKey.key, driverKey.keySize);
     if (std::ranges::all_of(keyBytes, [](std::uint8_t byte) { return byte == 0; })) return createWithoutStore();
+    SaltKey(driverKey, moduleSalt);
     const auto key = std::as_bytes(keyBytes);
     if (createFromStore(described, key, pipeline)) return VK_SUCCESS;
     misses.fetch_add(1, std::memory_order_relaxed);
@@ -661,8 +675,8 @@ void PipelineBinaries::run() {
     }
 }
 
-VkResult CreatePipeline(const Context& context, VkPipelineCache cache, const VkComputePipelineCreateInfo& info, VkPipeline* pipeline) {
-    if (context.pipelineBinaries != nullptr) return context.pipelineBinaries->Create(cache, context.pipelineCacheSynchronization, info, pipeline);
+VkResult CreatePipeline(const Context& context, VkPipelineCache cache, const VkComputePipelineCreateInfo& info, VkPipeline* pipeline, std::uint64_t moduleSalt) {
+    if (context.pipelineBinaries != nullptr) return context.pipelineBinaries->Create(cache, context.pipelineCacheSynchronization, info, pipeline, moduleSalt);
     const auto lock = context.LockPipelineCacheForUse();
     return context.Function<PFN_vkCreateComputePipelines>("vkCreateComputePipelines")(context.device, cache, 1, &info, nullptr, pipeline);
 }

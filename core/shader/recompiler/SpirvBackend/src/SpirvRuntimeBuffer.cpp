@@ -10,6 +10,9 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <optional>
 #include <span>
 #include <unordered_map>
 #include <utility>
@@ -35,6 +38,39 @@ struct RuntimeAddress {
     std::uint32_t guest;
     std::uint32_t inBounds;
 };
+
+thread_local std::uint64_t leanBufferProgram = 0;
+
+const std::vector<std::uint64_t>& LeanBufferPrograms() {
+    static const std::vector<std::uint64_t> programs = [] {
+        std::vector<std::uint64_t> parsed;
+        const char* text = std::getenv("APS5_LEAN_BUFFER_PROGRAMS");
+        if (text == nullptr) return parsed;
+        const char* cursor = text;
+        while (*cursor != '\0') {
+            char* end = nullptr;
+            const auto value = std::strtoull(cursor, &end, 16);
+            if (end == cursor) throw std::runtime_error(std::string("APS5_LEAN_BUFFER_PROGRAMS: '") + text + "' is not a list of hex program addresses separated by commas or semicolons");
+            parsed.push_back(value);
+            cursor = *end == ',' || *end == ';' ? end + 1 : end;
+        }
+        return parsed;
+    }();
+    return programs;
+}
+
+bool LeanBufferProgramSelected() {
+    const auto& programs = LeanBufferPrograms();
+    return programs.empty() || std::ranges::find(programs, leanBufferProgram) != programs.end();
+}
+
+bool AlignedBufferLoadsEnabled() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_ALIGNED_BUFFER_LOADS");
+        return text != nullptr && std::strcmp(text, "1") == 0;
+    }();
+    return enabled && LeanBufferProgramSelected();
+}
 
 std::uint32_t field(SpirvEmitterState& state, std::uint32_t word, std::uint32_t offset, std::uint32_t count) {
     return EmitBitFieldUExtract(state, word, ConstantU32(state, offset), ConstantU32(state, count));
@@ -272,6 +308,7 @@ std::uint32_t descriptorMisalignment(SpirvValueEmitContext& context, const IrVal
     auto& state = context.state;
     if (ReadsBaseMisalignmentAtRunTime(state.program.Info().buffers.at(memory.resource))) return EmitAndConstant(state, state.memoryByteOffsets.at(ResourceForDescriptor(state, DescriptorBindingKind::Buffers, memory.resource)), 3u);
     if ((learnedFields(state, memory) & BufferRuntimeField::Misalignment) != 0u) {
+        if (const auto passed = state.helperMisalignments.find(memory.resource); passed != state.helperMisalignments.end()) return passed->second;
         const auto* handle = instruction.Argument(0)->Resolve();
         if (handle->Opcode() != IrOpcode::GetBufferResource || handle->ArgumentCount() != 4u) context.Fail(instruction, "requires a runtime four-dword V#");
         return Select(state, TypeU32(state), learnedPresent(context, *handle), EmitAndConstant(state, context.Arg(*handle, 0u), 3u), ConstantU32(state, 0u));
@@ -325,6 +362,7 @@ std::uint32_t readBuffer(SpirvValueEmitContext& context, const IrValue& instruct
         return EmitAndConstant(state, value, bits == 32u ? 0xffffffffu : (1u << bits) - 1u);
     };
     const auto highShift = Binary(state, spv::OpISub, TypeU32(state), ConstantU32(state, 32u), shift);
+    const bool branchHigh = AlignedBufferLoadsEnabled();
     if (exact) {
         auto guard = enable;
         if (access.kind != ResourceKind::ScalarBuffer) {
@@ -332,6 +370,14 @@ std::uint32_t readBuffer(SpirvValueEmitContext& context, const IrValue& instruct
             guard = guard != 0u ? both(state, guard, nextFits) : nextFits;
         }
         const auto lowIndex = guard != 0u ? GuardedElementIndex(state, access, guard, index) : index;
+        if (branchHigh) {
+            const auto low = Binary(state, spv::OpShiftRightLogical, TypeU32(state), load(lowIndex), shift);
+            const auto high = EmitValueOrZeroIfCondition(state, unaligned, [&] {
+                const auto highIndex = guard != 0u ? Select(state, TypeU32(state), guard, next, lowIndex) : next;
+                return Binary(state, spv::OpShiftLeftLogical, TypeU32(state), load(highIndex), highShift);
+            });
+            return combine(low, high);
+        }
         const auto highIndex = Select(state, TypeU32(state), guard != 0u ? both(state, guard, unaligned) : unaligned, next, lowIndex);
         const auto low = Binary(state, spv::OpShiftRightLogical, TypeU32(state), load(lowIndex), shift);
         const auto high = EmitValueOrZero(state, unaligned, Binary(state, spv::OpShiftLeftLogical, TypeU32(state), load(highIndex), highShift));
@@ -345,9 +391,16 @@ std::uint32_t readBuffer(SpirvValueEmitContext& context, const IrValue& instruct
         });
     }
     const auto lowIndex = GuardedElementIndex(state, access, inBounds, index);
-    const auto highIndex = Select(state, TypeU32(state), both(state, inBounds, unaligned), next, lowIndex);
-    const auto low = Binary(state, spv::OpShiftRightLogical, TypeU32(state), load(lowIndex), shift);
-    const auto high = EmitValueOrZero(state, unaligned, Binary(state, spv::OpShiftLeftLogical, TypeU32(state), load(highIndex), highShift));
+    std::uint32_t low = 0u;
+    std::uint32_t high = 0u;
+    if (branchHigh) {
+        low = Binary(state, spv::OpShiftRightLogical, TypeU32(state), load(lowIndex), shift);
+        high = EmitValueOrZeroIfCondition(state, unaligned, [&] { return Binary(state, spv::OpShiftLeftLogical, TypeU32(state), load(Select(state, TypeU32(state), inBounds, next, lowIndex)), highShift); });
+    } else {
+        const auto highIndex = Select(state, TypeU32(state), both(state, inBounds, unaligned), next, lowIndex);
+        low = Binary(state, spv::OpShiftRightLogical, TypeU32(state), load(lowIndex), shift);
+        high = EmitValueOrZero(state, unaligned, Binary(state, spv::OpShiftLeftLogical, TypeU32(state), load(highIndex), highShift));
+    }
     const auto value = combine(low, high);
     return (access.memoryAccess & spv::MemoryAccessVolatileMask) != 0u || (state.requirements.readOnlyStorage && access.memoryAccess == 0u) ? value : EmitValueOrZero(state, inBounds, value);
 }
@@ -610,6 +663,46 @@ std::array<std::uint32_t, 3> formatWords(SpirvEmitterState& state, std::uint32_t
     return result;
 }
 
+bool FormatConversionSwitchEnabled() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_FORMAT_SWITCH");
+        return text != nullptr && std::strcmp(text, "1") == 0;
+    }();
+    return enabled && LeanBufferProgramSelected();
+}
+
+std::uint32_t ConversionKey(std::uint32_t type, std::uint32_t bits) {
+    return type * 64u + bits;
+}
+
+std::uint32_t EmitConversionSwitch(SpirvEmitterState& state, std::uint32_t key, std::span<const std::pair<std::uint32_t, std::function<std::uint32_t()>>> cases) {
+    const auto u32 = TypeU32(state);
+    const auto merge = state.module.AllocateId();
+    const auto fallback = state.module.AllocateId();
+    std::vector<std::uint32_t> labels;
+    std::vector<std::uint32_t> branch{spv::OpSwitch, key, fallback};
+    for (const auto& entry : cases) {
+        labels.push_back(state.module.AllocateId());
+        branch.insert(branch.end(), {entry.first, labels.back()});
+    }
+    const auto result = state.module.AllocateId();
+    std::vector<std::uint32_t> phi{spv::OpPhi, u32, result};
+    state.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+    state.module.AddFunction(branch);
+    for (std::size_t index = 0; index < cases.size(); ++index) {
+        EmitLabel(state, labels[index]);
+        const auto value = cases[index].second();
+        phi.insert(phi.end(), {value, state.currentLabel});
+        state.module.AddFunction(spv::OpBranch, merge);
+    }
+    EmitLabel(state, fallback);
+    phi.insert(phi.end(), {ConstantU32(state, 0u), fallback});
+    state.module.AddFunction(spv::OpBranch, merge);
+    EmitLabel(state, merge);
+    state.module.AddFunction(phi);
+    return result;
+}
+
 std::uint32_t genericFormattedStore(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, std::uint32_t components, std::uint32_t format, std::uint32_t formats, std::uint32_t data) {
     auto& state = context.state;
     const auto& memory = context.Memory(instruction);
@@ -651,14 +744,29 @@ std::uint32_t genericFormattedStore(SpirvValueEmitContext& context, const IrValu
                     const std::pair<SpirvFormatComponentType, std::uint32_t> key{info.type, info.componentBits[component]};
                     if (std::find(conversions.begin(), conversions.end(), key) == conversions.end()) conversions.push_back(key);
                 }
-                for (const auto& [conversionType, conversionBits] : conversions) {
-                    SpirvBufferFormatInfo info{};
-                    info.type = conversionType;
-                    info.componentCount = 1u;
-                    info.componentBits[0] = conversionBits;
-                    const auto value = memory.d16 ? EmitD16StoreComponent(state, info, 0u, values[component]) : EmitFormatStoreComponent(state, info, 0u, values[component]);
-                    const auto matches = both(state, equal(state, type, constant(static_cast<std::uint32_t>(conversionType))), equal(state, bits[component], constant(conversionBits)));
-                    encoded[component] = Select(state, u32, matches, value, encoded[component]);
+                if (FormatConversionSwitchEnabled()) {
+                    std::vector<std::pair<std::uint32_t, std::function<std::uint32_t()>>> cases;
+                    for (const auto& [conversionType, conversionBits] : conversions) {
+                        cases.emplace_back(ConversionKey(static_cast<std::uint32_t>(conversionType), conversionBits), [&, conversionType, conversionBits] {
+                            SpirvBufferFormatInfo info{};
+                            info.type = conversionType;
+                            info.componentCount = 1u;
+                            info.componentBits[0] = conversionBits;
+                            return memory.d16 ? EmitD16StoreComponent(state, info, 0u, values[component]) : EmitFormatStoreComponent(state, info, 0u, values[component]);
+                        });
+                    }
+                    const auto key = EmitAddU32(state, Binary(state, spv::OpIMul, u32, type, constant(64u)), bits[component]);
+                    encoded[component] = EmitConversionSwitch(state, key, cases);
+                } else {
+                    for (const auto& [conversionType, conversionBits] : conversions) {
+                        SpirvBufferFormatInfo info{};
+                        info.type = conversionType;
+                        info.componentCount = 1u;
+                        info.componentBits[0] = conversionBits;
+                        const auto value = memory.d16 ? EmitD16StoreComponent(state, info, 0u, values[component]) : EmitFormatStoreComponent(state, info, 0u, values[component]);
+                        const auto matches = both(state, equal(state, type, constant(static_cast<std::uint32_t>(conversionType))), equal(state, bits[component], constant(conversionBits)));
+                        encoded[component] = Select(state, u32, matches, value, encoded[component]);
+                    }
                 }
             }
             const auto mask = Binary(state, spv::OpISub, u32, Binary(state, spv::OpShiftLeftLogical, u32, constant(1u), EmitAndConstant(state, bits[component], 31u)), constant(1u));
@@ -804,6 +912,21 @@ std::uint32_t genericFormattedLoad(SpirvValueEmitContext& context, const IrValue
         const auto signedField = state.module.AllocateId();
         state.module.AddFunction(spv::OpBitFieldSExtract, TypeI32(state), signedField, Unary(state, spv::OpBitcast, TypeI32(state), raw), bitOffset, componentBits);
         const auto extracted = Select(state, u32, equal(state, componentBits, constant(32u)), raw, Select(state, u32, signedType, Unary(state, spv::OpBitcast, u32, signedField), unsignedField));
+        if (FormatConversionSwitchEnabled()) {
+            std::vector<std::pair<std::uint32_t, std::function<std::uint32_t()>>> cases;
+            for (const auto& [conversionType, conversionBits] : conversions) {
+                cases.emplace_back(ConversionKey(static_cast<std::uint32_t>(conversionType), conversionBits), [&, conversionType, conversionBits] {
+                    if (conversionBits == 0u) return NormalizeFormatComponentWidth(state, conversionType, componentBits, extracted);
+                    SpirvBufferFormatInfo info{};
+                    info.type = conversionType;
+                    info.componentCount = 1u;
+                    info.componentBits[0] = conversionBits;
+                    return memory.d16 ? EmitD16FormatComponent(state, info, 0u, extracted) : NormalizeFormatComponent(state, info, 0u, extracted);
+                });
+            }
+            const auto keyBits = memory.d16 ? componentBits : Select(state, u32, isType(SpirvFormatComponentType::Float), componentBits, constant(0u));
+            return EmitConversionSwitch(state, EmitAddU32(state, Binary(state, spv::OpIMul, u32, type, constant(64u)), keyBits), cases);
+        }
         auto converted = constant(0u);
         for (const auto& [conversionType, conversionBits] : conversions) {
             if (conversionBits == 0u) {
@@ -942,10 +1065,12 @@ std::uint32_t formattedCall(SpirvValueEmitContext& context, const IrValue& instr
     const auto resultType = store ? state.module.Type(spv::OpTypeVoid) : valueType;
     const auto element = ResourceForDescriptor(state, DescriptorBindingKind::Buffers, memory.resource);
     const std::array<std::uint32_t, 6> key{memory.resource, components, store ? 1u : 0u, memory.d16 ? 1u : 0u, memory.coherent ? 1u : 0u, static_cast<std::uint32_t>(memory.kind)};
+    const bool passesMisalignment = memory.kind != ResourceKind::ScalarBuffer && !ReadsBaseMisalignmentAtRunTime(state.program.Info().buffers.at(memory.resource)) && (learnedFields(state, memory) & BufferRuntimeField::Misalignment) != 0u;
     auto function = state.formattedBufferFunctions.find(key);
     if (function == state.formattedBufferFunctions.end()) {
         const auto id = state.module.AllocateId();
-        const auto functionType = store ? state.module.Type(spv::OpTypeFunction, resultType, u32, u32, u32, u32, u32, u32, u32, u32, u32, valueType) : state.module.Type(spv::OpTypeFunction, resultType, u32, u32, u32, u32, u32, u32, u32, u32, u32);
+        const auto functionType = store ? (passesMisalignment ? state.module.Type(spv::OpTypeFunction, resultType, u32, u32, u32, u32, u32, u32, u32, u32, u32, valueType, u32) : state.module.Type(spv::OpTypeFunction, resultType, u32, u32, u32, u32, u32, u32, u32, u32, u32, valueType))
+                                        : (passesMisalignment ? state.module.Type(spv::OpTypeFunction, resultType, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32) : state.module.Type(spv::OpTypeFunction, resultType, u32, u32, u32, u32, u32, u32, u32, u32, u32));
         const auto label = state.currentLabel;
         const auto byteOffset = state.memoryByteOffsets.at(element);
         struct Restore {
@@ -953,19 +1078,26 @@ std::uint32_t formattedCall(SpirvValueEmitContext& context, const IrValue& instr
             std::uint32_t element;
             std::uint32_t label;
             std::uint32_t byteOffset;
+            std::uint32_t resource;
             ~Restore() {
                 state.module.EndHelperFunction();
                 state.memoryByteOffsets.at(element) = byteOffset;
+                state.helperMisalignments.erase(resource);
                 state.currentLabel = label;
             }
         };
         state.module.BeginHelperFunction();
-        const Restore restore{state, element, label, byteOffset};
+        const Restore restore{state, element, label, byteOffset, memory.resource};
         state.module.AddFunction(spv::OpFunction, resultType, id, spv::FunctionControlDontInlineMask, functionType);
         std::array<std::uint32_t, 10> parameters{};
         for (std::uint32_t index = 0; index < (store ? 10u : 9u); ++index) {
             parameters[index] = state.module.AllocateId();
             state.module.AddFunction(spv::OpFunctionParameter, index == 9u ? valueType : u32, parameters[index]);
+        }
+        if (passesMisalignment) {
+            const auto misalignment = state.module.AllocateId();
+            state.module.AddFunction(spv::OpFunctionParameter, u32, misalignment);
+            state.helperMisalignments[memory.resource] = misalignment;
         }
         EmitLabel(state, state.module.AllocateId());
         state.memoryByteOffsets.at(element) = parameters[4];
@@ -1001,8 +1133,10 @@ std::uint32_t formattedCall(SpirvValueEmitContext& context, const IrValue& instr
     const auto flag = [&](std::uint32_t condition) { return Select(state, u32, condition, ConstantU32(state, 1u), ConstantU32(state, 0u)); };
     const auto swizzle = flag(resource.swizzle);
     const auto valid = flag(resource.valid);
-    if (store) state.module.AddFunction(spv::OpFunctionCall, resultType, result, function->second, resource.index, offset, context.Arg(instruction, 3u), resource.records, state.memoryByteOffsets.at(element), resource.stride, resource.word3, swizzle, valid, data);
-    else state.module.AddFunction(spv::OpFunctionCall, resultType, result, function->second, resource.index, offset, context.Arg(instruction, 3u), resource.records, state.memoryByteOffsets.at(element), resource.stride, resource.word3, swizzle, valid);
+    std::vector<std::uint32_t> call{spv::OpFunctionCall, resultType, result, function->second, resource.index, offset, context.Arg(instruction, 3u), resource.records, state.memoryByteOffsets.at(element), resource.stride, resource.word3, swizzle, valid};
+    if (store) call.push_back(data);
+    if (passesMisalignment) call.push_back(descriptorMisalignment(context, instruction));
+    state.module.AddFunction(call);
     return store ? ConstantU32(state, 0u) : result;
 }
 
@@ -1100,6 +1234,91 @@ std::optional<CoherentPair> coherentPair(SpirvValueEmitContext& context, const I
     return CoherentPair{wide, index, both(state, both(state, aligned, adjacent), inBounds)};
 }
 
+bool ContiguousBufferLoadsEnabled() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_CONTIGUOUS_BUFFER_LOADS");
+        return text != nullptr && std::strcmp(text, "1") == 0;
+    }();
+    return enabled && LeanBufferProgramSelected();
+}
+
+struct ContiguousLoad {
+    std::uint32_t usable;
+    std::function<std::uint32_t()> read;
+};
+
+std::optional<ContiguousLoad> contiguousLoad(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, std::uint32_t components) {
+    auto& state = context.state;
+    const auto& memory = context.Memory(instruction);
+    if (!ContiguousBufferLoadsEnabled() || components < 2u || memory.gpuDescriptor || memory.coherent || memory.formatted || memory.dataBits != 32u || memory.kind == ResourceKind::ScalarBuffer) return std::nullopt;
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    const auto first = address(context, instruction, resource, 0u, 4u);
+    const auto last = address(context, instruction, resource, (components - 1u) * 4u, 4u);
+    const auto linear = Unary(state, spv::OpLogicalNot, boolean, resource.swizzle);
+    const auto adjacent = both(state, equal(state, last.guest, EmitAddU32(state, first.guest, ConstantU32(state, (components - 1u) * 4u))), Binary(state, spv::OpULessThan, boolean, first.guest, last.guest));
+    const auto access = directAccess(context, instruction, false, true);
+    const auto index = directWordIndex(state, access, first.guest);
+    const auto misalignment = baseMisalignment(context, instruction);
+    const auto unaligned = nonzero(state, misalignment);
+    const auto lastWord = EmitAddU32(state, index, Select(state, u32, unaligned, ConstantU32(state, components), ConstantU32(state, components - 1u)));
+    const auto noWrap = Binary(state, spv::OpULessThan, boolean, index, lastWord);
+    const auto hostInBounds = both(state, noWrap, EmitMemoryElementInBounds(state, access, lastWord));
+    const auto usable = both(state, both(state, both(state, first.inBounds, last.inBounds), both(state, linear, adjacent)), hostInBounds);
+    auto read = [&context, &instruction, access, index, misalignment, unaligned, components]() {
+        auto& state = context.state;
+        const auto u32 = TypeU32(state);
+        const auto load = [&](std::uint32_t word) {
+            const auto value = state.module.AllocateId();
+            state.module.AddFunction(spv::OpLoad, u32, value, EmitMemoryElementPointer(state, access, word));
+            return value;
+        };
+        std::array<std::uint32_t, 5> words{};
+        for (std::uint32_t component = 0; component < components; ++component) words[component] = load(component == 0u ? index : EmitAddU32(state, index, ConstantU32(state, component)));
+        words[components] = EmitValueOrZeroIfCondition(state, unaligned, [&] { return load(EmitAddU32(state, index, ConstantU32(state, components))); });
+        const auto shift = Binary(state, spv::OpShiftLeftLogical, u32, misalignment, ConstantU32(state, 3u));
+        const auto highShift = Binary(state, spv::OpISub, u32, ConstantU32(state, 32u), shift);
+        std::array<std::uint32_t, 4> values{};
+        for (std::uint32_t component = 0; component < components; ++component) {
+            const auto low = Binary(state, spv::OpShiftRightLogical, u32, words[component], shift);
+            const auto high = EmitValueOrZero(state, unaligned, Binary(state, spv::OpShiftLeftLogical, u32, words[component + 1u], highShift));
+            values[component] = EmitOrU32(state, low, high);
+        }
+        static_cast<void>(instruction);
+        return composite(state, components, values);
+    };
+    return ContiguousLoad{usable, std::move(read)};
+}
+
+}
+
+std::uint64_t LeanBufferSwitches() {
+    static const std::uint64_t switches = [] {
+        const auto on = [](const char* name) {
+            const char* text = std::getenv(name);
+            return text != nullptr && std::strcmp(text, "1") == 0;
+        };
+        return (on("APS5_ALIGNED_BUFFER_LOADS") ? 16u : 0u) | (on("APS5_CONTIGUOUS_BUFFER_LOADS") ? 32u : 0u) | (on("APS5_FORMAT_SWITCH") ? 64u : 0u) | (on("APS5_BDA_LAST_RANGE") ? 128u : 0u);
+    }();
+    return switches;
+}
+
+bool LeanBufferProgramActive() {
+    return LeanBufferProgramSelected();
+}
+
+std::uint64_t LeanBufferKeyBits(std::uint64_t codeAddress) {
+    const auto& programs = LeanBufferPrograms();
+    if (programs.empty() || std::ranges::find(programs, codeAddress) == programs.end()) return 0u;
+    return LeanBufferSwitches();
+}
+
+LeanBufferProgramScope::LeanBufferProgramScope(std::uint64_t codeAddress) : previous(leanBufferProgram) {
+    leanBufferProgram = codeAddress;
+}
+
+LeanBufferProgramScope::~LeanBufferProgramScope() {
+    leanBufferProgram = previous;
 }
 
 void PlanFaultCheckDominators(SpirvEmitterState& state, const IrProgram& program) {
@@ -1188,6 +1407,7 @@ std::uint32_t EmitRuntimeBufferLoad(SpirvValueEmitContext& context, const IrValu
                 return composite(state, components, EmitBdaDwordReads(context, instruction, spanAddresses[0].guest, 0u, components, true));
             }, readComponents);
         }
+        if (auto contiguous = contiguousLoad(context, instruction, resource, components)) return EmitValueIfElse(state, contiguous->usable, type, contiguous->read, readComponents);
         const auto pair = coherentPair(context, instruction, resource, components);
         if (!pair) return readComponents();
         return EmitValueIfElse(state, pair->usable, type, [&] {

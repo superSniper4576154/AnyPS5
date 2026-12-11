@@ -1,10 +1,24 @@
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "DepthFastClearHarness.hpp"
 #include "VulkanTestDevice.hpp"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
+#include <mutex>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -51,10 +65,103 @@ DrawOptions StencilDraw(VkCompareOp compare, std::uint32_t reference, VkStencilO
     return options;
 }
 
+class RegisteredBlock {
+public:
+    static constexpr std::size_t Bytes = 65536;
+
+    RegisteredBlock() {
+#ifdef _WIN32
+        block = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, Bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+        block = static_cast<std::uint8_t*>(std::aligned_alloc(Bytes, Bytes));
+#endif
+        Require(block != nullptr, "depth HTILE write: cannot allocate a guest block");
+        std::memset(block, 0, Bytes);
+        GuestAllocations::Mutation().Add(block, Bytes, true, true, true);
+    }
+
+    RegisteredBlock(const RegisteredBlock&) = delete;
+    RegisteredBlock& operator=(const RegisteredBlock&) = delete;
+
+    std::uint32_t* Words() const { return reinterpret_cast<std::uint32_t*>(block); }
+    std::uint64_t Address() const { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(block)); }
+
+private:
+    std::uint8_t* block = nullptr;
+};
+
+constexpr std::uint32_t Described = 0x44444444u;
+constexpr std::uint32_t DescribedLanes = 64;
+constexpr std::uint32_t AddressStoreOffset = 0x100u;
+constexpr std::uint32_t AddressStoreTarget = 0x40u;
+constexpr std::uint32_t RawBufferWord3 = 0x31016facu;
+alignas(256) constexpr std::array<std::uint32_t, 10> DeclaredHtileStoreCode{0x34020082u, 0x7e0402ffu, Described, 0xe0701000u, 0x80010201u, 0x7e000208u, 0x7e020209u, 0xdc708100u, 0x007d0200u, 0xbf810000u};
+
+ShaderRecompiler::RecompileResult CompileDeclaredHtileStore(AgcDriver::VulkanDevice& device, std::uint64_t htile, std::size_t htileBytes) {
+    std::vector<std::uint32_t> userData(10, 0u);
+    userData[4] = static_cast<std::uint32_t>(htile);
+    userData[5] = static_cast<std::uint32_t>((htile >> 32u) & 0xffffu);
+    userData[6] = static_cast<std::uint32_t>(htileBytes);
+    userData[7] = RawBufferWord3;
+    const auto base = htile + AddressStoreTarget - AddressStoreOffset;
+    userData[8] = static_cast<std::uint32_t>(base);
+    userData[9] = static_cast<std::uint32_t>(base >> 32u);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(DeclaredHtileStoreCode.data()), std::as_bytes(std::span(DeclaredHtileStoreCode))}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{DescribedLanes, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderRecompiler::ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(DeclaredHtileStoreCode.data()), DeclaredHtileStoreCode, 0, {}},
+        {64u, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        device.Target(),
+        {0, 0, 0, 128}
+    };
+    request.useCache = false;
+    return ShaderRecompiler::Recompile(request);
 }
 
-int main() {
+int FenceKeepsDeclaredHtileWrite() {
+    using namespace AgcDriver::Graphics;
+    Require(HtileStoreFenceEnabled(), "the fenced HTILE write case requires APS5_HTILE_STORE_FENCE");
+    const auto device = OpenVulkanTestDevice();
+    if (!device) return VulkanTestSkipped;
+    const auto context = device->graphicsContext();
+    RegisteredBlock depth;
+    RegisteredBlock htile;
+    const DepthTarget target{depth.Address(), 0, {Width, Height}, VK_FORMAT_D32_SFLOAT, 1.0f, 0, htile.Address(), false};
+    const auto htileBytes = static_cast<std::size_t>(HtileMetadataBytes(target.extent));
+    Require(htileBytes >= DescribedLanes * 4u && htileBytes <= RegisteredBlock::Bytes, "the declared HTILE write fixture does not fit its block");
+    std::fill_n(htile.Words(), htileBytes / 4u, 0x5u);
+    AgcDriver::GuestMemory::MarkWritten(htile.Address(), htileBytes);
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "the depth surface did not bind before the declared HTILE write");
+        Recorder::Active()->Sync();
+    }
+    const auto kernel = CompileDeclaredHtileStore(*device, htile.Address(), htileBytes);
+    device->Dispatch(kernel, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(DeclaredHtileStoreCode.data()));
+    bool pending = false;
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        pending = Recorder::Active()->PendingWriteOverlaps(htile.Address(), htileBytes);
+    }
+    Require(pending, "a use declaring an HTILE write left no pending write over the HTILE");
+    Require(SettleClearedHtileUnlocked(context, target), "a draw reading an HTILE that a use declares as written did not wait for it");
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        Recorder::Active()->Sync();
+    }
+    device->WaitIdle();
+    const auto* words = htile.Words();
+    Require(std::all_of(words, words + DescribedLanes, [](std::uint32_t word) { return word == Described; }), "the declared HTILE write and the address-based store into it did not land");
+    Require(std::all_of(words + DescribedLanes, words + htileBytes / 4u, [](std::uint32_t word) { return word == 0x5u; }), "the HTILE changed outside the declared write");
+    std::puts("depth HTILE write fence tests passed");
+    return 0;
+}
+
+}
+
+int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string(argv[1]) == "--fence") return FenceKeepsDeclaredHtileWrite();
         Require(AgcDriver::Graphics::DepthSliceBytes({Width, Height}, sizeof(float)) <= sizeof(Depth) &&
             AgcDriver::Graphics::DepthSliceBytes({Width, Height}, sizeof(float)) <= sizeof(StencilDepth) &&
             AgcDriver::Graphics::DepthSliceBytes({Width, Height}, sizeof(std::uint8_t)) <= sizeof(Stencil),

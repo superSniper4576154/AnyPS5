@@ -169,7 +169,8 @@ Built Build(const AgcDriver::Graphics::Context& context, bool expectDevice, cons
     const auto read = BdaResources::TableMemoryCounters();
     Require(built.bda->TableBytes().data() == bytes.data() && BdaResources::TableMemoryCounters().cpuCopyBytes == read.cpuCopyBytes, "BDA table memory: " + what + " copied its table again for a second read");
     if (made.deviceMade != before.deviceMade) {
-        const bool cheap = AgcDriver::Graphics::CheapComputePrepare();
+        const char* direct = std::getenv("APS5_BDA_TABLE_DIRECT_WRITE");
+        const bool cheap = AgcDriver::Graphics::CheapComputePrepare() || (direct != nullptr && direct[0] != '\0' && direct[0] != '0');
         Require(made.cpuCopyBytes - before.cpuCopyBytes == (cheap ? 0u : bytes.size()), "BDA table memory: " + what + (cheap ? " made a CPU copy of a new device-local table with APS5_CHEAP_COMPUTE_PREPARE" : " made no CPU copy of a new device-local table"));
         Require(read.cpuCopyBytes - made.cpuCopyBytes == (cheap ? bytes.size() : 0u), "BDA table memory: " + what + (cheap ? " did not copy its device-local table on the first read" : " copied its device-local table again on the first read"));
     }
