@@ -1,0 +1,8 @@
+if(BUILD_TESTING)
+    add_test(NAME agc_driver_speculative_capture_reads_unchanged COMMAND agc_driver_speculative_capture_reads_tests)
+    add_test(NAME agc_driver_speculative_capture_reads_changed_stops COMMAND agc_driver_speculative_capture_reads_tests --changed)
+    set_tests_properties(agc_driver_speculative_capture_reads_unchanged agc_driver_speculative_capture_reads_changed_stops PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_SPECULATE_CAPTURE_READS=1" SKIP_RETURN_CODE 77 TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_tests_properties(agc_driver_speculative_capture_reads_unchanged agc_driver_speculative_capture_reads_changed_stops PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()

@@ -447,6 +447,7 @@ struct SpirvTarget {
     bool spannedUnreachableStays = false;
     bool spannedUnreachableVerify = false;
     bool bindlessImages = false;
+    bool runtimeBufferDescriptors = false;
     bool runtimeImageDescriptors = false;
     RuntimeSpecializationMode runtimeSpecialization = RuntimeSpecializationMode::Off;
     std::uint32_t runtimeSpecializationMinWords = 100000u;

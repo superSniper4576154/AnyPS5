@@ -420,6 +420,7 @@ private:
         if (value.runtimeBufferFields) append(key, value.runtimeBufferFields);
         if (value.leanOverhead != 0u) append(key, value.leanOverhead);
         if (value.genericCompute) append(key, 0x67656e6572696300ull);
+        if (value.runtimeBufferDescriptors) append(key, 0x72746276ull);
     }
 };
 

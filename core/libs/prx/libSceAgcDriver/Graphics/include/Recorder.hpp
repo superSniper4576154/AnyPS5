@@ -884,6 +884,24 @@ public:
     static void WaitStoringLeasesOverlapping(std::span<const std::pair<std::uint64_t, std::uint64_t>> reads, bool any);
     static std::uint64_t StoringLeaseWaits();
     static std::int64_t DeferredWaitAt(const char* site);
+    static bool SpeculatesCaptureRead();
+    class SpeculativeReadScope {
+    public:
+        SpeculativeReadScope();
+        ~SpeculativeReadScope();
+        void Consumed(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t program);
+        SpeculativeReadScope(const SpeculativeReadScope&) = delete;
+        SpeculativeReadScope& operator=(const SpeculativeReadScope&) = delete;
+
+    private:
+        bool previous;
+    };
+    struct SpeculativeReadCounts {
+        std::uint64_t speculated = 0;
+        std::uint64_t verified = 0;
+    };
+    static SpeculativeReadCounts SpeculativeReads();
+    void OnWriterComplete(std::uint64_t address, std::size_t bytes, std::function<void()> action);
     bool RenderPassOpen() const;
     std::uint64_t RenderPassGeneration() const { return passGeneration; }
     VkDevice Device() const { return context.device; }

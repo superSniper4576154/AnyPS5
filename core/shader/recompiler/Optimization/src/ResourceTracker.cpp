@@ -2857,7 +2857,8 @@ private:
             }
             auto& column = *source.tableColumn;
             const bool written = std::any_of(column.keyDomains.begin(), column.keyDomains.end(), [&](const KeyDomain& domain) {
-                return std::any_of(m_info.buffers.begin(), m_info.buffers.end(), [&](const auto& buffer) { return (buffer.written || buffer.atomic) && buffer.source == domain.source; });
+                return std::any_of(m_info.buffers.begin(), m_info.buffers.end(), [&](const auto& buffer) { return (buffer.written || buffer.atomic) && buffer.source == domain.source; }) ||
+                       std::any_of(m_runtimeWrittenBuffers.begin(), m_runtimeWrittenBuffers.end(), [&](const IrValue* handle) { return SameBufferSource(*handle, domain.source); });
             });
             if (written) {
                 column.keyDomains.clear();
@@ -2975,6 +2976,7 @@ private:
         memory.gpuDescriptor = true;
         m_info.usesDma = true;
         m_info.bdaWrites = m_info.bdaWrites || access == BufferAccess::Write || access == BufferAccess::Atomic;
+        if (RuntimeBufferDescriptors::Active() && (access == BufferAccess::Write || access == BufferAccess::Atomic)) m_runtimeWrittenBuffers.push_back(handle);
         return true;
     }
 
@@ -3367,6 +3369,7 @@ private:
     // APS5_TRACE_BDA: address accesses seen by Collect (the first bdaTraceLimit are printed).
     unsigned m_bdaTraces = 0;
     std::vector<const IrValue*> m_runtimeHandles;
+    std::vector<const IrValue*> m_runtimeWrittenBuffers;
     std::uint64_t m_runtimeAccesses = 0;
     std::uint64_t m_runtimeResolved = 0;
     std::unordered_map<std::uint32_t, std::vector<const IrValue*>> m_memoryUsers;

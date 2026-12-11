@@ -807,10 +807,17 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
             if (observed) std::memcpy(&before, reinterpret_cast<const void*>(address), sizeof(before));
             const auto waitsBefore = page.wordwise ? hookWaits() : 0;
             const auto started = page.wordwise ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            if (page.wordwise && policy == PendingWrite::Sync && self.descriptorSpanBytes > sizeof(word)) {
+            const bool speculative = page.wordwise && policy == PendingWrite::Sync && !forcedRaw && Graphics::Recorder::SpeculatesCaptureRead() && GuestMemory::Accessible(reinterpret_cast<const void*>(address), sizeof(word));
+            if (page.wordwise && policy == PendingWrite::Sync && self.descriptorSpanBytes > sizeof(word) && !speculative) {
                 GuestMemory::FlushGpuWrites(address, self.descriptorSpanBytes);
             }
-            GuestMemory::Read(address, std::as_writable_bytes(std::span(&word, 1)), alignof(std::uint32_t));
+            if (speculative) {
+                Graphics::Recorder::SpeculativeReadScope speculation;
+                GuestMemory::Read(address, std::as_writable_bytes(std::span(&word, 1)), alignof(std::uint32_t));
+                speculation.Consumed(address, std::as_bytes(std::span(&word, 1)), self.captureProgram);
+            } else {
+                GuestMemory::Read(address, std::as_writable_bytes(std::span(&word, 1)), alignof(std::uint32_t));
+            }
             if (page.wordwise) {
                 const auto nanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
                 if (CaptureProfiled()) {
@@ -1315,10 +1322,69 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::captureWa
     return capture(request, handle, invocation);
 }
 
+namespace {
+
+struct RuntimeTableTrace {
+    bool enabled = false;
+    std::uint64_t program = 0;
+    std::uint32_t sgpr = 0;
+    std::uint32_t offset = 0;
+};
+
+const RuntimeTableTrace& RuntimeTableTraced() {
+    static const RuntimeTableTrace trace = [] {
+        RuntimeTableTrace parsed;
+        const char* text = std::getenv("APS5_TRACE_RUNTIME_TABLE");
+        if (text == nullptr || *text == '\0') return parsed;
+        unsigned long long program = 0;
+        unsigned sgpr = 0;
+        unsigned offset = 0;
+        if (std::sscanf(text, "%llx:%u:%x", &program, &sgpr, &offset) != 3) throw std::runtime_error("APS5_TRACE_RUNTIME_TABLE must be <hex program address>:<user SGPR holding the table's low address word>:<hex byte offset of the V#>");
+        parsed = {true, program, sgpr, offset};
+        return parsed;
+    }();
+    return trace;
+}
+
+std::uint64_t VsharpBase(const std::array<std::uint32_t, 4>& words) {
+    return static_cast<std::uint64_t>(words[0]) | (static_cast<std::uint64_t>(words[1] & 0xffffu) << 32u);
+}
+
+void TraceRuntimeTable(const ShaderRecompiler::RecompileRequest& request) {
+    const auto& trace = RuntimeTableTraced();
+    if (!trace.enabled || request.shader.codeAddress != trace.program) return;
+    const auto base = request.context.userDataBaseRegister;
+    if (trace.sgpr < base || static_cast<std::size_t>(trace.sgpr - base) + 1u >= request.context.userData.size()) return;
+    const auto index = trace.sgpr - base;
+    const auto table = (static_cast<std::uint64_t>(request.context.userData[index]) | (static_cast<std::uint64_t>(request.context.userData[index + 1u]) << 32u)) + trace.offset;
+    static std::atomic<std::uint64_t> sequence{0};
+    const auto number = sequence.fetch_add(1, std::memory_order_relaxed);
+    std::array<std::uint32_t, 4> words{};
+    const bool readable = GuestMemory::Accessible(reinterpret_cast<const void*>(table), sizeof(words));
+    if (readable) {
+        GuestMemory::GuardRead(table, sizeof(words));
+        GuestMemory::CopyGuestBytes(words.data(), reinterpret_cast<const void*>(table), sizeof(words));
+    }
+    std::lock_guard gpu(GuestMemory::GpuMutex());
+    auto* recorder = Graphics::Recorder::Active();
+    const bool pending = recorder != nullptr && recorder->PendingWriteOverlaps(table, sizeof(words));
+    std::fprintf(stderr, "[trace-runtime-table] program 0x%llx use #%llu at record: table 0x%llx %s, words %08x %08x %08x %08x (base 0x%llx), pending GPU write %d\n", static_cast<unsigned long long>(trace.program), static_cast<unsigned long long>(number), static_cast<unsigned long long>(table), readable ? "readable" : "unreadable", words[0], words[1], words[2], words[3], static_cast<unsigned long long>(VsharpBase(words)), pending ? 1 : 0);
+    if (recorder == nullptr || !readable) return;
+    recorder->OnComplete([table, number, program = trace.program] {
+        std::array<std::uint32_t, 4> now{};
+        GuestMemory::ReadCommittedUnsynced(table, std::as_writable_bytes(std::span(now)));
+        std::fprintf(stderr, "[trace-runtime-table] program 0x%llx use #%llu at its batch's completion: table 0x%llx words %08x %08x %08x %08x (base 0x%llx)\n", static_cast<unsigned long long>(program), static_cast<unsigned long long>(number), static_cast<unsigned long long>(table), now[0], now[1], now[2], now[3], static_cast<unsigned long long>(VsharpBase(now)));
+    });
+}
+
+}
+
 std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::capture(const ShaderRecompiler::RecompileRequest& request, const ShaderRecompiler::SourceHandle* handle, const ShaderRecompiler::PreparedShaderInvocation* invocation) {
     // The capture's word and page reads (through `read`) are attributed to it ([hooksync], [guestmem]).
     const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::Capture);
     Graphics::Recorder::DeferredWaitAt("capture");
+    captureProgram = request.shader.codeAddress;
+    TraceRuntimeTable(request);
     const bool profile = CaptureProfiled();
     auto& totals = CaptureTotals();
     // The hook's GPU waits made anywhere inside the capture.

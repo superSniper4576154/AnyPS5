@@ -1,5 +1,6 @@
 add_test_executable(agc_shader_memory_tests EXCLUDE_FROM_ALL
         tests/ShaderMemory.cpp
+        tests/ShaderMemoryRecorderStub.cpp
         Execution/src/ShaderMemory.cpp
         Execution/src/GuestMemory.cpp
         Execution/src/CommitterActivity.cpp

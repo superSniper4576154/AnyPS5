@@ -1717,6 +1717,102 @@ private:
     std::chrono::steady_clock::time_point start;
 };
 
+struct SpeculativeRead {
+    std::atomic<int> phase{0};
+    std::uint64_t address = 0;
+    std::size_t bytes = 0;
+    std::vector<std::byte> consumed;
+    bool abandoned = false;
+    std::uint64_t program = 0;
+    std::uint32_t opcode = 0;
+    std::uint32_t queue = 0;
+    std::uint64_t serial = 0;
+    bool open = false;
+    std::uint64_t rangeBegin = 0;
+    std::uint64_t rangeEnd = 0;
+};
+
+struct SpeculationState {
+    bool active = false;
+    std::shared_ptr<SpeculativeRead> pending;
+};
+
+struct SpeculationTag {};
+
+SpeculationState& Speculation() {
+    return HostThreadLocal<SpeculationState, SpeculationTag>();
+}
+
+std::atomic<std::uint64_t> speculatedReads{0};
+std::atomic<std::uint64_t> verifiedReads{0};
+std::atomic<std::uint64_t> abandonedReads{0};
+std::atomic<std::int64_t> speculationReportMs{0};
+
+std::string SpeculativeBytes(std::span<const std::byte> bytes) {
+    std::string text = "0x";
+    char digits[3];
+    for (std::size_t index = bytes.size(); index-- > 0;) {
+        std::snprintf(digits, sizeof(digits), "%02x", static_cast<unsigned>(bytes[index]));
+        text += digits;
+    }
+    return text;
+}
+
+void ReportSpeculativeReads() {
+    const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    auto last = speculationReportMs.load(std::memory_order_relaxed);
+    if (last == 0) {
+        speculationReportMs.compare_exchange_strong(last, nowMs);
+        return;
+    }
+    if (nowMs - last < 10000 || !speculationReportMs.compare_exchange_strong(last, nowMs)) return;
+    AgcDriver::ProfilePrint_nid_no_patch("[speculative-reads] (cumulative) %llu capture reads skipped their pending-write wait (APS5_SPECULATE_CAPTURE_READS), %llu verified unchanged at their writer's completion, %llu abandoned unused, 0 mismatches\n", static_cast<unsigned long long>(speculatedReads.load(std::memory_order_relaxed)), static_cast<unsigned long long>(verifiedReads.load(std::memory_order_relaxed)), static_cast<unsigned long long>(abandonedReads.load(std::memory_order_relaxed)));
+}
+
+void VerifySpeculativeRead(const SpeculativeRead& read) {
+    if (read.abandoned) {
+        abandonedReads.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    std::vector<std::byte> now(read.consumed.size());
+    GuestMemory::ReadCommittedUnsynced(read.address, now);
+    if (now == read.consumed) {
+        verifiedReads.fetch_add(1, std::memory_order_relaxed);
+        ReportSpeculativeReads();
+        return;
+    }
+    char head[512];
+    std::snprintf(head, sizeof(head), "[speculative-read] the capture of program 0x%llx for %s on queue 0x%x read %zu bytes at 0x%llx as %s without waiting for the pending GPU write of batch %llu%s noted over [0x%llx, 0x%llx), and they were %s when that batch completed; the capture used the old bytes (APS5_SPECULATE_CAPTURE_READS), so the run stops\n", static_cast<unsigned long long>(read.program), PacketName(read.opcode).c_str(), read.queue, read.consumed.size(), static_cast<unsigned long long>(read.address), SpeculativeBytes(read.consumed).c_str(), static_cast<unsigned long long>(read.serial), read.open ? " (open at the read)" : "", static_cast<unsigned long long>(read.rangeBegin), static_cast<unsigned long long>(read.rangeEnd), SpeculativeBytes(now).c_str());
+    std::fputs(head, stderr);
+    std::fflush(stderr);
+    std::abort();
+}
+
+void CompleteSpeculativeRead(const std::shared_ptr<SpeculativeRead>& read, int phase) {
+    if (read->phase.exchange(phase, std::memory_order_acq_rel) != 0) VerifySpeculativeRead(*read);
+}
+
+bool NoteSpeculativeRead(Recorder& recorder, std::uint64_t address, std::size_t bytes) {
+    auto& speculation = Speculation();
+    if (!speculation.active || speculation.pending != nullptr || completionDepth() != 0) return false;
+    auto read = std::make_shared<SpeculativeRead>();
+    read->address = address;
+    read->bytes = bytes;
+    const auto packet = GuestMemory::CurrentPacket();
+    read->opcode = packet.opcode;
+    read->queue = packet.queue;
+    if (const auto info = recorder.DescribePendingWrite(address, bytes); info.has_value()) {
+        read->serial = info->serial;
+        read->open = info->open;
+        read->rangeBegin = info->rangeBegin;
+        read->rangeEnd = info->rangeEnd;
+    }
+    speculation.pending = read;
+    recorder.OnWriterComplete(address, bytes, [read] { CompleteSpeculativeRead(read, 2); });
+    speculatedReads.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 // GuestMemory flush hook: a CPU access to memory that recorded GPU work will write waits for that
 // work first; then storage image results pending for the range are stored. The recorder is only
 // dereferenced under the GpuMutex (it is destroyed with its device under that lock).
@@ -1771,11 +1867,12 @@ void FlushForAccess(std::uint64_t address, std::size_t bytes) {
         ClearAccesses::Set(ClearAccesses::Get() + 1);
         return;
     }
+    bool speculated = false;
     if (!HookSnapshotEnabled() || SnapshotOverlaps(address, bytes)) {
         hookLocks.fetch_add(1, std::memory_order_relaxed);
         GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Hook);
         std::lock_guard gpu(GuestMemory::GpuMutex());
-        if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->PendingWriteOverlaps(address, bytes)) {
+        if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->PendingWriteOverlaps(address, bytes) && !(speculated = NoteSpeculativeRead(*recorder, address, bytes))) {
             const HookSyncScope attribution(*recorder, address, bytes);
             Recorder::CountSync(1);
             // The wait runs without the mutex when this acquisition is the outermost one (a stage-A
@@ -1812,7 +1909,7 @@ void FlushForAccess(std::uint64_t address, std::size_t bytes) {
         AccessStoreSerial::Set(heldSerial);
     }
     const bool publishInProgress = site == GuestMemory::ReadSite::HostWrite && HostWriteWaitsForPublish(address, bytes, HostWritePublishOverlapOnly());
-    if (stored || published || publishInProgress || (completionDepth() == 0 && SnapshotOverlaps(address, bytes))) {
+    if (stored || published || publishInProgress || (completionDepth() == 0 && !speculated && SnapshotOverlaps(address, bytes))) {
         // Stores into imported memory were only recorded; the CPU is about to read them. The wait
         // targets the batch holding them (the open one: SyncThrough submits it) and runs with the
         // mutex released when this acquisition is the outermost; a nested hook waits locked through
@@ -2684,6 +2781,53 @@ std::int64_t Recorder::DeferredWaitAt(const char* site) {
     if (serial >= recorder->OpenSerial()) static_cast<void>(recorder->SubmitAndEpoch());
     recorder->WaitSerial(std::min(serial, recorder->Submissions()));
     return static_cast<std::int64_t>(index);
+}
+
+bool Recorder::SpeculatesCaptureRead() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_SPECULATE_CAPTURE_READS");
+        return value != nullptr && std::string_view(value) != "0";
+    }();
+    if (!enabled || GuestMemory::CurrentReadSite() != GuestMemory::ReadSite::Capture) return false;
+    const auto packet = GuestMemory::CurrentPacket();
+    return packet.queue == 0 && (packet.opcode == 0x16u || packet.opcode == 0x24u || packet.opcode == 0x2du);
+}
+
+Recorder::SpeculativeReadScope::SpeculativeReadScope() : previous(std::exchange(Speculation().active, true)) {}
+
+Recorder::SpeculativeReadScope::~SpeculativeReadScope() {
+    auto& speculation = Speculation();
+    speculation.active = previous;
+    if (auto read = std::move(speculation.pending); read != nullptr) {
+        read->abandoned = true;
+        CompleteSpeculativeRead(read, 1);
+    }
+}
+
+void Recorder::SpeculativeReadScope::Consumed(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t program) {
+    auto read = std::move(Speculation().pending);
+    if (read == nullptr) return;
+    Require(read->address == address && read->bytes == bytes.size(), "a speculative capture read was noted over a different range than the bytes it consumed");
+    read->consumed.assign(bytes.begin(), bytes.end());
+    read->program = program;
+    CompleteSpeculativeRead(read, 1);
+}
+
+Recorder::SpeculativeReadCounts Recorder::SpeculativeReads() {
+    return {speculatedReads.load(std::memory_order_relaxed), verifiedReads.load(std::memory_order_relaxed)};
+}
+
+void Recorder::OnWriterComplete(std::uint64_t address, std::size_t bytes, std::function<void()> action) {
+    const auto end = address + bytes;
+    Batch* holder = open != nullptr && overlaps(*open, address, end) ? open.get() : nullptr;
+    for (auto batch = inFlight.rbegin(); holder == nullptr && batch != inFlight.rend(); ++batch) {
+        if (overlaps(**batch, address, end)) holder = batch->get();
+    }
+    if (holder == nullptr) {
+        action();
+        return;
+    }
+    holder->completions.push_back(std::move(action));
 }
 
 void Recorder::Activate() {

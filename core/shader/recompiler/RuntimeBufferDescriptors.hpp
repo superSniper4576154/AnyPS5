@@ -17,12 +17,14 @@ namespace ShaderRecompiler::RuntimeBufferDescriptors {
 enum class Fallback : std::uint32_t {
     Target,
     HostMemory,
+    VertexInput,
     Count
 };
 
 inline constexpr std::array<std::string_view, static_cast<std::size_t>(Fallback::Count)> FallbackNames{
     "target without buffer device addresses",
     "host program over memory outside the guest address space",
+    "vertex attribute fetched through the host vertex input state",
 };
 
 enum class Mode : std::uint8_t { Off, Full, Learned, Synced };

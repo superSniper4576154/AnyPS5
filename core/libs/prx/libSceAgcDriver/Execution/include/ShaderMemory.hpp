@@ -240,6 +240,7 @@ private:
     std::uint32_t forceSync = 0;
     std::uint64_t branchReadsRefused = 0;
     bool waitBranches = false;
+    std::uint64_t captureProgram = 0;
     std::vector<SyncedWord> syncedWords;
     std::vector<std::uint64_t> rawWords;
 };

@@ -340,8 +340,8 @@ bool HardwareFloat32Flush(const RecompileRequest& request) {
 
 std::atomic<std::uint64_t> frontEndBuilds{0};
 
-bool RuntimeBufferProgram(const IrProgram& program, bool addressable, std::uint64_t codeAddress, std::size_t codeDwords) {
-    if (!RuntimeBufferDescriptors::Requested() && !RuntimeBufferDescriptors::SyncedTaken(codeAddress, codeDwords)) return false;
+bool RuntimeBufferProgram(const IrProgram& program, bool addressable, std::uint64_t codeAddress, std::size_t codeDwords, bool targeted) {
+    if (!targeted && !RuntimeBufferDescriptors::Requested() && !RuntimeBufferDescriptors::SyncedTaken(codeAddress, codeDwords)) return false;
     const auto& memory = program.Resources().memoryInfo;
     const bool buffers = std::ranges::any_of(program.Blocks(), [&](const auto& block) {
         return std::ranges::any_of(block->Instructions(), [&](const IrValue* inst) {
@@ -351,6 +351,14 @@ bool RuntimeBufferProgram(const IrProgram& program, bool addressable, std::uint6
         });
     });
     if (!buffers) return false;
+    const bool hostAttributes = std::ranges::any_of(program.Blocks(), [](const auto& block) {
+        return std::ranges::any_of(block->Instructions(), [](const IrValue* inst) { return inst->Opcode() == IrOpcode::GetAttribute && inst->Flags<std::uint32_t>() == 1u; });
+    });
+    if (hostAttributes) {
+        if (targeted) throw std::runtime_error("run-time buffer descriptors: a vertex attribute is fetched through the host vertex input state, which reads its V# outside the shader");
+        RuntimeBufferDescriptors::NoteFallback(RuntimeBufferDescriptors::Fallback::VertexInput);
+        return false;
+    }
     if (RuntimeBufferDescriptors::HostProgramsSlot()) {
         RuntimeBufferDescriptors::NoteFallback(RuntimeBufferDescriptors::Fallback::HostMemory);
         return false;
@@ -750,7 +758,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
         deadCodeEliminator.Eliminate(program);
     }
     clock.Next(TranslationStage::SrtPlan);
-    const RuntimeBufferDescriptors::Scope runtimeBuffers(RuntimeBufferProgram(program, supports(spv::CapabilityInt64) && supports(spv::CapabilityPhysicalStorageBufferAddresses), request.shader.codeAddress, request.shader.code.size()));
+    const RuntimeBufferDescriptors::Scope runtimeBuffers(RuntimeBufferProgram(program, supports(spv::CapabilityInt64) && supports(spv::CapabilityPhysicalStorageBufferAddresses), request.shader.codeAddress, request.shader.code.size(), request.target.runtimeBufferDescriptors));
     const RuntimeBufferDescriptors::DeferAllScope deferSyncedLoads(RuntimeBufferDescriptors::Active() && !RuntimeBufferDescriptors::Requested() && RuntimeBufferDescriptors::SyncedDefer() && RuntimeBufferDescriptors::SyncedTaken(request.shader.codeAddress, request.shader.code.size()));
     constexpr SrtWalker srtWalker;
     srtWalker.BuildPlan(program);
