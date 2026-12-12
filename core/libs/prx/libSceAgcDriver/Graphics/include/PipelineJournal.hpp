@@ -89,6 +89,28 @@ void SetPipelineJournalComputeFilter(std::function<bool(const ShaderRecompiler::
 void FlushPipelineJournal();
 void ReportPipelineJournal();
 
+struct PipelineJournalTrim {
+    std::uint64_t device = 0;
+    std::size_t pipelines = 0;
+    std::size_t modules = 0;
+    std::size_t droppedPipelines = 0;
+    std::size_t droppedModules = 0;
+    std::uint64_t sourceBytes = 0;
+    std::uint64_t targetBytes = 0;
+};
+
+struct PipelineJournalLoadCount {
+    std::size_t pipelines = 0;
+    std::size_t modules = 0;
+    std::uint64_t dropped = 0;
+    std::uint64_t validBytes = 0;
+    std::uint64_t bytes = 0;
+    bool headerValid = false;
+};
+
+PipelineJournalTrim TrimPipelineJournal(const std::filesystem::path& source, const std::filesystem::path& target, std::size_t firstPipeline, std::size_t lastPipeline);
+PipelineJournalLoadCount LoadPipelineJournalCounts(std::uint64_t device);
+
 // Cancel stops the threads taking further entries (the pipeline each is building completes);
 // Wait joins them. A device cancels its replay before it is replaced or destroyed.
 class PipelineJournalReplay {

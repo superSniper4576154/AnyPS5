@@ -1321,6 +1321,20 @@ LeanBufferProgramScope::~LeanBufferProgramScope() {
     leanBufferProgram = previous;
 }
 
+thread_local bool syncedRuntimeBufferEmission = false;
+
+SyncedRuntimeBufferEmissionScope::SyncedRuntimeBufferEmissionScope(bool active) : previous(syncedRuntimeBufferEmission) {
+    syncedRuntimeBufferEmission = active;
+}
+
+SyncedRuntimeBufferEmissionScope::~SyncedRuntimeBufferEmissionScope() {
+    syncedRuntimeBufferEmission = previous;
+}
+
+bool SyncedRuntimeBufferEmission() {
+    return syncedRuntimeBufferEmission;
+}
+
 void PlanFaultCheckDominators(SpirvEmitterState& state, const IrProgram& program) {
     state.faultChecks.clear();
     state.faultDominators.clear();

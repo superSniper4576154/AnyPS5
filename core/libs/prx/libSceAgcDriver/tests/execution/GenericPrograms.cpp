@@ -3,7 +3,12 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "ShaderDiskCache.hpp"
+#include "ControlFlow/RequestSerializer.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
+#include "Optimization/ResourceProgram.hpp"
+#include "ShaderCacheDirectory.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
 #include <array>
@@ -13,9 +18,11 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -155,6 +162,45 @@ void CheckPlan(const std::filesystem::path& base) {
     Require(keep({5, 6}) && !keep({9, 10}) && !keep({101, 1}), "the journal filter does not keep exactly the generic pipelines of this recompiler's program recipes");
 }
 
+std::uint64_t RelocatedHeaderKey(std::uint64_t headerAddress) {
+    static const std::array<std::uint32_t, 2> code{0xbf810000u, 0xbf810000u};
+    std::array<std::uint64_t, 4> header{0x18343332ull, headerAddress + 0x10u, reinterpret_cast<std::uintptr_t>(code.data()), headerAddress + 0x20u};
+    static const std::array<std::uint32_t, 2> userData{};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{32, 1, 1}, 0u, {false, false, false}, false, 1};
+    const ShaderRecompiler::RecompileRequest request{
+        {ShaderRecompiler::ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, headerAddress, std::as_bytes(std::span(header))},
+        {32, 0, userData, compute, std::nullopt, std::nullopt, {}},
+        {},
+        {0, 0, 0, 128}
+    };
+    return Ahead::ProgramCodeKey(request);
+}
+
+void CheckStableKeys(const std::filesystem::path& base) {
+    const bool stable = Ahead::StableProgramKeys();
+    const bool same = RelocatedHeaderKey(0x1015e758a0ull) == RelocatedHeaderKey(0x1015e80410ull);
+    Require(same == stable, stable ? "with APS5_COMPUTE_AHEAD_STABLE_KEYS a header moved to another address changed the program code key" : "without APS5_COMPUTE_AHEAD_STABLE_KEYS a moved header kept the program code key");
+    const auto directory = base / "duplicates";
+    const auto programs = Ahead::ProgramDirectory(directory);
+    constexpr std::uint64_t Current = 0x77;
+    const auto first = Ahead::ProgramStem(0x31, {21, 22});
+    const auto second = Ahead::ProgramStem(0x32, {21, 22});
+    const auto third = Ahead::ProgramStem(0x33, {23, 24});
+    WriteRecipe(programs, first, Header(Current, 5, 0xf000, 300, {21, 22}), "d1");
+    WriteRecipe(programs, second, Header(Current, 6, 0xf000, 300, {21, 22}), "d2");
+    WriteRecipe(programs, third, Header(Current, 6, 0xf000, 310, {23, 24}), "d3");
+    const auto plan = Ahead::PlanPrograms(directory, Current);
+    if (!stable) {
+        Require(plan.sources.size() == 3 && plan.duplicates.empty(), "without APS5_COMPUTE_AHEAD_STABLE_KEYS the plan dropped program recipes of one address and pipeline");
+        return;
+    }
+    Require(plan.sources.size() == 2 && plan.programRecipes == 2, "the plan kept " + std::to_string(plan.sources.size()) + " program sources, not one per program address and generic pipeline");
+    Require(plan.duplicates.size() == 1 && plan.duplicates.front().stem().string() == first, "the plan did not leave out exactly the older recipe of a duplicated program and pipeline");
+    Require(std::filesystem::exists(programs / (first + ".ahead")), "the plan deleted a duplicate program recipe");
+    const auto kept = std::ranges::count_if(plan.sources, [&](const Ahead::ProgramSource& source) { return source.name == "programs/" + second; });
+    Require(kept == 1, "the plan did not keep the newest recipe of a duplicated program and pipeline");
+}
+
 std::vector<Ahead::RecipeFile> ProgramFiles(const std::filesystem::path& recipes) {
     auto files = Ahead::ListRecipes(Ahead::ProgramDirectory(recipes));
     std::erase_if(files, [](const Ahead::RecipeFile& file) { return !Ahead::IsProgramRecipe(file.path); });
@@ -221,13 +267,71 @@ void CheckReplays(const std::filesystem::path& base, const std::filesystem::path
 
 }
 
-int main() {
+int PrintRecipeKeys(int argc, char** argv) {
+    for (int index = 2; index < argc; ++index) {
+        const auto recipe = ReadRecipe(argv[index]);
+        const auto deserialized = ShaderRecompiler::RequestSerializer{}.Deserialize(recipe.text);
+        std::vector<std::uint64_t> interface;
+        ShaderRecompiler::BuildPreparedShaderKey(deserialized.request, interface);
+        std::printf("%016llx %s: interface %zu words hash %016llx, code %016llx, header at 0x%llx (%zu bytes) raw %016llx\n", static_cast<unsigned long long>(Ahead::ProgramCodeKey(deserialized.request)), argv[index], interface.size(), static_cast<unsigned long long>(ShaderRecompiler::HashBytes(std::as_bytes(std::span(interface)))), static_cast<unsigned long long>(ShaderRecompiler::HashBytes(std::as_bytes(deserialized.request.shader.code))), static_cast<unsigned long long>(deserialized.request.shader.headerAddress), deserialized.request.shader.header.size(), static_cast<unsigned long long>(ShaderRecompiler::HashBytes(deserialized.request.shader.header)));
+        if (argc == 4) {
+            for (std::size_t word = 0; word < interface.size(); ++word) std::printf("  interface[%zu] %016llx\n", word, static_cast<unsigned long long>(interface[word]));
+        }
+    }
+    return 0;
+}
+
+int DisassembleProgram(char** argv) {
+    const auto address = std::stoull(argv[3], nullptr, 16);
+    std::optional<Ahead::RecipeFile> newest;
+    for (auto& file : Ahead::ListRecipes(argv[2])) {
+        if (file.header.address != address) continue;
+        if (!newest || file.header.runId > newest->header.runId) newest = std::move(file);
+    }
+    Require(newest.has_value(), std::string("no recipe in ") + argv[2] + " names the program " + argv[3]);
+    const auto recipe = ReadRecipe(newest->path);
+    const auto deserialized = ShaderRecompiler::RequestSerializer{}.Deserialize(recipe.text);
+    const auto& request = deserialized.request;
+    std::printf("recipe %s: code 0x%llx, %zu words, user data base register %u\n", newest->path.string().c_str(), static_cast<unsigned long long>(request.shader.codeAddress), request.shader.code.size(), request.context.userDataBaseRegister);
+    for (std::size_t index = 0; index < request.context.userData.size(); ++index) std::printf("user data s%zu = 0x%08x\n", request.context.userDataBaseRegister + index, request.context.userData[index]);
+    for (const auto& memory : request.context.memory) std::printf("memory 0x%llx+0x%zx\n", static_cast<unsigned long long>(memory.guestAddress), memory.bytes.size());
+    std::fputs(ShaderRecompiler::RdnaProgramToString(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(request.shader.code)).c_str(), stdout);
+    return 0;
+}
+
+int TrimJournal(char** argv) {
+    const std::filesystem::path source(argv[2]);
+    const std::filesystem::path target(argv[3]);
+    const auto root = target.parent_path() / ("trim-check-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    unsetenv("ANYPS5_NO_SHADER_CACHE");
+    unsetenv("APS5_NO_PIPELINE_JOURNAL");
+    setenv("ANYPS5_SHADER_CACHE_DIR", root.string().c_str(), 1);
+    const auto trim = AgcDriver::Graphics::TrimPipelineJournal(source, target, std::stoull(argv[4]), std::stoull(argv[5]));
+    std::printf("source %s: %zu pipeline records, %zu module records, %llu bytes\n", source.string().c_str(), trim.pipelines, trim.modules, static_cast<unsigned long long>(trim.sourceBytes));
+    std::printf("target %s: dropped pipeline records %s-%s (%zu) and %zu module records only they needed; kept %zu pipeline and %zu module records, %llu bytes; header and every kept record byte-identical to the source\n", target.string().c_str(), argv[4], argv[5], trim.droppedPipelines, trim.droppedModules, trim.pipelines - trim.droppedPipelines, trim.modules - trim.droppedModules, static_cast<unsigned long long>(trim.targetBytes));
+    const auto directory = ShaderRecompiler::ShaderDiskCache::EntryDirectory();
+    Require(!directory.empty() && directory.string().starts_with(root.string()), "journal trim check: the cache directory is not the check directory");
+    std::filesystem::create_directories(directory);
+    std::filesystem::create_hard_link(target, directory / "pipelines.journal");
+    const auto loaded = AgcDriver::Graphics::LoadPipelineJournalCounts(trim.device);
+    std::error_code removed;
+    std::filesystem::remove_all(root, removed);
+    std::printf("driver load of the target: %zu pipelines, %zu modules, %llu of %llu bytes valid, header %s, %llu records dropped\n", loaded.pipelines, loaded.modules, static_cast<unsigned long long>(loaded.validBytes), static_cast<unsigned long long>(loaded.bytes), loaded.headerValid ? "valid" : "INVALID", static_cast<unsigned long long>(loaded.dropped));
+    Require(loaded.headerValid && loaded.dropped == 0 && loaded.validBytes == trim.targetBytes && loaded.bytes == trim.targetBytes, "journal trim check: the driver does not load the whole target");
+    return 0;
+}
+
+int main(int argc, char** argv) {
     try {
+        if (argc > 2 && std::string_view(argv[1]) == "--keys") return PrintRecipeKeys(argc, argv);
+        if (argc == 6 && std::string_view(argv[1]) == "--trim-journal") return TrimJournal(argv);
+        if (argc == 4 && std::string_view(argv[1]) == "--disasm") return DisassembleProgram(argv);
         const auto base = std::filesystem::temp_directory_path() / ("aps5-generic-programs-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         std::filesystem::create_directories(base);
         unsetenv("ANYPS5_NO_SHADER_CACHE");
         setenv("ANYPS5_SHADER_CACHE_DIR", (base / "cache").string().c_str(), 1);
         CheckPlan(base);
+        CheckStableKeys(base);
         if (!Ahead::GenericPrograms()) {
             std::error_code removed;
             std::filesystem::remove_all(base, removed);

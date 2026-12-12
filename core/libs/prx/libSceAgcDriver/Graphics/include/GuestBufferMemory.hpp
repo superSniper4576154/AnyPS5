@@ -56,6 +56,8 @@ struct HostImport {
     std::uint32_t memoryType = std::numeric_limits<std::uint32_t>::max();
     std::uint64_t backingSerial = 0;
     mutable std::uint64_t spaceSerial = 0;
+    std::uint64_t runBegin = 0;
+    std::uint64_t runEnd = 0;
 };
 
 inline VkDeviceSize HostImportOffset(const HostImport& import, std::uint64_t address) {

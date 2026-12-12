@@ -6576,8 +6576,8 @@ void TraceUndeclaredWrites(Graphics::Recorder& recorder, const Graphics::ShaderR
 }
 
 // Debug aid: APS5_TRACE_DISPATCH_IO prints every dispatch's resources (after write-back when synced).
-bool TraceDispatchIo() {
-    return Graphics::DispatchIoTraceOpen();
+bool TraceDispatchIo(std::uint64_t program) {
+    return Graphics::DispatchIoTraced(program);
 }
 
 void WatchMemory(std::uint64_t programAddress) {
@@ -8109,6 +8109,22 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         }
     } else if (argumentsOnGpu) {
         context.Resolved(&Graphics::DeviceFunctions::cmdDispatchIndirect, "vkCmdDispatchIndirect")(commands, indirectBuffer, indirectOffset);
+        if (TraceDispatchIo(record.programAddress)) {
+            constexpr VkDeviceSize argumentBytes = 3 * sizeof(std::uint32_t);
+            auto readback = std::make_shared<Graphics::Buffer>(context, static_cast<std::size_t>(argumentBytes), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            const VkBufferCopy copy{indirectOffset, 0, argumentBytes};
+            context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, indirectBuffer, readback->Handle(), 1, &copy);
+            Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+            recorder.Keep(readback);
+            const auto program = record.programAddress;
+            const auto serial = recorder.OpenSerial();
+            recorder.OnComplete([readback, program, arguments, serial] {
+                std::array<std::uint32_t, 3> groups{};
+                std::memcpy(groups.data(), readback->Bytes().data(), sizeof(groups));
+                std::fprintf(stderr, "[dispatch-io] program 0x%llx indirect arguments at 0x%llx as the GPU read them (batch %llu, after completion): %u x %u x %u groups\n", static_cast<unsigned long long>(program), static_cast<unsigned long long>(arguments), static_cast<unsigned long long>(serial), groups[0], groups[1], groups[2]);
+            });
+        }
     } else if (merge != 0u) {
         if (record.x > limit[0] || record.y > limit[1] || record.z > limit[2]) {
             char text[256];
@@ -8952,7 +8968,7 @@ VulkanDevice::IndirectOutcome VulkanDevice::recordCompletedDispatch(const Shader
         // finishes the recorder up to that batch's serial. Prints the [address-sync] leases line.
         Graphics::CountLeaseOutcome(false, recorder.Submissions() + 1, !resources->BdaReadOnly());
     }
-    if (TraceDispatchIo()) std::fprintf(stderr, "[dispatch-io] program 0x%llx %s:%s\n", static_cast<unsigned long long>(programAddress), groupsText, resources->Describe().c_str());
+    if (TraceDispatchIo(programAddress)) std::fprintf(stderr, "[dispatch-io] program 0x%llx %s:%s\n", static_cast<unsigned long long>(programAddress), groupsText, resources->Describe().c_str());
     WatchMemory(programAddress);
     TraceDispatchWrites(programAddress, shader.PipelineVariantId(), *resources);
     NoteGenericComparisonAfter(shader, *resources, programAddress);
@@ -9095,7 +9111,7 @@ RecipeOutcome VulkanDevice::DispatchRecipe(const ShaderRecompiler::RecompileResu
         state->recorder->Sync();
         timer.phase(PhaseSync);
     }
-    if (TraceDispatchIo()) std::fprintf(stderr, "[dispatch-io] program 0x%llx %s:%s\n", static_cast<unsigned long long>(programAddress), groupsText, hit->resources->Describe().c_str());
+    if (TraceDispatchIo(programAddress)) std::fprintf(stderr, "[dispatch-io] program 0x%llx %s:%s\n", static_cast<unsigned long long>(programAddress), groupsText, hit->resources->Describe().c_str());
     WatchMemory(programAddress);
     TraceDispatchWrites(programAddress, shader.PipelineVariantId(), *hit->resources);
     NoteGenericComparisonAfter(shader, *hit->resources, programAddress);

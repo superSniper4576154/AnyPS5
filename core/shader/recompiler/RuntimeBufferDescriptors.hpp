@@ -90,6 +90,13 @@ inline bool SyncedDefer() {
     }();
     return defer;
 }
+inline bool KeepAnchors() {
+    static const bool keep = [] {
+        const char* text = std::getenv("APS5_RUNTIME_BUFFER_KEEP_ANCHORS");
+        return text != nullptr && *text != '\0' && std::string_view(text) != "0";
+    }();
+    return keep;
+}
 inline bool SyncedTaken(std::uint64_t codeAddress, std::size_t codeDwords) {
     return codeDwords <= SyncedMaxDwords() && SyncedSelected(codeAddress);
 }

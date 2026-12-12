@@ -10,6 +10,17 @@ void PlanFaultCheckDominators(SpirvEmitterState& state, const IrProgram& program
 std::uint64_t LeanBufferSwitches();
 bool LeanBufferProgramActive();
 std::uint64_t LeanBufferKeyBits(std::uint64_t codeAddress);
+class SyncedRuntimeBufferEmissionScope {
+public:
+    explicit SyncedRuntimeBufferEmissionScope(bool active);
+    ~SyncedRuntimeBufferEmissionScope();
+    SyncedRuntimeBufferEmissionScope(const SyncedRuntimeBufferEmissionScope&) = delete;
+    SyncedRuntimeBufferEmissionScope& operator=(const SyncedRuntimeBufferEmissionScope&) = delete;
+
+private:
+    bool previous;
+};
+bool SyncedRuntimeBufferEmission();
 class LeanBufferProgramScope {
 public:
     explicit LeanBufferProgramScope(std::uint64_t codeAddress);

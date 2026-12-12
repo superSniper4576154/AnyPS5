@@ -1792,7 +1792,16 @@ void CompleteSpeculativeRead(const std::shared_ptr<SpeculativeRead>& read, int p
     if (read->phase.exchange(phase, std::memory_order_acq_rel) != 0) VerifySpeculativeRead(*read);
 }
 
+bool SpeculativeCaptureReadsEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_SPECULATE_CAPTURE_READS");
+        return value != nullptr && std::string_view(value) != "0";
+    }();
+    return enabled;
+}
+
 bool NoteSpeculativeRead(Recorder& recorder, std::uint64_t address, std::size_t bytes) {
+    if (!SpeculativeCaptureReadsEnabled()) return false;
     auto& speculation = Speculation();
     if (!speculation.active || speculation.pending != nullptr || completionDepth() != 0) return false;
     auto read = std::make_shared<SpeculativeRead>();
@@ -2784,11 +2793,7 @@ std::int64_t Recorder::DeferredWaitAt(const char* site) {
 }
 
 bool Recorder::SpeculatesCaptureRead() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("APS5_SPECULATE_CAPTURE_READS");
-        return value != nullptr && std::string_view(value) != "0";
-    }();
-    if (!enabled || GuestMemory::CurrentReadSite() != GuestMemory::ReadSite::Capture) return false;
+    if (!SpeculativeCaptureReadsEnabled() || GuestMemory::CurrentReadSite() != GuestMemory::ReadSite::Capture) return false;
     const auto packet = GuestMemory::CurrentPacket();
     return packet.queue == 0 && (packet.opcode == 0x16u || packet.opcode == 0x24u || packet.opcode == 0x2du);
 }

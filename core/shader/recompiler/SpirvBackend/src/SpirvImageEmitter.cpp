@@ -1,4 +1,5 @@
 #include "SpirvBackend/SpirvImageEmitter.hpp"
+#include "BvhNodeFetch.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "PipelineSpecialization.hpp"
 #include "SpirvBackend/SpirvBda.hpp"
@@ -4324,8 +4325,44 @@ void EmitImageBvhIntersectRay(SpirvValueEmitContext& ctx, const IrValue& inst) {
             inverse[axis] = half(3u + axis);
         }
 
+        std::vector<std::uint32_t> fetched;
+        if (BvhNodeFetch::Emitting() && state.bdaProbeFunction != 0) {
+            const auto pc = uint(inst.Flags<MemoryFlags>().pc);
+            const auto anyNode = either(isTriangle, either(isBox16, isBox32));
+            const auto bytes = selectU(isBox32, uint(112u), uint(64u));
+            const auto physical = EmitValueOrDefaultIfCondition(state, anyNode, u64, BdaConstant(state, 0u), [&] {
+                const auto found = state.module.AllocateId();
+                state.module.AddFunction(spv::OpFunctionCall, u64, found, state.bdaProbeFunction, nodeAddress, bytes, pc);
+                return found;
+            });
+            const auto mapped = both(op(spv::OpINotEqual, boolean, physical, BdaConstant(state, 0u)), op(spv::OpIEqual, boolean, op(spv::OpBitwiseAnd, u64, physical, BdaConstant(state, 3u)), BdaConstant(state, 0u)));
+            EmitIfCondition(state, both(anyNode, Unary(state, spv::OpLogicalNot, boolean, mapped)), [&] { RecordBdaFault(state, nodeAddress, bytes, pc, BdaAbi::FaultReason::Unmapped); });
+            const auto quadPointer = TypePointer(state, spv::StorageClassPhysicalStorageBuffer, result4);
+            const auto quads = [&](std::uint32_t condition, std::uint32_t firstQuad, std::uint32_t count) {
+                for (std::uint32_t index = firstQuad; index < firstQuad + count; ++index) {
+                    const auto quad = EmitValueOrDefaultIfCondition(state, condition, result4, ConstantU32CompositeZero(state, 4u), [&] {
+                        const auto pointer = state.module.AllocateId();
+                        state.module.AddFunction(spv::OpConvertUToPtr, quadPointer, pointer, op(spv::OpIAdd, u64, physical, BdaConstant(state, index * 16u)));
+                        const auto value = state.module.AllocateId();
+                        state.module.AddFunction(spv::OpLoad, result4, value, pointer, spv::MemoryAccessAlignedMask, 4u);
+                        return value;
+                    });
+                    for (std::uint32_t i = 0; i < 4u; ++i) {
+                        const auto value = state.module.AllocateId();
+                        state.module.AddFunction(spv::OpCompositeExtract, u32, value, quad, i);
+                        fetched.push_back(value);
+                    }
+                }
+            };
+            quads(both(anyNode, mapped), 0u, 4u);
+            quads(both(isBox32, mapped), 4u, 3u);
+        }
         const auto nodeDwords = [&](std::uint32_t count) {
             std::vector<std::uint32_t> dwords;
+            if (!fetched.empty()) {
+                if (count > fetched.size()) throw std::runtime_error("a BVH node read passes the fetched node words");
+                return std::vector<std::uint32_t>(fetched.begin(), fetched.begin() + count);
+            }
             if (state.bdaProbeFunction == 0) {
                 for (std::uint32_t first = 0; first < count; first += 4u) {
                     const auto read = EmitBdaDwordReads(ctx, inst, nodeAddress, first * 4u, 4u, true);
@@ -4338,7 +4375,10 @@ void EmitImageBvhIntersectRay(SpirvValueEmitContext& ctx, const IrValue& inst) {
             const auto probe = [&] {
                 const auto found = state.module.AllocateId();
                 state.module.AddFunction(spv::OpFunctionCall, u64, found, state.bdaProbeFunction, nodeAddress, bytes, pc);
-                return found;
+                if (!BvhNodeFetch::ProbingTwice()) return found;
+                const auto again = state.module.AllocateId();
+                state.module.AddFunction(spv::OpFunctionCall, u64, again, state.bdaProbeFunction, nodeAddress, uint(count * 4u - 4u), pc);
+                return Select(state, u64, op(spv::OpINotEqual, boolean, again, BdaConstant(state, 0u)), found, BdaConstant(state, 0u));
             };
             const auto lookup = [&] { return state.bdaRangeCacheFunction != 0u ? EmitCachedBdaProbe(state, nodeAddress, count * 4u, probe) : probe(); };
             const auto physical = EmitSplitBdaProbe(ctx, inst, nodeOffset, count * 4u, lookup);

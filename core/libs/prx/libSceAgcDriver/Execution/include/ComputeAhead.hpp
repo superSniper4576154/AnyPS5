@@ -89,6 +89,7 @@ struct ReplayPlan {
 [[nodiscard]] bool GenericPrograms();
 [[nodiscard]] bool IsProgramRecipe(const std::filesystem::path& path);
 [[nodiscard]] std::uint64_t ProgramCodeKey(const ShaderRecompiler::RecompileRequest& request);
+[[nodiscard]] bool StableProgramKeys();
 [[nodiscard]] std::string ProgramStem(std::uint64_t codeKey, const ShaderRecompiler::PipelineIdentity& identity);
 [[nodiscard]] std::optional<std::uint64_t> ProgramStemCodeKey(std::string_view stem);
 
@@ -101,6 +102,7 @@ struct ProgramSource {
 struct ProgramPlan {
     std::vector<ProgramSource> sources;
     std::vector<std::filesystem::path> superseded;
+    std::vector<std::filesystem::path> duplicates;
     std::uint64_t programRecipes = 0;
     std::uint64_t snapshotRecipes = 0;
     std::uint64_t derived = 0;

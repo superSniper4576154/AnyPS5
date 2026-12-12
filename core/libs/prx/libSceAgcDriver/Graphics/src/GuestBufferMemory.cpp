@@ -1166,6 +1166,16 @@ bool importOverResidentRuns() {
     return enabled;
 }
 
+bool importRunRemapRetire() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_IMPORT_RUN_REMAP_RETIRE");
+        return text != nullptr && text[0] != '\0' && text[0] != '0';
+    }();
+    return enabled;
+}
+
+std::atomic<std::uint64_t> runRemapRetired{0};
+
 void noteSpaceCopied(std::uint32_t reason, std::uint64_t bytes, bool writable, std::uint32_t importCause = 0, std::uint32_t mirrorCause = 0) {
     constexpr std::array<const char*, 5> names{"device imports nothing", "import over the pin budget", "image mirrors off", "evicted mirror", "no import or mirror made"};
     struct Counts {
@@ -1590,6 +1600,7 @@ struct HostImports {
     GuestAllocations::Mapped loggedMapped;
     std::uint64_t refreshedWindow = 0;
     std::set<std::uint64_t> pendingImports;
+    std::set<std::uint64_t> aliasRunBases;
     std::map<std::uint64_t, GrowthRun> growth;
     std::uint64_t growthFloor = std::numeric_limits<std::uint64_t>::max();
     bool growthDue = false;
@@ -4056,6 +4067,16 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
             return importAllocation(context, state, address, lease, requester, end, evict);
         }
         std::erase_if(state.gateRefusals, [&](const auto& refusal) { return refusal.first.first < base + bytes && base < refusal.first.first + refusal.first.second; });
+        std::uintptr_t aliasRunBegin = 0;
+        std::uintptr_t aliasRunEnd = 0;
+        if (entry.ranges.size() == 1 && importOverResidentRuns() && importRunRemapRetire()) {
+            std::uintptr_t spanBegin = 0;
+            std::uintptr_t spanEnd = 0;
+            if (GuestArena::GuestArenaResidentSpan_nid_postfix(static_cast<std::uintptr_t>(base), static_cast<std::size_t>(bytes), &spanBegin, &spanEnd) && spanBegin < spanEnd && (spanBegin < base || spanEnd > base + bytes)) {
+                aliasRunBegin = std::min<std::uintptr_t>(spanBegin, static_cast<std::uintptr_t>(base));
+                aliasRunEnd = std::max<std::uintptr_t>(spanEnd, static_cast<std::uintptr_t>(base + bytes));
+            }
+        }
         bool boundsRefused = false;
         try {
             entry.alias = entry.ranges.size() == 1
@@ -4072,6 +4093,11 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         if (entry.alias == nullptr) {
             noteImportFailure(ImportFailureCause::HostWriteOpen, base, bytes);
             return nullptr;
+        }
+        if (aliasRunEnd != 0) {
+            entry.runBegin = aliasRunBegin;
+            entry.runEnd = aliasRunEnd;
+            state.aliasRunBases.insert(base);
         }
     }
 #else
@@ -4347,6 +4373,24 @@ void applyChangedSpans(const Context& context, HostImports& state, const GuestAl
         }
         for (const auto base : pending) {
             if (const auto it = state.imports.find(base); it != state.imports.end()) check(it);
+        }
+    }
+    if (importRunRemapRetire()) {
+        for (auto base = state.aliasRunBases.begin(); base != state.aliasRunBases.end();) {
+            const auto it = state.imports.find(*base);
+            if (it == state.imports.end() || it->second.runEnd == 0) {
+                base = state.aliasRunBases.erase(base);
+                continue;
+            }
+            if (!whole && !affected(it->second.runBegin, it->second.runEnd - it->second.runBegin)) {
+                ++base;
+                continue;
+            }
+            std::erase(kept, *base);
+            noteRetiredUnwatched(unwatched, it->second, lease);
+            retireImport(context.device, state, it, lease);
+            runRemapRetired.fetch_add(1, std::memory_order_relaxed);
+            base = state.aliasRunBases.erase(base);
         }
     }
     rewatchRetired(state, std::move(unwatched));
@@ -7865,6 +7909,7 @@ void GuestBufferMemory::CountAddressBuild(double snapshotsUs) {
         const auto patches = incremental.patches - seen.patches;
         AgcDriver::ProfilePrint_nid_no_patch("[incremental-space] (10 s): %llu patches at %.0f us each (%.0f us of it creating imports), walking %llu ranges, rebuilding %llu, copying %llu list entries, tables kept %llu, retries %llu; kept in place %llu; waiter trims %llu; imports reconciled from the log %llu (%llu checked), whole %llu; import lookups %llu hits / %llu misses; fell back to a full build %llu (%s); verified %llu, MISMATCHED %llu, verify skipped %llu%s\n", delta(incremental.patches, seen.patches), patches != 0 ? static_cast<double>(incremental.patchUs - seen.patchUs) / static_cast<double>(patches) : 0.0, patches != 0 ? static_cast<double>(incremental.importUs - seen.importUs) / static_cast<double>(patches) : 0.0, delta(incremental.rangesWalked, seen.rangesWalked), delta(incremental.rangesRebuilt, seen.rangesRebuilt), delta(incremental.entriesCopied, seen.entriesCopied), delta(incremental.serialsKept, seen.serialsKept), delta(incremental.retries, seen.retries), delta(incremental.keptInPlace, seen.keptInPlace), delta(incremental.waiterTrims, seen.waiterTrims), delta(incremental.reconciledFromLog, seen.reconciledFromLog), delta(incremental.importsChecked, seen.importsChecked), delta(incremental.reconciledWhole, seen.reconciledWhole), delta(incremental.resolutionHits, seen.resolutionHits), delta(incremental.resolutionMisses, seen.resolutionMisses), static_cast<unsigned long long>(fallbackTotal), fallbacks.empty() ? "none" : fallbacks.c_str(), delta(incremental.verified, seen.verified), delta(incremental.mismatched, seen.mismatched), delta(incremental.verifySkipped, seen.verifySkipped), IncrementalAddressSpace() ? "" : " (APS5_INCREMENTAL_ADDRESS_SPACE off)");
         totals.incrementalSeen = incremental;
+        if (importRunRemapRetire()) AgcDriver::ProfilePrint_nid_no_patch("[import-runs] (cumulative, APS5_IMPORT_RUN_REMAP_RETIRE): %llu imports over a resident run retired after a guest mapping change over their run\n", static_cast<unsigned long long>(runRemapRetired.load(std::memory_order_relaxed)));
     }
     bumpSeen = bumps;
     publishSeen = publish;

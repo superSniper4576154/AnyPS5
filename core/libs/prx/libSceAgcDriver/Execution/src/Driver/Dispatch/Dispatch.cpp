@@ -1485,7 +1485,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     const std::uint64_t dispatchThreads = shape.threads;
     std::optional<ShaderRecompiler::ImageOverwriteDispatch> overwriteDispatch = std::move(shape.overwrite);
     const Graphics::OverwriteDispatchScope overwriteScope(overwriteDispatch ? &*overwriteDispatch : nullptr);
-    if (Graphics::DispatchIoTraceOpen()) {
+    if (Graphics::DispatchIoTraced(address)) {
 
         std::string words;
         if (std::getenv("APS5_TRACE_DISPATCH_IO")[0] == '2') {
@@ -1495,7 +1495,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 words += text;
             }
         }
-        std::fprintf(stderr, "[dispatch-io] queue=0x%x submission=%llu shader 0x%llx%s\n", submission.queue, static_cast<unsigned long long>(submission.serial), static_cast<unsigned long long>(address), words.c_str());
+        std::fprintf(stderr, "[dispatch-io] queue=0x%x submission=%llu shader 0x%llx groups %ux%ux%u threads %llu indirect 0x%llx%s\n", submission.queue, static_cast<unsigned long long>(submission.serial), static_cast<unsigned long long>(address), groups[0], groups[1], groups[2], static_cast<unsigned long long>(dispatchThreads), static_cast<unsigned long long>(indirectArguments), words.c_str());
     }
 
     const auto rethrow = [&](const std::exception& error) {

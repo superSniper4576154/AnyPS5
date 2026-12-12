@@ -366,4 +366,26 @@ bool DispatchIoTraceOpen() {
     return open.load(std::memory_order_relaxed);
 }
 
+bool DispatchIoTraced(std::uint64_t program) {
+    if (!DispatchIoTraceOpen()) return false;
+    static const std::vector<std::uint64_t> programs = [] {
+        std::vector<std::uint64_t> list;
+        const char* text = std::getenv("APS5_TRACE_DISPATCH_IO_PROGRAMS");
+        if (text == nullptr || *text == '\0') return list;
+        std::string_view rest(text);
+        while (true) {
+            const auto comma = rest.find_first_of(",;");
+            const std::string item(rest.substr(0, comma));
+            char* end = nullptr;
+            const auto value = std::strtoull(item.c_str(), &end, 16);
+            if (item.empty() || end != item.c_str() + item.size() || value == 0) throw std::runtime_error("APS5_TRACE_DISPATCH_IO_PROGRAMS must be hex program addresses separated by ';' or ','");
+            list.push_back(value);
+            if (comma == std::string_view::npos) break;
+            rest = rest.substr(comma + 1);
+        }
+        return list;
+    }();
+    return programs.empty() || std::ranges::find(programs, program) != programs.end();
+}
+
 }

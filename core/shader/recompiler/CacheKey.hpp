@@ -5,6 +5,7 @@
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "RuntimeImageDescriptors.hpp"
 #include "RuntimeBufferDescriptors.hpp"
+#include "BvhNodeFetch.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include <algorithm>
 #include <bit>
@@ -99,7 +100,12 @@ private:
         const bool generic = request.target.genericCompute && request.shader.stage == ShaderStage::Compute;
         if (!generic && NanSpeculationSuppressed(request.shader.codeAddress)) append(key, 0x6e616e73757070ull);
         if (request.target.runtimeImageDescriptors && RuntimeImageDescriptors::Denied(request.shader.codeAddress)) append(key, 0x72696d6764656e79ull);
-        if (RuntimeBufferDescriptors::SyncedTaken(request.shader.codeAddress, request.shader.code.size())) append(key, RuntimeBufferDescriptors::SyncedDefer() ? 0x7262756673796e65ull : 0x7262756673796e6eull);
+        if (BvhNodeFetch::Selected(request.shader.codeAddress)) append(key, 0x6276686e6f646566ull);
+        if (BvhNodeFetch::ProbeTwiceSelected(request.shader.codeAddress)) append(key, 0x6276687032787832ull);
+        if (RuntimeBufferDescriptors::SyncedTaken(request.shader.codeAddress, request.shader.code.size())) {
+            append(key, RuntimeBufferDescriptors::SyncedDefer() ? 0x7262756673796e65ull : 0x7262756673796e6eull);
+            append(key, RuntimeBufferDescriptors::KeepAnchors() ? 0x72627566616e636bull : 0x72627566616e6330ull);
+        }
         append(key, request.context.waveSize);
         append(key, request.context.userDataBaseRegister);
         append(key, request.context.userData.size());

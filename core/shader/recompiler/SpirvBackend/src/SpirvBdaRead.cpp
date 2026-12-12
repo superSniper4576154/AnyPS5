@@ -2,6 +2,8 @@
 #include "SpirvBackend/SpirvMemory/SpirvTypes.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvConstants.hpp"
 #include "SpirvBackend/SpirvEmitterInstructions.hpp"
+#include "SpirvBackend/SpirvRuntimeBuffer.hpp"
+#include "RuntimeBufferDescriptors.hpp"
 #include <spirv/unified1/GLSL.std.450.h>
 #include <algorithm>
 #include <bit>
@@ -731,6 +733,7 @@ std::uint32_t BdaAnchorHolds(SpirvEmitterState& state, const SpirvEmitterState::
 void CollectBdaAnchors(SpirvEmitterState& state) {
     state.bdaAnchors.clear();
     if (!state.program.Info().usesDma || state.bdaProbeFunction == 0) return;
+    if (!RuntimeBufferDescriptors::KeepAnchors() && SyncedRuntimeBufferEmission()) return;
     std::vector<std::pair<std::pair<std::uint32_t, std::uint32_t>, std::size_t>> bases;
     for (const IrValue* inst : BdaReadSites(state)) {
         const auto base = UserDataBase(state, *inst);

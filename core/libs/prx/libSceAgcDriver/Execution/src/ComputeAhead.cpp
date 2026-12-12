@@ -31,6 +31,7 @@
 #include <stdexcept>
 #include <system_error>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <unordered_set>
 #include <zstd.h>
@@ -182,7 +183,7 @@ private:
 
     void write(const Pending& pending) {
         const auto recipes = Directory();
-        if (recipes.empty()) return;
+        if (recipes.empty() || ShaderRecompiler::RuntimeBufferDescriptors::SyncedRequested()) return;
         const auto directory = pending.program ? ProgramDirectory(recipes) : recipes;
         std::string programName;
         if (pending.program) {
@@ -372,7 +373,7 @@ private:
             }
             std::fprintf(stderr, "[generic-split] bits %u residue %llu%s: generic for %zu of %zu planned programs (%zu unreadable)\n", split.bits, static_cast<unsigned long long>(split.residue), split.invert ? " inverted" : "", selected, order.size(), unreadable);
         }
-        std::fprintf(stderr, "[compute-ahead] APS5_GENERIC_COMPUTE: %zu programs, one generic pipeline each: %llu from program recipes, %llu derived from one of the %llu snapshot recipes of programs without a program recipe (%llu snapshot recipes of recorded programs left out); %zu program recipes of older recompilers superseded\n", order.size(), static_cast<unsigned long long>(plan.programRecipes), static_cast<unsigned long long>(plan.derived), static_cast<unsigned long long>(plan.snapshotRecipes), static_cast<unsigned long long>(plan.coveredSnapshots), plan.superseded.size());
+        std::fprintf(stderr, "[compute-ahead] APS5_GENERIC_COMPUTE: %zu programs, one generic pipeline each: %llu from program recipes, %llu derived from one of the %llu snapshot recipes of programs without a program recipe (%llu snapshot recipes of recorded programs left out); %zu program recipes of older recompilers superseded; %zu program recipes left out as duplicates of another recipe's program address and generic pipeline (APS5_COMPUTE_AHEAD_STABLE_KEYS, kept on disk)\n", order.size(), static_cast<unsigned long long>(plan.programRecipes), static_cast<unsigned long long>(plan.derived), static_cast<unsigned long long>(plan.snapshotRecipes), static_cast<unsigned long long>(plan.coveredSnapshots), plan.superseded.size(), plan.duplicates.size());
     }
 
     bool claim(const ShaderRecompiler::RecompileResult& result) {
@@ -836,7 +837,23 @@ std::uint64_t ProgramCodeKey(const ShaderRecompiler::RecompileRequest& request) 
     key.push_back((request.context.convertedSamples ? 1u : 0u) | (request.context.layerRowSamples ? 2u : 0u) | (ShaderRecompiler::UnsignedPacked32ModesWanted(request.context) ? 4u : 0u));
     auto hash = ShaderRecompiler::HashBytes(std::as_bytes(std::span(key)));
     hash = ShaderRecompiler::HashBytes(std::as_bytes(request.shader.code), hash);
-    return ShaderRecompiler::HashBytes(request.shader.header, hash);
+    if (!StableProgramKeys()) return ShaderRecompiler::HashBytes(request.shader.header, hash);
+    std::vector<std::byte> header(request.shader.header.begin(), request.shader.header.end());
+    const auto base = request.shader.headerAddress;
+    const auto end = base + header.size();
+    for (std::size_t offset = 0; base != 0 && offset + sizeof(std::uint64_t) <= header.size(); offset += sizeof(std::uint64_t)) {
+        std::uint64_t word = 0;
+        std::memcpy(&word, header.data() + offset, sizeof(word));
+        if (word < base || word > end) continue;
+        word = (word - base) | (std::uint64_t{1} << 63u);
+        std::memcpy(header.data() + offset, &word, sizeof(word));
+    }
+    return ShaderRecompiler::HashBytes(header, hash);
+}
+
+bool StableProgramKeys() {
+    static const bool enabled = Present("APS5_COMPUTE_AHEAD_STABLE_KEYS");
+    return enabled;
 }
 
 std::string ProgramStem(std::uint64_t codeKey, const ShaderRecompiler::PipelineIdentity& identity) {
@@ -880,6 +897,26 @@ ProgramPlan PlanPrograms(const std::filesystem::path& recipes, std::uint64_t ver
             plan.sources.push_back(std::move(source));
             ++plan.programRecipes;
         }
+    }
+    if (StableProgramKeys()) {
+        std::map<std::tuple<std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t>, std::size_t> kept;
+        std::vector<ProgramSource> unique;
+        unique.reserve(plan.sources.size());
+        for (auto& source : plan.sources) {
+            const auto& header = source.file.header;
+            const auto key = std::tuple{header.address, header.identityLow, header.identityHigh, header.sourceVersion, header.words};
+            const auto found = kept.find(key);
+            if (found == kept.end()) {
+                kept.emplace(key, unique.size());
+                unique.push_back(std::move(source));
+                continue;
+            }
+            auto& held = unique[found->second];
+            if (newer(source.file, held.file)) std::swap(held, source);
+            plan.duplicates.push_back(source.file.path);
+        }
+        plan.programRecipes -= plan.duplicates.size();
+        plan.sources = std::move(unique);
     }
     std::map<std::uint64_t, RecipeFile> byAddress;
     for (auto& file : ListRecipes(recipes)) {

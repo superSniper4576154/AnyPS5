@@ -21,6 +21,7 @@
 #include <mutex>
 #include <array>
 #include <chrono>
+#include <string_view>
 #include <atomic>
 #include <exception>
 #include <algorithm>
@@ -328,6 +329,57 @@ constexpr std::size_t ForgetSlotCount = 65536;
 constexpr std::uint64_t ForgetBlockBytes = 65536;
 std::array<std::atomic<std::uint64_t>, ForgetSlotCount> forgetSlots{};
 std::atomic<std::uint64_t> wideForget{0};
+
+bool WritesAfterRemapTraced() {
+    static const bool traced = [] {
+        const char* value = std::getenv("APS5_TRACE_WRITES_AFTER_REMAP");
+        return value != nullptr && *value != '\0' && std::string_view(value) != "0";
+    }();
+    return traced;
+}
+
+struct RemapEvent {
+    std::atomic<std::uint64_t> begin{0};
+    std::atomic<std::uint64_t> end{0};
+    std::atomic<std::int64_t> ns{0};
+};
+constexpr std::size_t RemapEventCount = 1024;
+constexpr std::int64_t RemapEventWindowNs = 5'000'000'000;
+std::array<RemapEvent, RemapEventCount> remapEvents{};
+std::atomic<std::uint64_t> remapEventNext{0};
+std::atomic<std::uint32_t> writesAfterRemapPrinted{0};
+constexpr std::uint32_t WritesAfterRemapLines = 4000;
+
+std::int64_t remapClockNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void noteRemapEvent(std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0) return;
+    auto& event = remapEvents[remapEventNext.fetch_add(1, std::memory_order_relaxed) % RemapEventCount];
+    event.ns.store(0, std::memory_order_relaxed);
+    event.begin.store(address, std::memory_order_relaxed);
+    event.end.store(address + bytes, std::memory_order_relaxed);
+    event.ns.store(remapClockNs(), std::memory_order_release);
+}
+
+void checkWriteAfterRemap(std::uint64_t address, std::size_t bytes, const char* path, const void* caller) {
+    if (bytes == 0 || writesAfterRemapPrinted.load(std::memory_order_relaxed) >= WritesAfterRemapLines) return;
+    const auto now = remapClockNs();
+    const RemapEvent* newest = nullptr;
+    std::int64_t newestNs = 0;
+    for (const auto& event : remapEvents) {
+        const auto ns = event.ns.load(std::memory_order_acquire);
+        if (ns == 0 || now - ns > RemapEventWindowNs || ns <= newestNs) continue;
+        if (address >= event.end.load(std::memory_order_relaxed) || address + bytes <= event.begin.load(std::memory_order_relaxed)) continue;
+        newest = &event;
+        newestNs = ns;
+    }
+    if (newest == nullptr || writesAfterRemapPrinted.fetch_add(1, std::memory_order_relaxed) >= WritesAfterRemapLines) return;
+    const auto begin = newest->begin.load(std::memory_order_relaxed);
+    const auto end = newest->end.load(std::memory_order_relaxed);
+    std::fprintf(stderr, "[write-after-remap] %s from +0x%llx: driver write 0x%llx+0x%zx lands %.3f ms after a guest mapping change over 0x%llx+0x%llx\n", path, ModuleOffset(caller), static_cast<unsigned long long>(address), bytes, static_cast<double>(now - newestNs) / 1e6, static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end - begin));
+}
 
 void raiseForgetSlot(std::atomic<std::uint64_t>& slot, std::uint64_t serial) {
     auto current = slot.load(std::memory_order_relaxed);
@@ -889,6 +941,7 @@ std::atomic<void (*)(std::uint64_t, std::size_t)> remapObserver{nullptr};
 
 void ForgetPages(std::uintptr_t address, std::size_t bytes) {
     if (const auto observer = remapObserver.load(std::memory_order_acquire); observer != nullptr) observer(address, bytes);
+    if (WritesAfterRemapTraced()) noteRemapEvent(address, bytes);
     bumpSubscriptions(address, bytes, WriteBumpSource::Forget);
     forgetCalls.fetch_add(1, std::memory_order_relaxed);
     forgetBytes.fetch_add(bytes, std::memory_order_relaxed);
@@ -5220,6 +5273,7 @@ static void writeChanged(std::uint64_t address, std::span<const std::byte> curre
     require(current.size() == original.size(), "write-back snapshot sizes differ");
     BreakProofs();
     if (current.empty()) return;
+    if (WritesAfterRemapTraced()) checkWriteAfterRemap(address, current.size(), keepGuest ? "WriteChangedKeepingGuest" : "WriteChanged", __builtin_return_address(0));
     // A store: the hook sync it makes orders this write after a pending GPU write, whatever a read
     // site above it was doing (the [hooksync] line counts stores apart).
     const ReadSiteScope site(ReadSite::Store);
@@ -5293,6 +5347,7 @@ std::size_t WriteChangedIfHeld(std::uint64_t address, std::span<const std::byte>
     require(current.size() == original.size(), "write-back snapshot sizes differ");
     BreakProofs();
     if (current.empty()) return 0;
+    if (WritesAfterRemapTraced()) checkWriteAfterRemap(address, current.size(), "WriteChangedIfHeld", __builtin_return_address(0));
     const ReadSiteScope site(ReadSite::Store);
     FlushGpuWrites(address, current.size());
     const TimedAccess timed(CounterChangedWrite, current.size());
@@ -5337,6 +5392,7 @@ std::size_t WriteChangedIfHeld(std::uint64_t address, std::span<const std::byte>
 
 void Write(std::uint64_t address, std::span<const std::byte> source, std::size_t alignment) {
     if (source.empty()) return;
+    if (WritesAfterRemapTraced()) checkWriteAfterRemap(address, source.size(), "Write", __builtin_return_address(0));
     // A store, as in WriteChanged.
     const ReadSiteScope site(ReadSite::Store);
     FlushGpuWrites(address, source.size());

@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelinePreload.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include "RuntimeBufferDescriptors.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
 #include <algorithm>
@@ -844,7 +845,7 @@ public:
     }
 
     std::uint64_t RecordGraphics(const GraphicsPipelineRecipe& recipe, std::span<const CompiledShader> shaders) {
-        if (!Enabled() || !bound.load(std::memory_order_acquire)) return 0;
+        if (!Enabled() || !bound.load(std::memory_order_acquire) || ShaderRecompiler::RuntimeBufferDescriptors::SyncedRequested()) return 0;
         Pending pending;
         pending.kind = GraphicsRecord;
         for (std::size_t index = 0; index < shaders.size() && index < recipe.stages.size(); ++index) {
@@ -859,7 +860,7 @@ public:
     }
 
     void RecordCompute(const ShaderRecompiler::RecompileResult& shader, bool pushConstants) {
-        if (!Enabled() || !bound.load(std::memory_order_acquire)) return;
+        if (!Enabled() || !bound.load(std::memory_order_acquire) || ShaderRecompiler::RuntimeBufferDescriptors::SyncedRequested()) return;
         const auto identity = DescribedPipelineIdentity(shader);
         if (identity.Empty()) return;
         Pending pending;
@@ -1907,6 +1908,86 @@ void ReportPipelineJournal() {
                                          static_cast<unsigned long long>(totals.loadedRecipes), static_cast<unsigned long long>(totals.loadedModules), static_cast<double>(totals.loadedBytes) / (1024.0 * 1024.0), totals.loadMs, totals.replayThreads,
                                          static_cast<unsigned long long>(totals.replayedGraphics), static_cast<unsigned long long>(totals.replayedCompute), static_cast<unsigned long long>(totals.replayPresent), static_cast<unsigned long long>(totals.replaySkipped), static_cast<unsigned long long>(totals.replayRejected), static_cast<unsigned long long>(totals.replayFailed), totals.replayMs, static_cast<double>(totals.replayHeldPeakBytes) / (1024.0 * 1024.0),
                                          static_cast<unsigned long long>(totals.recordedGraphics), static_cast<unsigned long long>(totals.recordedCompute), static_cast<unsigned long long>(totals.recordedModules), static_cast<double>(totals.writtenBytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(totals.writeFailures), static_cast<unsigned long long>(totals.evictedRecords), static_cast<double>(totals.evictedBytes) / (1024.0 * 1024.0));
+}
+
+PipelineJournalTrim TrimPipelineJournal(const std::filesystem::path& source, const std::filesystem::path& target, std::size_t firstPipeline, std::size_t lastPipeline) {
+    Require(firstPipeline >= 1u && firstPipeline <= lastPipeline, "journal trim: the pipeline range is empty");
+    Require(!std::filesystem::exists(target), "journal trim: the target already exists");
+    PipelineJournalTrim result;
+    {
+        std::ifstream file(source, std::ios::binary);
+        FileHeader header{};
+        file.read(reinterpret_cast<char*>(&header), sizeof(header));
+        Require(file.gcount() == static_cast<std::streamsize>(sizeof(header)), "journal trim: the source has no header");
+        result.device = header.device;
+    }
+    SpanScan scan;
+    Require(scanSpans(source, result.device, scan) && scan.headerValid, "journal trim: the source header does not match this build");
+    result.sourceBytes = std::filesystem::file_size(source);
+    const auto spansEnd = [](const SpanScan& spans) { return spans.spans.empty() ? padded(sizeof(FileHeader)) : spans.spans.back().offset + spans.spans.back().bytes; };
+    Require(spansEnd(scan) == result.sourceBytes, "journal trim: the source has an unreadable tail");
+    std::vector<std::size_t> pipelinePositions;
+    for (std::size_t position = 0; position < scan.spans.size(); ++position) {
+        if (scan.spans[position].kind == ModuleRecord) ++result.modules;
+        else pipelinePositions.push_back(position);
+    }
+    result.pipelines = pipelinePositions.size();
+    Require(lastPipeline <= result.pipelines, "journal trim: the range passes the last pipeline record");
+    const auto regionBegin = firstPipeline == 1u ? std::size_t{0} : pipelinePositions[firstPipeline - 2u] + 1u;
+    const auto regionEnd = pipelinePositions[lastPipeline - 1u];
+    std::set<ShaderRecompiler::PipelineIdentity> needed;
+    std::set<std::size_t> kept;
+    for (std::size_t index = 0; index < pipelinePositions.size(); ++index) {
+        if (index + 1u >= firstPipeline && index + 1u <= lastPipeline) continue;
+        const auto& span = scan.spans[pipelinePositions[index]];
+        Require(span.decodable, "journal trim: a kept pipeline record does not decode");
+        needed.insert(span.needs.begin(), span.needs.end());
+        kept.insert(pipelinePositions[index]);
+    }
+    for (std::size_t position = 0; position < scan.spans.size(); ++position) {
+        const auto& span = scan.spans[position];
+        if (span.kind != ModuleRecord) continue;
+        if (position >= regionBegin && position < regionEnd && !needed.contains(span.identity)) {
+            ++result.droppedModules;
+            continue;
+        }
+        kept.insert(position);
+    }
+    result.droppedPipelines = lastPipeline - firstPipeline + 1u;
+    Require(copySpans(source, scan, kept, target), "journal trim: cannot write the target");
+    SpanScan check;
+    Require(scanSpans(target, result.device, check) && check.headerValid, "journal trim: the target does not scan");
+    result.targetBytes = std::filesystem::file_size(target);
+    Require(spansEnd(check) == result.targetBytes, "journal trim: the target has an unreadable tail");
+    Require(check.spans.size() == kept.size(), "journal trim: the target holds another record count");
+    std::ifstream original(source, std::ios::binary);
+    std::ifstream written(target, std::ios::binary);
+    std::vector<char> from(padded(sizeof(FileHeader)));
+    std::vector<char> to(from.size());
+    original.read(from.data(), static_cast<std::streamsize>(from.size()));
+    written.read(to.data(), static_cast<std::streamsize>(to.size()));
+    Require(original && written && from == to, "journal trim: the target header differs");
+    std::size_t at = 0;
+    for (const auto position : kept) {
+        const auto& before = scan.spans[position];
+        const auto& after = check.spans[at++];
+        Require(before.kind == after.kind && before.hash == after.hash && before.bytes == after.bytes, "journal trim: a kept record changed");
+        from.resize(static_cast<std::size_t>(before.bytes));
+        to.resize(static_cast<std::size_t>(after.bytes));
+        original.seekg(static_cast<std::streamoff>(before.offset));
+        written.seekg(static_cast<std::streamoff>(after.offset));
+        original.read(from.data(), static_cast<std::streamsize>(from.size()));
+        written.read(to.data(), static_cast<std::streamsize>(to.size()));
+        Require(original && written && from == to, "journal trim: a kept record is not byte-identical");
+    }
+    return result;
+}
+
+PipelineJournalLoadCount LoadPipelineJournalCounts(std::uint64_t device) {
+    auto& journal = Journal::Instance();
+    Require(journal.Enabled() && journal.Bind(device), "journal count: the journal is off for this cache directory");
+    const auto loaded = journal.Load();
+    return {loaded.entries.size(), loaded.modules.size(), loaded.dropped, loaded.validBytes, loaded.bytes, loaded.headerValid};
 }
 
 std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties) {

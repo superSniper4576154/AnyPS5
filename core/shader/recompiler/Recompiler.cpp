@@ -1509,6 +1509,8 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
 
     constexpr SpirvEmitter spirvEmitter;
     const LeanBufferProgramScope leanBufferProgram(request.shader.codeAddress);
+    const SyncedRuntimeBufferEmissionScope syncedRuntimeBuffers(RuntimeBufferDescriptors::SyncedTaken(request.shader.codeAddress, request.shader.code.size()));
+    const BvhNodeFetch::EmissionScope bvhNodeFetch(request.shader.codeAddress);
     CompiledShaderArtifact result;
     result.variantId = nextVariantId();
     SpirvEmitInfo emitted;
